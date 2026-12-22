@@ -33,37 +33,52 @@ class Licenses(unittest.TestCase):
 class Rules(unittest.TestCase):
     def test_banned_standard_features(self):
         for source in [
-            "use std::fs;", "fn f() { std::fs::read(\"a\"); }", "use std::{collections::HashMap, net};",
-            "use std::{time::{Duration, SystemTime}};", "use std::process::Command;",
-            "fn f() { ::std::env::var(\"A\"); }", "use std::fs as files;", "use std as s;",
-            "use std::*;", "use std::{self as s};", "use std::{io, env::{self, var}};",
-            "fn f() { std::time::Instant::now(); }", "use std::time::Instant as Clock;",
-            "use std :: fs :: File;", "use std::r#fs;", "include!(\"../outside.rs\");",
-            "#[path = \"../x.rs\"] mod x;", "extern crate std as s;",
+            "extern crate std;", "extern crate std as s;", "extern crate r#std;", "use std::fs;",
+            "fn f() { ::std::env::var(\"A\"); }", "use {core::fmt, std :: net};",
+            "include!(\"../outside.rs\");", "#[path = \"../x.rs\"] mod x;",
+            "#[cfg_attr(all(), path = \"../x.rs\")] mod x;",
         ]:
             self.assertTrue(check.banned_in(source), source)
 
     def test_allowed_code(self):
         for source in [
-            "use std::collections::{BTreeMap, BTreeSet};", "use std::time::Duration;",
-            "// std::fs は使わない", "/* Instant::now() */", "const A: &str = \"std::process\";",
-            "fn f<'a>(x: &'a str) -> &'a str { x }", "mod env_rules; use crate::fs;",
-            "fn f(t: std::time::Instant) {}",
+            "extern crate alloc;", "use alloc::{collections::BTreeMap, vec::Vec};", "#![no_std]",
+            "// std::fs は使わない", "/* std::env */", "const A: &str = \"std::process\";",
+            "fn f<'a>(x: &'a str) -> &'a str { x }", "mod std_rules; fn f() { let path = 1; }",
         ]:
             self.assertEqual(check.banned_in(source), [], source)
 
-    def test_dependencies_must_be_listed(self):
+    def rules(self, source, dependencies=(), kinds=("lib", "test"), root="src/lib.rs"):
+        """架空の部品を作って調べた結果"""
         with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "src"))
-            with open(os.path.join(tmp, "src", "lib.rs"), "w", encoding="utf-8") as fh:
-                fh.write("use std::fs;\n")
-            package = {"name": "kbp-rules", "manifest_path": os.path.join(tmp, "Cargo.toml"),
-                       "dependencies": [{"name": "serde", "kind": "dev"}],
-                       "targets": [{"kind": ["custom-build"]}]}
-            found = "\n".join(check.rules_problems([package]))
-        for word in ["serde", "ビルドスクリプト", "std::fs"]:
-            self.assertIn(word, found)
+            for folder, text in [("src", source), ("tests", "use std::fs;\n")]:
+                os.makedirs(os.path.join(tmp, folder))
+                with open(os.path.join(tmp, folder, "lib.rs"), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            return check.rules_problems([{
+                "name": "kbp-rules", "manifest_path": os.path.join(tmp, "Cargo.toml"),
+                "dependencies": [{"name": n, "kind": k} for n, k in dependencies],
+                "targets": [{"kind": [k], "src_path": os.path.join(tmp, root)} for k in kinds]}])
+
+    def test_shape_of_the_rules_crate(self):
+        good = "#![no_std]\n#![forbid(unsafe_code)]\n"
+        self.assertEqual(self.rules(good, [("proptest", "dev"), ("serde_json", "dev")]), [])
         self.assertTrue(check.rules_problems([]))
+        for word, found in [
+            ("no_std", self.rules("#![forbid(unsafe_code)]\n")),
+            ("no_std", self.rules("// #![no_std]\n#![forbid(unsafe_code)]\n")),
+            ("no_std", self.rules("#![cfg_attr(test, no_std)]\n#![forbid(unsafe_code)]\n")),
+            ("unsafe_code", self.rules("#![no_std]\n")),
+            ("使えない: std", self.rules(good + "extern crate std;\n")),
+            ("proptest", self.rules(good, [("proptest", None)])),
+            ("serde_json", self.rules(good, [("serde_json", "build")])),
+            ("tempfile", self.rules(good, [("tempfile", "dev")])),
+            ("custom-build", self.rules(good, kinds=("lib", "custom-build"))),
+            ("bin", self.rules(good, kinds=("lib", "bin"))),
+            ("根元", self.rules(good, root="other/lib.rs")),
+        ]:
+            self.assertEqual(len(found), 1, found)
+            self.assertIn(word, found[0])
 
 
 class Files(unittest.TestCase):

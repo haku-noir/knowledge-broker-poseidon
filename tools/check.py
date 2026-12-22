@@ -21,21 +21,18 @@ ALLOWED_LICENSES = frozenset({
 # 判断の規則の部品と、依存してよい部品の名前。DB、時刻、ファイル、ほかの製品に触れないものだけを足す
 RULES_CRATE = "kbp-rules"
 RULES_DEPENDENCIES = frozenset()
+RULES_TEST_DEPENDENCIES = frozenset({"proptest", "serde_json"})
 
 # 注記（1つ目のまとまり）と、文字列と文字（2つ目）
 COMMENT_OR_TEXT = re.compile(
     r"""(//[^\n]*|/\*.*?\*/)|(\bb?r(\#*)".*?"\3|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')""", re.S)
-# 使ってはいけない標準の機能
-BANNED_MODULES = ("fs", "net", "process", "env")
+# 判断の規則の部品の根元に、要る指定。no_std なら、入出力のある std は、名前を書かない限り使えない
+REQUIRED = ("#![no_std]", "#![forbid(unsafe_code)]")
+# 使ってはいけない書き方
 BANNED = [
-    ("std::" + name, re.compile(r"\bstd\s*::\s*%s\b" % name)) for name in BANNED_MODULES
-] + [
-    ("std::time::SystemTime", re.compile(r"\bSystemTime\b")),
-    ("Instant::now", re.compile(r"\bInstant\s*::\s*now\b")),
-    ("std の別名", re.compile(r"\bextern\s+crate\s+std\s+as\b")),
-    ("ファイルの取り込み", re.compile(r"\binclude\s*!|#\s*!?\s*\[\s*path\b")),
+    ("std", re.compile(r"\bstd\b")),
+    ("ファイルの取り込み", re.compile(r"\binclude\s*!|[\[,]\s*path\s*=")),
 ]
-USE = re.compile(r"\buse\s+([^;]+);")
 
 
 def code_only(source):
@@ -43,56 +40,36 @@ def code_only(source):
     return COMMENT_OR_TEXT.sub(lambda m: " " if m[1] else '""', source)
 
 
-def use_paths(tree):
-    """`a::{b, c::{d as e}}` を、1本ずつの道に開く"""
-    open_at = tree.find("{")
-    if open_at < 0:
-        return [tree.strip()]
-    parts, depth, last = [], 0, open_at + 1
-    for i in range(open_at + 1, tree.rfind("}")):
-        depth += {"{": 1, "}": -1}.get(tree[i], 0)
-        if tree[i] == "," and depth == 0:
-            parts.append(tree[last:i])
-            last = i + 1
-    parts.append(tree[last:tree.rfind("}")])
-    prefix = tree[:open_at].strip()
-    return [prefix + leaf for part in parts if part.strip() for leaf in use_paths(part)]
-
-
 def banned_in(source):
     """ソースの中の、使ってはいけない書き方の名前"""
-    code = code_only(source.replace("r#", ""))
-    found = [name for name, pattern in BANNED if pattern.search(code)]
-    for tree in USE.findall(code):
-        for path in use_paths(tree):
-            path, _, alias = path.partition(" as ")
-            parts = [p for p in re.sub(r"\s", "", path).split("::") if p not in ("", "self")]
-            if parts[:1] == ["std"]:
-                if len(parts) == 1 and alias:
-                    found.append("std の別名")
-                elif parts[1:] == ["*"]:
-                    found.append("std::*")
-                elif parts[1:] and parts[1] in BANNED_MODULES:
-                    found.append("std::" + parts[1])
-            if parts[-1:] == ["Instant"] and alias:
-                found.append("Instant の別名")
-    return sorted(set(found))
+    code = code_only(source)
+    return [name for name, pattern in BANNED if pattern.search(code)]
 
 
 def rules_problems(packages):
-    """判断の規則の部品が、入出力に触れられる形になっていないか"""
+    """判断の規則の部品が、入出力に触れられる形になっていないか。試験（tests/）は、触れてもよい"""
     package = next((p for p in packages if p["name"] == RULES_CRATE), None)
     if package is None:
         return [RULES_CRATE + " がない"]
-    out = ["%s が、許していない部品に依存している: %s" % (RULES_CRATE, d["name"])
-           for d in package["dependencies"] if d["name"] not in RULES_DEPENDENCIES]
-    if any("custom-build" in t["kind"] for t in package["targets"]):
-        out.append(RULES_CRATE + " にビルドスクリプトがある")
-    for folder, _, files in os.walk(os.path.dirname(package["manifest_path"])):
+    out = []
+    for d in package["dependencies"]:
+        allowed = RULES_TEST_DEPENDENCIES if d["kind"] == "dev" else RULES_DEPENDENCIES
+        if d["name"] not in allowed:
+            out.append("%s が、許していない部品に依存している: %s" % (RULES_CRATE, d["name"]))
+    src = os.path.join(os.path.dirname(package["manifest_path"]), "src")
+    root = os.path.join(src, "lib.rs")
+    # 実行ファイルやビルドスクリプトは、別の根元を持ち、no_std が効かない
+    for t in package["targets"]:
+        if t["kind"] not in (["lib"], ["test"]):
+            out.append("%s に、ライブラリと試験のほかのものがある: %s" % (RULES_CRATE, "、".join(t["kind"])))
+        elif t["kind"] == ["lib"] and os.path.normpath(t["src_path"]) != os.path.normpath(root):
+            out.append(RULES_CRATE + " の根元が src/lib.rs でない")
+    lines = code_only(read(root).decode("utf-8")).splitlines()
+    out += ["%s の src/lib.rs に %s がない" % (RULES_CRATE, x) for x in REQUIRED if x not in lines]
+    for folder, _, files in os.walk(src):
         for name in sorted(f for f in files if f.endswith(".rs")):
-            with open(os.path.join(folder, name), encoding="utf-8") as fh:
-                out += ["%s で使えない: %s（%s）" % (RULES_CRATE, word, name)
-                        for word in banned_in(fh.read())]
+            out += ["%s で使えない: %s（%s）" % (RULES_CRATE, word, name)
+                    for word in banned_in(read(os.path.join(folder, name)).decode("utf-8"))]
     return out
 
 
