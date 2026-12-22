@@ -151,6 +151,22 @@ fn has_path(pattern: &Regex, line: &str) -> bool {
     false
 }
 
+/// 領域の終わりには使われない、ファイルの拡張子。引用符付きの宛名にだけ使う。
+const FILE_ENDS: [&str; 7] = ["json", "jsonl", "log", "toml", "txt", "yaml", "yml"];
+
+/// `at` の引用符が、文字列の終わりか。同じ書き方（`"` か `\"`）の引用符が、前に奇数個ある。
+fn closes_quote(line: &str, at: usize) -> bool {
+    let escaped = |i: usize| line[..i].ends_with('\\');
+    let same = |i: &usize| escaped(*i) == escaped(at);
+    line[..at]
+        .match_indices('"')
+        .map(|(i, _)| i)
+        .filter(same)
+        .count()
+        % 2
+        == 1
+}
+
 /// 例の領域。
 fn is_example(domain: &str) -> bool {
     let d = domain.to_ascii_lowercase();
@@ -238,15 +254,26 @@ impl Rules {
             kinds.push("鍵");
         }
         let automation = &self.config.automation_emails;
-        if self.email.captures_iter(name).any(|c| {
+        let mut from = 0;
+        while let Some(c) = self.email.captures_at(name, from) {
+            let whole = c.get(0).map_or(0..0, |m| m.range());
+            let last = c[1].rsplit('.').next().unwrap_or_default();
+            let file = FILE_ENDS.iter().any(|e| e.eq_ignore_ascii_case(last));
+            if c[0].starts_with('"') && (file || closes_quote(name, whole.start)) {
+                // `"A", "@b.jsonl"` の `", "` を、引用符付きの宛名と読まない。中は調べ直す。
+                from = whole.start + 1;
+                continue;
+            }
+            from = whole.end;
             // 前に続く日本語は、アドレスに含めない。
             let address = c[0].trim_start_matches(|c: char| !c.is_ascii());
-            let end = c.get(0).map_or(0, |m| m.end());
-            !is_example(&c[1])
+            if !is_example(&c[1])
                 && !automation.iter().any(|a| a.eq_ignore_ascii_case(address))
-                && !self.is_git_remote(name, end - address.len()..end)
-        }) {
-            kinds.push("メール");
+                && !self.is_git_remote(name, whole.end - address.len()..whole.end)
+            {
+                kinds.push("メール");
+                break;
+            }
         }
         if !self.words.is_empty() {
             let folded = fold(name);
@@ -547,6 +574,28 @@ mod tests {
         }
         assert!(r.text("a@example.comです").is_empty());
         assert!(r.text("詳しくはnoreply@anthropic.comまで").is_empty());
+    }
+
+    #[test]
+    fn g5_end_of_a_string_does_not_start_an_address() {
+        let r = rules("");
+        for ok in [
+            r#"x("A", "@ai.jsonl")"#,
+            r#"set A="1" B="@ai.jsonl""#,
+            r#".env("KBP_AI", "@run/k/ai.jsonl")"#,
+            r#""{\"A\": \"1\", \"B\": \"@ai.jsonl\"}""#,
+        ] {
+            assert!(r.text(ok).is_empty(), "{ok}");
+        }
+        let (at, inner) = (join(&["@", "corp.co.jp"]), "\"two words\"");
+        for bad in [
+            format!(r#"x("A", {inner}{at})"#),
+            format!(r#"x("A", me{at}, "@ai.jsonl")"#),
+            format!(r#"x("A", "me{at}")"#),
+            format!(r#""to \"two words\"{at}""#),
+        ] {
+            assert_eq!(kinds(&r, &bad), ["メール"], "{}", bad.len());
+        }
     }
 
     #[test]
