@@ -30,9 +30,9 @@ pub type Hit = (&'static str, usize);
 /// ドライブ付き、Git Bash・WSL、Unix の形で、人のフォルダを指す絶対パス。
 /// 区切りの重なりと、大文字小文字の違いも拾う。
 const PATHS: [&str; 3] = [
-    r#"(?i)(?:^|[^a-z0-9]|\\[nrt])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>\["'`$%{}*|?:.]"#,
-    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|\\[nrt]|file://)/+(?:mnt/+)?[a-z]/+users/+[^\s\\/<>\["'`$%{}*|?:.]"#,
-    r#"(?i)(?:^|[^a-z0-9_.\-/>}~]|\\[nrt]|file://)/+(?:home|users)/+[^\s\\/<>\["'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9]|\\[nrt])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|\\[nrt]|file://)/+(?:mnt/+)?[a-z]/+users/+[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9_.\-/>}~]|\\[nrt]|file://)/+(?:home|users)/+[^\s\\/<>"'`$%{}*|?:.]"#,
 ];
 
 /// 鍵は、直前の文字によらず見つける。
@@ -56,7 +56,7 @@ const ALIKE: &str =
 const EMAIL: &str = r#"(?i)(?:"[^"\r\n]+"|[\p{L}\p{M}\p{N}._%+\-]+)@((?:[\p{L}\p{M}\p{N}\-]+\.)+(?:xn--[a-z0-9\-]+|[a-z]{2,}|[\p{L}\p{M}--a-z]{2,}))"#;
 
 /// `git@ホスト:組/名前` の、ホストより後ろ。
-const SCP_PATH: &str = r"^:[\w.~\-]+(?:/[\w.\-]+)+|^:[\w.\-]+\.git\b";
+const SCP_PATH: &str = r"^:/?[\w.~\-]+(?:/[\w.\-]+)+|^:/?[\w.\-]+\.git(?-u:\b)";
 
 /// 半角カナ U+FF61..U+FF9F に対応する全角の文字。
 const KANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン\u{3099}\u{309A}";
@@ -127,6 +127,30 @@ fn has_word(line: &str, word: &str) -> bool {
     })
 }
 
+/// 名前の全体が `[id]` のように閉じた置き場所か、正規表現の否定 `[^`。
+fn is_placeholder(name: &str) -> bool {
+    let closed = name.strip_prefix('[').and_then(|n| n.split_once(']'));
+    let ends = |c: char| c.is_whitespace() || "/\\\"'`),:;?#|<>}。、）」".contains(c);
+    name.starts_with("[^")
+        || closed.is_some_and(|(inner, after)| {
+            !inner.contains(['/', '\\']) && after.chars().next().is_none_or(ends)
+        })
+}
+
+/// 置き場所でないパスが、行のどこかにあるか。
+fn has_path(pattern: &Regex, line: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = pattern.find_at(line, from) {
+        // 一致の最後の1文字が、名前の始まり。
+        let last = found.as_str().char_indices().next_back();
+        from = found.start() + last.map_or(0, |(i, _)| i);
+        if !is_placeholder(&line[from..]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 例の領域。
 fn is_example(domain: &str) -> bool {
     let d = domain.to_ascii_lowercase();
@@ -177,7 +201,7 @@ impl Rules {
     pub fn text(&self, text: &str) -> Vec<Hit> {
         let mut hits = Vec::new();
         for (i, line) in text.lines().enumerate() {
-            if self.paths.iter().any(|r| r.is_match(line)) {
+            if self.paths.iter().any(|r| has_path(r, line)) {
                 hits.push(("絶対パス", i + 1));
             }
             hits.extend(self.name(line).into_iter().map(|kind| (kind, i + 1)));
@@ -215,11 +239,12 @@ impl Rules {
         }
         let automation = &self.config.automation_emails;
         if self.email.captures_iter(name).any(|c| {
-            let found = c.get(0).map_or(0..0, |m| m.range());
+            // 前に続く日本語は、アドレスに含めない。
             let address = c[0].trim_start_matches(|c: char| !c.is_ascii());
+            let end = c.get(0).map_or(0, |m| m.end());
             !is_example(&c[1])
                 && !automation.iter().any(|a| a.eq_ignore_ascii_case(address))
-                && !self.is_git_remote(name, found)
+                && !self.is_git_remote(name, end - address.len()..end)
         }) {
             kinds.push("メール");
         }
@@ -340,6 +365,11 @@ mod tests {
             format!("root=C:/{u}/山田\r"),
             format!(r"a\nC:/{u}/zed"),
             format!(r"a\t/{h}/zed"),
+            // `[` で始まる名前は、閉じた置き場所の全体でなければ止める。
+            format!("C:/{u}/[QA]zed/a"),
+            format!("/{h}/[qa]zed/a"),
+            format!("/{h}/[qa"),
+            format!("/{u}/[id] /{h}/zed"),
         ] {
             assert_eq!(kinds(&r, &bad), ["絶対パス"], "{}", bad.len());
         }
@@ -352,7 +382,10 @@ mod tests {
             "https://example.com/home/page",
             "/api/users/1",
             "C:/Users/...",
-            "/users/[id]",
+            "/users/[id]/posts",
+            "C:/Users/[name]",
+            "`/home/[user]`",
+            "/users/[^/]+",
         ] {
             assert!(r.text(ok).is_empty(), "{ok}");
         }
@@ -521,13 +554,15 @@ mod tests {
         let r = rules("");
         for ok in [
             "git@github.com:org/repo.git",
-            "url = git@host.co.jp:repo.git",
+            "接続先はgit@github.com:org/repo.gitです",
+            "接続先はgit@host.co.jp:repo.gitです",
+            "git@host.co.jp:/org/repo.git",
             "ssh://git@github.com/org/repo.git",
         ] {
             assert!(r.text(ok).is_empty(), "{ok}");
         }
-        for (local, rest) in [("git", ""), ("git", ": 担当"), ("me", ":org/repo.git")] {
-            let bad = join(&[local, "@", "corp.co.jp", rest]);
+        for (local, rest) in [("git", ""), ("git", ":/"), ("someone", ":org/repo.git")] {
+            let bad = join(&["接続先は", local, "@", "example.co.jp", rest]);
             assert_eq!(kinds(&r, &bad), ["メール"], "{local}{rest}");
         }
     }
