@@ -217,26 +217,6 @@ fn g5_author_and_committer() {
 }
 
 #[test]
-fn g6_word_list_that_cannot_be_used_stops_with_2() {
-    let r = Repo::new();
-    for content in [Some("# 注記だけ\n\n"), None] {
-        let words = r.base.join("words.txt");
-        match content {
-            Some(c) => fs::write(&words, c).unwrap(),
-            None => fs::remove_file(&words).unwrap(),
-        }
-        r.expect(&["staged"], 2, &["語の一覧"]);
-    }
-    r.git(&["config", "--unset", "repoguard.words"]);
-    r.expect(&["staged"], 2, &["語の一覧"]);
-    r.expect(
-        &["staged", "--without-words"],
-        0,
-        &["語の一覧の検査を省いた"],
-    );
-}
-
-#[test]
 fn g6_g8_words_in_file_names_are_hidden() {
     let r = Repo::new();
     r.add("a.md", "本文\n");
@@ -273,7 +253,8 @@ fn g6_broken_word_list_stops_with_2() {
     let r = Repo::new();
     let words = r.base.join("words.txt");
     let utf16: Vec<u8> = "zorblatt\n".bytes().flat_map(|b| [b, 0]).collect();
-    for content in [utf16, vec![0x93, 0xfa, 10], "!!!\n---\n".into()] {
+    let unusable = ["!!!\n---\n".into(), "# 注記だけ\n\n".into()];
+    for content in [utf16, vec![0x93, 0xfa, 10]].into_iter().chain(unusable) {
         fs::write(&words, content).unwrap();
         r.expect(&["staged"], 2, &["語の一覧"]);
     }
@@ -281,6 +262,15 @@ fn g6_broken_word_list_stops_with_2() {
     fs::write(&words, "quux\rzorblatt\r").unwrap();
     r.add("a.md", "zorblatt\n");
     r.expect(&["staged"], 1, &["語: a.md:1"]);
+    fs::remove_file(&words).unwrap();
+    r.expect(&["staged"], 2, &["語の一覧"]);
+    r.git(&["config", "--unset", "repoguard.words"]);
+    r.expect(&["staged"], 2, &["語の一覧"]);
+    r.expect(
+        &["staged", "--without-words"],
+        0,
+        &["語の一覧の検査を省いた"],
+    );
 }
 
 #[test]

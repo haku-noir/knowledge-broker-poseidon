@@ -30,9 +30,9 @@ pub type Hit = (&'static str, usize);
 /// ドライブ付き、Git Bash・WSL、Unix の形で、人のフォルダを指す絶対パス。
 /// 区切りの重なりと、大文字小文字の違いも拾う。
 const PATHS: [&str; 3] = [
-    r#"(?i)(?:^|[^a-z0-9]|\\[nrt])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>"'`$%{}*|?:.]"#,
-    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|\\[nrt]|file://)/+(?:mnt/+)?[a-z]/+users/+[^\s\\/<>"'`$%{}*|?:.]"#,
-    r#"(?i)(?:^|[^a-z0-9_.\-/>}~]|\\[nrt]|file://)/+(?:home|users)/+[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9]|\\[nrt])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>\["'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|\\[nrt]|file://)/+(?:mnt/+)?[a-z]/+users/+[^\s\\/<>\["'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9_.\-/>}~]|\\[nrt]|file://)/+(?:home|users)/+[^\s\\/<>\["'`$%{}*|?:.]"#,
 ];
 
 /// 鍵は、直前の文字によらず見つける。
@@ -308,11 +308,7 @@ mod tests {
         assert!(r.file("docs/a.MD", b"ok").is_empty());
         assert!(r.file("x/LICENSE", b"ok").is_empty());
         assert_eq!(r.file("a.exe", b"ok"), [("種類外", 0)]);
-        let sha256 = "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df";
-        r.config.exceptions.push(Exception {
-            path: "a.exe".into(),
-            sha256: sha256.into(),
-        });
+        except(&mut r, "a.exe", b"ok");
         assert!(r.file("a.exe", b"ok").is_empty());
         assert_eq!(r.file("b.exe", b"ok"), [("種類外", 0)]);
         assert_eq!(r.file("a.exe", b"ng"), [("種類外", 0)]);
@@ -320,17 +316,10 @@ mod tests {
 
     #[test]
     fn g2_unreadable_content_is_rejected_not_skipped() {
-        let mut r = rules("");
+        let r = rules("");
         assert_eq!(r.file("a.md", &[b'a'; 65]), [("大きすぎ", 0)]);
         assert_eq!(r.file("a.md", &[0x93, 0xfa]), [("UTF-8でない", 0)]);
         assert_eq!(r.file("a.md", b"a\0b"), [("NULを含む", 0)]);
-        // 例外の1件は、NUL などを免除する。
-        let sha256 = "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138";
-        r.config.exceptions.push(Exception {
-            path: "a.md".into(),
-            sha256: sha256.into(),
-        });
-        assert!(r.file("a.md", b"a\0b").is_empty());
     }
 
     #[test]
@@ -363,6 +352,7 @@ mod tests {
             "https://example.com/home/page",
             "/api/users/1",
             "C:/Users/...",
+            "/users/[id]",
         ] {
             assert!(r.text(ok).is_empty(), "{ok}");
         }
@@ -469,9 +459,9 @@ mod tests {
     }
 
     #[test]
-    fn g2_exceptions_cover_size_and_broken_utf8() {
+    fn g2_exceptions_cover_size_broken_utf8_and_nul() {
         let mut r = rules("");
-        for bytes in [vec![b'a'; 65], vec![0x93, 0xfa]] {
+        for bytes in [vec![b'a'; 65], vec![0x93, 0xfa], b"a\0b".to_vec()] {
             except(&mut r, "a.md", &bytes);
             assert!(r.file("a.md", &bytes).is_empty());
         }
