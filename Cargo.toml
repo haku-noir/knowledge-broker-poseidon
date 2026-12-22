@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["tools/repo-guard"]
+
+[workspace.package]
+edition = "2024"
