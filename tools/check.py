@@ -31,7 +31,7 @@ REQUIRED = ("#![no_std]", "#![forbid(unsafe_code)]")
 # 使ってはいけない書き方
 BANNED = [
     ("std", re.compile(r"\bstd\b")),
-    ("ファイルの取り込み", re.compile(r"\binclude\s*!|[\[,]\s*path\s*=")),
+    ("ファイルの取り込み", re.compile(r"\binclude\b|[\[,]\s*(?:r#)?path\s*=")),
 ]
 
 

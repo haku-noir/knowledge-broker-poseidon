@@ -2,9 +2,12 @@
 //!
 //! 値を緩めるのは、次の二つだけ。
 //! - [`Scope::loosened_by_person`]：人が本人として緩める。
-//! - [`Mirror::reread`]：相手の製品で緩んだ分だけ、相手の記録の値を緩める。元にしたものは緩めない。
+//! - [`Event::Reread`]：相手の製品で緩んだ分だけ、相手の記録の値を緩める。元にしたものは緩めない。
 //!
-//! 読めない値（知らない語、使えない名前）は、呼ぶ側が、どのプロバイダにも送れないものとして扱う。
+//! 相手の値を読めないとき（届かない、知らない語、使えない名前）は、覚えている値を更新せず、
+//! その対象を返さない（`unavailable`）。すべて不可に置き換えて [`Event::Reread`] に渡してはいけない。
+//! 次に正しく読めたときに、相手で可に変わったと見え、守っていた不可が消える。
+//! 相手が `withheld` を返したときは、読めなかったのではなく、すべて不可と読めたものとする。
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -23,6 +26,8 @@ pub enum Rejected {
     EmptyConversation,
     /// 同じ対象が、もう入っている
     AlreadyPresent,
+    /// KBPの中のものを読み直そうとしたか、KBPの中にないものを直に厳しくしようとした
+    WrongTarget,
 }
 
 /// プロバイダの名前。`Codex` を通すと、`codex` の不可が効かずに一括の値になるため、使える文字を限る
@@ -177,8 +182,7 @@ impl Scope {
     }
 
     /// 厳しくする：元で新しく不可になったものだけを、不可にする。ほかは変えない
-    #[must_use]
-    pub fn tighten(&self, change: &Tightening) -> Self {
+    fn tighten(&self, change: &Tightening) -> Self {
         self.combine(&change.0)
     }
 
@@ -192,13 +196,14 @@ impl Scope {
     }
 }
 
-/// 元の値の変化のうち、厳しくなった分。緩んだ分は含まない。元にしたものへは、これをそのまま伝える
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[must_use = "元にしたものへ伝える"]
-pub struct Tightening(Scope); // 新しく不可になったプロバイダだけが不可、ほかは可の値
+/// 元の値の変化のうち、厳しくなった分。緩んだ分は含まない。元にしたものへは、これをそのまま伝える。
+/// 中身は、新しく不可になったプロバイダだけが不可で、ほかは可の値。
+/// 値の更新と伝えることを別々に行えないように、外には出さない
+#[must_use]
+struct Tightening(Scope);
 
 impl Tightening {
-    pub fn between(before: &Scope, after: &Scope) -> Self {
+    fn between(before: &Scope, after: &Scope) -> Self {
         let external = if after.external < before.external {
             after.external
         } else {
@@ -221,13 +226,7 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// 初めて読んだとき
-    pub fn first(now: Scope) -> Self {
-        Self::stored(now.clone(), &now)
-    }
-
-    /// 保存してあった一組から作る
-    pub fn stored(theirs: Scope, ours: &Scope) -> Self {
+    fn new(theirs: Scope, ours: &Scope) -> Self {
         Self {
             ours: ours.combine(&theirs),
             theirs,
@@ -244,8 +243,8 @@ impl Mirror {
         &self.ours
     }
 
-    /// ふつうの読み直し。相手で変わった所だけを、同じ向きに変える。返す変化を、元にしたものへ伝える
-    pub fn reread(&mut self, now: Scope) -> Tightening {
+    /// ふつうの読み直し。相手で変わった所だけを、同じ向きに変える
+    fn reread(&mut self, now: Scope) -> Tightening {
         let ai = Ai::each(
             [&self.ours.ai, &self.theirs.ai, &now.ai],
             |[ours, theirs, now]| if theirs == now { ours } else { now },
@@ -260,12 +259,13 @@ impl Mirror {
         self.replace_theirs(now)
     }
 
-    /// 相手が控えから戻ったとき（`resync`）。厳しくなる向きだけを取り込む。返す変化を、元にしたものへ伝える
-    pub fn resync(&mut self, now: Scope) -> Tightening {
+    /// 相手が控えから戻ったとき。厳しくなる向きだけを取り込む
+    fn resync(&mut self, now: Scope) -> Tightening {
         self.ours = self.ours.combine(&now);
         self.replace_theirs(now)
     }
 
+    /// 伝える変化は、相手の値の前と後の差。使う値が変わらなくても、差があれば伝える
     fn replace_theirs(&mut self, now: Scope) -> Tightening {
         let change = Tightening::between(&self.theirs, &now);
         self.theirs = now;
@@ -273,46 +273,137 @@ impl Mirror {
     }
 }
 
-/// KBPの中のものと、それを書く元にしたもの。値と元を一組で持つので、値のないものは入らない
-#[derive(Clone, Debug)]
-pub struct Derivations<K> {
+/// 値が変わるきっかけ。相手の値を読めなかったときは、きっかけにしない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event<K> {
+    /// 相手の記録を読んだ
+    Reread(K, Scope),
+    /// 相手が控えから戻った（`resync`）ので、読み直した
+    Resync(K, Scope),
+    /// KBPの中のものを、直に厳しくする。渡した値を、今の値に合わせる
+    Tighten(K, Scope),
+}
+
+/// [`Ledger::apply`] の結果。`records` と `items` を、一度に保存する。
+/// 片方だけを保存すると、伝わっていない不可が、次の読み直しでは見つからない
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use = "`records` と `items` を、一度に保存する"]
+pub struct Update<K> {
+    /// 変わった相手の記録。使う値が同じでも、相手の値が変われば入る
+    pub records: BTreeMap<K, Mirror>,
+    /// 変わったKBPの中のものと、新しい値
+    pub items: BTreeMap<K, Scope>,
+    /// 変わった後の台帳。続けて当てるときは、こちらを使う
+    pub after: Ledger<K>,
+}
+
+/// 相手の記録と、KBPの中のものの値と元。値のないものは入らない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ledger<K> {
+    records: BTreeMap<K, Mirror>,
     items: BTreeMap<K, (Scope, BTreeSet<K>)>,
 }
 
-impl<K> Default for Derivations<K> {
+impl<K> Default for Ledger<K> {
     fn default() -> Self {
         Self {
+            records: BTreeMap::new(),
             items: BTreeMap::new(),
         }
     }
 }
 
-impl<K: Ord + Clone> Derivations<K> {
-    /// 対象を入れる。元には、相手の記録のように、ここに入れていないものも書ける
-    pub fn insert(
+impl<K: Ord + Clone> Ledger<K> {
+    /// 保存してあった相手の記録を入れる。初めて読むものは、入れずに [`Event::Reread`] で足す
+    pub fn insert_record(&mut self, key: K, theirs: Scope, ours: &Scope) -> Result<(), Rejected> {
+        self.vacant(&key)?;
+        self.records.insert(key, Mirror::new(theirs, ours));
+        Ok(())
+    }
+
+    /// KBPの中のものを入れる。元には、まだ入れていないものも書ける
+    pub fn insert_item(
         &mut self,
         key: K,
         value: Scope,
         sources: impl IntoIterator<Item = K>,
     ) -> Result<(), Rejected> {
-        if self.items.contains_key(&key) {
-            return Err(Rejected::AlreadyPresent);
-        }
+        self.vacant(&key)?;
         let sources = sources.into_iter().collect();
         self.items.insert(key, (value, sources));
         Ok(())
     }
 
-    pub fn value(&self, key: &K) -> Option<&Scope> {
-        self.items.get(key).map(|(value, _)| value)
+    fn vacant(&self, key: &K) -> Result<(), Rejected> {
+        match self.value(key) {
+            Some(_) => Err(Rejected::AlreadyPresent),
+            None => Ok(()),
+        }
     }
 
-    /// 伝える：`root` の変化を、直接か間接に元にしたすべてへ、そのまま当てる。変わったものと新しい値を返す。
+    /// KBPが使う値
+    pub fn value(&self, key: &K) -> Option<&Scope> {
+        let item = self.items.get(key).map(|(value, _)| value);
+        item.or_else(|| self.records.get(key).map(Mirror::ours))
+    }
+
+    /// きっかけを順に当て、直接か間接に元にしたすべてへ伝える。変わったものと、新しい台帳を返す。
     ///
-    /// 手元の値も書き換える。続けて伝えるときに、古い値で計算した結果が、先の不可を消さないようにするため。
-    /// `root` がここにあれば、`root` にも当てる。
-    #[must_use = "変わった値を保存する"]
-    pub fn propagate(&mut self, root: &K, change: &Tightening) -> BTreeMap<K, Scope> {
+    /// この台帳は書き換えない。保存に失敗したら、同じきっかけを、もう一度当てればよい。
+    /// 断るときは、どのきっかけも当てない。一度に読んだものは、まとめて渡す。
+    pub fn apply(&self, events: impl IntoIterator<Item = Event<K>>) -> Result<Update<K>, Rejected> {
+        let mut after = self.clone();
+        for event in events {
+            after.step(event)?;
+        }
+        let records = after.records.iter();
+        let records = records.filter(|(key, record)| self.records.get(key) != Some(record));
+        let records = records.map(|(k, v)| (k.clone(), v.clone())).collect();
+        let items = after.items.iter().map(|(key, (value, _))| (key, value));
+        let items = items.filter(|(key, value)| self.value(key) != Some(value));
+        let items = items.map(|(k, v)| (k.clone(), v.clone())).collect();
+        Ok(Update {
+            records,
+            items,
+            after,
+        })
+    }
+
+    fn step(&mut self, event: Event<K>) -> Result<(), Rejected> {
+        let (root, change) = match event {
+            Event::Tighten(key, to) => {
+                let (value, _) = self.items.get(&key).ok_or(Rejected::WrongTarget)?;
+                let change = Tightening::between(value, &value.combine(&to));
+                (key, change)
+            }
+            Event::Reread(key, now) => {
+                let change = self.record(&key)?.reread(now);
+                (key, change)
+            }
+            Event::Resync(key, now) => {
+                let change = self.record(&key)?.resync(now);
+                (key, change)
+            }
+        };
+        self.spread(&root, &change);
+        Ok(())
+    }
+
+    /// 相手の記録。覚えていなければ、すべて可から始める。すぐに読んだ値になり、その不可がすべて伝わる
+    fn record(&mut self, key: &K) -> Result<&mut Mirror, Rejected> {
+        if self.items.contains_key(key) {
+            return Err(Rejected::WrongTarget);
+        }
+        let open = Scope {
+            ai: Ai::new(Permit::Allow, []),
+            external: External::Public,
+        };
+        let record = self.records.entry(key.clone());
+        Ok(record.or_insert_with(|| Mirror::new(open.clone(), &open)))
+    }
+
+    /// 伝える：`root` の変化を、`root` と、直接か間接に元にしたすべてへ、そのまま当てる
+    fn spread(&mut self, root: &K, change: &Tightening) {
         let mut derived: BTreeMap<&K, Vec<&K>> = BTreeMap::new();
         for (key, (_, sources)) in &self.items {
             for source in sources {
@@ -330,15 +421,11 @@ impl<K: Ord + Clone> Derivations<K> {
             }
         }
         let reached: BTreeSet<K> = reached.into_iter().cloned().collect();
-        let mut changed = BTreeMap::new();
         for (key, (value, _)) in &mut self.items {
-            let new = value.tighten(change);
-            if reached.contains(key) && new != *value {
-                *value = new.clone();
-                changed.insert(key.clone(), new);
+            if reached.contains(key) {
+                *value = value.tighten(change);
             }
         }
-        changed
     }
 }
 

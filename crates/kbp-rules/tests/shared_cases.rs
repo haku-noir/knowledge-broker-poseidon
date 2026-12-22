@@ -76,10 +76,31 @@ fn readable() {
 #[test]
 fn tighten() {
     each_case("tighten", 120, |case| {
-        let change = Tightening::between(&scope(&case["before"]), &scope(&case["after"]));
-        let got = scope(&case["value"]).tighten(&change);
-        assert_eq!(got, scope(&case["out"]), "{case}");
+        let ledger = record_and_item(&case["before"], &case["value"]);
+        let update = ledger.apply([Event::Reread("R".into(), scope(&case["after"]))]);
+        let got = update.expect("相手の記録").after;
+        let want = scope(&case["out"]);
+        assert_eq!(got.value(&"K".into()), Some(&want), "{case}");
     });
+}
+
+/// 相手の記録Rと、それを元に書いたK
+fn record_and_item(record: &Value, item: &Value) -> Ledger<String> {
+    let start = BTreeMap::from([("R".into(), scope(record)), ("K".into(), scope(item))]);
+    ledger(&start, &serde_json::json!({"K": ["R"]}))
+}
+
+/// 元のあるものはKBPの中のもの、ないものは相手の記録とする
+fn ledger(values: &BTreeMap<String, Scope>, from: &Value) -> Ledger<String> {
+    let mut ledger = Ledger::default();
+    for (key, value) in values {
+        let added = match from.get(key) {
+            Some(x) => ledger.insert_item(key.clone(), value.clone(), list(x).iter().map(text)),
+            None => ledger.insert_record(key.clone(), value.clone(), value),
+        };
+        assert_eq!(added, Ok(()));
+    }
+    ledger
 }
 
 #[test]
@@ -90,19 +111,19 @@ fn propagate() {
         assert_eq!(steps.len(), list(&case["after"]).len());
         for (step, after) in steps.iter().zip(list(&case["after"])) {
             let (of, new) = (text(&step["of"]), scope(&step["value"]));
-            let old = values.insert(of.clone(), new.clone()).expect("対象");
             if step["op"] == "person" {
-                assert_eq!(old.loosened_by_person(new.clone()), Ok(new));
+                let loosened = values[&of].loosened_by_person(new);
+                values.insert(of, loosened.expect("緩める"));
             } else {
                 assert_eq!(step["op"], "source");
-                let mut items = Derivations::default();
-                for (key, value) in &values {
-                    let from = case["from"].get(key).map(list).into_iter().flatten();
-                    items
-                        .insert(key.clone(), value.clone(), from.map(text))
-                        .expect("初めて入れる");
-                }
-                values.extend(items.propagate(&of, &Tightening::between(&old, &new)));
+                let event = match case["from"].get(&of) {
+                    Some(_) => Event::Tighten(of, new),
+                    None => Event::Reread(of, new),
+                };
+                let update = ledger(&values, &case["from"]).apply([event]).expect("対象");
+                let records = update.records.into_iter();
+                values.extend(records.map(|(k, v)| (k, v.ours().clone())));
+                values.extend(update.items);
             }
             assert_eq!(values, scopes(after), "{}: {step}", case["name"]);
         }
@@ -124,11 +145,11 @@ fn session() {
 #[test]
 fn resync() {
     each_case("resync", 4, |case| {
-        let mut record = Mirror::first(scope(&case["known"]));
-        let change = record.resync(scope(&case["now"]));
-        assert_eq!(*record.ours(), scope(&case["keep"]), "{case}");
-        assert_eq!(*record.theirs(), scope(&case["now"]), "{case}");
-        let derived = scope(&case["derived_before"]).tighten(&change);
-        assert_eq!(derived, scope(&case["derived_after"]), "{case}");
+        let ledger = record_and_item(&case["known"], &case["derived_before"]);
+        let update = ledger.apply([Event::Resync("R".into(), scope(&case["now"]))]);
+        let got = update.expect("相手の記録").after;
+        let (keep, derived) = (scope(&case["keep"]), scope(&case["derived_after"]));
+        assert_eq!(got.value(&"R".into()), Some(&keep), "{case}");
+        assert_eq!(got.value(&"K".into()), Some(&derived), "{case}");
     });
 }

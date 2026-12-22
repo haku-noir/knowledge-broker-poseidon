@@ -37,6 +37,7 @@ class Rules(unittest.TestCase):
             "fn f() { ::std::env::var(\"A\"); }", "use {core::fmt, std :: net};",
             "include!(\"../outside.rs\");", "#[path = \"../x.rs\"] mod x;",
             "#[cfg_attr(all(), path = \"../x.rs\")] mod x;",
+            "#[r#path = \"../tests/helper.rs\"] mod x;", "use core::include as load; load!(\"../x.rs\");",
         ]:
             self.assertTrue(check.banned_in(source), source)
 

@@ -9,12 +9,10 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 値に書くプロバイダ。`newcomer` は値に書かず、後から増えたプロバイダとして確かめる
-const NAMED: [&str; 3] = ["claude", "codex", "agy"];
-const EVERY: [&str; 4] = ["claude", "codex", "agy", "newcomer"];
-const EXTERNALS: [External; 3] = [External::None, External::Limited, External::Public];
-/// 相手の記録。ほかの数は、KBPの中のもの
-const RECORD: usize = 0;
+/// 値に書くプロバイダ。今ある3つのほかに、後から書かれるものを一つ混ぜる
+const NAMED: [&str; 4] = ["claude", "codex", "agy", "gpt-5"];
+/// 値のどこにも書かれないプロバイダ
+const NEWCOMER: &str = "newcomer";
 
 fn config() -> ProptestConfig {
     let mut config = ProptestConfig::default();
@@ -33,357 +31,439 @@ fn permit(allow: bool) -> Permit {
     if allow { Permit::Allow } else { Permit::Deny }
 }
 
-/// `all` と、それと逆の値にするプロバイダから作る
-fn ai(all: bool, opposite: &[&str]) -> Ai {
-    let except = opposite.iter().map(|name| (provider(name), permit(!all)));
-    Ai::new(permit(all), except)
-}
-
+/// `external` が `public` の値。`all` と、それと逆の値にするプロバイダから作る
 fn public(all: bool, opposite: &[&str]) -> Scope {
+    let except = opposite.iter().map(|name| (provider(name), permit(!all)));
     Scope {
-        ai: ai(all, opposite),
+        ai: Ai::new(permit(all), except),
         external: External::Public,
     }
 }
 
-/// 答え合わせ用の表：プロバイダごとに可か、`external` が `limited` 以上か、`public` か
-type Table = [bool; 6];
+/// 値を表にしたもの：`NAMED` の順に可か、一括の値、`external` が `limited` 以上か、`public` か。
+/// 期待する値は、製品の計算を使わずに、入力の表から求める
+type Table = [bool; 7];
+const ALL: usize = 4;
 
-fn table(scope: &Scope) -> Table {
-    let ok = EVERY.map(|name| {
-        let reader = Reader::Provider(provider(name));
-        scope.ai.readable_by(&reader)
-    });
-    let open = [External::Limited, External::Public].map(|x| scope.external >= x);
-    [ok[0], ok[1], ok[2], ok[3], open[0], open[1]]
+fn any_table() -> impl Strategy<Value = Table> {
+    (any::<[bool; 5]>(), 0..3usize)
+        .prop_map(|(ok, x)| std::array::from_fn(|i| if i < 5 { ok[i] } else { x > i - 5 }))
 }
 
-fn zip(a: Table, b: Table, rule: impl Fn(bool, bool) -> bool) -> Table {
-    std::array::from_fn(|i| rule(a[i], b[i]))
+/// 表から値を作る。一括と同じ値も、`except` に書く
+fn write(table: Table) -> Scope {
+    let except = NAMED.iter().zip(table);
+    let except = except.map(|(name, ok)| (provider(name), permit(ok)));
+    Scope {
+        ai: Ai::new(permit(table[ALL]), except),
+        external: match (table[5], table[6]) {
+            (false, _) => External::None,
+            (true, false) => External::Limited,
+            (true, true) => External::Public,
+        },
+    }
+}
+
+/// 製品の値を、読む相手ごとに確かめて表にする
+fn read(scope: &Scope) -> Table {
+    let ok = |name| {
+        let reader = Reader::Provider(provider(name));
+        scope.ai.readable_by(&reader)
+    };
+    assert_eq!(scope.ai.all(), permit(ok(NEWCOMER)));
+    let [a, b, c, d] = NAMED.map(ok);
+    let external = [External::Limited, External::Public].map(|x| scope.external >= x);
+    [a, b, c, d, ok(NEWCOMER), external[0], external[1]]
+}
+
+fn and(a: Table, b: Table) -> Table {
+    std::array::from_fn(|i| a[i] && b[i])
 }
 
 /// `limited` にもできないものは、`public` にもできない
 fn in_order(mut table: Table) -> Table {
-    table[5] &= table[4];
+    table[6] &= table[5];
     table
 }
 
-/// `a` が `b` より緩い所がない
-fn no_looser(a: &Scope, b: &Scope) -> bool {
-    a.ai.all() <= b.ai.all() && zip(table(a), table(b), |a, b| !a || b) == [true; 6]
+/// `before` から `after` で新しく不可になった所
+fn denied(before: Table, after: Table) -> Table {
+    std::array::from_fn(|i| before[i] && !after[i])
 }
 
-fn any_ai() -> impl Strategy<Value = Ai> {
-    // 一括と同じ値を書いたものも混ぜる
-    let except = proptest::array::uniform3(proptest::option::of(any::<bool>()));
-    (any::<bool>(), except).prop_map(|(all, except)| {
-        let written = NAMED.iter().zip(except);
-        Ai::new(
-            permit(all),
-            written.filter_map(|(name, x)| Some((provider(name), permit(x?)))),
-        )
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Reread(usize, Table),
+    Resync(usize, Table),
+    Tighten(usize, Table),
+}
+
+fn any_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        3 => (0..2usize, any_table()).prop_map(|(k, v)| Op::Reread(k, v)),
+        1 => (0..2usize, any_table()).prop_map(|(k, v)| Op::Resync(k, v)),
+        1 => (2..8usize, any_table()).prop_map(|(k, v)| Op::Tighten(k, v)),
+    ]
+}
+
+fn event(op: &Op) -> Event<usize> {
+    match *op {
+        Op::Reread(key, now) => Event::Reread(key, write(now)),
+        Op::Resync(key, now) => Event::Resync(key, write(now)),
+        Op::Tighten(key, to) => Event::Tighten(key, write(to)),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Automatic(Vec<Op>),
+    /// 人が、KBPの中のものを緩める
+    Loosen(usize, Table),
+    /// 保存したものから、台帳を作り直す
+    Reopen,
+}
+
+fn any_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => vec(any_op(), 0..4).prop_map(Step::Automatic),
+        2 => (2..8usize, any_table()).prop_map(|(k, v)| Step::Loosen(k, v)),
+        1 => Just(Step::Reopen),
+    ]
+}
+
+/// 答え合わせ用の台帳。0と1は相手の記録（相手の値、使う値）、2から7はKBPの中のもの（値、元）。
+/// KBPの中の値はつながりと無関係に選ぶので、人が緩めたもの、間が先に不可のものを含む。
+/// 元も自由に選ぶので、合流、枝分かれ、循環、自分自身を含む
+#[derive(Clone, Debug, PartialEq)]
+struct World {
+    records: BTreeMap<usize, (Table, Table)>,
+    items: BTreeMap<usize, (Table, BTreeSet<usize>)>,
+}
+
+fn any_world() -> impl Strategy<Value = World> {
+    let record = (any_table(), any_table()).prop_map(|(theirs, x)| (theirs, and(theirs, x)));
+    let item = (any_table(), btree_set(0..8usize, 0..3));
+    (vec(record, 2), vec(item, 6)).prop_map(|(records, items)| World {
+        records: (0..).zip(records).collect(),
+        items: (2..).zip(items).collect(),
     })
 }
 
-fn any_scope() -> impl Strategy<Value = Scope> {
-    (any_ai(), proptest::sample::select(&EXTERNALS[..]))
-        .prop_map(|(ai, external)| Scope { ai, external })
-}
-
-/// 対象ごとの値と元。値はつながりと無関係に選ぶので、人が緩めたもの、間が先に不可のものを含む。
-/// 元も自由に選ぶので、合流、枝分かれ、循環、自分自身を含む
-#[derive(Clone, Debug)]
-struct Graph(BTreeMap<usize, (Scope, BTreeSet<usize>)>);
-
-fn any_graph() -> impl Strategy<Value = Graph> {
-    let item = (any_scope(), btree_set(RECORD..7, 0..3));
-    vec(item, 6).prop_map(|items| Graph((1..).zip(items).collect()))
-}
-
-impl Graph {
-    fn items(&self) -> Derivations<usize> {
-        let mut items = Derivations::default();
-        for (key, (value, sources)) in &self.0 {
-            let added = items.insert(*key, value.clone(), sources.iter().copied());
+impl World {
+    fn ledger(&self) -> Ledger<usize> {
+        let mut ledger = Ledger::default();
+        for (key, (theirs, ours)) in &self.records {
+            let added = ledger.insert_record(*key, write(*theirs), &write(*ours));
             assert_eq!(added, Ok(()));
         }
-        items
+        for (key, (value, sources)) in &self.items {
+            let added = ledger.insert_item(*key, write(*value), sources.iter().copied());
+            assert_eq!(added, Ok(()));
+        }
+        ledger
     }
 
-    /// 直接か間接に `root` を元にしたもの。増えなくなるまで、全部を見直す
-    fn derived_from(&self, root: usize) -> BTreeSet<usize> {
-        let mut found = BTreeSet::new();
+    /// `root` と、直接か間接にそれを元にしたもの。増えなくなるまで、全部を見直す
+    fn reached(&self, root: usize) -> BTreeSet<usize> {
+        let mut found = BTreeSet::from([root]);
         loop {
             let before = found.len();
-            for (key, (_, sources)) in &self.0 {
-                if sources.contains(&root) || !sources.is_disjoint(&found) {
-                    found.insert(*key);
-                }
-            }
+            let items = self.items.iter();
+            let more = items.filter(|(_, (_, sources))| !sources.is_disjoint(&found));
+            let more: Vec<_> = more.map(|(key, _)| *key).collect();
+            found.extend(more);
             if found.len() == before {
                 return found;
             }
         }
     }
 
-    fn apply(&mut self, changed: BTreeMap<usize, Scope>) {
-        for (key, value) in changed {
-            self.0.get_mut(&key).expect("対象").0 = value;
+    fn step(&mut self, op: &Op) {
+        let (root, new) = match *op {
+            Op::Tighten(key, to) => (key, denied(self.items[&key].0, to)),
+            Op::Reread(key, now) => {
+                let (theirs, ours) = self.records[&key];
+                let moved = |i| if theirs[i] == now[i] { ours[i] } else { now[i] };
+                let ours = in_order(std::array::from_fn(moved));
+                self.records.insert(key, (now, ours));
+                (key, denied(theirs, now))
+            }
+            Op::Resync(key, now) => {
+                let (theirs, ours) = self.records[&key];
+                self.records.insert(key, (now, and(ours, now)));
+                (key, denied(theirs, now))
+            }
+        };
+        for key in self.reached(root) {
+            if let Some((value, _)) = self.items.get_mut(&key) {
+                *value = in_order(denied(*value, new));
+            }
         }
     }
-}
 
-#[derive(Clone, Debug)]
-enum Op {
-    Reread(Scope),
-    Resync(Scope),
-    /// 人が、KBPの中のものを緩める
-    Loosen(usize, Scope),
-    /// KBPの中のものを、直に厳しくする
-    Tighten(usize, Scope),
-}
+    /// 台帳のすべての値が、この表と同じか
+    fn check(&self, ledger: &Ledger<usize>) -> Result<(), TestCaseError> {
+        let records = self.records.iter().map(|(key, (_, ours))| (key, ours));
+        let items = self.items.iter().map(|(key, (value, _))| (key, value));
+        for (key, want) in records.chain(items) {
+            prop_assert_eq!(ledger.value(key).map(read), Some(*want), "{}", key);
+        }
+        Ok(())
+    }
 
-fn any_op() -> impl Strategy<Value = Op> {
-    prop_oneof![
-        3 => any_scope().prop_map(Op::Reread),
-        1 => any_scope().prop_map(Op::Resync),
-        2 => (1..7usize, any_scope()).prop_map(|(k, v)| Op::Loosen(k, v)),
-        1 => (1..7usize, any_scope()).prop_map(|(k, v)| Op::Tighten(k, v)),
-    ]
+    /// 結果が、`old` から変わったものだけを、もれなく含むか
+    fn check_update(&self, old: &Self, update: &Update<usize>) -> Result<(), TestCaseError> {
+        let records = update.records.iter();
+        let records = records.map(|(key, x)| (*key, (read(x.theirs()), read(x.ours()))));
+        let mut want = self.records.clone();
+        want.retain(|key, value| old.records[key] != *value);
+        prop_assert_eq!(records.collect::<BTreeMap<_, _>>(), want);
+        let items = update.items.iter().map(|(key, x)| (*key, read(x)));
+        let want = self.items.iter().map(|(key, (value, _))| (*key, *value));
+        let want = want.filter(|(key, value)| old.items[key].0 != *value);
+        prop_assert_eq!(items.collect::<BTreeMap<_, _>>(), want.collect());
+        self.check(&update.after)
+    }
 }
 
 proptest! {
     #![proptest_config(config())]
 
     #[test]
-    fn same_meaning_is_equal(all: bool, listed in btree_set(0..3usize, 0..4), a in any_scope(), b in any_scope()) {
-        let same = listed.iter().map(|i| (provider(NAMED[*i]), permit(all)));
-        prop_assert_eq!(Ai::new(permit(all), same), ai(all, &[]));
-        prop_assert_eq!(table(&a) == table(&b), a == b);
-        let copy = Ai::new(a.ai.all(), a.ai.except().map(|(p, x)| (p.clone(), x)));
-        prop_assert_eq!(copy, a.ai);
-    }
-
-    #[test]
-    fn readers_without_a_provider_name(value in any_scope()) {
-        let each = &table(&value)[..4];
-        prop_assert_eq!(value.ai.readable_by(&Reader::AnyAi), each.iter().all(|ok| *ok));
-        prop_assert_eq!(value.ai.readable_by(&Reader::Index), each.iter().any(|ok| *ok));
+    fn written_value_is_read_back(a in any_table(), b in any_table()) {
+        let value = write(a);
+        prop_assert_eq!(read(&value), a);
+        prop_assert_eq!(value == write(b), a == b);
+        // 一括と違うものだけを書いても、同じ値になる
+        let brief: Vec<_> = NAMED.iter().zip(a).filter(|(_, ok)| *ok != a[ALL]).map(|(name, _)| *name).collect();
+        prop_assert_eq!(&public(a[ALL], &brief).ai, &value.ai);
+        let except: Vec<_> = value.ai.except().map(|(name, x)| (name.as_str(), x)).collect();
+        let mut want: Vec<_> = brief.into_iter().map(|name| (name, permit(!a[ALL]))).collect();
+        want.sort_by_key(|(name, _)| *name);
+        prop_assert_eq!(except, want);
+        prop_assert_eq!(value.ai.readable_by(&Reader::AnyAi), a[..=ALL] == [true; 5]);
+        prop_assert_eq!(value.ai.readable_by(&Reader::Index), a[..=ALL] != [false; 5]);
         prop_assert!(value.ai.readable_by(&Reader::Human));
     }
 
     #[test]
-    fn kbp_8_combined_value_is_the_strictest(first in any_scope(), rest in vec(any_scope(), 0..4)) {
-        let sum = Scope::combine_all(&first, &rest);
-        let mut want = table(&first);
-        for value in &rest {
-            prop_assert!(no_looser(&sum, value));
-            want = zip(want, table(value), |a, b| a && b);
+    fn kbp_8_combined_value_is_the_strictest(first in any_table(), rest in vec(any_table(), 0..4)) {
+        let values: Vec<_> = rest.iter().map(|x| write(*x)).collect();
+        let sum = Scope::combine_all(&write(first), &values);
+        prop_assert_eq!(read(&sum), rest.into_iter().fold(first, and));
+    }
+
+    /// 保存から戻した値は、保存してあったどちらの値よりも緩くない
+    #[test]
+    fn kbp_9_stored_record_is_no_looser_than_either(theirs in any_table(), ours in any_table()) {
+        let mut ledger = Ledger::default();
+        ledger.insert_record(0, write(theirs), &write(ours)).expect("空");
+        prop_assert_eq!(ledger.value(&0).map(read), Some(and(theirs, ours)));
+    }
+
+    #[test]
+    fn kbp_9_automatic_events_never_loosen(world in any_world(), op in any_op()) {
+        let update = world.ledger().apply([event(&op)]).expect("対象");
+        for (key, new) in &update.items {
+            let new = read(new);
+            prop_assert_eq!(and(new, world.items[key].0), new);
         }
-        prop_assert!(no_looser(&sum, &first));
-        prop_assert_eq!(table(&sum), want);
-    }
-
-    #[test]
-    fn kbp_9_automatic_operations_never_loosen(
-        value in any_scope(), before in any_scope(), after in any_scope(),
-        graph in any_graph(), root in RECORD..7,
-    ) {
-        let change = Tightening::between(&before, &after);
-        prop_assert!(no_looser(&value.combine(&after), &value));
-        prop_assert!(no_looser(&value.tighten(&change), &value));
-        for (key, new) in graph.items().propagate(&root, &change) {
-            prop_assert!(no_looser(&new, &graph.0[&key].0));
-        }
-        let mut record = Mirror::stored(before, &value);
-        let ours = record.ours().clone();
-        let _ = record.resync(after);
-        prop_assert!(no_looser(record.ours(), &ours));
-    }
-
-    #[test]
-    fn kbp_9_reread_follows_only_what_they_changed(
-        theirs in any_scope(), ours in any_scope(), now in any_scope(),
-    ) {
-        let mut record = Mirror::stored(theirs.clone(), &ours);
-        let ours = record.ours().clone();
-        let change = record.reread(now.clone());
-        prop_assert_eq!(change, Tightening::between(&theirs, &now));
-        let (was, is) = (table(&theirs), table(&now));
-        let want: Table = std::array::from_fn(|i| {
-            if was[i] == is[i] { table(&ours)[i] } else { is[i] }
-        });
-        prop_assert_eq!(table(record.ours()), in_order(want));
-    }
-
-    /// 伝えた後の値を、つながりの閉包から求めた値と比べる
-    #[test]
-    fn kbp_10_newly_denied_reaches_everything_derived(
-        graph in any_graph(), root in RECORD..7, before in any_scope(), after in any_scope(),
-    ) {
-        let change = Tightening::between(&before, &after);
-        let mut reached = graph.derived_from(root);
-        reached.insert(root);
-        let mut items = graph.items();
-        let changed = items.propagate(&root, &change);
-        let denied = zip(table(&before), table(&after), |was, is| was && !is);
-        for (key, (old, _)) in &graph.0 {
-            let new = items.value(key).expect("対象");
-            // 新しく不可になった所だけが変わる。人が緩めたほかの所も、つながりのないものも変わらない
-            let want = if reached.contains(key) {
-                in_order(zip(table(old), denied, |ok, denied| ok && !denied))
-            } else {
-                table(old)
+        for (key, new) in &update.records {
+            let (theirs, ours) = world.records[key];
+            // 緩んでよいのは、ふつうの読み直しで、相手が可に変えた所だけ
+            let opened = match op {
+                Op::Reread(_, now) => denied(now, theirs),
+                _ => [false; 7],
             };
-            prop_assert_eq!(table(new), want);
-            prop_assert_eq!(changed.get(key), (new != old).then_some(new));
+            let new = read(new.ours());
+            prop_assert!((0..7).all(|i| !new[i] || ours[i] || opened[i]));
         }
-        // 同じ変化をもう一度伝えても、変わらない
-        prop_assert!(items.propagate(&root, &change).is_empty());
     }
 
-    /// 読み直し、戻り、人が緩める、直に厳しくする、を混ぜて続ける
     #[test]
-    fn kbp_8_9_10_hold_through_any_history(
-        first in any_scope(), graph in any_graph(), ops in vec(any_op(), 1..12),
-    ) {
-        let (mut graph, mut record) = (graph, Mirror::first(first));
-        for op in ops {
-            let (old, old_record) = (graph.clone(), record.clone());
-            let (root, before, after, change) = match op {
-                Op::Loosen(key, to) => {
-                    let value = &mut graph.0.get_mut(&key).expect("対象").0;
-                    let allowed = no_looser(value, &to);
-                    let result = value.loosened_by_person(to.clone());
-                    prop_assert_eq!(&result, &if allowed { Ok(to) } else { Err(Rejected::NotLooser) });
-                    *value = result.unwrap_or(value.clone());
-                    continue;
+    fn kbp_10_newly_denied_reaches_everything_derived(world in any_world(), op in any_op()) {
+        let update = world.ledger().apply([event(&op)]).expect("対象");
+        let (root, new) = match op {
+            Op::Reread(key, now) | Op::Resync(key, now) => (key, denied(world.records[&key].0, now)),
+            Op::Tighten(key, to) => (key, denied(world.items[&key].0, to)),
+        };
+        for key in world.reached(root) {
+            let shown = read(update.after.value(&key).expect("対象"));
+            prop_assert_eq!(and(shown, new), [false; 7]);
+        }
+        // 新しく不可になった所のほかは、人が緩めた所も、つながりのないものも変わらない
+        let mut want = world.clone();
+        want.step(&op);
+        want.check_update(&world, &update)?;
+        // 同じことをもう一度知らされても、変わらない
+        let again = update.after.apply([event(&op)]).expect("対象");
+        want.check_update(&want, &again)?;
+    }
+
+    /// まとめて読む、人が緩める、保存したものから作り直す、を混ぜて続ける
+    #[test]
+    fn kbp_8_9_10_hold_through_any_history(world in any_world(), steps in vec(any_step(), 1..12)) {
+        let (mut world, mut ledger) = (world.clone(), world.ledger());
+        for step in steps {
+            match step {
+                Step::Automatic(ops) => {
+                    let old = world.clone();
+                    ops.iter().for_each(|op| world.step(op));
+                    let update = ledger.apply(ops.iter().map(event)).expect("対象");
+                    world.check_update(&old, &update)?;
+                    // 渡した台帳は変わらないので、保存に失敗しても、同じ結果をもう一度作れる
+                    old.check(&ledger)?;
+                    prop_assert_eq!(&ledger.apply(ops.iter().map(event)), &Ok(update.clone()));
+                    ledger = update.after;
                 }
-                Op::Tighten(key, to) => {
-                    let before = graph.0[&key].0.clone();
-                    let after = before.combine(&to);
-                    let change = Tightening::between(&before, &after);
-                    (key, before, after, change)
+                Step::Loosen(key, to) => {
+                    let value = &mut world.items.get_mut(&key).expect("対象").0;
+                    let result = write(*value).loosened_by_person(write(to));
+                    if and(*value, to) == *value {
+                        prop_assert_eq!(result, Ok(write(to)));
+                        *value = to;
+                    } else {
+                        prop_assert_eq!(result, Err(Rejected::NotLooser));
+                    }
+                    ledger = world.ledger();
                 }
-                Op::Reread(now) => {
-                    let change = record.reread(now.clone());
-                    (RECORD, old_record.theirs().clone(), now, change)
-                }
-                Op::Resync(now) => {
-                    let change = record.resync(now.clone());
-                    prop_assert!(no_looser(record.ours(), old_record.ours()));
-                    (RECORD, old_record.theirs().clone(), now, change)
-                }
-            };
-            let changed = graph.items().propagate(&root, &change);
-            graph.apply(changed);
-            prop_assert!(no_looser(record.ours(), record.theirs()));
-            for (key, (value, _)) in &graph.0 {
-                prop_assert!(no_looser(value, &old.0[key].0));
+                Step::Reopen => ledger = world.ledger(),
             }
-            let denied = zip(table(&before), table(&after), |was, is| was && !is);
-            for key in graph.derived_from(root) {
-                let shown = zip(table(&graph.0[&key].0), denied, |ok, denied| ok && denied);
-                prop_assert_eq!(shown, [false; 6]);
+            world.check(&ledger)?;
+            for (theirs, ours) in world.records.values() {
+                prop_assert_eq!(and(*ours, *theirs), *ours);
             }
         }
-    }
-
-    #[test]
-    fn same_value_twice_keeps_what_a_person_loosened(
-        first in any_scope(), now in any_scope(), graph in any_graph(),
-    ) {
-        let mut record = Mirror::first(first);
-        let _ = record.reread(now.clone());
-        let ours = record.ours().clone();
-        for change in [record.reread(now.clone()), record.resync(now)] {
-            prop_assert!(graph.items().propagate(&RECORD, &change).is_empty());
-        }
-        prop_assert_eq!(record.ours(), &ours);
     }
 
     #[test]
     fn kbp_29_written_value_is_no_looser_than_any_line(
-        own in any_scope(), sources in vec(any_scope(), 0..3), lines in vec(any_ai(), 1..5),
+        own in any_table(), sources in vec(any_table(), 0..3), lines in vec(any_table(), 1..5),
     ) {
-        let conversation = Conversation::from_lines(lines.clone()).expect("1行以上");
-        let value = written_value(&own, &sources, &conversation);
-        let without = written_value(&own, &sources, &Conversation::NoFile);
-        prop_assert_eq!(&without, &Scope::combine_all(&own, &sources));
-        prop_assert_eq!(value.external, without.external);
-        let lines = lines.into_iter().map(|ai| Scope { ai, external: External::Public });
-        let mut want = table(&without);
-        for line in lines {
-            prop_assert!(no_looser(&value, &line));
-            want = zip(want, table(&line), |a, b| a && b);
-        }
-        prop_assert_eq!(table(&value), want);
+        let written = |conversation| {
+            let sources: Vec<_> = sources.iter().map(|x| write(*x)).collect();
+            read(&written_value(&write(own), &sources, &conversation))
+        };
+        let without = sources.iter().copied().fold(own, and);
+        prop_assert_eq!(written(Conversation::NoFile), without);
+        let conversation = Conversation::from_lines(lines.iter().map(|x| write(*x).ai));
+        // 会話の値に `external` はないので、`external` には効かない
+        let lines = lines.iter().map(|x| [x[0], x[1], x[2], x[3], x[4], true, true]);
+        prop_assert_eq!(written(conversation.expect("1行以上")), lines.fold(without, and));
     }
+}
+
+type Names = Ledger<&'static str>;
+
+/// 相手の記録Rと、KBPの中のもの（名前、値、元）
+fn ledger(record: Scope, items: &[(&'static str, Scope, &'static str)]) -> Names {
+    let mut ledger = Ledger::default();
+    ledger.insert_record("R", record.clone(), &record).unwrap();
+    for (key, value, source) in items {
+        ledger.insert_item(*key, value.clone(), [*source]).unwrap();
+    }
+    ledger
+}
+
+fn reread(ledger: &Names, now: Scope) -> Update<&'static str> {
+    ledger.apply([Event::Reread("R", now)]).unwrap()
+}
+
+/// codex の不可が、相手が控えから戻って消えた後。Kは人が緩めてある
+fn restored() -> Names {
+    let k = ("K", public(true, &[]), "R");
+    let ledger = ledger(public(true, &["codex"]), &[k]);
+    let update = ledger.apply([Event::Resync("R", public(true, &[]))]);
+    let after = update.unwrap().after;
+    assert_eq!(after.value(&"R"), Some(&public(true, &["codex"])));
+    assert_eq!(after.value(&"K"), Some(&public(true, &[])));
+    after
 }
 
 /// 間のK1は agy が先に不可。人がK2の claude と agy を緩めた後に、報告が変わる
 #[test]
 fn kbp_10_change_of_the_source_passes_an_already_denied_item() {
-    let mut report = Mirror::first(public(true, &["claude"]));
-    let mut items = Derivations::default();
-    let k1 = public(true, &["claude", "agy"]);
-    items.insert("K1", k1, ["R"]).unwrap();
-    items.insert("K2", public(true, &[]), ["K1"]).unwrap();
-    let change = report.reread(public(false, &["codex"]));
-    let changed = items.propagate(&"R", &change);
-    assert_eq!(changed["K1"], public(false, &["codex"]));
-    assert_eq!(changed["K2"], public(false, &["claude", "codex"]));
+    let k1 = ("K1", public(true, &["claude", "agy"]), "R");
+    let k2 = ("K2", public(true, &[]), "K1");
+    let ledger = ledger(public(true, &["claude"]), &[k1, k2]);
+    let items = reread(&ledger, public(false, &["codex"])).items;
+    assert_eq!(items["K1"], public(false, &["codex"]));
+    assert_eq!(items["K2"], public(false, &["claude", "codex"]));
 }
 
+/// KBPの中のものを直に厳しくすると、循環の中でも一度で全部に伝わる
 #[test]
 fn kbp_10_cycle_stops_and_reaches_everything() {
-    let mut items = Derivations::default();
-    for (key, source) in [("A", "C"), ("B", "A"), ("C", "B")] {
-        items.insert(key, public(true, &[]), [source]).unwrap();
-    }
-    let change = Tightening::between(&public(true, &[]), &public(true, &["agy"]));
-    let changed = items.propagate(&"B", &change);
-    assert_eq!(changed.len(), 3);
-    assert!(changed.values().all(|v| *v == public(true, &["agy"])));
+    let open = || public(true, &[]);
+    let items = [("A", open(), "C"), ("B", open(), "A"), ("C", open(), "B")];
+    let update = ledger(open(), &items).apply([Event::Tighten("B", public(true, &["agy"]))]);
+    let update = update.unwrap();
+    assert!(update.records.is_empty());
+    assert_eq!(update.items.len(), 3);
+    assert!(update.items.values().all(|v| *v == public(true, &["agy"])));
 }
 
-/// 二つの元が続けて変わっても、先に伝えた不可は残る
+/// 戻って消えた不可を、相手で人があらためて付けたとき。使う値は同じでも、人が緩めた知識に伝わる
 #[test]
-fn kbp_10_later_change_keeps_the_earlier_one() {
-    let mut items = Derivations::default();
-    items.insert("K", public(true, &[]), ["R", "N"]).unwrap();
-    for (root, denied) in [("R", "codex"), ("N", "agy")] {
-        let change = Tightening::between(&public(true, &[]), &public(true, &[denied]));
-        let _ = items.propagate(&root, &change);
-    }
-    assert_eq!(items.value(&"K"), Some(&public(true, &["codex", "agy"])));
+fn kbp_10_change_is_spread_even_when_ours_stays_the_same() {
+    let before = restored();
+    let update = reread(&before, public(true, &["codex"]));
+    assert_eq!(update.after.value(&"R"), before.value(&"R"));
+    assert_eq!(update.records["R"].theirs(), &public(true, &["codex"]));
+    assert_eq!(update.items["K"], public(true, &["codex"]));
+}
+
+/// 覚えていない記録を初めて読んだときは、その不可をすべて伝える
+#[test]
+fn kbp_10_first_read_spreads_every_denial() {
+    let mut ledger = Names::default();
+    ledger.insert_item("K", public(true, &[]), ["R"]).unwrap();
+    let update = reread(&ledger, public(true, &["codex"]));
+    assert_eq!(update.records["R"].ours(), &public(true, &["codex"]));
+    assert_eq!(update.items["K"], public(true, &["codex"]));
 }
 
 /// 相手が戻って codex の不可が消えた後に、agy だけが不可になる
 #[test]
 fn kbp_9_reread_after_resync_keeps_the_lost_denial() {
-    let mut report = Mirror::first(public(true, &["codex"]));
-    let _ = report.resync(public(true, &[]));
-    assert_eq!(*report.ours(), public(true, &["codex"]));
-    let _ = report.reread(public(true, &["agy"]));
-    assert_eq!(*report.theirs(), public(true, &["agy"]));
-    assert_eq!(*report.ours(), public(true, &["codex", "agy"]));
-    // 保存した一組から作り直しても、同じになる
-    let stored = Mirror::stored(report.theirs().clone(), report.ours());
-    assert_eq!(stored, report);
+    let update = reread(&restored(), public(true, &["agy"]));
+    assert_eq!(update.records["R"].theirs(), &public(true, &["agy"]));
+    let ours = update.records["R"].ours();
+    assert_eq!(*ours, public(true, &["codex", "agy"]));
 }
 
-/// 戻って消えた不可を、相手で人があらためて付けたら、KBPで人が緩めた知識にも、もう一度伝わる
+/// 相手の値を読めなかったときは、きっかけにしない。すべて不可に置き換えると、次に読めたときに緩む
 #[test]
-fn kbp_10_denied_again_after_resync_reaches_loosened_knowledge() {
-    let mut report = Mirror::first(public(true, &["codex"]));
-    let mut items = Derivations::default();
-    items.insert("K", public(true, &[]), ["R"]).unwrap();
-    let change = report.resync(public(true, &[]));
-    assert!(items.propagate(&"R", &change).is_empty());
-    let change = report.reread(public(true, &["codex"]));
-    let changed = items.propagate(&"R", &change);
-    assert_eq!(changed["K"], public(true, &["codex"]));
+fn kbp_9_unreadable_value_is_not_an_event() {
+    let (known, open) = (restored(), public(true, &[]));
+    let skipped = reread(&known, open.clone()).after;
+    assert_eq!(skipped.value(&"R"), Some(&public(true, &["codex"])));
+    let replaced = reread(&known, public(false, &[])).after;
+    let replaced = reread(&replaced, open.clone()).after;
+    assert_eq!(replaced.value(&"R"), Some(&open)); // してはいけない使い方。守っていた不可が消える
+}
+
+#[test]
+fn wrong_target_changes_nothing() {
+    let open = public(true, &[]);
+    let mut ledger = ledger(open.clone(), &[("K", open.clone(), "R")]);
+    let (closed, first) = (public(false, &[]), Event::Reread("R", public(false, &[])));
+    for wrong in [
+        Event::Reread("K", closed.clone()),
+        Event::Resync("K", closed.clone()),
+        Event::Tighten("R", closed.clone()),
+        Event::Tighten("none", closed.clone()),
+    ] {
+        let result = ledger.apply([first.clone(), wrong]);
+        assert_eq!(result, Err(Rejected::WrongTarget));
+    }
+    for key in ["R", "K"] {
+        let again = ledger.insert_record(key, closed.clone(), &closed);
+        assert_eq!(again, Err(Rejected::AlreadyPresent));
+        let again = ledger.insert_item(key, closed.clone(), []);
+        assert_eq!(again, Err(Rejected::AlreadyPresent));
+        assert_eq!(ledger.value(&key), Some(&open));
+    }
 }
 
 #[test]
@@ -393,7 +473,6 @@ fn unusable_input_is_rejected() {
         let reader = format!("ai:{name}");
         assert_eq!(Reader::parse(&reader), Err(Rejected::ProviderName));
     }
-    assert_eq!(provider("gpt-5").as_str(), "gpt-5");
     for reader in ["", "AI", "codex", "Human", "index "] {
         assert_eq!(Reader::parse(reader), Err(Rejected::Reader), "{reader}");
     }
@@ -407,9 +486,4 @@ fn unusable_input_is_rejected() {
             assert_eq!(value.of(&provider("codex")), Permit::Deny);
         }
     }
-    let mut items = Derivations::default();
-    assert_eq!(items.insert("K", public(false, &[]), ["R"]), Ok(()));
-    let again = items.insert("K", public(true, &[]), []);
-    assert_eq!(again, Err(Rejected::AlreadyPresent));
-    assert_eq!(items.value(&"K"), Some(&public(false, &[])));
 }
