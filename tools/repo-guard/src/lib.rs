@@ -29,9 +29,9 @@ pub type Hit = (&'static str, usize);
 
 /// ドライブ付き、Git Bash・WSL、Unix の形で、人のフォルダを指す絶対パス。
 const PATHS: [&str; 3] = [
-    r#"(?i)(?:^|[^a-z0-9])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>"'`$%{}*|?:.]"#,
-    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|file://)/(?:mnt/)?[a-z]/users/[^\s\\/<>"'`$%{}*|?:.]"#,
-    r#"(?:^|[^A-Za-z0-9_.\-/>}~]|file://)/(?:home|Users)/[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9]|\\[nrt])[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?i)(?:^|[^a-z0-9_.\-/>}]|\\[nrt]|file://)/(?:mnt/)?[a-z]/users/[^\s\\/<>"'`$%{}*|?:.]"#,
+    r#"(?:^|[^A-Za-z0-9_.\-/>}~]|\\[nrt]|file://)/(?:home|Users)/[^\s\\/<>"'`$%{}*|?:.]"#,
 ];
 
 const KEYS: [&str; 9] = [
@@ -269,10 +269,17 @@ mod tests {
 
     #[test]
     fn g2_unreadable_content_is_rejected_not_skipped() {
-        let r = rules("");
+        let mut r = rules("");
         assert_eq!(r.file("a.md", &[b'a'; 65]), [("大きすぎ", 0)]);
         assert_eq!(r.file("a.md", &[0x93, 0xfa]), [("UTF-8でない", 0)]);
         assert_eq!(r.file("a.md", b"a\0b"), [("NULを含む", 0)]);
+        // 例外の1件は、NUL などを免除する。
+        let sha256 = "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138";
+        r.config.exceptions.push(Exception {
+            path: "a.md".into(),
+            sha256: sha256.into(),
+        });
+        assert!(r.file("a.md", b"a\0b").is_empty());
     }
 
     #[test]
@@ -291,6 +298,8 @@ mod tests {
             format!("file:///{h}/zed"),
             format!("`/{h}/zed`"),
             format!("root=C:/{u}/山田\r"),
+            format!(r"a\nC:/{u}/zed"),
+            format!(r"a\t/{h}/zed"),
         ] {
             assert_eq!(kinds(&r, &bad), ["絶対パス"], "{}", bad.len());
         }
