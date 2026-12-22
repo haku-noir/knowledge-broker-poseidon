@@ -92,15 +92,15 @@ fn record_and_item(record: &Value, item: &Value) -> Ledger<String> {
 
 /// 元のあるものはKBPの中のもの、ないものは相手の記録とする
 fn ledger(values: &BTreeMap<String, Scope>, from: &Value) -> Ledger<String> {
-    let mut ledger = Ledger::default();
+    let mut builder = LedgerBuilder::default();
     for (key, value) in values {
         let added = match from.get(key) {
-            Some(x) => ledger.insert_item(key.clone(), value.clone(), list(x).iter().map(text)),
-            None => ledger.insert_record(key.clone(), value.clone(), value),
+            Some(x) => builder.insert_item(key.clone(), value.clone(), list(x).iter().map(text)),
+            None => builder.insert_record(key.clone(), value.clone(), value),
         };
         assert_eq!(added, Ok(()));
     }
-    ledger
+    builder.build()
 }
 
 #[test]

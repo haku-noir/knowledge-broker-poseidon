@@ -297,27 +297,62 @@ pub struct Update<K> {
     pub after: Ledger<K>,
 }
 
-/// 相手の記録と、KBPの中のものの値と元。値のないものは入らない
+/// 相手の記録と、KBPの中のものの値と元。値のないものは入らない。
+///
+/// [`LedgerBuilder`] で組み立てる。組み立て終えた台帳と、[`Update`] の新しい台帳には、何も足せない。
+/// 変化を当てた後に保存済みの知識を足すと、その変化が伝わらず、同じ値を読み直しても見つからないため。
+///
+/// ```
+/// # use kbp_rules::visibility::*;
+/// # let open = Scope { ai: Ai::new(Permit::Allow, []), external: External::Public };
+/// # let closed = Scope { ai: Ai::new(Permit::Deny, []), external: External::Public };
+/// let mut builder = LedgerBuilder::default();
+/// builder.insert_record("R", open.clone(), &open)?;
+/// builder.insert_item("K", open, ["R"])?;
+/// let after = builder.build().apply([Event::Reread("R", closed.clone())])?.after;
+/// assert_eq!(after.value(&"K"), Some(&closed));
+/// # Ok::<(), Rejected>(())
+/// ```
+///
+/// 変化を当てた後に足すことは、書けない。
+///
+/// ```compile_fail,E0599
+/// # use kbp_rules::visibility::*;
+/// # let open = Scope { ai: Ai::new(Permit::Allow, []), external: External::Public };
+/// # let closed = Scope { ai: Ai::new(Permit::Deny, []), external: External::Public };
+/// let mut builder = LedgerBuilder::default();
+/// builder.insert_record("R", open.clone(), &open)?;
+/// let mut after = builder.build().apply([Event::Reread("R", closed.clone())])?.after;
+/// after.insert_item("K", open, ["R"])?;
+/// # Ok::<(), Rejected>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ledger<K> {
     records: BTreeMap<K, Mirror>,
     items: BTreeMap<K, (Scope, BTreeSet<K>)>,
 }
 
-impl<K> Default for Ledger<K> {
+/// 保存してあったものから、[`Ledger`] を組み立てる。
+///
+/// **変わった対象に、直接か間接につながるものを、すべて入れる。** 間のものも、その先のものも要る。
+/// 一部だけだと、入れなかったものへ伝わらない。これは型では防げない。
+#[derive(Clone, Debug)]
+pub struct LedgerBuilder<K>(Ledger<K>);
+
+impl<K> Default for LedgerBuilder<K> {
     fn default() -> Self {
-        Self {
+        Self(Ledger {
             records: BTreeMap::new(),
             items: BTreeMap::new(),
-        }
+        })
     }
 }
 
-impl<K: Ord + Clone> Ledger<K> {
+impl<K: Ord + Clone> LedgerBuilder<K> {
     /// 保存してあった相手の記録を入れる。初めて読むものは、入れずに [`Event::Reread`] で足す
     pub fn insert_record(&mut self, key: K, theirs: Scope, ours: &Scope) -> Result<(), Rejected> {
         self.vacant(&key)?;
-        self.records.insert(key, Mirror::new(theirs, ours));
+        self.0.records.insert(key, Mirror::new(theirs, ours));
         Ok(())
     }
 
@@ -330,17 +365,25 @@ impl<K: Ord + Clone> Ledger<K> {
     ) -> Result<(), Rejected> {
         self.vacant(&key)?;
         let sources = sources.into_iter().collect();
-        self.items.insert(key, (value, sources));
+        self.0.items.insert(key, (value, sources));
         Ok(())
     }
 
     fn vacant(&self, key: &K) -> Result<(), Rejected> {
-        match self.value(key) {
+        match self.0.value(key) {
             Some(_) => Err(Rejected::AlreadyPresent),
             None => Ok(()),
         }
     }
 
+    /// 組み立てを終える
+    #[must_use]
+    pub fn build(self) -> Ledger<K> {
+        self.0
+    }
+}
+
+impl<K: Ord + Clone> Ledger<K> {
     /// KBPが使う値
     pub fn value(&self, key: &K) -> Option<&Scope> {
         let item = self.items.get(key).map(|(value, _)| value);

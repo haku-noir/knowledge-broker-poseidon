@@ -151,16 +151,16 @@ fn any_world() -> impl Strategy<Value = World> {
 
 impl World {
     fn ledger(&self) -> Ledger<usize> {
-        let mut ledger = Ledger::default();
+        let mut builder = LedgerBuilder::default();
         for (key, (theirs, ours)) in &self.records {
-            let added = ledger.insert_record(*key, write(*theirs), &write(*ours));
+            let added = builder.insert_record(*key, write(*theirs), &write(*ours));
             assert_eq!(added, Ok(()));
         }
         for (key, (value, sources)) in &self.items {
-            let added = ledger.insert_item(*key, write(*value), sources.iter().copied());
+            let added = builder.insert_item(*key, write(*value), sources.iter().copied());
             assert_eq!(added, Ok(()));
         }
-        ledger
+        builder.build()
     }
 
     /// `root` と、直接か間接にそれを元にしたもの。増えなくなるまで、全部を見直す
@@ -256,9 +256,9 @@ proptest! {
     /// 保存から戻した値は、保存してあったどちらの値よりも緩くない
     #[test]
     fn kbp_9_stored_record_is_no_looser_than_either(theirs in any_table(), ours in any_table()) {
-        let mut ledger = Ledger::default();
-        ledger.insert_record(0, write(theirs), &write(ours)).expect("空");
-        prop_assert_eq!(ledger.value(&0).map(read), Some(and(theirs, ours)));
+        let mut builder = LedgerBuilder::default();
+        builder.insert_record(0, write(theirs), &write(ours)).expect("空");
+        prop_assert_eq!(builder.build().value(&0).map(read), Some(and(theirs, ours)));
     }
 
     #[test]
@@ -357,12 +357,12 @@ type Names = Ledger<&'static str>;
 
 /// 相手の記録Rと、KBPの中のもの（名前、値、元）
 fn ledger(record: Scope, items: &[(&'static str, Scope, &'static str)]) -> Names {
-    let mut ledger = Ledger::default();
-    ledger.insert_record("R", record.clone(), &record).unwrap();
+    let mut builder = LedgerBuilder::default();
+    builder.insert_record("R", record.clone(), &record).unwrap();
     for (key, value, source) in items {
-        ledger.insert_item(*key, value.clone(), [*source]).unwrap();
+        builder.insert_item(*key, value.clone(), [*source]).unwrap();
     }
-    ledger
+    builder.build()
 }
 
 fn reread(ledger: &Names, now: Scope) -> Update<&'static str> {
@@ -416,9 +416,9 @@ fn kbp_10_change_is_spread_even_when_ours_stays_the_same() {
 /// 覚えていない記録を初めて読んだときは、その不可をすべて伝える
 #[test]
 fn kbp_10_first_read_spreads_every_denial() {
-    let mut ledger = Names::default();
-    ledger.insert_item("K", public(true, &[]), ["R"]).unwrap();
-    let update = reread(&ledger, public(true, &["codex"]));
+    let mut builder = LedgerBuilder::default();
+    builder.insert_item("K", public(true, &[]), ["R"]).unwrap();
+    let update = reread(&builder.build(), public(true, &["codex"]));
     assert_eq!(update.records["R"].ours(), &public(true, &["codex"]));
     assert_eq!(update.items["K"], public(true, &["codex"]));
 }
@@ -446,7 +446,7 @@ fn kbp_9_unreadable_value_is_not_an_event() {
 #[test]
 fn wrong_target_changes_nothing() {
     let open = public(true, &[]);
-    let mut ledger = ledger(open.clone(), &[("K", open.clone(), "R")]);
+    let ledger = ledger(open.clone(), &[("K", open, "R")]);
     let (closed, first) = (public(false, &[]), Event::Reread("R", public(false, &[])));
     for wrong in [
         Event::Reread("K", closed.clone()),
@@ -457,13 +457,23 @@ fn wrong_target_changes_nothing() {
         let result = ledger.apply([first.clone(), wrong]);
         assert_eq!(result, Err(Rejected::WrongTarget));
     }
+}
+
+#[test]
+fn same_target_is_not_replaced() {
+    let (open, closed) = (public(true, &[]), public(false, &[]));
+    let mut builder = LedgerBuilder::default();
+    builder.insert_record("R", closed.clone(), &closed).unwrap();
+    builder.insert_item("K", closed.clone(), ["R"]).unwrap();
     for key in ["R", "K"] {
-        let again = ledger.insert_record(key, closed.clone(), &closed);
+        let again = builder.insert_record(key, open.clone(), &open);
         assert_eq!(again, Err(Rejected::AlreadyPresent));
-        let again = ledger.insert_item(key, closed.clone(), []);
+        let again = builder.insert_item(key, open.clone(), []);
         assert_eq!(again, Err(Rejected::AlreadyPresent));
-        assert_eq!(ledger.value(&key), Some(&open));
     }
+    let ledger = builder.build();
+    assert_eq!(ledger.value(&"R"), Some(&closed));
+    assert_eq!(ledger.value(&"K"), Some(&closed));
 }
 
 #[test]
