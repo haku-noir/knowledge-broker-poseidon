@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 pub struct Entry {
     mode: String,
-    oid: String,
-    path: String,
+    pub oid: String,
+    pub path: String,
 }
 
 /// `ls-files --stage` と `ls-tree` の「モード … 番号 …\tパス」を読む。
@@ -53,58 +53,6 @@ fn commit_id(rev: &str) -> Result<String, String> {
         "--end-of-options",
         &format!("{rev}^{{commit}}"),
     ])
-}
-
-/// 索引にある道具のソースを、`(パス, 中身)` の一覧と突き合わせる（G10）。
-pub fn same_sources(home: &str, sources: &[(&str, &str)]) -> Result<bool, String> {
-    let mut objects = Objects::open()?;
-    let mut matched = 0;
-    for entry in index()? {
-        let Some(rest) = entry.path.strip_prefix(home) else {
-            continue;
-        };
-        if rest != "Cargo.toml" && rest != "build.rs" && !rest.starts_with("src/") {
-            continue;
-        }
-        let staged = String::from_utf8_lossy(&objects.get(&entry.oid)?).replace('\r', "");
-        if !sources
-            .iter()
-            .any(|(path, text)| *path == rest && text.replace('\r', "") == staged)
-        {
-            return Ok(false);
-        }
-        matched += 1;
-    }
-    Ok(matched == sources.len())
-}
-
-/// Git がコミット文から消す行を空にする。消すか分からない行は残して調べる。
-fn cleaned(message: &str) -> Result<String, String> {
-    // 編集しないとき、Git はフックに GIT_EDITOR=: を渡し、既定ではコメント行を残す。
-    let edited = std::env::var("GIT_EDITOR").map_or(true, |editor| editor != ":");
-    let mode = git::config("commit.cleanup")?;
-    let mode = mode.as_deref().unwrap_or("default");
-    let mark = match git::config("core.commentString")? {
-        Some(mark) => mark,
-        None => git::config("core.commentChar")?.unwrap_or_else(|| "#".into()),
-    };
-    if mark == "auto" {
-        return Ok(message.to_string());
-    }
-    let comments = mode == "strip" || (edited && mode == "default");
-    let scissors = format!("{mark} ------------------------ >8 ------------------------");
-    let cut = edited && ["default", "strip", "scissors"].contains(&mode);
-    let lines = message
-        .lines()
-        .take_while(|line| !(cut && *line == scissors));
-    let kept = lines.map(|line| {
-        if comments && line.starts_with(&mark) {
-            ""
-        } else {
-            line
-        }
-    });
-    Ok(kept.collect::<Vec<_>>().join("\n"))
 }
 
 pub struct Scan {
@@ -158,10 +106,14 @@ impl Scan {
     }
 
     fn shown(&self, name: &str) -> String {
-        match self.rules.text(name).is_empty() {
-            true => name.replace(char::is_control, "?"),
-            false => "(名前を伏せた)".to_string(),
+        match self.rules.hides(name) {
+            true => "(名前を伏せた)".to_string(),
+            false => name.replace(char::is_control, "?"),
         }
+    }
+
+    fn entries(&mut self, entries: &[Entry], commit: &str) -> Result<(), String> {
+        entries.iter().try_for_each(|e| self.entry(e, commit))
     }
 
     /// 同じ名前と中身は、最初に出たところで1回だけ調べる。
@@ -195,10 +147,8 @@ impl Scan {
         if !self.rules.config.authors.iter().any(|a| a == name) {
             self.add("作者の名前", place, 0, commit);
         }
-        let automation = &self.rules.config.automation_emails;
-        if (self.email.as_ref())
-            .is_some_and(|mine| mine != email && !automation.iter().any(|a| a == email))
-        {
+        // 本文で通す自動処理のアドレスも、ここでは通さない。
+        if self.email.as_ref().is_some_and(|mine| mine != email) {
             self.add("作者のアドレス", place, 0, commit);
         }
     }
@@ -245,11 +195,7 @@ impl Scan {
     fn target(&mut self, kind: &str, oid: &str) -> Result<(), String> {
         match kind {
             "commit" => {}
-            "tree" => {
-                for entry in tree(oid)? {
-                    self.entry(&entry, "")?;
-                }
-            }
+            "tree" => self.entries(&tree(oid)?, "")?,
             "tag" => {
                 let raw = self.objects.get(oid)?;
                 self.object(&raw, "タグの文", "");
@@ -272,11 +218,7 @@ fn words_from_config() -> Result<Vec<String>, String> {
 
 pub fn read_words(path: &str) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(path).map_err(|_| "語の一覧を読めない")?;
-    let words = parse_words(&text);
-    match words.is_empty() {
-        true => Err("語の一覧が空".into()),
-        false => Ok(words),
-    }
+    Ok(parse_words(&text)?)
 }
 
 pub enum Target {
@@ -292,9 +234,7 @@ pub fn run(target: Target, without_words: bool, without_identity: bool) -> Resul
         Target::Staged => {
             let entries = index()?;
             let mut scan = new(&entries)?;
-            for entry in &entries {
-                scan.entry(entry, "")?;
-            }
+            scan.entries(&entries, "")?;
             // --author などの指定も、フックの中ではこの値に入る。
             for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
                 let ident = git::line(&["var", var])?;
@@ -302,23 +242,26 @@ pub fn run(target: Target, without_words: bool, without_identity: bool) -> Resul
             }
             Ok(scan)
         }
+        // Git がどの行を消すかはフックから分からないので、全部の行を調べる。
         Target::Message(file) => {
             let mut scan = new(&index()?)?;
             let data = std::fs::read(file).map_err(|_| "コミット文のファイルを読めない")?;
             if std::str::from_utf8(&data).is_err() || data.contains(&0) {
                 scan.add("UTF-8でない", "コミット文", 0, "");
             }
-            let message = cleaned(&String::from_utf8_lossy(&data))?;
-            scan.text(&message, "コミット文", "");
+            scan.text(&String::from_utf8_lossy(&data), "コミット文", "");
+            if !scan.findings.is_empty() {
+                eprintln!(
+                    "repo-guard: コミット文は、# の行や区切り線の後ろ（git commit -v の差分）も調べる"
+                );
+            }
             Ok(scan)
         }
         Target::Tree(rev) => {
             let commit = commit_id(&rev)?;
             let entries = tree(&commit)?;
             let mut scan = new(&entries)?;
-            for entry in &entries {
-                scan.entry(entry, &commit)?;
-            }
+            scan.entries(&entries, &commit)?;
             Ok(scan)
         }
         Target::History => {
@@ -327,12 +270,19 @@ pub fn run(target: Target, without_words: bool, without_identity: bool) -> Resul
             }
             // どのコミットも、HEAD の設定で調べる。
             let mut scan = new(&tree(&commit_id("HEAD")?)?)?;
-            for commit in git::line(&["rev-list", "--all", "--reverse"])?.lines() {
+            let commits = git::line(&["rev-list", "--all", "--reverse"])?;
+            let listed: HashSet<&str> = commits.lines().collect();
+            for commit in commits.lines() {
                 let raw = scan.objects.get(commit)?;
-                scan.object(&raw, "コミット文", commit);
-                for entry in tree(commit)? {
-                    scan.entry(&entry, commit)?;
+                // 生の親がすべて一覧にあれば、差し替えや欠けで隠れた履歴はない。
+                let text = String::from_utf8_lossy(&raw);
+                let headers = text.split("\n\n").next().unwrap_or("");
+                let mut parents = headers.lines().filter_map(|l| l.strip_prefix("parent "));
+                if !parents.all(|parent| listed.contains(parent)) {
+                    return Err("履歴の親がたどれない（info/grafts などを確かめる）".into());
                 }
+                scan.object(&raw, "コミット文", commit);
+                scan.entries(&tree(commit)?, commit)?;
             }
             let format = "--format=%(objecttype) %(objectname) %(refname)";
             for reference in git::line(&["for-each-ref", format])?.lines() {

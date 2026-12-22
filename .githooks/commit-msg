@@ -1,9 +1,4 @@
 #!/bin/sh
-# repo-guard: コミット文を調べる。道具がなければ通さない。
-common=$(git rev-parse --git-common-dir) || exit 2
-tool="$common/repo-guard/repo-guard"
-if [ ! -x "$tool" ] && [ ! -x "$tool.exe" ]; then
-    echo "repo-guard がありません。使い始め: cargo run --manifest-path tools/repo-guard/Cargo.toml -- install --words <語の一覧>" >&2
-    exit 2
-fi
-exec "$tool" message "$1" --installed
+# repo-guard: コミット文を調べる。
+set -- message "$1"
+. "${0%/*}/guard.sh"

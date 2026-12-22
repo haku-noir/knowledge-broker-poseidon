@@ -14,10 +14,11 @@ const READ: [&str; 8] = [
     "var",
 ];
 
-/// 索引を読むときに監視プログラムを動かさない。差し替えと取り寄せもしない。
+/// 索引を読むときに監視プログラムを動かさない。差し替えと取り寄せ、親の控えも使わない。
 pub fn command(args: &[&str]) -> Command {
     let mut command = Command::new("git");
-    command.args(["-c", "core.fsmonitor=false"]).args(args);
+    command.args(["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false"]);
+    command.args(args);
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1");
@@ -45,20 +46,22 @@ pub fn read(args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 出力の末尾の改行を除いた文字。
+fn utf8(out: Vec<u8>, name: &str) -> Result<String, String> {
+    let text = String::from_utf8(out).map_err(|_| failed(name))?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// 出力が1つの値の命令。
 pub fn line(args: &[&str]) -> Result<String, String> {
-    let text = String::from_utf8(read(args)?).map_err(|_| failed(args[0]))?;
-    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+    utf8(read(args)?, args[0])
 }
 
 /// 設定の値。ないときは `None`。
 pub fn config(key: &str) -> Result<Option<String>, String> {
     match output(&["config", "--get", "--type=path", key])? {
         (Some(1), _) => Ok(None),
-        (Some(0), out) => {
-            let text = String::from_utf8(out).map_err(|_| failed("config"))?;
-            Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()))
-        }
+        (Some(0), out) => utf8(out, "config").map(Some),
         _ => Err(failed("config")),
     }
 }
@@ -87,6 +90,7 @@ impl Objects {
         })
     }
 
+    // 大きさの上限を調べる前に全部を読むので、とても大きいファイルはメモリを使う。
     pub fn get(&mut self, oid: &str) -> Result<Vec<u8>, String> {
         let error = |_| failed("cat-file");
         writeln!(self.input, "{oid}")
