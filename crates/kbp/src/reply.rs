@@ -19,8 +19,12 @@ pub const SPACE: &str = "main";
 pub struct Reply {
     pub data: Value,
     pub warnings: Vec<Value>,
+    /// 上限で省いた件数
+    pub limited: usize,
     /// 参照を出さなかった対象の件数
     pub withheld: usize,
+    /// 続きを読むときに `--after` に渡す値
+    pub next: Option<String>,
     /// 人向けの文を、`data` から作らずに決めるとき
     pub text: Option<String>,
 }
@@ -30,7 +34,9 @@ impl Reply {
         Self {
             data,
             warnings: Vec::new(),
+            limited: 0,
             withheld: 0,
+            next: None,
             text: None,
         }
     }
@@ -39,7 +45,7 @@ impl Reply {
         json!({
             "contract": CONTRACT, "ok": true, "space": SPACE, "op": op.map(|op| op.to_string()),
             "data": self.data, "warnings": self.warnings,
-            "more": {"limited": 0, "withheld": self.withheld, "next": null},
+            "more": {"limited": self.limited, "withheld": self.withheld, "next": self.next},
         })
     }
 
@@ -53,6 +59,9 @@ impl Reply {
         for warning in &self.warnings {
             let part = |key: &str| warning[key].as_str().unwrap_or_default();
             let _ = writeln!(out, "知らせ: {}（{}）", part("message"), part("code"));
+        }
+        if let Some(next) = &self.next {
+            let _ = writeln!(out, "続き: あと{}件（--after {next}）", self.limited);
         }
         if self.withheld > 0 {
             let _ = writeln!(out, "参照を示していない対象の件数: {}", self.withheld);
@@ -188,6 +197,8 @@ fn lines(value: &Value, depth: usize, out: &mut String) {
             let _ = writeln!(out, "{pad}{}", head.trim_end());
             lines(own, depth + 1, out);
         }
+        // 利用条件がないことを、条件なしで使えると読み違えないようにする
+        Value::Null if head == "terms:" => _ = writeln!(out, "{pad}{head} 未確認"),
         Value::Null => _ = writeln!(out, "{pad}{head} なし"),
         Value::Bool(own) => {
             _ = writeln!(out, "{pad}{head} {}", if *own { "はい" } else { "いいえ" })

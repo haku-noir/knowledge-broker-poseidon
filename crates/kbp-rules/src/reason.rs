@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::change::Field;
 use crate::names::names;
 use crate::objects::Obj;
 
@@ -14,6 +15,7 @@ names! {
         NotPermitted = "not_permitted",
         NeedsPerson = "needs_person",
         Blocked = "blocked",
+        Conflict = "conflict",
         OpMismatch = "op_mismatch",
         Resync = "resync",
         Unavailable = "unavailable",
@@ -46,6 +48,17 @@ reasons! {
     TooLarge,
     /// 指す中身が後から変わるか、形の分からない参照を、本文の元にした
     BadBasis,
+    /// 資料の項目が空か、長すぎるか、1行ではない
+    BadMaterial,
+    /// 資料の目次かファイルが多すぎる
+    TooManyParts,
+    /// 場所に、利用者のフォルダの絶対パスがある
+    HomePath,
+    NoMaterial,
+    /// 見ていた版が、今の版ではない
+    MaterialChanged,
+    /// 前の版より緩い値で改訂できるのは、人だけ
+    LoosenNeedsPerson,
     SecretFound,
     /// 会話の値のファイルを読めない
     ConversationUnreadable,
@@ -127,6 +140,28 @@ impl Reason {
                 InvalidInput,
                 None,
                 "本文の元に使えない参照がある。版、会話のTurn、Gitのコミットまで書く",
+            ),
+            Self::BadMaterial => (
+                InvalidInput,
+                None,
+                "項目が空か、長さか書き方が合わない。題は120字、要点は240字、注意は4KB、ほかは2,000字まで。注意のほかは1行で書く",
+            ),
+            Self::TooManyParts => (InvalidInput, None, "目次とファイルは、500件ずつまで"),
+            Self::HomePath => (
+                InvalidInput,
+                None,
+                "このPCの利用者のフォルダの絶対パスがある。<home> に置き換えて書く",
+            ),
+            Self::NoMaterial => (NotFound, None, "その資料はない"),
+            Self::MaterialChanged => (
+                Conflict,
+                None,
+                "渡された版は、今の版ではない。読み直してください",
+            ),
+            Self::LoosenNeedsPerson => (
+                NeedsPerson,
+                Some(7),
+                "前の版より公開範囲を緩められるのは、人が本人として行うときだけ",
             ),
             Self::SecretFound => (
                 Blocked,
@@ -288,6 +323,10 @@ pub enum Place {
     Refs(usize),
     Basis(usize),
     Source,
+    /// 資料の項目
+    Item(Field),
+    /// 資料の、目次かファイルの項目と、何番目か
+    Part(Field, usize),
 }
 
 impl fmt::Display for Place {
@@ -297,6 +336,15 @@ impl fmt::Display for Place {
             Self::Refs(at) => write!(f, "refs の{at}番目"),
             Self::Basis(at) => write!(f, "basis の{at}番目"),
             Self::Source => f.write_str("発端"),
+            Self::Item(field) => f.write_str(field.name()),
+            Self::Part(field, at) => {
+                let (all, own) = match field {
+                    Field::FileName => ("files", "name"),
+                    Field::TocHeading => ("toc", "heading"),
+                    _ => ("toc", "place"),
+                };
+                write!(f, "{all} の{at}番目の {own}")
+            }
         }
     }
 }

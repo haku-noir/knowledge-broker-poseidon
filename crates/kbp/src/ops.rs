@@ -3,6 +3,8 @@
 mod backup;
 mod capture;
 mod read;
+mod source;
+mod written;
 
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
 use kbp_rules::change::Change;
@@ -52,6 +54,19 @@ const PLAIN: Operation = Operation {
     many: false,
 };
 
+/// 資料の、引数でも渡せる項目
+const MATERIAL: &[&str] = &[
+    "class",
+    "title",
+    "summary",
+    "place",
+    "caution",
+    "terms",
+    "version_check",
+    "ai",
+    "external",
+];
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         name: "version",
@@ -85,6 +100,28 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(capture::capture),
         texts: &["body", "ai", "external"],
         lists: &["refs", "basis"],
+        ..PLAIN
+    },
+    Operation {
+        name: "source add",
+        run: Run::Change(source::add),
+        texts: MATERIAL,
+        flags: &["own"],
+        ..PLAIN
+    },
+    Operation {
+        name: "source version",
+        run: Run::Change(source::version),
+        texts: MATERIAL,
+        flags: &["own"],
+        target: Some(source::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "source list",
+        run: Run::Read(source::list),
+        texts: &["class", "limit", "after"],
+        flags: &["show_restricted"],
         ..PLAIN
     },
     Operation {

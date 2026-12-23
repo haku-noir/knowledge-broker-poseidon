@@ -8,14 +8,16 @@ use kbp_rules::actors::By;
 use kbp_rules::change::Stricter;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
+use crate::after::next_number;
 use crate::change::{broken, cited, id, read_by, words};
 use crate::changes::unsigned;
-use crate::{Reply, Store, StoreError, scopes};
+use crate::{Reply, Store, StoreError, material, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -23,6 +25,19 @@ pub enum Found<T> {
     /// 読む相手に送れない
     Withheld,
     Missing,
+    /// 控えから戻したときに失われた版。値も分からない。今の版の番号だけを返す
+    Lost(u32),
+}
+
+impl<T> Found<T> {
+    pub fn map<U>(self, to: impl FnOnce(T) -> U) -> Found<U> {
+        match self {
+            Self::Shown(own) => Found::Shown(to(own)),
+            Self::Withheld => Found::Withheld,
+            Self::Missing => Found::Missing,
+            Self::Lost(now) => Found::Lost(now),
+        }
+    }
 }
 
 /// 読む相手に返してよい形にした参照。[`View::reference`] だけが作る
@@ -45,6 +60,31 @@ pub struct Entry {
     pub by: By,
     pub at: Time,
     pub rev: u32,
+}
+
+/// 資料の、一つの版
+pub struct Sourced {
+    pub obj: Obj,
+    /// 今の版の番号と、それを書いた日時
+    pub newest: u32,
+    pub at: Time,
+    pub value: Scope,
+    pub own: Material,
+}
+
+/// 台帳の一覧の1件。今の版だけを並べる
+pub struct Listed {
+    pub obj: Obj,
+    pub value: Scope,
+    pub own: Material,
+}
+
+/// 台帳の一覧の、返す分
+pub struct Page {
+    pub items: Vec<Listed>,
+    /// 上限で省いた件数と、送れずに省いた件数
+    pub limited: usize,
+    pub withheld: usize,
 }
 
 /// 引いた参照を使っている投入と、使い方の一つ
@@ -112,6 +152,68 @@ impl View<'_> {
         })
     }
 
+    /// 資料。`version` を省けば、今の版
+    pub fn source(&self, id: Ulid, version: Option<u32>) -> Result<Found<Sourced>, StoreError> {
+        let Some(newest) = material::newest(self.tx, id)? else {
+            return Ok(Found::Missing);
+        };
+        let obj = material::object(id, version.unwrap_or(newest))?;
+        let found = self.pass(obj, |value| {
+            let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
+            let at = material::written_at(self.tx, material::object(id, newest)?)?;
+            Ok(Sourced {
+                obj,
+                newest,
+                at,
+                value,
+                own,
+            })
+        })?;
+        let used = next_number(self.tx, newest)?;
+        Ok(match found {
+            Found::Missing if version.is_some_and(|own| own < used) => Found::Lost(newest),
+            found => found,
+        })
+    }
+
+    /// 台帳の資料の今の版を、新しく登録した順に。`after` は、前に返した最後のもの
+    pub fn sources(
+        &self,
+        class: Option<Class>,
+        after: Option<Ulid>,
+        limit: usize,
+    ) -> Result<Page, StoreError> {
+        let sql = "SELECT id, version, class FROM source_versions AS own
+                   WHERE version = (SELECT max(version) FROM source_versions WHERE id = own.id)
+                     AND (?1 IS NULL OR class = ?1) AND (?2 IS NULL OR id < ?2)
+                   ORDER BY id DESC";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let after = after.map(|own| own.to_string());
+        let mut rows = found.query((class.map(Class::name), after))?;
+        let mut page = Page {
+            items: Vec::new(),
+            limited: 0,
+            withheld: 0,
+        };
+        while let Some(row) = rows.next()? {
+            let obj = material::object(id(row, 0)?, row.get(1)?)?;
+            let own = self.pass(obj, |value| {
+                if page.items.len() == limit {
+                    return Ok(None);
+                }
+                let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
+                Ok(Some(Listed { obj, value, own }))
+            })?;
+            match own {
+                Found::Shown(Some(own)) => page.items.push(own),
+                Found::Shown(None) => page.limited += 1,
+                Found::Withheld => page.withheld += 1,
+                Found::Missing | Found::Lost(_) => return Err(broken()),
+            }
+        }
+        Ok(page)
+    }
+
     /// 対象が使った参照を、書かれた順に
     fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Shown>, StoreError> {
         let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
@@ -139,7 +241,16 @@ impl View<'_> {
         {
             known.retain(|(obj, _)| obj.part() == version);
         }
-        let sent = known.iter().all(|(_, own)| own.ai.readable_by(self.reader));
+        // 版ごとに値があるのに、その版だけがなければ、失われたか、まだない版。値が分からないので、
+        // 送れないものとする
+        let unknown = |(obj, _): &(Obj, Scope)| {
+            obj.kind().is_own()
+                && version.is_some()
+                && obj.part().is_some_and(|own| Some(own) != version)
+        };
+        let person = *self.reader == Reader::Human;
+        let mut all = known.iter();
+        let sent = all.all(|one| one.1.ai.readable_by(self.reader) && (person || !unknown(one)));
         Ok(Shown(if sent { own } else { own.without_words() }))
     }
 
@@ -192,7 +303,7 @@ impl View<'_> {
             match own {
                 Found::Shown(own) => all.push(own),
                 Found::Withheld => withheld += 1,
-                Found::Missing => return Err(broken()),
+                Found::Missing | Found::Lost(_) => return Err(broken()),
             }
         }
         all.sort_by_key(|own| own.other_version);

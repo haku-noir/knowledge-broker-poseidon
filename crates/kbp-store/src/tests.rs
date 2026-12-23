@@ -25,6 +25,7 @@ mod backup;
 mod change;
 mod entry;
 mod export;
+mod material;
 mod restore;
 mod scopes;
 use change::init;

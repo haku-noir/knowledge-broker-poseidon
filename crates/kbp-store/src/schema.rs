@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 10] = [
+const KEPT: [(&str, &str); 13] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -14,6 +14,9 @@ const KEPT: [(&str, &str); 10] = [
     ("scope_changes", "(op_id, key)"),
     ("copies", "op_id"),
     ("entries", "id"),
+    ("source_versions", "(id, version)"),
+    ("source_toc", "(id, version, n)"),
+    ("source_files", "(id, version, n)"),
     ("refs", "(obj, role, n)"),
 ];
 
@@ -194,6 +197,64 @@ CREATE TABLE entries(
   FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
+-- 資料の、版ごとの行。種類も含めて、版によらない項目はない
+CREATE TABLE source_versions(
+  id        TEXT NOT NULL CHECK (length(id) = 26),
+  version   INTEGER NOT NULL CHECK (version >= 1),
+  class     TEXT NOT NULL
+            CHECK (class IN ('tool', 'skill', 'paper', 'video', 'audio', 'image', 'file')),
+  title     TEXT NOT NULL,
+  summary   TEXT NOT NULL,
+  place     TEXT NOT NULL,
+  caution   TEXT,
+  terms     TEXT,
+  version_check TEXT,
+  self_made INTEGER NOT NULL CHECK (self_made IN (0, 1)),
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  own       TEXT AS ('kbp:source/' || id || '@' || version)
+            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (id, version),
+  UNIQUE (id, version, op_id),
+  FOREIGN KEY (title, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (summary, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (place, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (caution, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (terms, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (version_check, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- 目次とファイルは、版を書いた操作だけが足せる
+CREATE TABLE source_toc(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  heading TEXT NOT NULL,
+  place   TEXT NOT NULL,
+  op_id   TEXT NOT NULL,
+  own     TEXT AS ('kbp:source/' || id || '@' || version),
+  PRIMARY KEY (id, version, n),
+  FOREIGN KEY (id, version, op_id) REFERENCES source_versions(id, version, op_id)
+    DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (heading, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (place, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE source_files(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  name    TEXT NOT NULL,
+  sha256  TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  bytes   INTEGER NOT NULL CHECK (bytes >= 0),
+  op_id   TEXT NOT NULL,
+  own     TEXT AS ('kbp:source/' || id || '@' || version),
+  PRIMARY KEY (id, version, n),
+  FOREIGN KEY (id, version, op_id) REFERENCES source_versions(id, version, op_id)
+    DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (name, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+CREATE INDEX source_files_sha256 ON source_files(sha256);
+
 -- 対象が使った参照を、書かれた順に。`target` は、版と箇所とGitのパスを除いた部分で、逆引きに使う
 CREATE TABLE refs(
   obj    TEXT NOT NULL REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
@@ -229,6 +290,12 @@ CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER entries_fixed BEFORE UPDATE OF id, body, op_id ON entries
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER source_versions_fixed BEFORE UPDATE ON source_versions
+BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+CREATE TRIGGER source_toc_fixed BEFORE UPDATE ON source_toc
+BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+CREATE TRIGGER source_files_fixed BEFORE UPDATE ON source_files
+BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER refs_fixed BEFORE UPDATE ON refs
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies

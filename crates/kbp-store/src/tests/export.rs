@@ -11,6 +11,7 @@ use rusqlite::types::Value as Cell;
 use serde_json::Value;
 
 use super::change::{OP, applied, fresh, id, owner, request};
+use super::material::{given, made as made_one, put};
 use super::scopes::{change, deny, new, obj, reread, tighten};
 use super::*;
 use crate::{ChangeError, Exported};
@@ -23,7 +24,7 @@ pub fn write_to(store: &Store, op: Ulid, to: &Path) -> Result<Exported, ChangeEr
     store.export(&own, to, "0.9")
 }
 
-/// 投入、参照、相手の記録、厳しくしたこと、写した控えのあるDB
+/// 投入、二つの版のある資料、参照、相手の記録、厳しくしたこと、写した控えのあるDB
 fn filled(dir: &TempDir, name: &str) -> PathBuf {
     let root = made(dir, name);
     let store = patient(&root);
@@ -32,6 +33,9 @@ fn filled(dir: &TempDir, name: &str) -> PathBuf {
         fresh(),
         "一行目\n「\"引用\"」\u{0}と\u{1f980}",
     ));
+    let own = given("資料", &deny(&["codex"]));
+    let last = made_one(put(&store, None, &own));
+    made_one(put(&store, Some(last), &own));
     let (doc, item) = (obj(Kind::WmhDoc, 1), obj(Kind::Knowledge, 2));
     reread(&store, 1, doc, deny(&["codex"]));
     let made = Change::Create([(item, new(deny(&[]), &[doc]))].into());
@@ -154,7 +158,7 @@ fn every_row_of_every_table_comes_back() {
         assert_eq!(got, wanted, "{name}");
     }
     assert!(all.is_empty());
-    assert_eq!((&head["objects"], done.objects), (&2.into(), 2));
+    assert_eq!((&head["objects"], done.objects), (&3.into(), 3));
     assert_eq!(head["generation"], GENERATION);
 }
 

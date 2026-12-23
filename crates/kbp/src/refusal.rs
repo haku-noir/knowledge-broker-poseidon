@@ -51,6 +51,10 @@ impl Refusal {
     pub fn lacking(field: &'static str, message: &str) -> Self {
         let hint = match field {
             "body" => "投入する本文",
+            "class" => "tool、skill、paper、video、audio、image、file のどれか",
+            "title" => "資料の題か、道具の名前",
+            "summary" => "用途か要点",
+            "place" => "資料のある場所か、道具の呼び方",
             "to" => "書き出すファイルの絶対パス",
             "admin_name" => "自分の名前。WMHにつなぐなら、admin と automation",
             "admin" => "WMHの管理者",
@@ -94,6 +98,7 @@ impl From<Reason> for Refusal {
         let next = match reason {
             Reason::CannotReapply => vec!["backup restore --accept-loss".into()],
             Reason::BackupsLeft => vec!["backup restore".into()],
+            Reason::MaterialChanged => vec!["show".into()],
             _ => Vec::new(),
         };
         Self {

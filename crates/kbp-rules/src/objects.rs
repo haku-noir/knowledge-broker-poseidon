@@ -14,6 +14,8 @@ names! {
         Operation = "operation",
         Knowledge = "kbp:knowledge",
         Proposal = "kbp:proposal",
+        /// 台帳の資料
+        Source = "kbp:source",
         Entry = "kbp:entry",
         /// 照合例
         Example = "kbp:example",
@@ -40,7 +42,7 @@ impl Kind {
     /// 相手の記録の値は、版によらず一つなので、版を付けない
     fn part(self) -> Option<&'static str> {
         match self {
-            Self::Knowledge | Self::Proposal => Some("@"),
+            Self::Knowledge | Self::Proposal | Self::Source => Some("@"),
             Self::Turn => Some("#turn="),
             _ => None,
         }

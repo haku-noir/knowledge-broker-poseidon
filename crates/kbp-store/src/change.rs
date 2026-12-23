@@ -304,6 +304,7 @@ pub(crate) fn apply(
                 "INSERT INTO entries(id, body, op_id) VALUES (?1, ?2, ?3)",
                 (id.to_string(), body.to_string(), &op),
             ),
+            Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {
                 for (own, at) in all.iter().zip(1_u32..) {
                     let sql =

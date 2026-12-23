@@ -751,7 +751,7 @@ fn an_object_has_one_spelling() {
             read.is_some()
         });
         let expected = match kind {
-            Kind::Knowledge | Kind::Proposal => [false, true, false],
+            Kind::Knowledge | Kind::Proposal | Kind::Source => [false, true, false],
             Kind::Turn => [false, false, true],
             _ => [true, false, false],
         };

@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use crate::actors::{Actor, ActorKind, Given};
 use crate::ids::{Time, Ulid};
+use crate::material::Material;
 use crate::names::names;
 use crate::objects::Obj;
 use crate::reason::Reason;
@@ -20,6 +21,8 @@ names! {
         ActorAdd = "actor add",
         ActorLink = "actor link",
         Capture = "capture",
+        SourceAdd = "source add",
+        SourceVersion = "source version",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -49,6 +52,16 @@ names! {
         Body = "body",
         /// 参照の中の、パス、見出し、形の分からない参照
         Reference = "reference",
+        // 資料
+        Title = "title",
+        Summary = "summary",
+        Place = "place",
+        Caution = "caution",
+        Terms = "terms",
+        VersionCheck = "version_check",
+        TocHeading = "toc_heading",
+        TocPlace = "toc_place",
+        FileName = "file_name",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -66,6 +79,8 @@ names! {
         Unhandled = "unhandled",
         Used = "used",
         Dropped = "dropped",
+        // 資料
+        Available = "available",
     }
 }
 
@@ -132,6 +147,11 @@ pub enum Change {
     Entry {
         id: Ulid,
         body: Ulid,
+    },
+    /// 資料の、一つの版の行。文章は、先に [`Self::Text`] で置く
+    Material {
+        obj: Obj,
+        own: Material<Ulid>,
     },
     /// 対象が使った参照。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
     Refs {

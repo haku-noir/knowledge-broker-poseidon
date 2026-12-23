@@ -11,6 +11,7 @@ use kbp_rules::actors::{Actors, By, Caller};
 use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::material::Current;
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
@@ -26,6 +27,7 @@ use crate::change::{self, Key, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
+use crate::material;
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread, Values};
 use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
@@ -62,6 +64,11 @@ impl Now<'_> {
     /// 控えから戻した後は、失われた番号より後から始まる。新しく作る対象はIDが新しいので、1から始めてよい
     pub fn next_number(&self, last: u32) -> Result<u32, StoreError> {
         after::next_number(self.tx, last)
+    }
+
+    /// 改訂する資料の、今の版。資料がなければ `None`
+    pub fn material(&self, id: Ulid) -> Result<Option<Current>, StoreError> {
+        material::current(self.tx, id)
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う

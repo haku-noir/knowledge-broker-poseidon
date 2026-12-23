@@ -232,6 +232,14 @@ impl Call {
         Ok(actors.reader(given.named()?, kind)?)
     }
 
+    /// 読むだけの操作の、領域、担当の一覧、読む相手
+    pub fn opened(&self) -> Result<(Store, Actors, Reader), Refusal> {
+        let store = self.store()?;
+        let actors = store.actors()?;
+        let reader = self.reader(&actors)?;
+        Ok((store, actors, reader))
+    }
+
     /// 引数と `--input` の項目を合わせる
     pub fn fields(&self) -> Result<Fields, Refusal> {
         let mut fields = match self.args.value("input") {

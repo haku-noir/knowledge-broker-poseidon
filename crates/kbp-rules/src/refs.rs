@@ -189,8 +189,9 @@ impl Ref {
                 .map(Basis::one)
         };
         match (kind, version) {
-            (Target::KbpKnowledge | Target::KbpProposal, Some(_)) => Ok(one(version)),
-            (Target::KbpSource, Some(_)) => Ok(None),
+            (Target::KbpKnowledge | Target::KbpProposal | Target::KbpSource, Some(_)) => {
+                Ok(one(version))
+            }
             (
                 Target::WmhGoal
                 | Target::WmhQuestion

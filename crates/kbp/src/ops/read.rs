@@ -1,10 +1,10 @@
-//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入だけ。
+//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入と資料。
 
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
 use kbp_rules::refs::{Ref, Target};
-use kbp_rules::visibility::{Ai, Reader};
-use kbp_store::{Entry, Found, Linked, Shown, Store, StoreError, View};
+use kbp_rules::visibility::Ai;
+use kbp_store::{Entry, Found, Linked, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -20,9 +20,17 @@ pub const REFS: &str = "refs";
 const MOST: usize = 50;
 
 enum Answer {
-    Open(Box<Entry>),
+    Open(Box<Open>),
     /// `status` と `note`
-    Closed(&'static str, Option<&'static str>),
+    Closed(&'static str, Option<String>),
+}
+
+/// 開けたもの
+struct Open {
+    ai: Ai,
+    /// 会話の値のファイルに書く参照。渡された参照に版がなければ、開いた版を付ける
+    told: String,
+    item: Value,
 }
 
 pub fn resolve(call: &Call) -> Result<Reply, Refusal> {
@@ -43,57 +51,80 @@ fn targets(call: &Call) -> Result<(Vec<String>, Vec<Ref>), Refusal> {
     Ok((given, refs))
 }
 
-fn opened(call: &Call) -> Result<(Store, Actors, Reader), Refusal> {
-    let store = call.store()?;
-    let actors = store.actors()?;
-    let reader = call.reader(&actors)?;
-    Ok((store, actors, reader))
-}
-
-fn answer(view: &View, own: &Ref) -> Result<Answer, StoreError> {
-    let closed = |status, note| Ok(Answer::Closed(status, note));
+/// `whole` があれば、全体を付ける
+fn answer(
+    view: &View,
+    given: &str,
+    own: &Ref,
+    whole: Option<&Actors>,
+) -> Result<Answer, StoreError> {
+    let closed = |status, note: &str| {
+        let note = (!note.is_empty()).then(|| note.into());
+        Ok(Answer::Closed(status, note))
+    };
+    let answered = |found| {
+        Ok(match found {
+            Found::Shown(own) => Answer::Open(Box::new(own)),
+            Found::Withheld => Answer::Closed("withheld", None),
+            Found::Missing => Answer::Closed("not_found", None),
+            Found::Lost(now) => {
+                let note = format!("控えから戻したときに失われた。今の版は第{now}版");
+                Answer::Closed("lost", Some(note))
+            }
+        })
+    };
     match own {
         Ref::Object {
             kind: Target::KbpEntry,
             id,
             version: None,
             ..
-        } => Ok(match view.entry(*id)? {
-            Found::Shown(own) => Answer::Open(own.into()),
-            Found::Withheld => Answer::Closed("withheld", None),
-            Found::Missing => Answer::Closed("not_found", None),
-        }),
-        own if own.is_foreign() => closed("foreign", None),
+        } => answered(view.entry(*id)?.map(|own| entry(given, &own, whole))),
+        Ref::Object {
+            kind: Target::KbpSource,
+            id,
+            version,
+            spot,
+        } => answered(view.source(*id, *version)?.map(|own| {
+            let version = own.obj.part();
+            let told = Ref::Object {
+                kind: Target::KbpSource,
+                id: *id,
+                version,
+                spot: spot.clone(),
+            };
+            source(given, &told, &own, whole.is_some())
+        })),
+        own if own.is_foreign() => closed("foreign", ""),
         own if own.is_git() => closed(
             "unavailable",
-            Some("取り込み元の登録を、この版では扱えないので、確かめられない"),
+            "取り込み元の登録を、この版では扱えないので、確かめられない",
         ),
         own if own.is_old() => closed(
             "unavailable",
-            Some("旧い参照の対応表を、この版では扱えないので、確かめられない"),
+            "旧い参照の対応表を、この版では扱えないので、確かめられない",
         ),
-        _ => closed("not_found", None),
+        _ => closed("not_found", ""),
     }
 }
 
 fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let (given, refs) = targets(call)?;
-    let (store, actors, reader) = opened(call)?;
+    let (store, actors, reader) = call.opened()?;
+    let whole = whole.then_some(&actors);
     let mut answers = store.view(&reader, |view| {
-        let all = refs.iter().map(|own| answer(view, own));
+        let all = given.iter().zip(&refs);
+        let all = all.map(|(given, own)| answer(view, given, own, whole));
         all.collect::<Result<Vec<_>, _>>()
     })?;
     let mut warnings = Vec::new();
-    let shown = given
-        .iter()
-        .zip(&answers)
-        .filter_map(|(own, answer)| match answer {
-            Answer::Open(entry) => Some((&**own, &entry.value.ai)),
-            Answer::Closed(..) => None,
-        });
+    let shown = answers.iter().filter_map(|own| match own {
+        Answer::Open(own) => Some((&*own.told, &own.ai)),
+        Answer::Closed(..) => None,
+    });
     if !ValueFile::read(&reader).tell(shown, &mut warnings) {
         for own in &mut answers {
-            if matches!(own, Answer::Open(entry) if limited(&entry.value.ai)) {
+            if matches!(own, Answer::Open(own) if limited(&own.ai)) {
                 *own = Answer::Closed("unavailable", None);
             }
         }
@@ -104,11 +135,13 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let withheld = withheld.count();
     let items = given
         .iter()
-        .zip(&answers)
-        .map(|(own, answer)| match answer {
-            Answer::Open(entry) => item(own, entry, whole.then_some(&actors)),
-            Answer::Closed(status, None) => json!({"ref": own, "status": status}),
-            Answer::Closed(status, note) => json!({"ref": own, "status": status, "note": note}),
+        .zip(answers)
+        .map(|(given, answer)| match answer {
+            Answer::Open(own) => own.item,
+            Answer::Closed(status, None) => json!({"ref": given, "status": status}),
+            Answer::Closed(status, note) => {
+                json!({"ref": given, "status": status, "note": note})
+            }
         });
     Ok(Reply {
         warnings,
@@ -117,8 +150,7 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     })
 }
 
-/// `whole` があれば、全体を付ける
-fn item(given: &str, own: &Entry, whole: Option<&Actors>) -> Value {
+fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
     let at = rfc3339(own.at);
     let mut item = json!({
         "ref": given, "status": "ok", "title": title(&own.body), "summary": null,
@@ -137,13 +169,46 @@ fn item(given: &str, own: &Entry, whole: Option<&Actors>) -> Value {
             "used_in": null, "dropped_reason": null,
         });
     }
-    item
+    Open {
+        ai: own.value.ai.clone(),
+        told: given.into(),
+        item,
+    }
+}
+
+/// `updated_at` は、今の版を書いた日時
+fn source(given: &str, told: &Ref, found: &Sourced, whole: bool) -> Open {
+    let (own, value, newest) = (&found.own, &found.value, found.newest);
+    let version = found.obj.part();
+    let mut item = json!({
+        "ref": given, "status": "ok", "title": own.title, "summary": own.summary,
+        "state": "available", "version": version, "current_version": newest,
+        "changed": version != Some(newest), "rev": null, "replaced_by": null,
+        "updated_at": rfc3339(found.at), "ai": ai_json(&value.ai), "external": value.external.name(),
+    });
+    if whole {
+        let toc = own.toc.iter();
+        let toc = toc.map(|[heading, place]| json!({"heading": heading, "place": place}));
+        let files = own.files.iter();
+        let files =
+            files.map(|own| json!({"name": own.name, "sha256": own.sha256, "bytes": own.bytes}));
+        item["detail"] = json!({
+            "class": own.class.name(), "place": own.place, "caution": own.caution,
+            "terms": own.terms, "own": own.own, "version_check": own.version_check,
+            "toc": toc.collect::<Vec<_>>(), "files": files.collect::<Vec<_>>(),
+        });
+    }
+    Open {
+        ai: value.ai.clone(),
+        told: told.to_string(),
+        item,
+    }
 }
 
 pub fn links(call: &Call) -> Result<Reply, Refusal> {
     let (given, refs) = targets(call)?;
     let [same_version, all] = ["same_version", "show_restricted"].map(|own| call.args.has(own));
-    let (store, _, reader) = opened(call)?;
+    let (store, _, reader) = call.opened()?;
     let found = store.view(&reader, |view| {
         let all = refs.iter().map(|own| view.linked(own, same_version));
         all.collect::<Result<Vec<_>, _>>()

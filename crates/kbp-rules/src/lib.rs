@@ -11,6 +11,7 @@ pub mod backup;
 pub mod change;
 pub mod entry;
 pub mod ids;
+pub mod material;
 mod names;
 pub mod objects;
 pub mod reason;

@@ -1,6 +1,6 @@
-//! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。
+//! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs` で確かめる。
 //!
-//! 知識、変更案、資料、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
+//! 知識、変更案、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
 //! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`：取り込み元
 //! - `resolve.lost-version`：知識。`resolve.old-refs`：旧い参照の対応表
 //! - `links.ok`、`links.other-version`、`links.restricted`、`links.codex`、`links.commit`：知識と変更案
@@ -342,7 +342,7 @@ fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
     assert_eq!(counts, entries.into_iter().map(|own| (own, 36)).collect());
 }
 
-/// KBP-11。値の違う投入を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも出ない
+/// KBP-11。値の違う投入と資料を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも出ない
 #[test]
 fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let place = place();
@@ -355,8 +355,8 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     };
     let providers = ["claude", "codex", "agy"];
     let writer = agent(&place, "ai:claude");
-    let mut entries = Vec::new();
-    for at in 0..30 {
+    let (mut entries, mut sources, mut twice) = (Vec::new(), Vec::new(), 0);
+    for at in 0..36 {
         // 三つと、後から増えたものに、それぞれ送れるか
         let allowed = [0; 4].map(|_| roll(3) > 0);
         let name = |own: bool| if own { "allow" } else { "deny" };
@@ -368,6 +368,23 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         });
         // ほかの投入を指す参照の、見出しとパスに、その投入の目印を入れる
         let other: Option<&(String, String, [bool; 4])> = entries.get(roll(at + 1));
+        // 三つに一つは資料。その半分は、値の違う、次の版。前より緩くてもよいように、人が書く
+        if at % 3 == 1 {
+            input = json!({
+                "class": "tool", "title": format!("{mark}の題"), "summary": format!("{mark}の要点"),
+                "place": mark, "caution": mark, "toc": [{"heading": mark, "place": mark}],
+                "files": [{"name": mark, "sha256": "a".repeat(64), "bytes": 1}], "ai": input["ai"],
+            });
+            let last = sources.last().filter(|_| at % 2 == 0);
+            let mut args = vec!["--as", ADMIN, "--for", "human"];
+            let op = last.map_or("source add", |_| "source version");
+            args.extend(last.map(|own: &String| &**own));
+            let made = place.with(&[]).ok(op, &args, Some(&input.to_string()));
+            let made = made["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+            sources.push(made.clone());
+            entries.push((made, mark, allowed));
+            continue;
+        }
         let mut source = format!("{THREAD}#{mark}");
         if let Some((other, mark, _)) = other {
             let more = [format!("{other}#sec={mark}"), format!("{other}/{mark}.md")];
@@ -383,6 +400,20 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let entry = capture(&writer.clone().set("KBP_SOURCE", &source), input);
         entries.push((entry, mark, allowed));
     }
+    // 版を省いた参照は、今の版を開く
+    for (at, own) in sources.iter().enumerate() {
+        let (whole, version) = own.split_once('@').unwrap();
+        if sources
+            .get(at + 1)
+            .is_none_or(|next| !next.starts_with(whole))
+        {
+            let same = entries.iter().find(|(one, ..)| one == own).unwrap();
+            let (_, mark, allowed) = same.clone();
+            entries.push((whole.into(), mark, allowed));
+            twice += usize::from(version != "1");
+        }
+    }
+    assert!(twice > 2, "{twice}");
     let refs: Vec<&str> = entries.iter().map(|(own, ..)| &**own).collect();
     let conversations = [
         json!({"all": "allow"}),
@@ -410,16 +441,18 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         if roll(4) > 0 {
             own = own.set(AI_FILE.0, AI_FILE.1);
         }
-        let op = ["show", "resolve", "links"][roll(3)];
+        let op = ["show", "resolve", "links", "list"][roll(4)];
         let mut args = vec![op];
         match op {
+            "list" => args = vec!["source", "list", "--limit", "50"],
             "links" => {
                 args.extend([THREAD, TURN, "new:目印"]);
                 args.extend(&refs);
             }
             _ => args.extend(&refs),
         }
-        if op == "links" && roll(2) == 0 {
+        let listed = ["links", "list"].contains(&op);
+        if listed && roll(2) == 0 {
             args.push("--show-restricted");
         }
         if roll(2) == 0 {
@@ -430,7 +463,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let told = out.stdout + &out.stderr;
         for (entry, mark, allowed) in &entries {
             match may(allowed) {
-                true if op != "links" => {
+                true if !listed => {
                     assert!(told.contains(mark), "{reader} {args:?} {entry}");
                     seen += 1;
                 }

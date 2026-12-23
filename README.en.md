@@ -4,15 +4,18 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, and make, check and restore backups; it does not handle knowledge yet.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, and make, check and restore backups; it does not handle knowledge yet.**
 
 ```sh
 kbp version
 kbp init --admin-name "<your name>"
 kbp actor add --as "name:<your name>" --name "<actor name>" --kind agent
 kbp actor list
-kbp capture --as "name:<your name>" --body "<note>" --basis <entry it is based on>
-kbp show <entry>...
+kbp capture --as "name:<your name>" --body "<note>" --basis <entry or source it is based on>
+kbp source add --as "name:<your name>" --class tool --title "<name>" --summary "<purpose>" --place "<where it is>"
+kbp source version <source@current version> --as "name:<your name>" --input <file>
+kbp source list --class tool
+kbp show <entry or source>...
 kbp resolve <reference>...
 kbp links <reference>...
 kbp backup create --as "name:<your name>"
@@ -22,7 +25,9 @@ kbp backup restore --as "name:<your name>" --for human --backup <backup id> --dr
 kbp export --as "name:<your name>" --to <absolute path of a new file>
 ```
 
-`show`, `resolve` and `links` return only what every AI provider may see, unless you name the reader with `--for` (for example `ai:claude`, or `human` together with `--as`). `--dry-run` works with every changing operation except `init`: it shows the result and saves nothing. For a restore, it shows what would be lost. `export` writes every row of every table to a new file as JSON Lines, whatever each entry may be sent to, so only a person can use it. Add `--json` to get a single JSON object on standard output.
+`source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
+
+`show`, `resolve`, `links` and `source list` return only what every AI provider may see, unless you name the reader with `--for` (for example `ai:claude`, or `human` together with `--as`). `--dry-run` works with every changing operation except `init`: it shows the result and saves nothing. For a restore, it shows what would be lost. `export` writes every row of every table to a new file as JSON Lines, whatever each entry may be sent to, so only a person can use it. Add `--json` to get a single JSON object on standard output.
 
 To connect to Work Manager Hades, pass its administrator and an automation actor: `kbp init --admin wmh:actor/<id> --automation wmh:actor/<id>`. KBP asks `wmh` for the kind of each actor. It uses the absolute path in `wmh` of `kbp.toml`, or else looks in `PATH`.
 
