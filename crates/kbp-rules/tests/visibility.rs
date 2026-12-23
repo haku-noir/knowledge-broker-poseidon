@@ -478,7 +478,11 @@ fn same_target_is_not_replaced() {
 
 #[test]
 fn unusable_input_is_rejected() {
-    for name in ["", "Codex", "codex ", "ｃodex", "co_dex", "ai:codex"] {
+    let long = "a".repeat(33);
+    for name in ["new-ai_2", &long[1..]] {
+        assert_eq!(provider(name).as_str(), name);
+    }
+    for name in ["", "Codex", "codex ", "ｃodex", "co.dex", "ai:codex", &long] {
         assert_eq!(Provider::new(name), Err(Rejected::ProviderName), "{name}");
         let reader = format!("ai:{name}");
         assert_eq!(Reader::parse(&reader), Err(Rejected::ProviderName));

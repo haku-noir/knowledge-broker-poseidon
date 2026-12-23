@@ -1,5 +1,6 @@
 //! 3製品に共通の試験データ（`contracts/kbp-io/visibility-cases.json`）のすべてに合うこと。
 //! データに `external` はないので、`public` を入れ、変わらないことも一緒に確かめる。
+//! 文字を読む `parse` だけは、読む所のある `kbp-store` の試験で確かめる。
 
 use kbp_rules::visibility::*;
 use serde_json::Value;
@@ -52,7 +53,7 @@ fn data_has_no_unknown_kind() {
     let data: Value = serde_json::from_str(CASES).expect("JSON");
     let kinds = data.as_object().expect("種類").iter();
     let total: usize = kinds.filter_map(|(_, v)| v.as_array()).map(Vec::len).sum();
-    assert_eq!(total, 136 + 112 + 120 + 7 + 6 + 4);
+    assert_eq!(total, 136 + 112 + 120 + 7 + 6 + 4 + 17);
 }
 
 #[test]

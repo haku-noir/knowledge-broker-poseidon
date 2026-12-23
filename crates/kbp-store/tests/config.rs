@@ -172,12 +172,13 @@ fn claiming_leaves_files_it_did_not_make() {
 /// 別の場所を指すか、OSが読み替える名前は、領域の名前にできない
 #[test]
 fn a_space_name_cannot_point_outside_its_folder() {
-    for name in ["main", "work-2", "2", "console", "com10"] {
+    let long = "a".repeat(33);
+    for name in ["main", "work-2", "2", "console", "com10", &long[1..]] {
         assert_eq!(Space::new(name).unwrap().name(), name);
     }
     for name in [
         "", ".", "..", "../x", "a/b", "a\\b", "/", "\\", "c:", "c:x", "main:x", "main.", "main ",
-        "Main", "a.b", "a\0", "-a", "領域", "con", "nul", "com1", "lpt9",
+        "Main", "a.b", "a\0", "-a", "領域", "con", "nul", "com1", "lpt9", &long,
     ] {
         assert_eq!(Space::new(name), Err(ConfigError::BadSpace), "{name:?}");
     }

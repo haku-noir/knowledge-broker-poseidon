@@ -216,8 +216,9 @@ impl<'a> Values<'a> {
 
     /// きっかけを当て、元にしたすべてへ伝えて、変わったものを書く。
     ///
-    /// 前に確かめたのより古い読み取りは、控えから戻ったときと同じに扱い、厳しくなる向きだけを
-    /// 取り込む。待たされた読み取りや、戻された時計で、新しく知った不可が消えないようにする
+    /// 前に確かめたのより古い読み取りは、最後に読んだ値と合わせてから当て、厳しくなる向きだけを
+    /// 取り込む。待たされた読み取りや、戻された時計で、新しく知った不可が消えないようにする。
+    /// `Resync` に替えると、相手の値の記録が古い「可」に戻り、次の本当の「可」に気づけない
     pub(crate) fn apply(
         &mut self,
         events: &[Event<Obj>],
@@ -233,14 +234,18 @@ impl<'a> Values<'a> {
             causes.insert(obj, cause);
         }
         let (mut all, ledger) = reached(self.tx, causes.keys().copied())?;
-        let checked: BTreeMap<Obj, i64> = causes
+        let mut last: BTreeMap<Obj, (Scope, i64)> = causes
             .keys()
-            .filter_map(|obj| Some((*obj, all.get(obj)?.theirs.as_ref()?.1)))
+            .filter_map(|obj| Some((*obj, all.get(obj)?.theirs.clone()?)))
             .collect();
         let events = events.iter().map(|event| match event {
-            Event::Reread(obj, now) if checked.get(obj) > Some(&self.at) => {
-                Event::Resync(*obj, now.clone())
-            }
+            Event::Reread(obj, now) => match last.get_mut(obj) {
+                Some((theirs, at)) if *at > self.at => {
+                    *theirs = theirs.combine(now);
+                    Event::Reread(*obj, theirs.clone())
+                }
+                _ => event.clone(),
+            },
             other => other.clone(),
         });
         let update = ledger
@@ -270,7 +275,7 @@ impl<'a> Values<'a> {
         self.update(&after)?;
         for (obj, mut after) in after {
             if let Some((_, at)) = &mut after.theirs {
-                *at = checked.get(&obj).map_or(self.at, |own| self.at.max(*own));
+                *at = last.get(&obj).map_or(self.at, |own| self.at.max(own.1));
             }
             let Some(before) = all.remove(&obj) else {
                 self.insert(obj, &after)?;

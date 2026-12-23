@@ -195,6 +195,25 @@ fn kbp_9_a_reread_that_changes_nothing_is_not_an_operation() {
     assert_eq!(now(&store, p), Some(deny(&["claude", "codex"])));
 }
 
+/// KBP-9。古い「可」が遅れて届いても、相手の値の記録は緩まない。だから、次の本当の「可」に気づける
+#[test]
+fn kbp_9_a_late_reading_does_not_hide_the_next_change() {
+    let dir = TempDir::new("late");
+    let store = patient(&made(&dir, "root"));
+    let r = obj(Kind::WmhReport, 1);
+    reread(&store, 1, r, deny(&[]));
+    for (at, read, expected) in [
+        (20, deny(&["claude"]), deny(&["claude"])),
+        (10, deny(&[]), deny(&["claude"])),
+        // 古い読み取りの、知らなかった不可は取り込む
+        (15, deny(&["codex"]), deny(&["claude", "codex"])),
+        (40, deny(&[]), deny(&[])),
+    ] {
+        reread(&store, at, r, read);
+        assert_eq!(now(&store, r), Some(expected), "{at}");
+    }
+}
+
 /// KBP-8。値を知らない資料と、知らないTurnを含む範囲は、元にできない。断れば何も残らない
 #[test]
 fn kbp_8_an_unknown_source_is_refused() {
@@ -356,7 +375,7 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
         .map(|kind| obj(kind, 5))
         .to_vec();
     peers.extend((1..=4).map(|at| Obj::new(Kind::Turn, thread, Some(at)).unwrap()));
-    for step in 0..70 {
+    for step in 0..100 {
         let at = Time(100 + step);
         let from: Position = store.position().unwrap();
         let own: Vec<Obj> = world.items.keys().copied().collect();
@@ -441,12 +460,21 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                 let picked =
                     (0..1 + roll(3)).map(|_| (some[roll(some.len() as u32) as usize], scope(roll)));
                 let picked: Vec<_> = picked.collect();
+                // 時々、前に確かめたのより古い読み取りにする
+                let late = peer && kind < 7 && roll(3) == 0;
+                let at = if late { Time(50) } else { at };
+                let mut last = world.records.clone();
                 let events: Vec<_> = picked
                     .iter()
                     .cloned()
                     .map(|(obj, own)| match (peer, kind) {
                         (false, _) => Event::Tighten(obj, own),
                         (true, 7) => Event::Resync(obj, own),
+                        (true, _) if late => {
+                            let (theirs, _) = last.get_mut(&obj).unwrap();
+                            *theirs = theirs.combine(&own);
+                            Event::Reread(obj, theirs.clone())
+                        }
                         (true, _) => Event::Reread(obj, own),
                     })
                     .collect();

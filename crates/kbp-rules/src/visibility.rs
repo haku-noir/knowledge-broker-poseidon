@@ -18,7 +18,7 @@ use crate::names::names;
 /// 断る理由
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
-    /// プロバイダの名前に、英小文字、数字、ハイフンのほかの文字があるか、空
+    /// プロバイダの名前に、英小文字、数字、`-`、`_` のほかの文字があるか、空か、32文字を超える
     ProviderName,
     /// 読む相手の書き方が違う
     Reader,
@@ -32,14 +32,15 @@ pub enum Rejected {
     WrongTarget,
 }
 
-/// プロバイダの名前。`Codex` を通すと、`codex` の不可が効かずに一括の値になるため、使える文字を限る
+/// プロバイダの名前。`Codex` を通すと、`codex` の不可が効かずに一括の値になるため、使える文字を
+/// 限る（約束4章）
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Provider(String);
 
 impl Provider {
     pub fn new(name: &str) -> Result<Self, Rejected> {
-        let usable = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        if name.is_empty() || !name.bytes().all(usable) {
+        let usable = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b);
+        if !(1..=32).contains(&name.len()) || !name.bytes().all(usable) {
             return Err(Rejected::ProviderName);
         }
         Ok(Self(name.into()))

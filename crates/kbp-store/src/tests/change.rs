@@ -504,6 +504,23 @@ fn a_value_is_read_strictly_and_written_one_way() {
     }
 }
 
+/// 3製品に共通の試験データの、値の文字を読むもの（`parse`）のすべてに合う
+#[test]
+fn values_are_read_as_the_shared_cases_say() {
+    let cases = include_str!("../../../../contracts/kbp-io/visibility-cases.json");
+    let cases: Value = serde_json::from_str(cases).unwrap();
+    let cases = cases["parse"].as_array().unwrap();
+    assert_eq!(cases.len(), 17);
+    for case in cases {
+        let read = |own: &str| serde_json::from_str::<GivenAi>(own).ok();
+        let found = read(case["text"].as_str().unwrap());
+        assert_eq!(Some(found.is_some()), case["ok"].as_bool(), "{case}");
+        // 期待する値は、断る例にはない。並びと書き方が違っても、同じ意味なら同じ値になる
+        let expected = case.get("value").and_then(|own| read(&own.to_string()));
+        assert_eq!(found, expected, "{case}");
+    }
+}
+
 /// KBP-35。再送でも、食い違いと名乗りを先に確かめる。人が受けた返事を、エージェントは受け取れない
 #[test]
 fn kbp_35_the_caller_is_checked_before_a_resend_is_answered() {

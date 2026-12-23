@@ -53,6 +53,7 @@ fn by(claim: &Claim) -> Given {
 }
 
 /// 担当の一覧と、次に付けるID
+#[derive(Clone)]
 struct World(Actors, u128);
 
 impl World {
@@ -486,6 +487,140 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         Reason::KindDiffers,
     ];
     assert_eq!(blocked, expected.map(|own| (own, Some(40))));
+}
+
+/// 名乗り、読む相手、種別、つなぎの、すべての組み合わせ。許す条件は、決まりの文から別に書く
+#[test]
+fn every_combination_matches_the_written_rules() {
+    let names = ["人", "係", "自動", "いない"].map(named);
+    // 初めの三つは覚えている人、エージェント、自動処理。四つ目は知らない
+    let actors = [1, 3, 2, 4].map(wmh);
+    let claims = names.into_iter().chain(actors);
+    let claims = claims.chain([Claim::Thread(id(5))]).map(Some);
+    let claims: Vec<_> = [None].into_iter().chain(claims).collect();
+    let readers = ["human", "index", "ai", "ai:claude", "ai:codex"];
+    let readers = readers.map(|own| Reader::parse(own).ok());
+    let readers: Vec<_> = [None].into_iter().chain(readers).collect();
+    let kinds = [None, Some(Person), Some(Agent), Some(Automation)];
+
+    let mut alone = World::alone();
+    for (own, kind) in [("係", Agent), ("自動", Automation)] {
+        let new = NewActor::Name(name(own), kind);
+        alone.add(by(&named("人")), new).unwrap();
+    }
+    let mut connected = alone.clone();
+    let automation = Some(checked(2, Automation));
+    let me = by(&named("人"));
+    connected
+        .link(me, "人", checked(1, Person), automation)
+        .unwrap();
+    let agent = NewActor::Wmh(checked(3, Agent));
+    connected.add(by(&wmh(1)), agent).unwrap();
+
+    let (mut tried, mut allowed) = (0, 0);
+    for (world, connected) in [(alone, false), (connected, true)] {
+        for (actor_env, actor_arg) in pairs(&claims) {
+            for (reader_env, reader_arg) in pairs(&readers) {
+                let given = Given {
+                    actor_env: actor_env.clone(),
+                    actor_arg: actor_arg.clone(),
+                    reader_env: reader_env.clone(),
+                    reader_arg: reader_arg.clone(),
+                };
+                for checked in kinds {
+                    for operation in [Operation::ActorAdd, Operation::Capture] {
+                        let expected = permitted(connected, &given, checked, operation);
+                        let found = attempt(world.clone(), connected, &given, checked, operation);
+                        let case = (connected, &given, checked, operation);
+                        assert_eq!(found.as_ref().ok(), expected.as_ref(), "{case:?} {found:?}");
+                        tried += 1;
+                        allowed += usize::from(expected.is_some());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(tried, 57_600);
+    assert!(allowed > 1_000, "{allowed}");
+}
+
+fn pairs<T>(all: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    all.iter().flat_map(|a| all.iter().map(move |b| (a, b)))
+}
+
+/// 操作を行い、通れば、使った読む相手を返す
+fn attempt(
+    mut world: World,
+    connected: bool,
+    given: &Given,
+    checked_kind: Option<ActorKind>,
+    operation: Operation,
+) -> Result<Reader, Reason> {
+    let request = Request {
+        checked: checked_kind,
+        ..request(operation, given.clone())
+    };
+    let new = match connected {
+        true => NewActor::Wmh(checked(99, Agent)),
+        false => NewActor::Name(name("新しい係"), Agent),
+    };
+    let (mut ids, mut used) = (world.ids(), None);
+    world.run(&request, |actors, caller| {
+        used = Some(caller.named.reader.clone());
+        match operation {
+            Operation::ActorAdd => add(&mut ids, &request, actors, caller, &new),
+            _ => Ok(Outcome::default()),
+        }
+    })?;
+    Ok(used.unwrap())
+}
+
+/// 決まりの文だけから書いた条件。許すなら、使う読む相手を返す
+fn permitted(
+    connected: bool,
+    given: &Given,
+    checked: Option<ActorKind>,
+    operation: Operation,
+) -> Option<Reader> {
+    // 環境変数で渡されたものは、引数で替えられない。読む相手を `ai` に狭めるのはよい
+    let same_actor = match (&given.actor_env, &given.actor_arg) {
+        (Some(env), Some(arg)) => env == arg,
+        _ => true,
+    };
+    let same_reader = match (&given.reader_env, &given.reader_arg) {
+        (Some(env), Some(arg)) => env == arg || *arg == Reader::AnyAi,
+        _ => true,
+    };
+    let reader = given.reader_arg.as_ref().or(given.reader_env.as_ref());
+    let reader = reader.cloned().unwrap_or(Reader::AnyAi);
+    // つなぐ前は名前だけ、つないだ後はWMHのActorだけ。会話にできるのは投入だけ。
+    // 種別は、覚えているもの、WMHで確かめたものの順。分からなければ `None`
+    let who = given.actor_env.as_ref().or(given.actor_arg.as_ref())?;
+    let (usable, kind) = match who {
+        Claim::Name(own) => match own.as_str() {
+            "人" => (!connected, Some(Person)),
+            "係" => (!connected, Some(Agent)),
+            "自動" => (!connected, Some(Automation)),
+            _ => (false, None),
+        },
+        Claim::Wmh(own) if *own == id(1) => (connected, Some(Person)),
+        Claim::Wmh(own) if *own == id(3) => (connected, Some(Agent)),
+        Claim::Wmh(own) if *own == id(2) => (connected, Some(Automation)),
+        Claim::Wmh(_) => (connected, checked),
+        Claim::Thread(_) => (operation == Operation::Capture, Some(Agent)),
+    };
+    let (person, by_env) = (kind == Some(Person), given.actor_env.is_some());
+    // `human` は人だけ、`index` は自動処理だけが使える
+    let may_read = match reader {
+        Reader::Human => person,
+        Reader::Index => kind == Some(Automation),
+        _ => true,
+    };
+    // 担当を足せるのは、人が本人として行うときだけ
+    let from_agent = by_env || matches!(reader, Reader::Provider(_));
+    let may_act = operation == Operation::Capture || (person && !from_agent);
+    let fits = same_actor && same_reader && usable && !(person && by_env) && may_read && may_act;
+    fits.then_some(reader)
 }
 
 /// WMHにつないで始めると、初めからWMHのActorだけを使う

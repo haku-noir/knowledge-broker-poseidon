@@ -54,14 +54,15 @@ impl DataRoot {
 pub struct Space(String);
 
 impl Space {
-    /// 小文字の英数字と `-` だけを受ける。区切り、`..`、ドライブ、末尾の点のように、
+    /// 小文字の英数字と `-` の、32文字までだけを受ける。区切り、`..`、ドライブ、末尾の点のように、
     /// 別の場所を指すか、OSが読み替える名前を作れなくするため
     pub fn new(name: &str) -> Result<Self, ConfigError> {
         let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
         // Windowsが、フォルダではなく装置とみなす名前
         let device = matches!(name, "con" | "prn" | "aux" | "nul")
             || matches!(name.as_bytes(), [b'c', b'o', b'm', n] | [b'l', b'p', b't', n] if n.is_ascii_digit());
-        let fits = name.bytes().next().is_some_and(plain)
+        let fits = name.len() <= 32
+            && name.bytes().next().is_some_and(plain)
             && name.bytes().all(|b| plain(b) || b == b'-')
             && !device;
         match fits {
@@ -160,7 +161,9 @@ impl fmt::Display for ConfigError {
                 "データの根元は、{COSMOS} で {} に決まっている",
                 root.display()
             ),
-            Self::BadSpace => f.write_str("領域の名前に使えるのは、小文字の英数字と「-」だけ"),
+            Self::BadSpace => {
+                f.write_str("領域の名前に使えるのは、小文字の英数字と「-」の、32文字まで")
+            }
         }
     }
 }
