@@ -82,11 +82,13 @@ WHEN NEW.erasures <> OLD.erasures + 1 OR instr(NEW.body, '［消去］') = 0 OR 
 BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER actors_fixed BEFORE UPDATE OF id, home, kind, name_text, op_id ON actors
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
-CREATE TRIGGER actors_name BEFORE INSERT ON actors WHEN NEW.linked_to IS NOT NULL OR EXISTS (
+CREATE TRIGGER actors_name BEFORE INSERT ON actors WHEN NEW.linked_to IS NOT NULL
+  OR (NEW.name_text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM texts WHERE id = NEW.name_text))
+  OR EXISTS (
   SELECT 1 FROM texts AS new JOIN texts AS old ON old.body = new.body AND old.erasures = 0
                              JOIN actors ON actors.name_text = old.id
   WHERE new.id = NEW.name_text)
-BEGIN SELECT RAISE(ABORT, '同じ名前か、結んだ形の担当は足せない'); END;
+BEGIN SELECT RAISE(ABORT, '同じ名前か、名前の文章がまだないか、結んだ形の担当は足せない'); END;
 CREATE TRIGGER actors_link BEFORE UPDATE OF linked_to ON actors
 WHEN OLD.linked_to IS NOT NULL OR OLD.home <> 'kbp'
   OR EXISTS (SELECT 1 FROM actors WHERE linked_to = NEW.linked_to)

@@ -431,6 +431,62 @@ fn an_unchecked_actor_is_refused_for_the_real_reason() {
     assert_eq!(refused, Err(Reason::NeedsPerson));
 }
 
+/// 初めて来た人が自分を足すか、自分に名前を結ぶと、その操作で新しく作ったことになる
+#[test]
+fn a_newcomer_can_add_or_link_itself() {
+    let mut world = World::alone();
+    let own = NewActor::Name(name("別の人"), Person);
+    world.add(by(&named("人")), own).unwrap();
+    let automation = Some(checked(2, Automation));
+    let me = by(&named("人"));
+    world
+        .link(me, "人", checked(1, Person), automation)
+        .unwrap();
+    let made = |outcome: Outcome| -> Vec<_> {
+        let items = outcome.items.iter();
+        items.map(|own| (own.actor, own.made)).collect()
+    };
+    let newcomer = |number, operation| Request {
+        checked: Some(Person),
+        ..request(operation, by(&wmh(number)))
+    };
+    let request = newcomer(7, Operation::ActorAdd);
+    let mut add_self = || {
+        world.run(&request, |actors, caller| {
+            let own = NewActor::Wmh(checked(7, Person));
+            add(&mut || id(50), &request, actors, caller, &own)
+        })
+    };
+    assert_eq!(add_self().map(made), Ok(vec![(By::Wmh(id(7)), true)]));
+    assert_eq!(add_self(), Err(Reason::AlreadyAdded));
+
+    let request = newcomer(8, Operation::ActorLink);
+    let own = Link {
+        name: name("別の人"),
+        to: checked(8, Person),
+        automation: None,
+    };
+    let linked = world.run(&request, |actors, caller| {
+        link(&request, actors, caller, &own)
+    });
+    let other = world.by_name("別の人");
+    let expected = vec![(other, false), (By::Wmh(id(8)), true)];
+    assert_eq!(linked.map(made), Ok(expected));
+}
+
+/// 状態の決まりに反して断るときは、その番号を示す（約束1章）
+#[test]
+fn kbp_40_every_blocked_reason_has_a_rule() {
+    let blocked = Reason::ALL.iter().filter(|own| own.code() == Code::Blocked);
+    let blocked: Vec<_> = blocked.map(|own| (*own, own.rule())).collect();
+    let expected = [
+        Reason::AlreadyAdded,
+        Reason::AlreadyLinked,
+        Reason::KindDiffers,
+    ];
+    assert_eq!(blocked, expected.map(|own| (own, Some(40))));
+}
+
 /// WMHにつないで始めると、初めからWMHのActorだけを使う
 #[test]
 fn a_space_can_start_connected() {

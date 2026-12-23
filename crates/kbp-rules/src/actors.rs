@@ -175,6 +175,11 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// 初めて来たので、`begin` がこの操作で足した、操作する人自身か
+    pub(crate) fn just_added(&self, id: Ulid) -> bool {
+        self.new && self.by == By::Wmh(id)
+    }
+
     pub(crate) fn person(&self) -> Result<(), Reason> {
         self.named.may_be_person()?;
         match self.kind {

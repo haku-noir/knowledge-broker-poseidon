@@ -28,9 +28,20 @@ impl Code {
     }
 }
 
-/// 断る理由。記号、決まりの番号、文、足りない項目は、これで決まる
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
+/// 理由の一覧から、`Reason` と `Reason::ALL` を作る
+macro_rules! reasons {
+    ($($(#[$note:meta])* $name:ident,)+) => {
+        /// 断る理由。記号、決まりの番号、文、足りない項目は、これで決まる
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Reason { $($(#[$note])* $name,)+ }
+
+        impl Reason {
+            pub const ALL: &[Self] = &[$(Self::$name),+];
+        }
+    };
+}
+
+reasons! {
     MissingActor,
     MissingAutomation,
     /// 操作する人の書き方か、名前だけの担当の名前が使えない
@@ -112,9 +123,9 @@ impl Reason {
                 (InvalidInput, None, "自動処理の担当は、もう決まっている")
             }
             Self::NotFound => (NotFound, None, "その担当はいない"),
-            Self::AlreadyAdded => (Blocked, None, "同じ担当がもういる"),
-            Self::AlreadyLinked => (Blocked, None, "どちらかが、もう結ばれている"),
-            Self::KindDiffers => (Blocked, None, "人、エージェント、自動処理の種別が違う"),
+            Self::AlreadyAdded => (Blocked, Some(40), "同じ担当がもういる"),
+            Self::AlreadyLinked => (Blocked, Some(40), "どちらかが、もう結ばれている"),
+            Self::KindDiffers => (Blocked, Some(40), "人、エージェント、自動処理の種別が違う"),
             Self::WrongKind => (InvalidInput, None, "担当の種別が、求められたものと違う"),
             Self::KindUnknown => (Unavailable, None, "担当の種別を、WMHで確かめられない"),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),

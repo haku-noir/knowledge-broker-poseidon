@@ -87,6 +87,8 @@ pub fn add(
         NewActor::Name(name, _) if actors.named(name).is_some() => {
             return Err(Reason::AlreadyAdded);
         }
+        // もう `begin` が足した。この操作で新しく作ったことに変わりはない
+        NewActor::Wmh(own) if caller.just_added(own.id) => By::Wmh(own.id),
         NewActor::Wmh(own) if actors.all.contains_key(&own.id) => {
             return Err(Reason::AlreadyAdded);
         }
@@ -133,8 +135,8 @@ pub fn link(
         return Err(Reason::KindDiffers);
     }
     let mut outcome = Outcome::default();
-    let made = !actors.all.contains_key(&link.to.id);
-    if made {
+    let new = !actors.all.contains_key(&link.to.id);
+    if new {
         outcome.add_actor(request, Actor::from_wmh(link.to.id, kind, request));
     }
     match (actors.connected(), link.automation) {
@@ -167,7 +169,7 @@ pub fn link(
         },
         Item {
             actor: By::Wmh(link.to.id),
-            made,
+            made: new || caller.just_added(link.to.id),
         },
     ]);
     Ok(outcome)

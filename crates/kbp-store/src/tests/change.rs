@@ -225,6 +225,71 @@ fn kbp_4_a_change_that_fails_leaves_nothing() {
     applied(add_name(&store, &request, "担当", ActorKind::Agent));
 }
 
+/// KBP-40。一つの結果に同じ名前が二つあっても、書く順番によらず、入るのは一つもない
+#[test]
+fn kbp_40_one_outcome_cannot_hold_the_same_name_twice() {
+    let dir = TempDir::new("same-name");
+    let store = patient(&made(&dir, "root"));
+    let before = dump(&store);
+    let put = |names: [&str; 2], swapped: [bool; 2]| {
+        let own = request(Operation::ActorAdd, Some(owner()));
+        store.change(&own, &json!({}), |actors, caller| {
+            let mut both = Outcome::default();
+            for (text, swapped) in names.into_iter().zip(swapped) {
+                let new = NewActor::Name(name(text), ActorKind::Agent);
+                let mut one = add(&mut fresh, &own, actors, caller, &new)?;
+                if swapped {
+                    // 「文章→担当」を「担当→文章」にする
+                    one.changes.swap(0, 1);
+                }
+                both.changes.extend(one.changes);
+            }
+            Ok(both)
+        })
+    };
+    for first in [false, true] {
+        for second in [false, true] {
+            let changed = put(["担当", "担当"], [first, second]);
+            let internal = matches!(changed, Err(ChangeError::Store(StoreError::Internal(_))));
+            assert!(internal, "{first} {second}: {changed:?}");
+            assert!(dump(&store) == before, "{first} {second}");
+        }
+    }
+    applied(put(["担当", "別の担当"], [false, false]));
+}
+
+/// 初めて来た人が自分を足すと、1行だけ入り、再送にも同じ返事を返す
+#[test]
+fn a_newcomer_adding_itself_is_saved_once() {
+    let dir = TempDir::new("newcomer");
+    let store = patient(&made(&dir, "root"));
+    applied(first_link(&store, id(OP), owner()));
+    let me = fresh();
+    let own = Request {
+        checked: Some(ActorKind::Person),
+        ..request(Operation::ActorAdd, Some(Claim::Wmh(me)))
+    };
+    let new = NewActor::Wmh(Checked {
+        id: me,
+        kind: own.checked,
+    });
+    let add_self = || {
+        store.change(&own, &json!({"id": me.to_string()}), |actors, caller| {
+            add(&mut fresh, &own, actors, caller, &new)
+        })
+    };
+    let before = store.position().unwrap().seq;
+    let reply = applied(add_self());
+    let item = kbp_rules::change::Item {
+        actor: By::Wmh(me),
+        made: true,
+    };
+    assert_eq!(reply.items, [item]);
+    assert_eq!(add_self(), Ok(Done::Replayed(reply)));
+    assert!(store.actors().unwrap().all.contains_key(&me));
+    assert_eq!(store.position().unwrap().seq, before + 1);
+}
+
 /// KBP-4、KBP-5。最初の `actor link` を、決めた所のすべてで強制終了する。確定の前なら前のまま、
 /// 後なら全部ある。どちらも、同じ名前で送り直せる。直後なら、最初の返事が返る
 #[test]
