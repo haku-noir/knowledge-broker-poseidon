@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -402,22 +402,43 @@ impl Store {
     }
 }
 
-/// 途中で落ちたときに残した、`start` にIDを付けた名前のファイルを消す。鍵を持って呼ぶ
+/// SQLiteが、DBの隣に作るファイルの名前の終わり
+pub(crate) const BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+/// 途中で落ちたときに残した、`start` にIDを付けた名前のDBを消す。鍵を持って呼ぶ
 pub(crate) fn remove_unfinished(folder: &Path, start: &str) -> Result<(), StoreError> {
     for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(start)?.split_at_checked(26))
-            .is_some_and(|(generation, end)| {
-                Ulid::parse(generation).is_some() && ["", "-journal", "-wal", "-shm"].contains(&end)
-            });
-        if ours {
-            fs::remove_file(entry.path())?;
+        let name = entry?.file_name();
+        let id = name.to_str().and_then(|name| name.strip_prefix(start));
+        let path = folder.join(&name);
+        if id.and_then(Ulid::parse).is_some() && is_unfinished(&path)? {
+            remove_database(&path)?;
         }
     }
     Ok(())
+}
+
+/// KBPが作りかけたDBだと分かるか。まだ何も届いていないか、KBPの印がある
+pub(crate) fn is_unfinished(path: &Path) -> Result<bool, StoreError> {
+    let header = read_header(path)?;
+    Ok(header.iter().all(|b| *b == 0) || check_mark(&header).is_ok())
+}
+
+/// 作りかけのDBを、隣のファイルと一緒に消す。途中で止まっても見分けられるように、本体は最後に消す
+pub(crate) fn remove_database(path: &Path) -> io::Result<()> {
+    for end in BESIDE.into_iter().chain([""]) {
+        match fs::remove_file(beside(path, end)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
 }
 
 /// `from` から決まるID。送り直しても、同じ時刻なら同じになる

@@ -8,22 +8,22 @@ use std::path::{Path, PathBuf};
 
 use kbp_rules::actors::By;
 use kbp_rules::backup::{Local, Made, Maker, expired, maker};
-use kbp_rules::change::Request;
+use kbp_rules::change::{Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::after::After;
+use crate::after::{After, Read, is_part};
 use crate::change::{
     Key, apply, broken, by_kind, id, id_or_none, millis, read_actors, read_by, seen, write,
 };
 use crate::changes::{position, unsigned};
 use crate::config::sync_folder;
 use crate::store::{
-    Store, check_form, check_mark, configure, connect, exists, hashed_id, read_header,
-    remove_unfinished, set_journal_mode, unavailable,
+    BESIDE, Store, beside, check_form, check_mark, configure, connect, exists, hashed_id,
+    is_unfinished, read_header, remove_database, remove_unfinished, set_journal_mode, unavailable,
 };
 use crate::{ChangeError, Note, Position, SCHEMA_VERSION, StoreError, Warning};
 
@@ -70,15 +70,61 @@ pub struct BackedUp {
 }
 
 /// これから作る控え
-struct Making<'a> {
+struct Making {
     op: Ulid,
     at: Time,
     by: Option<By>,
     maker: Maker,
     note: Option<Note>,
-    folder: &'a Path,
+    names: Names,
     /// 一緒に写す、控えの後の記録
     record: Option<Vec<u8>>,
+}
+
+/// 使うファイルの名前
+#[derive(Clone)]
+struct Names {
+    /// 作っている途中の控え
+    new: PathBuf,
+    path: PathBuf,
+    /// 控えと対になる、控えの後の記録
+    record: PathBuf,
+}
+
+impl Names {
+    /// ほかの場所に写すとき。どれも `name` から決まるので、`copies` の名前だけで片付けられる
+    fn outside(folder: &Path, name: &str) -> Self {
+        Self {
+            new: folder.join(format!("{name}.sqlite3.new")),
+            path: folder.join(format!("{name}.sqlite3")),
+            record: folder.join(format!("{name}.after.jsonl")),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = PathBuf> {
+        // 隣に残り物があると、SQLiteが、控えの続きとして読む
+        let near = [&self.new, &self.path].map(|own| BESIDE.map(|end| beside(own, end)));
+        let own = [&self.new, &self.path, &self.record].map(PathBuf::clone);
+        own.into_iter().chain(near.into_iter().flatten())
+    }
+}
+
+/// まだどれも使っていない名前
+fn free_name(folder: &Path, local: Local) -> io::Result<String> {
+    let (hour, minute) = local.clock();
+    let first = format!("kbp-{}-{hour:02}{minute:02}", date(local));
+    let mut name = first.clone();
+    for again in 2.. {
+        let mut used = false;
+        for path in Names::outside(folder, &name).all() {
+            used |= fs::exists(path)?;
+        }
+        if !used {
+            break;
+        }
+        name = format!("{first}-{again}");
+    }
+    Ok(name)
 }
 
 impl Store {
@@ -113,61 +159,122 @@ impl Store {
 
     /// 控えを作る。`to` は、写す先の、今あるフォルダの絶対パス。人だけが渡せる（KBP-37）。
     ///
-    /// 控えの場所に作るときは、原本に操作を残さず、再送は、控えの中の操作IDで見分ける。写すときは、
-    /// 操作と場所を、写す前に残す。写せなくても場所は残る
+    /// 控えの場所に作るときは、原本に操作を残さず、再送は、控えの中の操作IDで見分ける
     pub fn back_up(&self, request: &Request, to: Option<&Path>) -> Result<BackedUp, ChangeError> {
         let named = request.given.named()?;
         let (_lock, mut conn) = self.hold()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut actors = read_actors(&tx)?;
+        let mut actors = read_actors(&conn)?;
         let caller = actors.caller(named, request.checked)?;
         let maker = maker(&caller, to.is_some())?;
         let place = to.map(|to| self.outside(to)).transpose()?;
         let input = json!({"to": place});
         let key = Key::new(request, &caller.named, Some(caller.by), &input);
-        let again = seen(&tx, request.op, &key)?.is_some();
-        let folder = to.unwrap_or(&self.backups);
-        let made = self.backups_in(folder)?;
-        let made = made.into_iter().find(|own| own.op == request.op);
-        if made.as_ref().is_some_and(|own| own.by != Some(caller.by)) {
-            return Err(Reason::OpMismatch.into());
+        let again = seen(&conn, request.op, &key)?.is_some();
+        // 自動の控えにあるのは、すぐ後の変更の操作IDで、控えを作る操作のものではない
+        let mut made = self.backups_in(&self.backups)?.into_iter();
+        let made = made.find(|own| own.op == request.op && own.by.is_some());
+        let warnings = Vec::new();
+        match made {
+            Some(backup) if to.is_none() && backup.by == Some(caller.by) => {
+                return Ok(BackedUp { backup, warnings });
+            }
+            Some(_) => return Err(Reason::OpMismatch.into()),
+            None => {}
         }
-        let mut warnings = Vec::new();
-        if let Some(backup) = made {
-            return Ok(BackedUp { backup, warnings });
-        }
+
+        let copy = match (to, again) {
+            (Some(to), true) => {
+                let copy = Copy::read(&conn, request.op, to)?;
+                if let Some(backup) = self.copied(&copy)? {
+                    copy.finish(&conn)?;
+                    return Ok(BackedUp { backup, warnings });
+                }
+                if copy.done {
+                    return Err(Reason::CopyIncomplete.into());
+                }
+                Some(copy)
+            }
+            _ => None,
+        };
         // 始めてよいかは、写さないときも確かめる
         let begun = match again {
-            true => None,
-            false => Some(actors.begin(&caller, request)?),
+            true => Outcome::default(),
+            false => actors.begin(&caller, request)?,
         };
-        drop(tx);
+        let at = copy.as_ref().map_or(request.at, |own| own.at);
         let mut after = After::ready(&mut conn, self, request.op, request.at, true)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let (Some(place), Some(outcome)) = (&place, begun) {
-            apply(&tx, request, &key, caller.by, outcome, None)?;
-            let sql = "INSERT INTO copies(op_id, kind, place) VALUES (?1, 'backup', ?2)";
-            write(&tx, sql, (request.op.to_string(), place))?;
-        }
-        after.settle(&tx, None)?;
-        warnings.append(&mut after.warnings);
-        let making = Making {
-            op: request.op,
-            at: request.at,
-            by: Some(caller.by),
-            maker,
-            note: after.note(),
-            folder,
-            record: to.and_then(|_| after.copied()),
+        let record = match to {
+            None => None,
+            Some(_) => Some(after.copied(at).ok_or(Reason::RecordNotCopied)?),
         };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let copy = match (copy, to, place) {
+            (None, Some(to), Some(place)) => {
+                let name = free_name(to, (self.local)(at))?;
+                apply(&tx, request, &key, caller.by, begun, None)?;
+                let sql = "INSERT INTO copies(op_id, kind, place, name)
+                           VALUES (?1, 'backup', ?2, ?3)";
+                write(&tx, sql, (request.op.to_string(), place, &name))?;
+                Some(Copy::new(request.op, at, false, to, &name))
+            }
+            (copy, ..) => {
+                if let (Some(copy), Some(record)) = (&copy, &record) {
+                    copy.clear(record)?;
+                }
+                copy
+            }
+        };
+        after.settle(&tx, None)?;
         tx.commit()?;
         #[cfg(test)]
         crate::stop::at("backup:noted");
-        let backup = self.make(&making)?;
-        if to.is_none() {
-            self.remove_expired(&backup);
+        let backup = self.make(&Making {
+            op: request.op,
+            at,
+            by: Some(caller.by),
+            maker,
+            note: after.note(),
+            names: match &copy {
+                Some(copy) => copy.names.clone(),
+                None => self.names(at, request.op)?,
+            },
+            record,
+        })?;
+        match copy {
+            Some(copy) => copy.finish(&conn)?,
+            None => self.remove_expired(&backup),
         }
+        let warnings = after.warnings;
         Ok(BackedUp { backup, warnings })
+    }
+
+    /// 前に写したものが、控えも記録もそろっていれば、その控え。控えがなければ `None`。控えだけが
+    /// あれば断る。記録を先に書くので、途中で落ちてそうなることはない
+    fn copied(&self, copy: &Copy) -> Result<Option<Backup>, ChangeError> {
+        let (own, record) = match self.read_backup(&copy.names.path, problems) {
+            Ok((own, found)) if found.is_empty() && (own.op, own.at) == (copy.op, copy.at) => {
+                let record = Read::open(&copy.names.record, own.note.as_ref(), true)?;
+                (own, record)
+            }
+            _ => return Ok(None),
+        };
+        match record.is_some_and(|record| record.head.copied_at == Some(copy.at.0)) {
+            true => Ok(Some(own)),
+            false => Err(Reason::CopyIncomplete.into()),
+        }
+    }
+
+    /// 控えの場所に作るときの名前
+    fn names(&self, at: Time, op: Ulid) -> Result<Names, StoreError> {
+        fs::create_dir_all(&self.backups)?;
+        self.clean()?;
+        let name = free_name(&self.backups, (self.local)(at))?;
+        Ok(Names {
+            new: self
+                .backups
+                .join(format!("{UNFINISHED}{}", backup_id(at, op))),
+            ..Names::outside(&self.backups, &name)
+        })
     }
 
     /// 写す先を確かめ、`copies` に残す文字にする
@@ -182,8 +289,12 @@ impl Store {
     pub(crate) fn backup_due(&self, at: Time) -> bool {
         let today = (self.local)(at);
         let all = backup_files(&self.backups, &format!("kbp-{}-", date(today)));
-        let read = |path: &PathBuf| self.read_backup(path, |_, _| Ok(()));
-        !all.is_ok_and(|all| all.iter().any(|path| read(path).is_ok()))
+        // 名前は、人が変えられる
+        let made = |path: &PathBuf| {
+            let own = self.read_backup(path, |_, _| Ok(()));
+            own.is_ok_and(|(own, ())| own.local.day() == today.day())
+        };
+        !all.is_ok_and(|all| all.iter().any(made))
     }
 
     /// その日の最初の変更の前の控え
@@ -199,36 +310,36 @@ impl Store {
             by: None,
             maker: Maker::Auto,
             note,
-            folder: &self.backups,
+            names: self.names(at, op)?,
             record: None,
         })?;
         self.remove_expired(&backup);
         Ok(())
     }
 
-    /// 別の名前で最後まで作り、確かめてから、控えの名前に変える。鍵を持って呼ぶ
+    /// 別の名前で最後まで作り、確かめてから、控えの名前に変える。鍵を持って呼ぶ。
+    ///
+    /// どのファイルも新しく作るだけで、今あるものには触れない。失敗したら、ここで作ったものだけを消す
     fn make(&self, own: &Making) -> Result<Backup, StoreError> {
-        if own.folder == self.backups {
-            fs::create_dir_all(own.folder)?;
-            self.clean()?;
-        }
-        let id = hashed_id(own.at, &format!("backup {}", own.op));
-        let new = own.folder.join(format!("{UNFINISHED}{id}"));
-        let remove = || {
-            for end in ["", "-journal", "-wal", "-shm"] {
-                let _ = fs::remove_file(own.folder.join(format!("{UNFINISHED}{id}{end}")));
+        let mut mine = Vec::new();
+        let made = self
+            .fill(own, &mut mine)
+            .and_then(|()| self.put(own, &mut mine));
+        made.inspect_err(|_| {
+            // 残っても控えには見えないので、元の失敗を伝える
+            for path in &mine {
+                let _ = match *path == own.names.new {
+                    true => remove_database(path),
+                    false => fs::remove_file(path),
+                };
             }
-        };
-        // 写す途中で落ちた操作を、送り直したとき
-        remove();
-        let made = self.fill(&new, id, own).and_then(|()| self.put(&new, own));
-        // 残っても控えには見えないので、元の失敗を伝える
-        made.inspect_err(|_| remove())
+        })
     }
 
-    fn fill(&self, new: &Path, id: Ulid, own: &Making) -> Result<(), StoreError> {
-        let deadline = self.deadline();
+    fn fill(&self, own: &Making, mine: &mut Vec<PathBuf>) -> Result<(), StoreError> {
+        let (new, deadline) = (&own.names.new, self.deadline());
         File::create_new(new)?;
+        mine.push(new.clone());
         let mut conn = connect(new, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         // 落ちたら捨てるファイルなので、復旧用のジャーナルは要らない
         set_journal_mode(&conn, "memory")?;
@@ -243,7 +354,7 @@ impl Store {
         configure(&conn)?;
         let note = own.note.as_ref();
         let row = params![
-            id.to_string(),
+            backup_id(own.at, own.op).to_string(),
             own.op.to_string(),
             millis(own.at)?,
             (self.local)(own.at).0,
@@ -275,51 +386,24 @@ impl Store {
         }
     }
 
-    /// 空いている名前を先に取り、一緒に写す記録を書いてから、控えをその名前にする
-    fn put(&self, new: &Path, own: &Making) -> Result<Backup, StoreError> {
-        let local = (self.local)(own.at);
-        let (hour, minute) = local.clock();
-        for at in 1.. {
-            let again = if at == 1 {
-                String::new()
-            } else {
-                format!("-{at}")
-            };
-            let name = format!("kbp-{}-{hour:02}{minute:02}{again}", date(local));
-            let path = own.folder.join(format!("{name}.sqlite3"));
-            if !take(&path)? {
-                continue;
-            }
-            let beside = own.folder.join(format!("{name}.after.jsonl"));
-            let placed = (|| {
-                if let Some(record) = &own.record {
-                    let mut file = File::create_new(&beside)?;
-                    file.write_all(record)
-                        .and_then(|()| file.sync_all())
-                        .inspect_err(|_| {
-                            let _ = fs::remove_file(&beside);
-                        })?;
-                }
-                #[cfg(test)]
-                crate::stop::at("backup:named");
-                fs::rename(new, &path)
-            })();
-            match placed {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    fs::remove_file(&path)?;
-                    continue;
-                }
-                Err(error) => {
-                    let _ = fs::remove_file(&path);
-                    return Err(error.into());
-                }
-                Ok(()) => sync_folder(own.folder)?,
-            }
-            #[cfg(test)]
-            crate::stop::at("backup:placed");
-            return Ok(self.read_backup(&path, |_, _| Ok(()))?.0);
+    /// 一緒に写す記録を先に書き、控えを、空のファイルで取った名前に変える
+    fn put(&self, own: &Making, mine: &mut Vec<PathBuf>) -> Result<Backup, StoreError> {
+        let Names { new, path, record } = &own.names;
+        if let Some(text) = &own.record {
+            let mut file = File::create_new(record)?;
+            mine.push(record.clone());
+            file.write_all(text)?;
+            file.sync_all()?;
         }
-        Err(unavailable("控えの名前が空いていない"))
+        File::create_new(path)?;
+        mine.push(path.clone());
+        #[cfg(test)]
+        crate::stop::at("backup:named");
+        fs::rename(new, path)?;
+        sync_folder(path.parent().ok_or_else(broken)?)?;
+        #[cfg(test)]
+        crate::stop::at("backup:placed");
+        Ok(self.read_backup(path, |_, _| Ok(()))?.0)
     }
 
     /// 新しい控えを確かめた後に、残さないものを消す。消せなければ、次に消す
@@ -398,6 +482,82 @@ impl Store {
     }
 }
 
+/// `copies` に残した、ほかの場所への写し
+struct Copy {
+    op: Ulid,
+    /// 最初の操作の日時
+    at: Time,
+    done: bool,
+    names: Names,
+}
+
+impl Copy {
+    fn new(op: Ulid, at: Time, done: bool, folder: &Path, name: &str) -> Self {
+        let names = Names::outside(folder, name);
+        Self {
+            op,
+            at,
+            done,
+            names,
+        }
+    }
+
+    fn read(conn: &Connection, op: Ulid, folder: &Path) -> Result<Self, StoreError> {
+        let sql = "SELECT copies.name, done, at FROM copies JOIN operations USING (op_id) WHERE op_id = ?1";
+        conn.query_row(sql, [op.to_string()], |row| {
+            let (name, done): (String, bool) = (row.get(0)?, row.get(1)?);
+            Ok(unsigned(row, 2).map(|at| Self::new(op, Time(at), done, folder, &name)))
+        })?
+    }
+
+    /// 途中で落ちて残ったものを、残した名前のものだけ片付ける。KBPの書きかけだと分からないものが
+    /// 一つでもあれば、どれにも触れずに断る
+    fn clear(&self, whole: &[u8]) -> Result<(), ChangeError> {
+        let Names { new, path, record } = &self.names;
+        let near = BESIDE.map(|end| fs::exists(beside(new, end)));
+        let near = near
+            .into_iter()
+            .collect::<io::Result<Vec<_>>>()?
+            .contains(&true);
+        let kept = match fs::exists(new)? {
+            true => is_unfinished(new)?,
+            false => !near,
+        };
+        let empty = !fs::exists(path)? || fs::metadata(path)?.len() == 0;
+        let noted = match fs::exists(record)? {
+            true => {
+                let own = Read::open(record, None, true)?;
+                own.is_some_and(|own| own.head.copied_at == Some(self.at.0))
+                    || is_part(&fs::read(record)?, whole)
+            }
+            false => true,
+        };
+        if !(kept && empty && noted) {
+            return Err(Reason::CopyIncomplete.into());
+        }
+        remove_database(new)?;
+        for path in [path, record] {
+            if fs::exists(path)? {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 書き終えて、確かめた
+    fn finish(&self, conn: &Connection) -> Result<(), StoreError> {
+        let sql = "UPDATE copies SET done = 1 WHERE op_id = ?1";
+        match conn.execute(sql, [self.op.to_string()])? {
+            1 => Ok(()),
+            _ => Err(broken()),
+        }
+    }
+}
+
+fn backup_id(at: Time, op: Ulid) -> Ulid {
+    hashed_id(at, &format!("backup {op}"))
+}
+
 fn date(local: Local) -> String {
     let (year, month, day) = local.date();
     format!("{year:04}{month:02}{day:02}")
@@ -423,14 +583,6 @@ fn backup_files(folder: &Path, start: &str) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(all)
-}
-
-/// 名前を取る。もうあれば、何も変えずに偽を返す
-fn take(path: &Path) -> io::Result<bool> {
-    match File::create_new(path) {
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        made => made.map(|_| true),
-    }
 }
 
 /// KBPのものの数。版と、補足の文章は、分けて数えない

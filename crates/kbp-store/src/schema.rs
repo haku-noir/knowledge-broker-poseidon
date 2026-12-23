@@ -69,11 +69,14 @@ CREATE TABLE backup(
   CHECK ((note_id IS NULL) = (note_n IS NULL) AND (note_id IS NULL) = (note_chain IS NULL))
 ) STRICT;
 
--- ほかの場所へ書いたもの。日時は、操作のもの
+-- ほかの場所へ書いたもの。書く前に残す。日時は、操作のもの。ファイルの名前は、どれも `name` から
+-- 決まる。`done` は、書き終えて確かめたか
 CREATE TABLE copies(
   op_id TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   kind  TEXT NOT NULL CHECK (kind IN ('backup', 'export')),
-  place TEXT NOT NULL CHECK (length(place) > 0)
+  place TEXT NOT NULL CHECK (length(place) > 0),
+  name  TEXT NOT NULL CHECK (length(name) > 0),
+  done  INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
 ) STRICT;
 
 CREATE TABLE operations(
@@ -177,7 +180,9 @@ BEGIN SELECT RAISE(ABORT, '元は、作るときにだけ決められる'); END;
 CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name) <> (OLD.op_id, OLD.kind, OLD.place, OLD.name)
+  OR NEW.done < OLD.done
+BEGIN SELECT RAISE(ABORT, '書き終えた印のほかは、書き換えられない'); END;
 CREATE TRIGGER scope_changes_fixed BEFORE UPDATE ON scope_changes
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER scopes_fixed BEFORE UPDATE OF key, op_id ON scopes

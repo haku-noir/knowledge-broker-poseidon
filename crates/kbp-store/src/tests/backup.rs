@@ -246,7 +246,7 @@ fn backups_are_listed_without_the_database() {
     let conn = Connection::open(&all[1].path).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF; UPDATE backup SET objects = 99;
-                        INSERT INTO copies VALUES ('01QAP8QZ00NT9TMWC8GWBJWW7E', 'export', 'x');",
+                        INSERT INTO copies VALUES ('01QAP8QZ00NT9TMWC8GWBJWW7E', 'export', 'x', 'x', 0);",
     )
     .unwrap();
     drop(conn);
@@ -358,7 +358,8 @@ fn stopped(store: &Store, root: &Path, task: &str) -> bool {
     match task {
         "change" => change_at(store, id(OP), day(40), vec![entry(9)]).is_ok(),
         "create" => back_up(store, 40, id(OP), owner(), None).is_ok(),
-        _ => back_up(store, 40, id(OP), owner(), Some(&to)).is_ok(),
+        "copy" => back_up(store, 40, id(OP), owner(), Some(&to)).is_ok(),
+        _ => back_up(store, 41, id(OP), owner(), Some(&to)).is_ok(),
     }
 }
 
@@ -392,17 +393,27 @@ fn stopped_anywhere_only_whole_backups_are_listed() {
                         for own in &all {
                             let record = own.path.with_extension("after.jsonl");
                             let record = Read::open(&record, None, true).unwrap().unwrap();
-                            assert_eq!(record.lines(), read(&root).lines());
+                            let all = read(&root).lines();
+                            assert!(all.starts_with(&record.lines()));
                             assert!(record.head.copied_at.is_some());
                         }
                         all.len()
                     };
                     assert_sound(&store, &backups(&root), false);
                     copied(assert_sound(&store, &out, false));
-                    let places = rows(&store, "SELECT place FROM copies").len();
-                    assert_eq!(places, usize::from(task == "copy"), "{point}");
+                    // 残ったものは、どれも `copies` の名前から分かる
+                    let noted = rows(&store, "SELECT name FROM copies");
+                    assert_eq!(noted.len(), usize::from(task == "copy"), "{point}");
+                    for left in names(&out) {
+                        assert!(left.starts_with(&format!("{}.", noted[0])), "{left}");
+                    }
 
-                    assert!(stopped(&store, &root, task), "{task} {point}");
+                    // 写すのは、次の日に送り直す。最初の日時で続け、作りかけは残らない
+                    let again = if task == "copy" { "copy-later" } else { task };
+                    assert!(stopped(&store, &root, again), "{task} {point}");
+                    let copied_at = store.backups_in(&out).unwrap();
+                    assert!(copied_at.iter().all(|own| own.at == day(40)));
+                    assert_eq!(names(&out).len(), 2 * noted.len(), "{:?}", names(&out));
                     // 消す前に止まっていれば、次の控えのときに消す
                     use_on(&store, 40);
                     use_on(&store, 41);
@@ -415,4 +426,124 @@ fn stopped_anywhere_only_whole_backups_are_listed() {
             }
         }
     });
+}
+
+/// 写し先にあるものは、名前を決めた後に置かれたものも、上書きも削除もしない。送り直しでも、
+/// 残した名前が別のファイルになっていれば、どれにも触れずに断る
+#[test]
+fn a_copy_never_touches_files_that_are_not_its_own() {
+    let dir = TempDir::new("not-ours");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    use_on(&store, 0);
+    let incomplete = Err(ChangeError::Refused(Reason::CopyIncomplete.into()));
+    for (at, end) in [".sqlite3", ".after.jsonl", ".sqlite3.new"]
+        .iter()
+        .enumerate()
+    {
+        for early in [true, false] {
+            let out = dir.join(format!("{at}-{early}"));
+            fs::create_dir(&out).unwrap();
+            let theirs = out.join(format!("kbp-20261211-1440{end}"));
+            let put = theirs.clone();
+            let put = move || fs::write(put, "人が置いたもの").unwrap();
+            let op = fresh();
+            let copy = || back_up(&store, 0, op, owner(), Some(&out));
+            if early {
+                put();
+                let path = copy().unwrap().backup.path;
+                assert_eq!(path, out.join("kbp-20261211-1440-2.sqlite3"));
+                assert_eq!(names(&out).len(), 3);
+            } else {
+                interrupt("backup:noted", put);
+                assert!(copy().is_err());
+                assert_eq!(copy(), incomplete);
+                assert_eq!(names(&out).len(), 1);
+            }
+            assert_eq!(fs::read_to_string(theirs).unwrap(), "人が置いたもの");
+        }
+    }
+}
+
+/// 控えと記録の片方でも欠けていれば、送り直しで成功を返さない。記録を写せなければ、写さない
+#[test]
+fn a_copy_is_done_only_with_its_record() {
+    let dir = TempDir::new("pair");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    use_on(&store, 0);
+    let refused = |reason: Reason| Err(ChangeError::Refused(reason.into()));
+    let old = fs::read(backups(&root).join("after.jsonl")).unwrap();
+    for (at, lost) in [&["record"][..], &["path"], &["record", "path"], &["other"]]
+        .iter()
+        .enumerate()
+    {
+        let out = dir.join(at.to_string());
+        fs::create_dir(&out).unwrap();
+        let op = fresh();
+        let copy = |at| back_up(&store, at, op, owner(), Some(&out));
+        let own = copy(0).unwrap();
+        assert_eq!(copy(1).as_ref(), Ok(&own));
+        let record = own.backup.path.with_extension("after.jsonl");
+        for lost in *lost {
+            match *lost {
+                "record" => fs::remove_file(&record).unwrap(),
+                "path" => fs::remove_file(&own.backup.path).unwrap(),
+                // 写したものではない、読める記録
+                _ => fs::write(&record, &old).unwrap(),
+            }
+        }
+        let left = names(&out);
+        assert_eq!(copy(0), refused(Reason::CopyIncomplete), "{lost:?}");
+        assert_eq!(names(&out), left);
+    }
+
+    // 手元に作った操作IDでは、外へ写せない。逆も同じ
+    let out = dir.join("外の場所");
+    fs::create_dir(&out).unwrap();
+    let op = fresh();
+    back_up(&store, 0, op, owner(), None).unwrap();
+    let elsewhere = back_up(&store, 0, op, owner(), Some(&out));
+    assert_eq!(elsewhere, refused(Reason::OpMismatch));
+    // 記録を読めない
+    let before = rows(&store, "SELECT op_id FROM copies");
+    fs::remove_file(backups(&root).join("after.jsonl")).unwrap();
+    let place = backups(&root).join("after.jsonl");
+    fs::create_dir(&place).unwrap();
+    let blocked = back_up(&store, 0, fresh(), owner(), Some(&out));
+    assert_eq!(blocked, refused(Reason::RecordNotCopied));
+    assert_eq!(names(&out), Vec::<String>::new());
+    assert_eq!(rows(&store, "SELECT op_id FROM copies"), before);
+}
+
+/// 控えの場所の片付けでも、KBPの作りかけだと分からないものは消さない。その日の控えかは、
+/// 控えの中の日付で決める
+#[test]
+fn cleaning_leaves_what_kbp_did_not_make() {
+    let dir = TempDir::new("cleaning");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let folder = backups(&root);
+    fs::create_dir(&folder).unwrap();
+    let theirs = [format!("kbp-backup.new-{OP}"), "after.jsonl.new".into()];
+    for own in &theirs {
+        fs::write(folder.join(own), "人が置いたもの").unwrap();
+    }
+    let ours = [
+        format!("kbp-backup.new-{GENERATION}"),
+        "kbp-20200101-0000.sqlite3".into(),
+    ];
+    for own in &ours {
+        fs::write(folder.join(own), "").unwrap();
+    }
+    assert_eq!(use_on(&store, 0).warnings, []);
+    let kept = [&theirs[0], "after.jsonl.old-1"].map(|own| fs::read_to_string(folder.join(own)));
+    assert!(kept.into_iter().all(|own| own.unwrap() == "人が置いたもの"));
+    assert!(ours.iter().all(|own| !folder.join(own).exists()));
+
+    let first = store.backups().unwrap()[0].path.clone();
+    fs::rename(first, folder.join("kbp-20261212-0000.sqlite3")).unwrap();
+    use_on(&store, 1);
+    let days: Vec<_> = store.backups().unwrap().iter().map(|own| own.at).collect();
+    assert_eq!(days, [day(0), day(1)]);
 }

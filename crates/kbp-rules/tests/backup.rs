@@ -127,6 +127,15 @@ fn keep_for_days(part: u32) -> usize {
     removed
 }
 
+/// 同じ時刻に作ったものが並べば、どれも「最初」として残す
+#[test]
+fn backups_made_at_the_same_time_are_all_first() {
+    let at = |day| made(day, 0, Maker::Automation);
+    // 2024年10月4日に二つ、次の日に一つ、40日後に二つ
+    let all = [at(20_000), at(20_000), at(20_001), at(20_040), at(20_041)];
+    assert_eq!(expired(&all, 4, 30), [2]);
+}
+
 /// 時計が進みすぎても、直前の1個は残る。時計が戻ったときは、先の日付のものを消さない
 #[test]
 fn a_wrong_clock_does_not_remove_everything() {

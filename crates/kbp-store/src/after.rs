@@ -29,7 +29,7 @@ use crate::value::{ai_text, read_ai};
 use crate::{ChangeError, StoreError, Warning};
 
 /// 記録のファイルの名前
-pub(crate) const AFTER: &str = "after.jsonl";
+const AFTER: &str = "after.jsonl";
 /// 記録の形の版
 const FORM: u64 = 1;
 /// 上限を伸ばす先。残りがこの半分を切ったら伸ばす
@@ -261,6 +261,14 @@ impl Read {
     }
 }
 
+/// 見出しの書き出し
+const HEAD: &[u8] = b"{\"copied_at\":";
+
+/// `whole` を書いている途中で止まったものか。長さだけが先に伸びて、中身が届かないこともある
+pub(crate) fn is_part(text: &[u8], whole: &[u8]) -> bool {
+    whole.starts_with(text) || text.iter().all(|b| *b == 0)
+}
+
 /// 照合値
 fn digest(text: &[u8]) -> String {
     let whole = Sha256::digest(text);
@@ -430,7 +438,7 @@ impl After {
         };
         if fs::exists(&self.path)? {
             // この記録を始めた操作が、確定しなかったときもここに来る。それを指す控えは、まだない
-            self.put_aside()?;
+            self.put_aside(&self.path)?;
         }
         let line = last.text();
         let whole = (head.text() + &line).into_bytes();
@@ -450,10 +458,10 @@ impl After {
     }
 
     /// 控えと一緒に写すもの。見出しに、写した日時を入れる
-    pub(crate) fn copied(&self) -> Option<Vec<u8>> {
+    pub(crate) fn copied(&self, at: Time) -> Option<Vec<u8>> {
         let read = self.read.as_ref()?;
         let head = Head {
-            copied_at: Some(self.at.0),
+            copied_at: Some(at.0),
             ..read.head.clone()
         };
         let rest = read.whole.split_inclusive(|b| *b == b'\n').skip(1);
@@ -466,22 +474,28 @@ impl After {
         )
     }
 
-    /// 今の記録を、まだない名前に変える
-    fn put_aside(&self) -> io::Result<()> {
+    /// 記録の場所にあるものを、まだない名前に変える
+    fn put_aside(&self, path: &Path) -> io::Result<()> {
         let mut names = (1..).map(|at| self.path.with_file_name(format!("{AFTER}.old-{at}")));
         let free = names.find_map(|to| match fs::exists(&to) {
             Ok(true) => None,
             other => Some(other.map(|_| to)),
         });
-        fs::rename(&self.path, free.ok_or(ErrorKind::AlreadyExists)??)?;
+        fs::rename(path, free.ok_or(ErrorKind::AlreadyExists)??)?;
         #[cfg(test)]
         crate::stop::at("note:aside");
         Ok(())
     }
 
-    /// 別の名前で書き終えてから、記録の名前に変える。書きかけは、次に同じ名前で書き直す
+    /// 別の名前で書き終えてから、記録の名前に変える。書きかけは、次に同じ名前で書き直す。
+    /// 書きかけだと分からないものがあれば、消さずによける
     fn replace(&self, whole: &[u8]) -> io::Result<()> {
         let new = self.path.with_file_name(format!("{AFTER}.new"));
+        match fs::read(&new) {
+            Ok(text) if !is_part(&text, HEAD) && !text.starts_with(HEAD) => self.put_aside(&new)?,
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         let mut file = File::create(&new)?;
         file.write_all(whole)?;
         file.sync_all()?;

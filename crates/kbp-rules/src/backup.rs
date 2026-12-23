@@ -84,29 +84,28 @@ pub struct Made {
 
 /// 消してよい控えの番号。`new` は、今作ったものの番号。
 ///
-/// 残すのは、`keep_days` 日の間のもの、作り手ごとの、各月の最初の1個を今の月を含めて12か月分、
-/// `new` の直前の1個。`new` より先の日付のものは、時計が戻っただけかもしれないので、消さない
+/// 残すのは、`keep_days` 日の間のもの、作り手ごとの、各月の最初の1個を今の月を含めて12か月分
+/// （同じ時刻のものが並べば、どれも）、`new` の直前の1個。`new` より先の日付のものは、時計が戻っただけかもしれないので、消さない
 pub fn expired(all: &[Made], new: usize, keep_days: u32) -> Vec<usize> {
     let Some(now) = all.get(new) else {
         return Vec::new();
     };
-    let order = |at: usize| (all[at].at, at);
     let months: Vec<_> = all
         .iter()
         .map(|own| (own.maker, own.local.month()))
         .collect();
     let mut firsts = BTreeMap::new();
-    for (at, month) in months.iter().enumerate() {
-        let first = firsts.entry(month).or_insert(at);
-        if order(at) < order(*first) {
-            *first = at;
-        }
+    for (own, month) in all.iter().zip(&months) {
+        let first = firsts.entry(month).or_insert(own.at);
+        *first = own.at.min(*first);
     }
-    let before = (0..all.len()).filter(|at| order(*at) < order(new));
-    let last = before.max_by_key(|at| order(*at));
+    let order = |at: &usize| (all[*at].at, *at);
+    let last = (0..all.len())
+        .filter(|at| order(at) < order(&new))
+        .max_by_key(order);
     let kept = |at: usize| {
         now.local.day() - all[at].local.day() < i64::from(keep_days)
-            || (months[new].1 - months[at].1 < 12 && firsts.get(&months[at]) == Some(&at))
+            || (months[new].1 - months[at].1 < 12 && firsts.get(&months[at]) == Some(&all[at].at))
             || Some(at) == last
     };
     (0..all.len()).filter(|at| !kept(*at)).collect()

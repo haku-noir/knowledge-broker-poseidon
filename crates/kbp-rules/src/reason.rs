@@ -69,6 +69,10 @@ reasons! {
     /// 控えを写す先に使えない
     BadPlace,
     BackupNotFound,
+    /// 控えの後の記録を読めないので、一緒に写せない
+    RecordNotCopied,
+    /// 前に写したものがそろっていないか、残した名前に別のファイルがある
+    CopyIncomplete,
 }
 
 impl Reason {
@@ -151,6 +155,16 @@ impl Reason {
                 "控えを写す先は、KBPのフォルダの外にある、今あるフォルダの絶対パスで渡す",
             ),
             Self::BackupNotFound => (NotFound, None, "その控えはないか、開けない"),
+            Self::RecordNotCopied => (
+                Unavailable,
+                Some(34),
+                "控えの後の記録を読めず、一緒に写せないので、控えを写さない",
+            ),
+            Self::CopyIncomplete => (
+                Unavailable,
+                Some(34),
+                "写した先の控えか記録が、欠けているか、別のファイルに替わっている。新しい操作IDで写し直す",
+            ),
         }
     }
 
