@@ -3,6 +3,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+use crate::change::Stricter;
 use crate::ids::Ulid;
 use crate::objects::{Kind, Obj};
 use crate::reason::{Reason, Reject};
@@ -94,4 +95,31 @@ pub fn written<E: From<Reject>>(
             return Ok(all);
         }
     }
+}
+
+/// 書き手が決めた値より、厳しくしたこと。会話の値と、元のそれぞれについて返す
+pub(crate) fn stricter<E>(
+    new: &New,
+    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+) -> Result<Vec<Stricter>, E> {
+    let mut all = Vec::new();
+    let mut note = |basis, value: Scope| {
+        let denied = value.denied_since(&new.own);
+        if denied != Scope::OPEN {
+            all.push(Stricter { basis, denied });
+        }
+    };
+    note(None, written_value(&new.own, [], &new.conversation));
+    for (at, own) in new.basis.iter().enumerate() {
+        // 箇所だけが違うものも、同じ元とみなす
+        if new.basis[..at].contains(own) {
+            continue;
+        }
+        let mut sum = new.own.clone();
+        for source in own.objects() {
+            sum = known(source)?.map_or(sum.clone(), |own| sum.combine(&own));
+        }
+        note(Some(at), sum);
+    }
+    Ok(all)
 }

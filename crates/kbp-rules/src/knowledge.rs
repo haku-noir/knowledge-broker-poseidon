@@ -86,9 +86,9 @@ names! {
 const BODY: usize = 32 * 1024;
 const WORKS: usize = 5;
 /// 例外、対象の語、場面の語の、それぞれの件数の上限
-const PARTS: usize = 20;
+pub(crate) const PARTS: usize = 20;
 /// 一度に足す、根拠と関係と、本文の元の、それぞれの件数の上限
-const MOST: usize = 50;
+pub(crate) const MOST: usize = 50;
 
 /// 一つの版の中身。`T` は、入出力では文字、DBでは `texts` のID
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,8 +190,36 @@ impl Draft {
         all.map(|(name, _)| name).collect()
     }
 
+    /// 文章のすべて。並びは、[`Knowledge::try_map`] と同じ
+    pub(crate) fn texts(&self) -> Vec<(Place, &str)> {
+        let items = [
+            (Field::Title, &self.title),
+            (Field::Summary, &self.summary),
+            (Field::AppliesWhen, &self.applies_when),
+            (Field::NotWhen, &self.not_when),
+            (Field::EnvNote, &self.env_note),
+            (Field::CheckedScope, &self.checked_scope),
+            (Field::Body, &self.body),
+        ];
+        let items = items.map(|(field, own)| (Place::Item(field), &**own));
+        let parts = [
+            (Field::Exception, &self.exceptions),
+            (Field::Topic, &self.topics),
+            (Field::Cue, &self.cues),
+        ];
+        let parts = parts.iter().flat_map(|(field, all)| {
+            let all = all.iter().zip(1..);
+            all.map(|(own, at)| (Place::Part(*field, at), &**own))
+        });
+        items.into_iter().chain(parts).collect()
+    }
+
     /// 中身を確かめる。足りない項目は、全部をまとめて返す
     pub fn checked(&self, request: &Request) -> Result<Knowledge, Reject> {
+        self.checked_as(request.secret_checked)
+    }
+
+    pub(crate) fn checked_as(&self, secret_checked: bool) -> Result<Knowledge, Reject> {
         let (Some(sort), Some(support), Some(impact), []) =
             (self.sort, self.support, self.impact, &*self.missing())
         else {
@@ -225,12 +253,12 @@ impl Draft {
             support,
             impact,
         };
-        own.try_map(|place, text| check(request, place, text))
+        own.try_map(|place, text| check(secret_checked, place, text))
     }
 }
 
 /// 一つの文章の、長さ、改行、秘密らしい文字列
-fn check(request: &Request, place: Place, text: String) -> Result<String, Reject> {
+pub(crate) fn check(secret_checked: bool, place: Place, text: String) -> Result<String, Reject> {
     let (Place::Item(field) | Place::Part(field, _)) = place else {
         return Ok(text);
     };
@@ -255,13 +283,18 @@ fn check(request: &Request, place: Place, text: String) -> Result<String, Reject
             ..Reason::BadKnowledge.into()
         });
     }
-    if !request.secret_checked {
-        secrets::text(&text, |line| match field {
-            Field::Body => Place::Body(line),
-            _ => place,
-        })?;
+    if !secret_checked {
+        secret(place, &text)?;
     }
     Ok(text)
+}
+
+/// 鍵の形の文字列がないか。本文では、行まで示す
+pub(crate) fn secret(place: Place, text: &str) -> Result<(), Reject> {
+    secrets::text(text, |line| match place {
+        Place::Item(Field::Body) => Place::Body(line),
+        _ => place,
+    })
 }
 
 /// 書く版の、中身と元
@@ -302,12 +335,12 @@ pub fn revise(
     write(ids, request, (id, version), Some(from), own, conversation)
 }
 
-fn object(id: Ulid, version: u32) -> Result<Obj, Reject> {
+pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, Reject> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or(Reason::NoKnowledge.into())
 }
 
 /// `place` は、`all` の何番目かから、断る文に出す場所を作る
-fn sources(all: &[Ref], place: fn(usize) -> Place) -> Result<Vec<Basis>, Reject> {
+pub(crate) fn sources(all: &[Ref], place: fn(usize) -> Place) -> Result<Vec<Basis>, Reject> {
     if all.len() > MOST {
         return Err(Reason::TooManyItems.into());
     }
@@ -373,7 +406,7 @@ fn write(
     Ok((obj, changes))
 }
 
-fn text(id: Ulid, obj: Obj, field: Field, body: String) -> Change {
+pub(crate) fn text(id: Ulid, obj: Obj, field: Field, body: String) -> Change {
     Change::Text(NewText {
         id,
         obj,
@@ -382,7 +415,7 @@ fn text(id: Ulid, obj: Obj, field: Field, body: String) -> Change {
     })
 }
 
-fn worded(ids: &mut dyn FnMut() -> Ulid, own: &Ref) -> Ref<Worded> {
+pub(crate) fn worded(ids: &mut dyn FnMut() -> Ulid, own: &Ref) -> Ref<Worded> {
     own.clone().map(|body| Worded { id: ids(), body })
 }
 
@@ -409,6 +442,7 @@ pub struct Excerpt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
     pub id: Ulid,
+    /// 知識。変更案に挙げたものでは、変更案
     pub knowledge: Ulid,
     pub to: Ref<Worded>,
     pub role: Proof,
@@ -431,7 +465,7 @@ pub struct Current {
 }
 
 /// 領域の初期値
-fn first() -> Scope {
+pub(crate) fn first() -> Scope {
     Scope {
         ai: Ai::new(Permit::Allow, []),
         external: External::None,
@@ -456,7 +490,23 @@ pub fn add_evidence(
     new: &[NewEvidence],
     conversation: Option<Conversation>,
 ) -> Result<Vec<Change>, Reject> {
+    let held = now.map_or(&[][..], |own| &own.evidence);
     let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+    let secret_checked = request.secret_checked;
+    let (mut changes, all) = evidence(ids, secret_checked, of, held, new, conversation)?;
+    changes.extend(all.into_iter().map(Change::Evidence));
+    Ok(changes)
+}
+
+/// 挙げられた根拠を確かめ、中の文章と、根拠の行を作る。`of` は、文章の持ち主
+pub(crate) fn evidence(
+    ids: &mut dyn FnMut() -> Ulid,
+    secret_checked: bool,
+    of: Obj,
+    held: &[(Ulid, Ref, Proof)],
+    new: &[NewEvidence],
+    conversation: Conversation,
+) -> Result<(Vec<Change>, Vec<Evidence>), Reject> {
     let to: Vec<Ref> = new.iter().map(|own| own.to.clone()).collect();
     let whole = |own: &NewEvidence| matches!(own.to, Ref::Git { path: None, .. });
     for (own, at) in new.iter().zip(1..) {
@@ -468,9 +518,9 @@ pub fn add_evidence(
         }
     }
     let to = sources(&to, |at| Place::Part(Field::Reference, at))?;
-    let held = now.into_iter().flat_map(|own| &own.evidence);
+    let held = held.iter();
     let mut held: BTreeSet<_> = held.map(|(_, to, role)| (to.to_string(), *role)).collect();
-    let mut changes = Vec::new();
+    let (mut changes, mut all) = (Vec::new(), Vec::new());
     for ((own, basis), at) in new.iter().zip(to).zip(1..) {
         let place = Place::Part(Field::Reference, at);
         if !held.insert((own.to.to_string(), own.role)) {
@@ -479,11 +529,11 @@ pub fn add_evidence(
                 ..Reason::EvidenceRepeated.into()
             });
         }
-        if !request.secret_checked {
+        if !secret_checked {
             secrets::reference(&own.to, place)?;
         }
         let mut put = |field, body: &String, new| -> Result<Ulid, Reject> {
-            let body = check(request, Place::Part(field, at), body.clone())?;
+            let body = check(secret_checked, Place::Part(field, at), body.clone())?;
             let id = ids();
             changes.extend(apart(id, field, body, new).into_iter().flatten());
             Ok(id)
@@ -507,7 +557,7 @@ pub fn add_evidence(
         let to = worded(ids, &own.to);
         let words = to.words().into_iter();
         changes.extend(words.map(|own| text(own.id, of, Field::Reference, own.body)));
-        changes.push(Change::Evidence(Evidence {
+        all.push(Evidence {
             id: ids(),
             knowledge: of.id(),
             to,
@@ -515,9 +565,9 @@ pub fn add_evidence(
             depth: own.depth,
             excerpt,
             note,
-        }));
+        });
     }
-    Ok(changes)
+    Ok((changes, all))
 }
 
 /// 根拠を取り消す。行は残る
@@ -532,21 +582,31 @@ pub fn cancel_evidence(
     if !now.evidence.iter().any(|own| own.0 == id) {
         return Err(Reason::NoEvidence.into());
     }
-    let body = check(request, Place::Item(Field::Reason), reason.into())?;
-    let new = New {
-        own: first(),
-        conversation: conversation.ok_or(Reason::ConversationUnreadable)?,
-        basis: Vec::new(),
-    };
-    let reason = ids();
-    let mut changes = Vec::new();
-    changes.extend(
-        apart(reason, Field::Reason, body, new)
-            .into_iter()
-            .flatten(),
-    );
+    let place = Place::Item(Field::Reason);
+    let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+    let own = self::reason(ids, request.secret_checked, place, reason, conversation)?;
+    let (reason, mut changes) = own;
     changes.push(Change::CancelEvidence { id, reason });
     Ok(changes)
+}
+
+/// 理由の文章。会話の値を持ち、理由だけを伏せられる
+pub(crate) fn reason(
+    ids: &mut dyn FnMut() -> Ulid,
+    secret_checked: bool,
+    place: Place,
+    body: &str,
+    conversation: Conversation,
+) -> Result<(Ulid, Vec<Change>), Reject> {
+    let body = check(secret_checked, place, body.into())?;
+    let new = New {
+        own: first(),
+        conversation,
+        basis: Vec::new(),
+    };
+    let id = ids();
+    let own = apart(id, Field::Reason, body, new);
+    Ok((id, own.into_iter().flatten().collect()))
 }
 
 /// 関係を足す。相手は、版まで決める。`of` と `now` は [`add_evidence`] と同じ

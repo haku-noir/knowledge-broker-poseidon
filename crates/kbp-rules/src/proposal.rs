@@ -1,0 +1,566 @@
+//! 変更案（`docs/detail.md` の4章）。書いたものを機械で検査し、版を作る。採用されるまで、知識は変わらない。
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::actors::{Actors, By, Caller};
+use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Source, State};
+use crate::ids::Ulid;
+use crate::knowledge::{
+    self, Draft, Evidence, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, check, first,
+    relate, secret, sources, text, worded,
+};
+use crate::names::names;
+use crate::objects::{Kind, Obj};
+use crate::reason::{Place, Reason, Reject};
+use crate::refs::{Ref, Role};
+use crate::secrets;
+use crate::visibility::{Ai, Conversation, Scope};
+use crate::written::{Basis, New, stricter, written};
+
+names! {
+    /// 種類。書いた後は変えられない
+    Action {
+        New = "new",
+        Revise = "revise",
+        /// 根拠と関係を、足すか取り消す
+        Link = "link",
+        Retire = "retire",
+    }
+    /// 機械検査。断るときは、この並びで、初めに外れたものを示す
+    Check {
+        Fields = "fields",
+        Refs = "refs",
+        Base = "base",
+        Cycle = "cycle",
+        Secret = "secret",
+    }
+}
+
+/// 書き手が渡したもの。空の文字と並びは、渡さなかったのと同じ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub action: Action,
+    pub draft: Draft,
+    /// 何を変えるか。`new` で省けば、知識の要点
+    pub about: String,
+    pub reason: String,
+    /// 対象の知識と、見ていた版
+    pub target: Option<Obj>,
+    pub replaces: Vec<Obj>,
+    pub replaced_by: Option<Obj>,
+    /// 本文を書く元にした資料
+    pub basis: Vec<Ref>,
+    pub evidence: Vec<NewEvidence>,
+    /// 取り消す根拠と、理由
+    pub cancel: Vec<(Ulid, String)>,
+    pub relations: Vec<(Relation, Obj)>,
+    pub remove: Vec<Ulid>,
+    /// 照合例。出るべき作業と、出るべきでない作業
+    pub show: Vec<String>,
+    pub hide: Vec<String>,
+}
+
+/// 挙げられたものの、今の状態。読む相手に送れるものだけが入る
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// 使えない参照の場所と理由。渡された対象のほかは、何も示さない
+    pub closed: Vec<(Place, Reason, Option<Obj>)>,
+    pub target: Option<Target>,
+    /// 対象、置き換える知識、置き換え先の、今の版と有効性
+    pub newest: BTreeMap<Ulid, (u32, State)>,
+    /// 今ある前提、一般化、置き換え
+    pub edges: Vec<(Relation, Ulid, Ulid)>,
+}
+
+/// 対象の知識の、今の版
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// 送れない相手を指す根拠は、入れない
+    pub now: knowledge::Current,
+    pub own: Knowledge,
+    /// 本文の元。返すときと同じに、送れない文字を除いたもの
+    pub basis: BTreeSet<String>,
+}
+
+/// 直すか取り下げる変更案の、今の状態
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Current {
+    pub version: u32,
+    pub state: State,
+    pub action: Action,
+    pub target: Option<Ulid>,
+    /// それぞれの版を書いた担当
+    pub authors: Vec<By>,
+    /// 今の版の発端
+    pub source: Option<Source>,
+    /// 今の版を、読む相手に送れるか
+    pub readable: bool,
+}
+
+/// 保存する、一つの版。`own` の文章は、`texts`、`evidence`、`cancel` にIDで入る
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub obj: Obj,
+    pub own: Proposal,
+    /// 項目、並びの中の何番目か（並びでなければ1）、文章のID
+    pub texts: Vec<(Field, u32, Ulid)>,
+    pub evidence: Vec<Evidence>,
+    /// 取り消す根拠と、理由の文章のID
+    pub cancel: Vec<(Ulid, Ulid)>,
+    pub author: By,
+}
+
+fn at(place: Place, reason: Reason) -> Reject {
+    refused(place, reason, None)
+}
+
+/// `own` は、渡された対象
+fn refused(place: Place, reason: Reason, own: Option<Obj>) -> Reject {
+    let (place, refs) = (Some(place), own.into_iter().collect());
+    let own = reason.into();
+    Reject { place, refs, ..own }
+}
+
+/// 一つの変更案だけが変わる結果
+fn outcome(changes: Vec<Change>, obj: Obj, state: State, made: bool, ai: Option<Ai>) -> Outcome {
+    let item = Item {
+        obj,
+        state: Some(state),
+        rev: Some(1),
+        made,
+        ai,
+    };
+    Outcome {
+        changes,
+        items: [item].into(),
+        stricter: Vec::new(),
+    }
+}
+
+impl Proposal {
+    /// 変更案の文章。別の値を持つもの（抜粋、補足、取り消す理由）は入れない
+    fn texts(&self) -> Vec<(Place, &str)> {
+        let mut all = self.draft.texts();
+        all.push((Place::Item(Field::About), &self.about));
+        all.push((Place::Item(Field::Reason), &self.reason));
+        for (field, own) in [(Field::Show, &self.show), (Field::Hide, &self.hide)] {
+            let own = own.iter().zip(1..);
+            all.extend(own.map(|(own, at)| (Place::Part(field, at), &**own)));
+        }
+        // 並びの中の空の文字は、渡し間違い
+        all.retain(|(place, own)| matches!(place, Place::Part(..)) || !own.trim().is_empty());
+        all
+    }
+
+    /// 文章のすべて
+    pub fn all_texts(&self) -> Vec<(Place, &str)> {
+        let mut all = self.texts();
+        for (own, at) in self.evidence.iter().zip(1..) {
+            let excerpt = own.excerpt.as_ref().map(|own| (Field::Excerpt, &own.body));
+            let note = own.note.as_ref().map(|own| (Field::Note, own));
+            let both = excerpt.into_iter().chain(note);
+            all.extend(both.map(|(field, own)| (Place::Part(field, at), &**own)));
+        }
+        let cancel = self.cancel.iter().zip(1..);
+        all.extend(cancel.map(|((_, own), at)| (Place::Part(Field::Reason, at), &**own)));
+        all
+    }
+
+    /// 挙げた参照と、場所
+    fn cited(&self) -> impl Iterator<Item = (Place, &Ref)> {
+        let basis = self.basis.iter().zip(1..);
+        let evidence = self.evidence.iter().zip(1..);
+        basis
+            .map(|(own, at)| (Place::Basis(at), own))
+            .chain(evidence.map(|(own, at)| (Place::Part(Field::Reference, at), &own.to)))
+    }
+
+    /// 今の版でなければならない知識と、場所
+    pub fn current(&self) -> impl Iterator<Item = (Place, Obj)> {
+        let target = self.target.map(|own| (Place::Named("target"), own));
+        let next = self.replaced_by;
+        let next = next.map(|own| (Place::Named("replaced_by"), own));
+        let replaces = self.replaces.iter().zip(1..);
+        let replaces = replaces.map(|(own, at)| (Place::Nth("replaces", at), *own));
+        target.into_iter().chain(next).chain(replaces)
+    }
+
+    fn missing(&self) -> Vec<&'static str> {
+        let mut all = self.draft.missing();
+        if matches!(self.action, Action::Link | Action::Retire) {
+            all.clear();
+        }
+        let new = self.action == Action::New;
+        let method = new && self.draft.sort == Some(Sort::Method);
+        let blank = |own: &str| own.trim().is_empty();
+        let more = [
+            ("target", !new && self.target.is_none()),
+            ("about", !new && blank(&self.about)),
+            ("reason", blank(&self.reason)),
+            ("show", method && self.show.is_empty()),
+            ("hide", method && self.hide.is_empty()),
+        ];
+        all.extend(more.iter().filter(|own| own.1).map(|own| own.0));
+        all
+    }
+
+    /// 外れた検査のすべて。使えない参照があれば、版と循環は、まだ見られない
+    pub fn examine(&self, secret_checked: bool, seen: &Seen) -> Vec<(Check, Reject)> {
+        let mut all: Vec<(Check, Reject)> = Vec::new();
+        let mut fail = |check, own: Reject| {
+            let same =
+                |old: &(Check, Reject)| (old.1.reason, old.1.place) == (own.reason, own.place);
+            if !all.iter().any(same) {
+                all.push((check, own));
+            }
+        };
+        let missing = self.missing();
+        if !missing.is_empty() {
+            let own = Reason::Lacking.into();
+            fail(Check::Fields, Reject { missing, ..own });
+        }
+        for (place, own) in self.all_texts() {
+            if let Err(own) = check(true, place, own.into()) {
+                fail(Check::Fields, own);
+            }
+            let place_of = [Field::AppliesWhen, Field::NotWhen, Field::CheckedScope];
+            let scene = place_of.iter().any(|own| place == Place::Item(*own));
+            if scene && own.lines().any(|line| line.starts_with("## ")) {
+                fail(Check::Fields, at(place, Reason::HeadingInText));
+            }
+        }
+        let knows = matches!(self.action, Action::New | Action::Revise);
+        let draft = self.draft.checked_as(true);
+        if let (Err(own), true) = (&draft, knows && self.draft.missing().is_empty()) {
+            fail(Check::Fields, own.clone());
+        }
+        let cited = self.basis.len().max(self.replaces.len());
+        let ended = self.cancel.len().max(self.remove.len());
+        if cited.max(ended) > MOST || self.show.len().max(self.hide.len()) > PARTS {
+            fail(Check::Fields, Reason::TooManyItems.into());
+        }
+        for (place, reason, own) in &seen.closed {
+            fail(Check::Refs, refused(*place, *reason, *own));
+        }
+        self.parts(seen, &mut fail);
+        if seen.closed.is_empty() {
+            for (place, own) in self.current() {
+                let Some((newest, state)) = seen.newest.get(&own.id()) else {
+                    continue;
+                };
+                let loose = self.action == Action::Link && self.target == Some(own);
+                let reason = match (Some(*newest) == own.part(), state) {
+                    (false, _) => Reason::KnowledgeChanged,
+                    (true, State::Current) => continue,
+                    (true, _) if loose => continue,
+                    (true, _) => Reason::NotCurrent,
+                };
+                fail(Check::Base, refused(place, reason, Some(own)));
+            }
+            if self.is_same(seen.target.as_ref(), draft.ok().as_ref()) {
+                fail(Check::Fields, Reason::NoChange.into());
+            }
+            self.cycles(seen, &mut fail);
+        }
+        if !secret_checked {
+            for (place, own) in self.all_texts() {
+                if let Err(own) = secret(place, own) {
+                    fail(Check::Secret, own);
+                }
+            }
+            for (place, own) in self.cited() {
+                if let Err(own) = secrets::reference(own, place) {
+                    fail(Check::Secret, own);
+                }
+            }
+        }
+        all.sort_by_key(|own| own.0);
+        all
+    }
+
+    /// 根拠と関係を、対象の今のものと合わせて見る。取り消してから、同じものを足せる
+    fn parts(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
+        let mut now = seen.target.as_ref().map(|own| own.now.clone());
+        let mut bad = |place, reason| fail(Check::Fields, at(place, reason));
+        if let Some(now) = &mut now {
+            for ((id, _), n) in self.cancel.iter().zip(1..) {
+                match now.evidence.iter().position(|own| own.0 == *id) {
+                    Some(found) => drop(now.evidence.remove(found)),
+                    None => bad(Place::Nth("cancel_evidence", n), Reason::NoEvidence),
+                }
+            }
+            for (id, n) in self.remove.iter().zip(1..) {
+                let place = Place::Nth("remove_relations", n);
+                match now.relations.iter().position(|own| own.0 == *id) {
+                    Some(found) if now.relations.remove(found).1 != Relation::Supersedes => {}
+                    Some(_) => bad(place, Reason::UseReplaces),
+                    None => bad(place, Reason::NoRelation),
+                }
+            }
+        }
+        for ((kind, _), n) in self.relations.iter().zip(1..) {
+            if *kind == Relation::Supersedes {
+                bad(Place::Relation(n), Reason::UseReplaces);
+            }
+        }
+        for (own, n) in self.replaces.iter().zip(0..) {
+            if self.replaces[..n].iter().any(|old| old.id() == own.id()) {
+                bad(Place::Nth("replaces", n + 1), Reason::BadRelation);
+            }
+        }
+        let ids = [self.target, self.replaced_by].map(|own| own.map(|own| own.id()));
+        if ids[0].is_some() && ids[0] == ids[1] {
+            bad(Place::Named("replaced_by"), Reason::BadState);
+        }
+        // 確かめるだけなので、IDは何でもよい
+        let mut ids = || Ulid::from_bits(0);
+        let Some(of) = self.target.or(Obj::new(Kind::Knowledge, ids(), Some(1))) else {
+            return;
+        };
+        let held = now.as_ref().map_or(&[][..], |own| &own.evidence);
+        let talk = Conversation::NoFile;
+        if let Err(own) = knowledge::evidence(&mut ids, true, of, held, &self.evidence, talk) {
+            use Reason::{BadBasis, SourceUnknown, WholeCommit};
+            let refs = matches!(own.reason, WholeCommit | BadBasis | SourceUnknown);
+            fail(if refs { Check::Refs } else { Check::Fields }, own);
+        }
+        if let Err(own) = relate(&mut ids, of, now.as_ref(), &self.relations) {
+            fail(Check::Fields, own);
+        }
+    }
+
+    fn is_same(&self, target: Option<&Target>, draft: Option<&Knowledge>) -> bool {
+        let parts = self.evidence.len() + self.cancel.len();
+        if parts + self.relations.len() + self.remove.len() > 0 {
+            return false;
+        }
+        match (self.action, target) {
+            (Action::Link, _) => true,
+            (Action::Revise, Some(now)) => {
+                let basis: BTreeSet<_> = self.basis.iter().map(Ref::to_string).collect();
+                draft == Some(&now.own) && basis == now.basis
+            }
+            _ => false,
+        }
+    }
+
+    /// 足す関係の先から、同じ種類の関係をたどって、対象に戻らないか。新しい知識を指すものは、まだない
+    fn cycles(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
+        let Some(target) = self.target.map(|own| own.id()) else {
+            return;
+        };
+        let reaches = |kind, from: Ulid, to: Ulid| {
+            let (mut met, mut left) = (BTreeSet::from([from]), Vec::from([from]));
+            while let Some(own) = left.pop() {
+                let next = seen.edges.iter();
+                let next = next.filter(|edge| (edge.0, edge.1) == (kind, own));
+                left.extend(next.map(|edge| edge.2).filter(|own| met.insert(*own)));
+            }
+            met.contains(&to)
+        };
+        for ((kind, to), at_) in self.relations.iter().zip(1..) {
+            let known = matches!(kind, Relation::Premise | Relation::General);
+            if known && to.id() != target && reaches(*kind, to.id(), target) {
+                fail(Check::Cycle, at(Place::Relation(at_), Reason::Cycle));
+            }
+        }
+        // 置き換え先が、対象を置き換えることになる
+        let next = self.replaced_by.map(|own| own.id());
+        let next = next.filter(|own| *own != target);
+        if next.is_some_and(|own| reaches(Relation::Supersedes, target, own)) {
+            let place = Place::Named("replaced_by");
+            fail(Check::Cycle, at(place, Reason::Cycle));
+        }
+    }
+}
+
+/// 直すか取り下げる変更案と、見ていた版、今の状態。変更案がなければ `now` は `None`
+#[derive(Clone, Debug)]
+pub struct Revised {
+    pub id: Ulid,
+    pub seen: u32,
+    pub now: Option<Current>,
+}
+
+impl Revised {
+    /// 渡された版が今の版で、まだ終わっていないか。送れるかを、先に見る。`may` なら、送れなくてもよい
+    fn unfinished(&self, may: bool) -> Result<(Obj, &Current), Reject> {
+        let now = self.now.as_ref().ok_or(Reason::NoProposal)?;
+        let own = Obj::new(Kind::Proposal, self.id, Some(self.seen));
+        let own = own.ok_or(Reason::NoProposal)?;
+        let reason = match now.state {
+            _ if !may && !now.readable => Reason::RefWithheld,
+            _ if now.version != self.seen => Reason::ProposalChanged,
+            State::Open | State::Returned => return Ok((own, now)),
+            _ => Reason::ProposalFinished,
+        };
+        let refs = [own].into();
+        let own = reason.into();
+        Err(Reject { refs, ..own })
+    }
+}
+
+/// 変更案か、直した版を作る。`revised` は、直すものと、次に付ける番号。`conversation` は、会話の値のファイルを読めなければ `None`。`known` は、対象の
+/// 今の値
+#[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
+pub fn write<E: From<Reject>>(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    author: By,
+    own: &Proposal,
+    revised: Option<(&Revised, u32)>,
+    seen: &Seen,
+    conversation: Option<Conversation>,
+    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+) -> Result<Outcome, E> {
+    let (id, version, before) = match revised {
+        None => (ids(), 1, None),
+        Some((last, next)) => {
+            let (before, now) = last.unfinished(false)?;
+            if (now.action, now.target) != (own.action, own.target.map(|own| own.id())) {
+                return Err(Reject::from(Reason::OtherTarget).into());
+            }
+            (last.id, next, Some(before))
+        }
+    };
+    let obj = Obj::new(Kind::Proposal, id, Some(version));
+    let obj = obj.ok_or(Reject::from(Reason::NoProposal))?;
+    if let Some((_, own)) = own.examine(request.secret_checked, seen).into_iter().next() {
+        return Err(own.into());
+    }
+    let conversation = conversation.ok_or(Reject::from(Reason::ConversationUnreadable))?;
+
+    let mut changes = Vec::new();
+    let mut texts = Vec::new();
+    let title = seen.target.as_ref().map(|own| &*own.own.title);
+    let title = title.filter(|_| own.draft.title.is_empty());
+    let title = title.map(|own| (Place::Item(Field::Title), own));
+    let about = (Place::Item(Field::About), &*own.draft.summary);
+    let about = own.about.trim().is_empty().then_some(about);
+    for (place, body) in title.into_iter().chain(about).chain(own.texts()) {
+        let (field, n) = match place {
+            Place::Item(field) => (field, 1),
+            Place::Part(field, at) => (field, u32::try_from(at).unwrap_or(u32::MAX)),
+            _ => continue,
+        };
+        let id = ids();
+        changes.push(text(id, obj, field, body.into()));
+        texts.push((field, n, id));
+    }
+    let (more, evidence) =
+        knowledge::evidence(ids, true, obj, &[], &own.evidence, conversation.clone())?;
+    changes.extend(more);
+    let mut cancel = Vec::new();
+    for ((id, body), at) in own.cancel.iter().zip(1..) {
+        let place = Place::Part(Field::Reason, at);
+        let (reason, more) = knowledge::reason(ids, true, place, body, conversation.clone())?;
+        changes.extend(more);
+        cancel.push((*id, reason));
+    }
+
+    // 対象と置き換える知識も、中身を見せるので、元にした資料に入る。初めの並びは、`links` で返すもの
+    let mut cited = own.basis.clone();
+    for obj in own.target.iter().chain(&own.replaces) {
+        let obj = Ref::parse(&obj.to_string());
+        cited.extend(obj.filter(|own| !cited.contains(own)));
+    }
+    let mut basis = Vec::new();
+    for own in &cited {
+        let own = own.basis().map_err(Reject::from)?;
+        basis.push(own.ok_or(Reject::from(Reason::SourceUnknown))?);
+    }
+    let proofs: Vec<Ref> = own.evidence.iter().map(|own| own.to.clone()).collect();
+    let place = |at| Place::Part(Field::Reference, at);
+    basis.extend(sources(&proofs, place)?);
+    basis.extend(before.map(Basis::one));
+    let new = New {
+        own: first(),
+        conversation,
+        basis,
+    };
+    let stricter = stricter(&new, &mut known)?;
+    let new = [(obj, new)].into();
+    let value = written(&new, &mut known)?.remove(&obj);
+
+    let all: Vec<_> = cited.iter().map(|own| worded(ids, own)).collect();
+    let words = all.iter().flat_map(Ref::words);
+    changes.extend(words.map(|own| text(own.id, obj, Field::Reference, own.body)));
+    changes.push(Change::Refs {
+        obj,
+        role: Role::Basis,
+        all,
+    });
+    // 文字は、操作の発端として、もう置いてある
+    changes.push(Change::Refs {
+        obj,
+        role: Role::Source,
+        all: request.source.iter().cloned().collect(),
+    });
+    changes.push(Change::Proposal(Box::new(Version {
+        obj,
+        own: own.clone(),
+        texts,
+        evidence,
+        cancel,
+        author,
+    })));
+    // 値の行があれば、元と参照は、もう足せない
+    changes.push(Change::Create(new));
+    if before.is_some() {
+        changes.push(changed(obj, request.source.clone()));
+    }
+    let ai = value.map(|own| own.value.ai);
+    Ok(Outcome {
+        stricter,
+        ..outcome(changes, obj, State::Open, before.is_none(), ai)
+    })
+}
+
+fn changed(obj: Obj, source: Option<Source>) -> Change {
+    Change::Event(Event {
+        kind: EventKind::State,
+        obj,
+        source,
+    })
+}
+
+/// 取り下げる。版を一つでも書いた担当は、もう読めなくなっていても取り下げられる
+pub fn withdraw(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    actors: &Actors,
+    caller: &Caller,
+    last: &Revised,
+    why: &str,
+    conversation: Option<Conversation>,
+) -> Result<Outcome, Reject> {
+    let mut authors = last.now.iter().flat_map(|own| &own.authors);
+    let author = authors.any(|own| actors.same_person(*own, caller.by));
+    let (of, now) = last.unfinished(author)?;
+    if !author {
+        caller.person().map_err(|own| match own {
+            Reason::NeedsPerson => Reason::NotAuthor,
+            own => own,
+        })?;
+    }
+    let (mut changes, mut reason) = (Vec::new(), None);
+    if !why.trim().is_empty() {
+        let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+        let place = Place::Item(Field::Reason);
+        let checked = request.secret_checked;
+        let (id, more) = knowledge::reason(ids, checked, place, why, conversation)?;
+        (reason, changes) = (Some(id), more);
+    }
+    let to = State::Withdrawn;
+    changes.push(Change::Decide {
+        id: ids(),
+        of,
+        to,
+        reason,
+    });
+    changes.push(changed(of, now.source.clone()));
+    Ok(outcome(changes, of, to, false, None))
+}

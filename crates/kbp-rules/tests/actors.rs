@@ -486,6 +486,9 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
     let blocked = Reason::ALL.iter().filter(|own| own.code() == Code::Blocked);
     let blocked: Vec<_> = blocked.map(|own| (*own, own.rule())).collect();
     let expected = [
+        (Reason::NotCurrent, 3),
+        (Reason::Cycle, 16),
+        (Reason::ProposalFinished, 3),
         (Reason::SecretFound, 30),
         (Reason::AlreadyAdded, 40),
         (Reason::AlreadyLinked, 40),

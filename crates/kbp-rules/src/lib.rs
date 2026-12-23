@@ -15,6 +15,7 @@ pub mod knowledge;
 pub mod material;
 mod names;
 pub mod objects;
+pub mod proposal;
 pub mod reason;
 pub mod refs;
 pub mod restore;

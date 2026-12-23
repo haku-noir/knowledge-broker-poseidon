@@ -166,7 +166,7 @@ fn fits(field: Field, text: &str) -> bool {
 
 /// `text` の中に、利用者のフォルダ `home` か、その下の絶対パスがあるか。パーセント符号を解いた形と、
 /// `.` と `..` を整理した形でも見る。ドライブのある場所では、大文字と小文字を区別せず、`/c/…` の書き方も同じものとする
-fn is_under(text: &str, home: &str) -> bool {
+pub fn is_under(text: &str, home: &str) -> bool {
     let named = |own: char| own.is_ascii_alphanumeric() || matches!(own, '_' | '-' | '.');
     // `root` は、その終わりの文字なら、パスの始まりで、`..` では上がれない
     type Root = Option<fn(char) -> bool>;

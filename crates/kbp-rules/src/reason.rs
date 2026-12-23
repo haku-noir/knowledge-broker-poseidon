@@ -12,6 +12,7 @@ names! {
     Code {
         InvalidInput = "invalid_input",
         NotFound = "not_found",
+        Withheld = "withheld",
         NotPermitted = "not_permitted",
         NeedsPerson = "needs_person",
         Blocked = "blocked",
@@ -75,6 +76,28 @@ reasons! {
     NoKnowledge,
     NoEvidence,
     NoRelation,
+    /// 変更案に挙げた参照が、読む相手に送れない
+    RefWithheld,
+    /// 同じく、ないか、失われた
+    RefMissing,
+    /// 対象か置き換える知識の、見ていた版が、今の版ではない
+    KnowledgeChanged,
+    /// 有効でない知識を、改訂、廃止、置き換えようとした
+    NotCurrent,
+    NoChange,
+    /// 場面か確認範囲に、見出しの行がある
+    HeadingInText,
+    /// 関係の項目で、置き換えを足すか外そうとした
+    UseReplaces,
+    Cycle,
+    NoProposal,
+    /// 見ていた版が、今の版ではない
+    ProposalChanged,
+    /// 採用、却下、取り下げの後
+    ProposalFinished,
+    NotAuthor,
+    /// 種類か対象の知識を変えて直そうとした
+    OtherTarget,
     SecretFound,
     /// 会話の値のファイルを読めない
     ConversationUnreadable,
@@ -206,6 +229,51 @@ impl Reason {
             Self::NoKnowledge => (NotFound, None, "その知識はない"),
             Self::NoEvidence => (NotFound, None, "その根拠はないか、もう取り消してある"),
             Self::NoRelation => (NotFound, None, "その関係はないか、もう外してある"),
+            Self::RefWithheld => (
+                Withheld,
+                Some(11),
+                "読む相手に送れないものを指している。人が本人として行うなら、--for human を付ける",
+            ),
+            Self::RefMissing => (NotFound, None, "指しているものがないか、失われた"),
+            Self::KnowledgeChanged => (
+                Conflict,
+                Some(3),
+                "見ていた後に、知識が改訂されている。今の版に合わせて直してください",
+            ),
+            Self::NotCurrent => (
+                Blocked,
+                Some(3),
+                "有効な知識ではないので、改訂、廃止、置き換えはできない",
+            ),
+            Self::NoChange => (InvalidInput, None, "変わる所がない"),
+            Self::HeadingInText => (
+                InvalidInput,
+                None,
+                "場面と確認範囲には、`## ` で始まる行を書けない",
+            ),
+            Self::UseReplaces => (
+                InvalidInput,
+                None,
+                "置き換えは、関係の項目ではなく、replaces か replaced_by で書く",
+            ),
+            Self::Cycle => (Blocked, Some(16), "関係が循環する"),
+            Self::NoProposal => (NotFound, None, "その変更案はない"),
+            Self::ProposalChanged => (
+                Conflict,
+                Some(3),
+                "渡された版は、今の版ではない。読み直してください",
+            ),
+            Self::ProposalFinished => (Blocked, Some(3), "もう終わった変更案"),
+            Self::NotAuthor => (
+                NotPermitted,
+                None,
+                "取り下げられるのは、その変更案を書いた担当か、人だけ",
+            ),
+            Self::OtherTarget => (
+                InvalidInput,
+                None,
+                "直すときに、種類と対象の知識は変えられない。別の変更案にする",
+            ),
             Self::SecretFound => (
                 Blocked,
                 Some(30),
@@ -371,6 +439,10 @@ pub enum Place {
     /// 並びの中の項目と、何番目か
     Part(Field, usize),
     Relation(usize),
+    /// 文章でない項目
+    Named(&'static str),
+    /// 文章でない並びと、何番目か
+    Nth(&'static str, usize),
 }
 
 impl fmt::Display for Place {
@@ -380,6 +452,8 @@ impl fmt::Display for Place {
             Self::Refs(at) => write!(f, "refs の{at}番目"),
             Self::Basis(at) => write!(f, "basis の{at}番目"),
             Self::Source => f.write_str("発端"),
+            Self::Named(own) => f.write_str(own),
+            Self::Nth(own, at) => write!(f, "{own} の{at}番目"),
             Self::Item(field) => f.write_str(field.name()),
             Self::Part(field, at) => {
                 let (all, own) = match field {
@@ -389,6 +463,9 @@ impl fmt::Display for Place {
                     Field::Exception => ("exceptions", ""),
                     Field::Topic => ("topics", ""),
                     Field::Cue => ("cues", ""),
+                    Field::Show => ("show", ""),
+                    Field::Hide => ("hide", ""),
+                    Field::Reason => ("cancel_evidence", " reason"),
                     Field::Excerpt => ("evidence", " excerpt"),
                     Field::Note => ("evidence", " note"),
                     _ => ("evidence", " ref"),

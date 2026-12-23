@@ -3,14 +3,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::change::{Change, Field, Item, NewText, Outcome, Request, State, Stricter};
+use crate::change::{Change, Field, Item, NewText, Outcome, Request, State};
 use crate::ids::Ulid;
 use crate::objects::Obj;
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role, Worded};
 use crate::secrets;
-use crate::visibility::{Conversation, Scope, written_value};
-use crate::written::{New, written};
+use crate::visibility::{Conversation, Scope};
+use crate::written::{New, stricter, written};
 
 /// 本文の上限。UTF-8のバイト数
 const LARGEST: usize = 32 * 1024;
@@ -91,34 +91,14 @@ pub fn capture<E: From<Reject>>(
     let obj = Obj::entry(ids());
     let new = New {
         own: own.own.clone(),
-        conversation: conversation.clone(),
+        conversation,
         basis,
     };
     let new = [(obj, new)].into();
     let value = written(&new, &mut known)?.remove(&obj);
     let ai = value.map(|own| own.value.ai);
 
-    let mut stricter = Vec::new();
-    let mut note = |basis, value: Scope| {
-        let denied = value.denied_since(&own.own);
-        if denied != Scope::OPEN {
-            stricter.push(Stricter { basis, denied });
-        }
-    };
-    note(None, written_value(&own.own, [], &conversation));
-    let basis = &new[&obj].basis;
-    for (at, own_basis) in basis.iter().enumerate() {
-        // 箇所だけが違うものも、同じ元とみなす
-        if basis[..at].contains(own_basis) {
-            continue;
-        }
-        let mut sum = own.own.clone();
-        for source in own_basis.objects() {
-            sum = known(source)?.map_or(sum.clone(), |own| sum.combine(&own));
-        }
-        note(Some(at), sum);
-    }
-
+    let stricter = stricter(&new[&obj], &mut known)?;
     let body = Worded {
         id: ids(),
         body: own.body.clone(),

@@ -1,5 +1,6 @@
 //! 一つの変更の、頼みと結果。保存の側は、結果を順に当て、一度に確定する。
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -10,6 +11,7 @@ use crate::knowledge::{Evidence, Knowledge, Relation};
 use crate::material::Material;
 use crate::names::names;
 use crate::objects::Obj;
+use crate::proposal::Version;
 use crate::reason::Reason;
 use crate::refs::{Ref, Role, Worded};
 use crate::visibility::{Ai, Scope};
@@ -24,6 +26,9 @@ names! {
         Capture = "capture",
         SourceAdd = "source add",
         SourceVersion = "source version",
+        ProposalAdd = "proposal add",
+        ProposalRevise = "proposal revise",
+        ProposalWithdraw = "proposal withdraw",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -41,6 +46,8 @@ names! {
         ActorLinked = "actor_linked",
         /// KBPのものの公開範囲が変わった。値を書く所だけが残す。[`Change::Event`] では渡せない
         Visibility = "visibility",
+        /// 変更案の状態が変わったか、直した版が出た
+        State = "state",
         /// 文章を消した
         Redacted = "redacted",
     }
@@ -74,6 +81,10 @@ names! {
         // 根拠
         Excerpt = "excerpt",
         Note = "note",
+        // 変更案。何を変えるか、出るべき作業、出るべきでない作業の文
+        About = "about",
+        Show = "show",
+        Hide = "hide",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -189,6 +200,17 @@ pub enum Change {
         id: Ulid,
         state: State,
         to: Option<Ulid>,
+    },
+    /// 変更案の、一つの版。第1版なら、変更案の行も作る。状態は確認待ちになる。文章は、先に [`Self::Text`]
+    /// で置く
+    Proposal(Box<Version>),
+    /// 変更案の判断。`reason` は、文章のID
+    Decide {
+        id: Ulid,
+        /// 判断した版
+        of: Obj,
+        to: State,
+        reason: Option<Ulid>,
     },
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
     Refs {

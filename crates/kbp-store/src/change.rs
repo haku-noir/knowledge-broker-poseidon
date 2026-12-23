@@ -344,6 +344,9 @@ pub(crate) fn apply(
                 revised.state(*id, *state, *to);
                 Ok(())
             }
+            Change::Proposal(_) | Change::Decide { .. } => {
+                Err(internal("変更案は、まだ保存できない"))
+            }
             Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {
                 for (own, at) in all.iter().zip(1_u32..) {
