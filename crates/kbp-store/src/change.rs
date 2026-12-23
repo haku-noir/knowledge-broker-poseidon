@@ -3,15 +3,16 @@
 use std::fmt;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
-use kbp_rules::change::{Change, Item, Outcome, Request, Source, State};
-use kbp_rules::ids::Ulid;
+use kbp_rules::change::{Change, Channel, Item, Operation, Outcome, Request, Source, State};
+use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
-use kbp_rules::reason::Reason;
+use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::scopes::{self, Values};
 use crate::value::{ai_text, read_ai};
 use crate::{CosmosFile, StoreError};
 
@@ -37,14 +38,14 @@ pub enum Done {
 /// 送り直せば、確定していれば最初の返事が、していなければ今回の結果が返る
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeError {
-    Refused(Reason),
+    Refused(Reject),
     Store(StoreError),
 }
 
 impl fmt::Display for ChangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(reason) => f.write_str(reason.message()),
+            Self::Refused(own) => f.write_str(own.reason.message()),
             Self::Store(error) => error.fmt(f),
         }
     }
@@ -54,7 +55,25 @@ impl std::error::Error for ChangeError {}
 
 impl From<Reason> for ChangeError {
     fn from(reason: Reason) -> Self {
-        Self::Refused(reason)
+        Self::Refused(reason.into())
+    }
+}
+
+impl From<rusqlite::Error> for ChangeError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<std::io::Error> for ChangeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<Reject> for ChangeError {
+    fn from(reject: Reject) -> Self {
+        Self::Refused(reject)
     }
 }
 
@@ -79,12 +98,15 @@ impl Key {
             Reader::AnyAi => "ai".into(),
             Reader::Provider(own) => format!("ai:{}", own.as_str()),
         };
-        let by = by.map(|by| (by_kind(by), by.id().to_string()));
         Self {
-            who: digest(json!([request.operation.name(), by, reader])),
+            who: digest(json!([request.operation.name(), null_by(by), reader])),
             input: digest(input.clone()),
         }
     }
+}
+
+fn null_by(by: Option<By>) -> Value {
+    json!(by.map(|by| (by_kind(by), by.id().to_string())))
 }
 
 /// 項目の並び順は問わない
@@ -112,43 +134,87 @@ pub(crate) fn seen(conn: &Connection, op: Ulid, key: &Key) -> Result<Option<Repl
     }
 }
 
+/// `operations` の行
+pub(crate) struct Entry<'a> {
+    pub(crate) op: Ulid,
+    pub(crate) operation: Operation,
+    /// 相手の記録の読み直しなら、送り直しがないので `None`
+    pub(crate) key: Option<&'a Key>,
+    pub(crate) by: Option<By>,
+    pub(crate) channel: Option<Channel>,
+    pub(crate) source: Option<&'a Source>,
+    pub(crate) at: i64,
+}
+
+impl Entry<'_> {
+    pub(crate) fn write(&self, tx: &Transaction, reply: &Reply) -> Result<(), StoreError> {
+        let nobody = || {
+            digest(json!([
+                self.operation.name(),
+                null_by(self.by),
+                null_by(None)
+            ]))
+        };
+        write(
+            tx,
+            "INSERT INTO operations(op_id, name, who, input, reply, by_kind, by_id, channel,
+                                    source, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                self.op.to_string(),
+                self.operation.name(),
+                self.key.map_or_else(nobody, |key| key.who),
+                self.key.map(|key| key.input),
+                reply_text(reply),
+                self.by.map(by_kind),
+                self.by.map(|by| by.id().to_string()),
+                self.channel.map(Channel::name),
+                self.source.map(Source::as_str),
+                self.at
+            ],
+        )
+    }
+}
+
+pub(crate) fn millis(at: Time) -> Result<i64, StoreError> {
+    i64::try_from(at.0).map_err(|_| internal("大きすぎる時刻"))
+}
+
 /// 記録、変更、返事のすべてを書く。一つでも書けなければ、呼んだ側が全部を取り消す
 pub(crate) fn apply(
     tx: &Transaction,
     request: &Request,
     key: &Key,
-    by: Option<By>,
+    by: By,
     outcome: Outcome,
     settings: Option<CosmosFile>,
-) -> Result<Reply, StoreError> {
+) -> Result<Reply, ChangeError> {
     let reply = Reply {
         items: outcome.items,
         settings,
     };
-    let (op, text) = (request.op.to_string(), reply_text(&reply));
+    let entry = Entry {
+        op: request.op,
+        operation: request.operation,
+        key: Some(key),
+        by: Some(by),
+        channel: Some(request.channel),
+        source: request.source.as_ref(),
+        at: millis(request.at)?,
+    };
+    entry.write(tx, &reply)?;
+    let op = request.op.to_string();
     let source = |own: &Option<Source>| own.as_ref().map(|own| own.as_str().to_owned());
-    let at = i64::try_from(request.at.0).map_err(|_| internal("大きすぎる時刻"))?;
-    write(
-        tx,
-        "INSERT INTO operations(op_id, name, who, input, reply, by_kind, by_id, channel, source, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            op,
-            request.operation.name(),
-            key.who,
-            key.input,
-            text,
-            by.map(by_kind),
-            by.map(|by| by.id().to_string()),
-            request.channel.name(),
-            source(&request.source),
-            at
-        ],
-    )?;
+    let mut values = Values::new(tx, op.clone(), entry.at);
     for change in &outcome.changes {
-        #[cfg(test)]
-        crate::stop::part();
         match change {
+            Change::Create(new) => {
+                values.create(new)?;
+                Ok(())
+            }
+            Change::Values { events, reason } => {
+                values.apply(events, reason.map(|id| id.to_string()))
+            }
             Change::Text(own) => write(
                 tx,
                 "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -192,12 +258,25 @@ pub(crate) fn apply(
             ),
         }?;
     }
+    values.record()?;
+    for item in &reply.items {
+        let saved = scopes::value(tx, item.obj)?.map(|own| own.ai);
+        if item.ai.is_some() && item.ai != saved {
+            return Err(internal("返事の値が、保存した値と違う").into());
+        }
+    }
     Ok(reply)
 }
 
 /// 1行を書く。書けた行が1行でなければ、続けない
-fn write(tx: &Transaction, sql: &str, parameters: impl Params) -> Result<(), StoreError> {
-    match tx.prepare(sql)?.execute(parameters)? {
+pub(crate) fn write(
+    tx: &Transaction,
+    sql: &str,
+    parameters: impl Params,
+) -> Result<(), StoreError> {
+    #[cfg(test)]
+    crate::stop::part();
+    match tx.prepare_cached(sql)?.execute(parameters)? {
         1 => Ok(()),
         _ => Err(internal("書き換える行がない")),
     }
@@ -277,7 +356,7 @@ fn settings_name(own: CosmosFile) -> &'static str {
 }
 
 /// `operations` に残す返事。人が書いた文章は入れず、名前だけの担当もIDで指す
-fn reply_text(reply: &Reply) -> String {
+pub(crate) fn reply_text(reply: &Reply) -> String {
     let items = reply.items.iter().map(|own| {
         json!({"obj": own.obj.to_string(), "state": own.state.map(State::name), "rev": own.rev,
                "made": own.made, "ai": own.ai.as_ref().map(ai_text)})
@@ -286,7 +365,7 @@ fn reply_text(reply: &Reply) -> String {
     json!({"items": items, "settings": reply.settings.map(settings_name)}).to_string()
 }
 
-fn read_reply(text: &str) -> Option<Reply> {
+pub(crate) fn read_reply(text: &str) -> Option<Reply> {
     /// `null` なら `None`。値があるのに読めなければ、全体を読めないとする
     fn optional<T>(own: &Value, read: impl Fn(&Value) -> Option<T>) -> Option<Option<T>> {
         match own.is_null() {
@@ -315,7 +394,7 @@ fn read_reply(text: &str) -> Option<Reply> {
     })
 }
 
-fn internal(why: &str) -> StoreError {
+pub(crate) fn internal(why: &str) -> StoreError {
     StoreError::Internal(why.into())
 }
 

@@ -19,6 +19,7 @@ use crate::{
 use crate::{claim_data_root, data_root};
 
 mod change;
+mod scopes;
 use change::init;
 
 const GENERATION: &str = "01QAP30VM0WSGZ9J9NX2JTGCT9";
@@ -96,11 +97,13 @@ impl Process {
 
     /// 出力に `mark` が出るまで待つ。出ないまま終われば失敗
     fn wait_for(&mut self, mark: &str) {
+        assert!(self.reaches(mark), "「{mark}」が出ないまま終わった");
+    }
+
+    /// 出力に `mark` が出たら真。出ないまま終われば偽
+    fn reaches(&mut self, mark: &str) -> bool {
         let output = BufReader::new(self.0.stdout.as_mut().unwrap());
-        assert!(
-            output.lines().any(|line| line.unwrap().contains(mark)),
-            "「{mark}」が出ないまま終わった"
-        );
+        output.lines().any(|line| line.unwrap().contains(mark))
     }
 
     fn kill(&mut self) {
@@ -131,6 +134,7 @@ fn child_process() {
             let claimed = claim_data_root(&places(root, Path::new(&value)));
             println!("result={claimed:?}");
         }
+        "scopes" => scopes::child(&patient(root), &value),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
     }

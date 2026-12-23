@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::sync::OnceLock;
 
 type Action = Box<dyn FnOnce()>;
 
@@ -41,7 +42,9 @@ pub fn interrupt(point: &'static str, action: impl FnOnce() + 'static) {
 /// 変更を一つ書く前。`change:part:<何番目か>` で止められる
 pub fn part() {
     PART.set(PART.get() + 1);
-    stop_at(&format!("change:part:{}", PART.get()));
+    if stop_point().is_some() {
+        stop_at(&format!("change:part:{}", PART.get()));
+    }
 }
 
 /// 頼まれた割り込みを行う。`point` で止めるように頼まれていれば、合図を出し、
@@ -55,8 +58,14 @@ pub fn at(point: &str) {
     stop_at(point);
 }
 
+/// 頼まれた、止める所。1行書くたびに通るので、環境変数は一度だけ読む
+fn stop_point() -> Option<&'static str> {
+    static POINT: OnceLock<Option<String>> = OnceLock::new();
+    POINT.get_or_init(|| std::env::var(STOP_AT).ok()).as_deref()
+}
+
 fn stop_at(point: &str) {
-    if std::env::var(STOP_AT).is_ok_and(|p| p == point) {
+    if stop_point() == Some(point) {
         println!("{REACHED}");
         std::io::stdout().flush().unwrap();
         loop {

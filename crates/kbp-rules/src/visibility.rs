@@ -91,7 +91,7 @@ impl Reader {
 }
 
 /// AIに送ってよいか。一括の値と、それと逆の値を持つプロバイダで表すので、同じ意味の値は必ず等しい
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ai {
     all: Permit,
     opposite: BTreeSet<Provider>,
@@ -159,7 +159,7 @@ impl Ai {
 }
 
 /// 公開範囲の値
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Scope {
     pub ai: Ai,
     pub external: External,

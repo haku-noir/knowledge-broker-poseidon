@@ -1,5 +1,6 @@
 //! 一つの変更の、頼みと結果。保存の側は、結果を順に当て、一度に確定する。
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -8,7 +9,8 @@ use crate::ids::{Time, Ulid};
 use crate::names::names;
 use crate::objects::{Obj, number};
 use crate::reason::Reason;
-use crate::visibility::Ai;
+use crate::visibility::{self, Ai};
+use crate::written::New;
 
 names! {
     /// 変更の操作
@@ -17,6 +19,8 @@ names! {
         ActorAdd = "actor add",
         ActorLink = "actor link",
         Capture = "capture",
+        /// 相手の記録の読み直し。人やエージェントの操作ではない
+        Reread = "reread",
     }
     /// 経路
     Channel {
@@ -29,11 +33,15 @@ names! {
         ActorAdded = "actor_added",
         /// 担当を結んだ。同じく、外へは返さない
         ActorLinked = "actor_linked",
+        /// KBPのものの公開範囲が変わった
+        Visibility = "visibility",
     }
     /// 文章が、対象のどの項目か
     Field {
         /// 担当の名前
         Name = "name",
+        /// 公開範囲を変えた理由
+        Reason = "reason",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -145,6 +153,13 @@ pub enum Change {
     },
     /// WMHを読む自動処理の担当を決める。これで、WMHにつないだ領域になる
     Automation(Ulid),
+    /// KBPのものに、値と元を付ける。値の計算は、保存の側が、元の今の値で行う
+    Create(BTreeMap<Obj, New>),
+    /// 値を変え、元にしたすべてへ伝える。伝える範囲は、保存の側が決める。`reason` は、文章のID
+    Values {
+        events: Vec<visibility::Event<Obj>>,
+        reason: Option<Ulid>,
+    },
     Event(Event),
 }
 

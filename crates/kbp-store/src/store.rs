@@ -1,25 +1,30 @@
 //! DBの場所と、作り方、開き方。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kbp_rules::actors::{Actors, Caller};
-use kbp_rules::change::{EventKind, Outcome, Request};
-use kbp_rules::ids::Ulid;
+use kbp_rules::actors::{Actors, By, Caller};
+use kbp_rules::change::{EventKind, Operation, Outcome, Request};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::Obj;
 use kbp_rules::setup::First;
+use kbp_rules::visibility::{self, Ledger, Scope};
+use kbp_rules::written::{New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
 
-use crate::change::{Key, apply, read_actors, seen};
+use crate::change::{Entry, Key, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::schema::schema;
-use crate::{ChangeError, Done, SCHEMA_VERSION, Settings, StoreError};
+use crate::scopes::{self, Values};
+use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -31,9 +36,27 @@ const DB: &str = "kbp.sqlite3";
 const UNFINISHED: &str = "kbp.sqlite3.init-";
 
 /// 変更を決めるときに読めるもの。どれも、変更と同じ取引の中の、一つの時点の内容
-pub struct Now {
+pub struct Now<'a> {
     pub actors: Actors,
     pub caller: Caller,
+    tx: &'a Transaction<'a>,
+}
+
+impl Now<'_> {
+    /// 公開範囲の今の値。知らなければ `None`
+    pub fn value(&self, obj: Obj) -> Result<Option<Scope>, StoreError> {
+        scopes::value(self.tx, obj)
+    }
+
+    /// これから書くものの値。`Change::Create` で書くものと、同じ計算をする
+    pub fn written(&self, new: &BTreeMap<Obj, New>) -> Result<BTreeMap<Obj, Written>, ChangeError> {
+        scopes::values(self.tx, new)
+    }
+
+    /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
+    pub fn ledger(&self, roots: &[Obj]) -> Result<Ledger<Obj>, StoreError> {
+        scopes::ledger(self.tx, roots)
+    }
 }
 
 /// 一つの領域の保存先。作っただけでは、何も開かない
@@ -72,7 +95,7 @@ impl Store {
         let named = request.given.named()?;
         named.for_init()?;
         let key = Key::new(request, &named, None, input);
-        fs::create_dir_all(&self.folder).map_err(StoreError::from)?;
+        fs::create_dir_all(&self.folder)?;
         let deadline = self.deadline();
         let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
         #[cfg(test)]
@@ -86,13 +109,12 @@ impl Store {
         let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
         self.remove_unfinished()?;
         self.create(&generation.to_string(), deadline, |tx| {
-            apply(tx, request, &key, Some(by), outcome, Some(settings))
+            apply(tx, request, &key, by, outcome, Some(settings))
         })
         .map(Done::Applied)
-        .map_err(|error| {
+        .inspect_err(|_| {
             // 残っても次の `init` が消すので、元の失敗を伝える
             let _ = self.remove_unfinished();
-            error.into()
         })
     }
 
@@ -109,6 +131,69 @@ impl Store {
         decide: impl FnOnce(&Now) -> Result<Outcome, E>,
     ) -> Result<Done, ChangeError> {
         let named = request.given.named()?;
+        self.locked(|tx| {
+            let mut actors = read_actors(tx)?;
+            let caller = actors.caller(named, request.checked)?;
+            let (by, key) = (
+                caller.by,
+                Key::new(request, &caller.named, Some(caller.by), input),
+            );
+            if let Some(reply) = seen(tx, request.op, &key)? {
+                return Ok(Done::Replayed(reply));
+            }
+            let mut outcome = actors.begin(&caller, request)?;
+            let now = Now { actors, caller, tx };
+            let decided = decide(&now).map_err(Into::into)?;
+            outcome.changes.extend(decided.changes);
+            outcome.items.extend(decided.items);
+            #[cfg(test)]
+            crate::stop::at("change:decided");
+            apply(tx, request, &key, by, outcome, None).map(Done::Applied)
+        })
+    }
+
+    /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。値が変わったKBPのものを返す。
+    ///
+    /// 人やエージェントの操作ではないので、操作した人は、自動処理の担当か、「いない」になる。
+    /// 値が一つも変わらなければ、確かめた日時だけを新しくし、操作としては残さない。`at` は、
+    /// 相手に尋ねる前の時刻。`resync` は、相手が控えから戻ったとき
+    pub fn reread(
+        &self,
+        op: Ulid,
+        at: Time,
+        read: Vec<(Obj, Scope)>,
+        resync: bool,
+    ) -> Result<Vec<Obj>, ChangeError> {
+        let events = read.into_iter().map(|(obj, value)| match resync {
+            true => visibility::Event::Resync(obj, value),
+            false => visibility::Event::Reread(obj, value),
+        });
+        let (events, at): (Vec<_>, _) = (events.collect(), millis(at)?);
+        self.locked(|tx| {
+            let mut values = Values::new(tx, op.to_string(), at);
+            values.apply(&events, None)?;
+            if values.changed() {
+                let entry = Entry {
+                    op,
+                    operation: Operation::Reread,
+                    key: None,
+                    by: read_actors(tx)?.automation.map(By::Wmh),
+                    channel: None,
+                    source: None,
+                    at,
+                };
+                let (items, settings) = (Vec::new(), None);
+                entry.write(tx, &Reply { items, settings })?;
+            }
+            Ok(values.record()?)
+        })
+    }
+
+    /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、何も残さない
+    fn locked<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> Result<T, ChangeError>,
+    ) -> Result<T, ChangeError> {
         if !exists(&self.folder)? {
             return Err(StoreError::Missing.into());
         }
@@ -117,31 +202,16 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("change:locked");
         let mut conn = self.open_to_write(deadline)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(test)]
         crate::stop::at("change:begun");
-        let mut actors = read_actors(&tx)?;
-        let caller = actors.caller(named, request.checked)?;
-        let key = Key::new(request, &caller.named, Some(caller.by), input);
-        if let Some(reply) = seen(&tx, request.op, &key)? {
-            return Ok(Done::Replayed(reply));
-        }
-        let mut outcome = actors.begin(&caller, request)?;
-        let by = Some(caller.by);
-        let decided = decide(&Now { actors, caller }).map_err(Into::into)?;
-        outcome.changes.extend(decided.changes);
-        outcome.items.extend(decided.items);
-        #[cfg(test)]
-        crate::stop::at("change:decided");
-        let reply = apply(&tx, request, &key, by, outcome, None)?;
+        let done = work(&tx)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
-        tx.commit().map_err(StoreError::from)?;
+        tx.commit()?;
         #[cfg(test)]
         crate::stop::at("change:committed");
-        Ok(Done::Applied(reply))
+        Ok(done)
     }
 
     /// 担当の一覧。WMHで種別を確かめる要があるかも、これで分かる
@@ -224,8 +294,8 @@ impl Store {
         &self,
         generation: &str,
         deadline: Instant,
-        fill: impl FnOnce(&Transaction) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+        fill: impl FnOnce(&Transaction) -> Result<T, ChangeError>,
+    ) -> Result<T, ChangeError> {
         let unfinished = self.folder.join(format!("{UNFINISHED}{generation}"));
         File::create_new(&unfinished)?;
         #[cfg(test)]
@@ -259,7 +329,7 @@ impl Store {
         crate::stop::at("init:ready");
         // 鍵を取らない操作が、作っている間にファイルを置いたかもしれない
         if self.check_files() != Err(StoreError::Missing) {
-            return Err(unavailable("作っている間に、DBのファイルが置かれた"));
+            return Err(unavailable("作っている間に、DBのファイルが置かれた").into());
         }
         #[cfg(test)]
         crate::stop::at("init:checked");
@@ -270,10 +340,10 @@ impl Store {
         // もう置いたので、確かめられないだけの失敗を `busy` とは返さない
         match self.position() {
             Ok(found) if found.generation.to_string() == generation => Ok(filled),
-            Ok(_) => Err(unavailable("作ったDBに、別のDBの内容が混ざった")),
-            Err(_) => Err(unavailable(
-                "作ったDBを確かめられない。もう作れているかもしれない",
-            )),
+            Ok(_) => Err(unavailable("作ったDBに、別のDBの内容が混ざった").into()),
+            Err(_) => {
+                Err(unavailable("作ったDBを確かめられない。もう作れているかもしれない").into())
+            }
         }
     }
 
@@ -395,6 +465,7 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), StoreError> {
         ("synchronous", 2), // FULL。確定した変更を、停電でも失わない
         ("fullfsync", 1),   // macOSで、記憶装置まで届いたことを確かめる
         ("checkpoint_fullfsync", 1),
+        ("cache_size", -65536), // 64 MB。一つの操作の変更が、途中で溢れないようにする
     ] {
         conn.pragma_update(None, name, value)?;
         let now: i64 = conn.pragma_query_value(None, name, |r| r.get(0))?;

@@ -1,6 +1,9 @@
 //! 断る理由。渡された値も文章も持たない（KBP-11）。
 
+use alloc::vec::Vec;
+
 use crate::names::names;
+use crate::objects::Obj;
 
 names! {
     /// 断る理由の記号（約束1章）
@@ -55,6 +58,8 @@ reasons! {
     /// 初めの人が人でないか、自動処理の担当が自動処理でない
     WrongKind,
     KindUnknown,
+    /// 元にした資料の値を知らない
+    SourceUnknown,
     OpMismatch,
     Resync,
 }
@@ -116,6 +121,11 @@ impl Reason {
             Self::KindDiffers => (Blocked, Some(40), "人、エージェント、自動処理の種別が違う"),
             Self::WrongKind => (InvalidInput, None, "担当の種別が、求められたものと違う"),
             Self::KindUnknown => (Unavailable, None, "担当の種別を、WMHで確かめられない"),
+            Self::SourceUnknown => (
+                Unavailable,
+                Some(8),
+                "元にした資料の公開範囲を確かめられないので、書けない",
+            ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
         }
@@ -140,6 +150,23 @@ impl Reason {
             Self::MissingActor => Some("as"),
             Self::MissingAutomation => Some("automation"),
             _ => None,
+        }
+    }
+}
+
+/// 断った結果。何も変えない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reject {
+    pub reason: Reason,
+    /// 断る原因になった対象
+    pub refs: Vec<Obj>,
+}
+
+impl From<Reason> for Reject {
+    fn from(reason: Reason) -> Self {
+        Self {
+            reason,
+            refs: Vec::new(),
         }
     }
 }

@@ -3,12 +3,10 @@
 //! 値の文字は、ここでだけ解釈する。SQLiteのJSONの関数は、同じ項目が二度あると、ほかの部品と違う
 //! 方を読む。
 
-use std::collections::BTreeMap;
 use std::fmt;
 
-use kbp_rules::visibility::{Ai, Permit, Provider};
+use kbp_rules::visibility::{Ai, Permit, Provider, Scope};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
-use serde_json::json;
 
 /// 外から受け取る値。同じ項目が二度あるもの、知らない項目、`allow` と `deny` のほかの値は断る
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,12 +101,24 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Once<T> {
 
 /// 値を、決まった並びの文字にする。同じ値は、必ず同じ文字になる
 pub(crate) fn ai_text(ai: &Ai) -> String {
-    let except = ai.except().map(|(name, own)| (name.as_str(), own.name()));
-    json!({"all": ai.all().name(), "except": except.collect::<BTreeMap<_, _>>()}).to_string()
+    // どの名前にも、引用符や、加工の要る文字は入らない
+    let mut text = format!(r#"{{"all":"{}","except":{{"#, ai.all().name());
+    for (at, (name, own)) in ai.except().enumerate() {
+        let comma = if at == 0 { "" } else { "," };
+        text += comma;
+        text += &format!(r#""{}":"{}""#, name.as_str(), own.name());
+    }
+    text + "}}"
 }
 
 /// 保存した値を読む。`ai_text` が書いた形でなければ `None`
 pub(crate) fn read_ai(text: &str) -> Option<Ai> {
     let GivenAi(ai) = serde_json::from_str(text).ok()?;
     (ai_text(&ai) == text).then_some(ai)
+}
+
+/// `scope_changes` に残す、一組の値
+pub(crate) fn scope_text(own: &Scope) -> String {
+    let (ai, external) = (ai_text(&own.ai), own.external.name());
+    format!(r#"{{"ai":{ai},"external":"{external}"}}"#)
 }

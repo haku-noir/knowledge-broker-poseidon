@@ -4,6 +4,17 @@ use core::fmt;
 
 const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// 文字から値を引く表。使わない文字は32。1万件を読むときに、端から探すと遅い
+const VALUES: [u8; 256] = {
+    let mut all = [32; 256];
+    let mut at = 0;
+    while at < 32 {
+        all[DIGITS[at as usize] as usize] = at;
+        at += 1;
+    }
+    all
+};
+
 /// ULID。文字では、大文字の26文字で書く
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ulid(u128);
@@ -18,17 +29,19 @@ impl Ulid {
         if text.len() != 26 || text.as_bytes()[0] > b'7' {
             return None;
         }
-        let digit = |byte| DIGITS.iter().position(|own| *own == byte);
-        let mut digits = text.bytes().map(digit);
-        let bits = digits.try_fold(0, |bits, own| Some((bits << 5) | own? as u128))?;
+        let mut digits = text.bytes().map(|byte| VALUES[usize::from(byte)]);
+        let bits = digits.try_fold(0, |bits, own| {
+            (own < 32).then_some((bits << 5) | u128::from(own))
+        })?;
         Some(Self(bits))
     }
 }
 
 impl fmt::Display for Ulid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut digits = (0..26).rev().map(|at| (self.0 >> (at * 5)) as usize & 31);
-        digits.try_for_each(|own| write!(f, "{}", DIGITS[own] as char))
+        let digits: [u8; 26] =
+            core::array::from_fn(|at| DIGITS[(self.0 >> ((25 - at) * 5)) as usize & 31]);
+        f.write_str(core::str::from_utf8(&digits).map_err(|_| fmt::Error)?)
     }
 }
 

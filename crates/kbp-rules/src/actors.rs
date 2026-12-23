@@ -292,7 +292,7 @@ impl Actors {
                         *linked = Some(*to);
                     }
                 }
-                Change::Text(_) | Change::Event(_) => {}
+                _ => {}
             }
         }
     }

@@ -19,6 +19,7 @@ use rusqlite::types::Value as Cell;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::change::{read_reply, reply_text};
 use crate::value::{ai_text, read_ai};
 use crate::{ChangeError, Done, GivenAi, Position, Reply};
 
@@ -26,12 +27,12 @@ type Changed = Result<Done, ChangeError>;
 
 const OWNER: &str = "架空の持ち主";
 /// 送り直す操作のID
-const OP: &str = "01QAP8QZ00NT9TMWC8GWBJWW7E";
+pub const OP: &str = "01QAP8QZ00NT9TMWC8GWBJWW7E";
 const OWNER_AT_WMH: &str = "01QAP30VM0M9AH7HZ0YVNAG2HK";
-const AUTOMATION: &str = "01QAP386009DMAPE27ZVD7TV32";
+pub const AUTOMATION: &str = "01QAP386009DMAPE27ZVD7TV32";
 
 /// ほかのプロセスとも重ならないID
-fn fresh() -> Ulid {
+pub fn fresh() -> Ulid {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let time = (now.as_millis() & 0xffff_ffff_ffff) << 80;
@@ -39,7 +40,7 @@ fn fresh() -> Ulid {
     Ulid::from_bits(time | process | u128::from(COUNT.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn id(text: &str) -> Ulid {
+pub fn id(text: &str) -> Ulid {
     Ulid::parse(text).unwrap()
 }
 
@@ -47,7 +48,7 @@ fn name(text: &str) -> Name {
     Name::new(text).unwrap()
 }
 
-fn owner() -> Claim {
+pub fn owner() -> Claim {
     Claim::Name(name(OWNER))
 }
 
@@ -55,7 +56,7 @@ fn at_wmh() -> Claim {
     Claim::Wmh(id(OWNER_AT_WMH))
 }
 
-fn request(operation: Operation, by: Option<Claim>) -> Request {
+pub fn request(operation: Operation, by: Option<Claim>) -> Request {
     Request {
         op: fresh(),
         operation,
@@ -110,7 +111,7 @@ pub fn attempt(store: &Store) -> Result<(), StoreError> {
 }
 
 /// 持ち主の名前を、WMHのActorに結ぶ最初の `actor link`
-fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
+pub fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
     let request = Request {
         op,
         ..request(Operation::ActorLink, Some(by))
@@ -135,7 +136,7 @@ fn capture(store: &Store, request: &Request, input: &Value) -> Changed {
     store.change(request, input, |_| Ok::<_, Reason>(Outcome::default()))
 }
 
-fn applied(changed: Changed) -> Reply {
+pub fn applied(changed: Changed) -> Reply {
     match changed {
         Ok(Done::Applied(reply)) => reply,
         other => panic!("{other:?}"),
@@ -143,14 +144,23 @@ fn applied(changed: Changed) -> Reply {
 }
 
 fn refused(reason: Reason) -> Changed {
-    Err(ChangeError::Refused(reason))
+    Err(ChangeError::Refused(reason.into()))
 }
 
 /// すべての表の、すべての行
-fn dump(store: &Store) -> Vec<String> {
+pub fn dump(store: &Store) -> Vec<String> {
     let read = |conn: &rusqlite::Transaction| -> Result<_, StoreError> {
         let mut all = Vec::new();
-        for table in ["meta", "operations", "texts", "actors", "events"] {
+        for table in [
+            "meta",
+            "operations",
+            "texts",
+            "actors",
+            "events",
+            "scopes",
+            "basis",
+            "scope_changes",
+        ] {
             let mut rows = conn.prepare(&format!("SELECT * FROM {table}"))?;
             let count = rows.column_count();
             let rows = rows.query_map([], |row| {
@@ -303,8 +313,8 @@ fn a_newcomer_adding_itself_is_saved_once() {
 fn kbp_4_a_change_stopped_midway_leaves_all_or_nothing() {
     let dir = TempDir::new("change-stop");
     let named = POINTS.iter().filter(|point| point.starts_with("change:"));
-    // 変更は、担当2つと変化2つ、自動処理の印、結びつけとその変化の、7つ
-    let parts = (1..=7).map(|at| format!("change:part:{at}"));
+    // 書く行は、操作、担当2つと変化2つ、自動処理の印、結びつけとその変化の、8つ
+    let parts = (1..=8).map(|at| format!("change:part:{at}"));
     let points: Vec<String> = named.map(|point| point.to_string()).chain(parts).collect();
     std::thread::scope(|scope| {
         for point in points {
@@ -412,9 +422,6 @@ fn claude() -> Reader {
 /// 残した返事は、どの項目があっても、同じものに読み戻せる
 #[test]
 fn kbp_5_every_field_of_a_reply_is_read_back() {
-    let dir = TempDir::new("reply");
-    let store = patient(&made(&dir, "root"));
-    let own = request(Operation::Capture, Some(owner()));
     let mut kinds = Kind::ALL.into_iter().cycle();
     let items: Vec<Item> = State::ALL
         .into_iter()
@@ -433,15 +440,11 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
             }
         })
         .collect();
-    let first = store.change(&own, &json!({}), |_| {
-        Ok::<_, Reason>(Outcome {
-            changes: Vec::new(),
-            items: items.clone(),
-        })
-    });
-    let reply = applied(first);
-    assert_eq!(reply.items, items);
-    assert_eq!(capture(&store, &own, &json!({})), Ok(Done::Replayed(reply)));
+    for settings in [None, Some(CosmosFile::Created), Some(CosmosFile::Same)] {
+        let items = items.clone();
+        let reply = Reply { items, settings };
+        assert_eq!(read_reply(&reply_text(&reply)), Some(reply));
+    }
 }
 
 fn codex() -> Provider {
@@ -641,7 +644,7 @@ fn kbp_5_overlapping_processes_apply_each_operation_once() {
     assert_eq!(seqs, (1..=2 + 4 * 8).collect::<Vec<_>>());
 }
 
-fn everything(store: &Store) -> Vec<crate::Recorded> {
+pub fn everything(store: &Store) -> Vec<crate::Recorded> {
     let start = Position {
         seq: 0,
         ..store.position().unwrap()
@@ -761,10 +764,10 @@ fn a_position_that_cannot_be_used_asks_for_a_resync() {
     assert_eq!(read(now).unwrap().items, []);
     let generation = id(OTHER_GENERATION);
     for at in [2, u64::MAX].map(|seq| Position { seq, ..now }) {
-        assert_eq!(read(at), Err(ChangeError::Refused(Reason::Resync)));
+        assert_eq!(read(at), refused(Reason::Resync).map(|_| unreachable!()));
     }
     let restored = read(Position { generation, ..now });
-    assert_eq!(restored, Err(ChangeError::Refused(Reason::Resync)));
+    assert_eq!(restored, refused(Reason::Resync).map(|_| unreachable!()));
 }
 
 /// DBを置いた後に確かめられなければ、`busy` ではなく、確定したか分からないと返す。送り直せば決まる

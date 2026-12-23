@@ -11,6 +11,7 @@ mod config;
 mod error;
 mod lock;
 mod schema;
+mod scopes;
 mod store;
 mod value;
 
