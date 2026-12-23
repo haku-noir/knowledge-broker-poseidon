@@ -23,7 +23,7 @@ use rusqlite::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::after::{After, Kept, Known, Tightened, known, unwritten, use_number};
+use crate::after::{After, Done, Kept, Known, Tightened, known, unwritten, use_number};
 use crate::backup::{UNFINISHED, damage, date, problems};
 use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, seen_text, write};
 use crate::changes::position;
@@ -108,6 +108,8 @@ struct Side {
     known: Known,
     generation: Ulid,
     unwritten: Tightened,
+    /// 残っている操作。反映していない行があり得るときだけ読む
+    done: Done,
 }
 
 impl Side {
@@ -119,6 +121,14 @@ impl Side {
         }
         let (rows, ledger) = whole(conn)?;
         let known = known(conn)?;
+        let mut done = Done::new();
+        if known.gap.is_some() {
+            let mut found = conn.prepare("SELECT op_id FROM operations")?;
+            let mut all = found.query([])?;
+            while let Some(row) = all.next()? {
+                done.insert(crate::change::id(row, 0)?);
+            }
+        }
         let mut texts = BTreeMap::new();
         let mut found = conn.prepare("SELECT id, erasures, body FROM texts")?;
         let mut all = found.query([])?;
@@ -141,6 +151,7 @@ impl Side {
             generation: position(conn)?.generation,
             unwritten: unwritten(conn)?.unwrap_or_default(),
             known,
+            done,
         })
     }
 }
@@ -284,7 +295,8 @@ impl Store {
         configure(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
-        let clear = "DELETE FROM backup; DELETE FROM unwritten; UPDATE meta SET note_lost = 0;";
+        let clear = "DELETE FROM backup; DELETE FROM unwritten; 
+                     UPDATE meta SET note_lost = 0, note_gap = NULL;";
         tx.execute_batch(clear)?;
         use_number(&tx, own.plan.floor)?;
         let sql = "UPDATE meta SET generation = ?1, floor = max(floor, ?2)";
@@ -507,7 +519,10 @@ impl Store {
 
         let note = current.as_ref().map(|own| own.known.note.as_ref());
         let kept = Kept::find(self, note, all)?;
-        let mut later = backup.note.as_ref().and_then(|note| kept.later(note));
+        let mut later = backup
+            .note
+            .as_ref()
+            .and_then(|note| kept.later(note, held.known.gap, &held.done));
         if let (Some(later), Some(own)) = (&mut later, &current) {
             later.add(&own.unwritten, &Tightened::new(), []);
         }
@@ -520,7 +535,11 @@ impl Store {
                     .keys()
                     .all(|obj| now.ledger.value(obj).is_some())
                     && then.texts.keys().all(|id| now.texts.contains_key(id)));
-            let noted = own.known.note.as_ref().and_then(|note| kept.unseen(note));
+            let noted = own
+                .known
+                .note
+                .as_ref()
+                .and_then(|note| kept.unseen(note, own.known.gap, &own.done));
             noted.or_else(|| older.then(Later::default))
         });
         let limits = all.iter().map(|own| own.limit);

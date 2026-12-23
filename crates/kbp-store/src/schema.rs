@@ -40,6 +40,9 @@ CREATE TABLE meta(
   note_id        TEXT CHECK (length(note_id) = 26),
   note_n         INTEGER CHECK (note_n >= 1),
   note_chain     TEXT CHECK (length(note_chain) = 32),
+  -- DBに反映していない行の始めの位置。このDBが覚えていなかった行が見つかってから、控えから戻し終える
+  -- まで残す。なければ空
+  note_gap       INTEGER CHECK (note_gap >= 1),
   -- 記録を始めた回数と、前の記録が失われたことを、まだ知らせていないか
   note_starts    INTEGER NOT NULL DEFAULT 0 CHECK (note_starts >= 0),
   note_lost      INTEGER NOT NULL DEFAULT 0 CHECK (note_lost IN (0, 1)),

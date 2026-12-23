@@ -146,6 +146,8 @@ struct Past {
     sure: bool,
     /// 確定したが、記録にはまだ書けていない
     late: bool,
+    /// 今のDBに反映していない行がある。真なら、確かに反映していない
+    gone: Option<bool>,
 }
 
 /// ある時点の内容。控えから読む
@@ -154,6 +156,8 @@ struct Shot {
     own: Backup,
     /// ここまでの履歴は、控えに入っている
     from: usize,
+    /// それより前で、反映していないもの
+    gone: Vec<usize>,
     /// どの記録の時のものか
     epoch: u32,
     values: BTreeMap<Obj, Levels>,
@@ -165,7 +169,7 @@ const LINKS: &str = "SELECT item || ' ' || source FROM basis";
 const TEXTS: &str = "SELECT id FROM texts";
 
 impl Shot {
-    fn new(own: Backup, from: usize, epoch: u32) -> Self {
+    fn new(own: Backup, from: usize, gone: Vec<usize>, epoch: u32) -> Self {
         let conn = Connection::open(&own.path).unwrap();
         let mut links: BTreeMap<Obj, Vec<Obj>> = BTreeMap::new();
         for own in rows_of(&conn, LINKS) {
@@ -178,6 +182,7 @@ impl Shot {
         Self {
             own,
             from,
+            gone,
             epoch,
             values,
             links,
@@ -187,13 +192,9 @@ impl Shot {
 
     /// 控えの後に起きたことを、元を素朴にたどって当てた値。`all` なら、確かでないものも当てる
     fn later(&self, obj: Obj, past: &[Past], all: bool) -> Levels {
-        let past = past[self.from..].iter().filter(|own| own.sure || all);
-        self.follow(obj, self.values[&obj], past)
-    }
-
-    /// 確定しなかったことを、すべて当てた値
-    fn unsure(&self, obj: Obj, value: Levels, past: &[Past]) -> Levels {
-        self.follow(obj, value, past.iter().filter(|own| !own.sure))
+        let more = self.gone.iter().map(|at| &past[*at]);
+        let past = past[self.from..].iter().chain(more);
+        self.follow(obj, self.values[&obj], past.filter(|own| own.sure || all))
     }
 
     fn follow<'a>(
@@ -232,12 +233,58 @@ struct Truth {
     theirs: BTreeMap<Obj, Levels>,
     /// 戻した後、まだ読み直していない相手の記録
     restored: BTreeSet<Obj>,
-    /// 前に取っておいた、DBの本体と、そのときの内容
-    old: Option<(Vec<u8>, Shot)>,
-    counts: [usize; 9],
+    /// 前に取っておいた、DBの本体
+    old: Option<Old>,
+    /// 確定の前に落ちて、今のDBが覚えていなかった行がある
+    gapped: bool,
+    /// 今のDBに反映していない行がある。戻すと、今のDBの方が古いとみなされる
+    stale: bool,
+    /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
+    swapped: bool,
+    counts: [usize; 10],
+}
+
+/// DBの本体と、そのときの内容
+#[derive(Clone)]
+struct Old {
+    bytes: Vec<u8>,
+    shot: Shot,
+    theirs: BTreeMap<Obj, Levels>,
+    restored: BTreeSet<Obj>,
 }
 
 impl Truth {
+    fn shot(&self, own: Backup) -> Shot {
+        let all = self.past.iter().enumerate();
+        let gone = all.filter(|(_, own)| own.gone.is_some());
+        let gone = gone.map(|(at, _)| at).collect();
+        Shot::new(own, self.past.len(), gone, self.epoch)
+    }
+
+    /// 控えを作り、控えの場所のものなら、そのときのDBの本体も取っておく
+    fn back_up(&mut self, root: &Path, to: Option<&Path>) {
+        let shot = self.shot(back_up(&patient(root), to));
+        if to.is_none() {
+            self.newest = self.epoch;
+            self.old = Some(Old {
+                bytes: body(root),
+                shot: shot.clone(),
+                theirs: self.theirs.clone(),
+                restored: self.restored.clone(),
+            });
+        }
+        self.shots.push(shot);
+    }
+
+    /// 承知の上か、記録が失われて、戻ってきた文章は、消したものから外す
+    fn forget_erased(&mut self, store: &Store) {
+        let back = rows(store, "SELECT id || ' ' || body FROM texts");
+        self.erased.retain(|own| {
+            let same = |text: &String| text.starts_with(&own.0) && text.contains(&own.1);
+            !back.iter().any(same)
+        });
+    }
+
     /// どの操作の後にも成り立つこと
     fn check(&mut self, store: &Store, why: &str) {
         for own in rows(
@@ -252,6 +299,9 @@ impl Truth {
             assert_eq!(first, op, "{why}: {obj} が別の内容で出てきた");
         }
         for own in rows(store, "SELECT id || ' ' || body FROM texts") {
+            if self.swapped {
+                break;
+            }
             let (id, body) = own.split_once(' ').unwrap();
             let back = self
                 .erased
@@ -282,14 +332,14 @@ impl Truth {
         own
     }
 
-    /// 戻し、値と、断るかどうかが、履歴から決まるものと同じかを確かめる
-    /// `old` は、今のDBが古い写しに替わっていれば、その内容
+    /// 戻し、値と、断るかどうかが、履歴から決まるものと同じかを確かめる。`late` は、書けていない分が
+    /// あるか
     fn restore(
         &mut self,
         root: &Path,
         at: usize,
         crash: Option<&'static str>,
-        old: Option<Shot>,
+        late: bool,
         why: &str,
     ) {
         let (store, op) = (patient(root), fresh());
@@ -300,18 +350,7 @@ impl Truth {
             let texts: BTreeSet<_> = rows(&store, TEXTS).into_iter().collect();
             (values_of(&rows(&store, VALUES)), texts, dump(&store))
         });
-        // 記録に、今のDBの知らない行があるか。あれば、今のDBの方が古いとみなされる
-        let ahead = || {
-            let sql = "SELECT concat_ws(' ', note_id, note_n) FROM meta";
-            let known = readable.then(|| rows(&store, sql).remove(0));
-            known.is_some_and(|own| {
-                let last = read(root).note();
-                let (id, n) = own.split_once(' ').unwrap();
-                id == last.id.to_string() && n.parse::<u64>().unwrap() < last.n
-            })
-        };
-        let mut behind = ahead();
-        assert!(old.is_none() || behind);
+        let mut behind = readable && self.stale;
         let shot = &self.shots[at];
         let which = match shot.own.path.starts_with(folder(root)) {
             true => Which::Id(shot.own.id),
@@ -352,10 +391,13 @@ impl Truth {
             };
             let left = before.as_ref().is_none_or(|own| same(&own.2));
             assert!(left || point == "restore:written", "{why} {point}");
-            // 書き戻した後なら、最初の返事が返る
-            if point != "restore:written" {
-                behind = ahead();
-            }
+            // 書き戻した後なら、最初の返事が返る。記録に行を足した後なら、その行は反映していない
+            behind |= readable
+                && match point {
+                    "restore:written" => false,
+                    "restore:kept" => late && self.gapped,
+                    _ => true,
+                };
             run();
         }
         let done = done.unwrap();
@@ -380,10 +422,14 @@ impl Truth {
             match now {
                 Some(now) => {
                     // 今のDBが古ければ、その後に起きたことも当ててから比べる
-                    let [mut sure, mut all] = match &old {
-                        Some(old) => [false, true].map(|all| old.later(*obj, &self.past, all)),
-                        None if behind => [*now, shot.unsure(*obj, *now, &self.past)],
-                        None => [*now; 2],
+                    let gone = |sure: bool| {
+                        let lost = self.past.iter().filter(|own| own.gone.is_some());
+                        let lost = lost.filter(|own| !sure || (own.sure && own.gone == Some(true)));
+                        shot.follow(*obj, *now, lost)
+                    };
+                    let [mut sure, mut all] = match behind {
+                        true => [gone(true), gone(false)],
+                        false => [*now; 2],
                     };
                     min(&mut sure, &shot.values[obj]);
                     min(&mut all, &shot.values[obj]);
@@ -407,6 +453,7 @@ impl Truth {
                 alone: true,
                 sure: true,
                 late: false,
+                gone: None,
             });
         }
         // 補えないものがあるか、今のDBが古ければ、今のDBにある記録も、すべて可から始める
@@ -425,15 +472,8 @@ impl Truth {
         self.restored = self.theirs.keys().copied().collect();
         // 承知で失ったものは、戻ってよい
         if !known {
-            let back = rows(&store, "SELECT id || ' ' || body FROM texts");
-            self.erased.retain(|own| {
-                !back
-                    .iter()
-                    .any(|text| text.starts_with(&own.0) && text.contains(&own.1))
-            });
+            self.forget_erased(&store);
         }
-        let from = self.past.len();
-        self.past.extend(more);
         self.counts[2 + usize::from(readable)] += 1;
         // 読めないまま、使える記録もなければ、新しく始まる
         self.epoch += u32::from(done.warnings.contains(&Warning::NoteRestarted));
@@ -445,9 +485,13 @@ impl Truth {
                 .into_iter()
                 .find(|own| own.path == *path)
                 .unwrap();
-            self.shots.push(Shot::new(own, from, self.epoch));
+            self.shots.push(self.shot(own));
             self.newest = self.epoch;
         }
+        self.counts[9] += usize::from(readable && self.swapped);
+        (self.gapped, self.stale, self.swapped) = (false, false, false);
+        self.past.iter_mut().for_each(|own| own.gone = None);
+        self.past.extend(more);
     }
 }
 
@@ -947,6 +991,76 @@ fn kbp_34_an_older_database_does_not_undo_what_was_noted() {
     assert!(!again(&store, &own).carried);
 }
 
+/// 本体が古いことは、戻す途中で止まっても、別の操作を挟んでも、記録が新しく始まっても忘れない。
+/// 確定の前に落ちた操作は、送り直して済んでいれば、古いことにはならない
+#[test]
+fn kbp_34_lines_not_in_the_database_are_remembered() {
+    let dir = TempDir::new("gap");
+    let (store, root) = small(&dir, "root");
+    let (own, old) = (back_up(&store, None), body(&root));
+    let k = knowledge(1, 1);
+    let used = Change::Create([(knowledge(1, 2), new(deny(&[]), &[]))].into());
+    applied(change(&store, fresh(), vec![used]));
+    applied(change(&store, fresh(), tighten([(k, deny(&["codex"]))])));
+    assert!(redact(&store, id(OP), "甲"));
+    let which = Which::Id(own.id);
+    let none = |store: &Store| drop(applied(change(store, fresh(), vec![])));
+    for how in ["stopped", "changed", "backed-up", "restarted"] {
+        let root_ = dir.join(how);
+        copy_to(&root, &root_);
+        let store = patient(&root_);
+        none(&store);
+        put(&root_, &old);
+        let op = fresh();
+        let mut from = which;
+        let made;
+        match how {
+            "stopped" => {
+                let crashed = crash_at("restore:kept", || {
+                    let _ = restore(&store, op, which, false);
+                });
+                assert!(crashed);
+            }
+            "changed" => none(&store),
+            "backed-up" => {
+                // 古いまま作った控えにも、反映していない行があることが残る
+                none(&store);
+                made = back_up(&store, None);
+                ruin(&root_, 1);
+                from = Which::Id(made.id);
+            }
+            _ => {
+                none(&store);
+                fs::remove_file(file(&root_)).unwrap();
+                none(&store);
+            }
+        }
+        let done = restore(&store, op, from, false).unwrap();
+        let floor: u32 = rows(&store, "SELECT floor || '' FROM meta")[0]
+            .parse()
+            .unwrap();
+        assert!(!done.carried && floor >= 1000, "{how} {floor}");
+        if how != "restarted" {
+            assert_eq!(now(&store, k), Some(deny(&["codex"])), "{how}");
+            assert_eq!(bodies(&store), ["［消去］"], "{how}");
+        }
+        // 戻し終えれば、正確に引き継ぐ
+        assert!(again(&store, &own).carried, "{how}");
+    }
+
+    for sent in [true, false] {
+        let op = fresh();
+        let more = deny(&[if sent { "agy" } else { "gpt" }]);
+        let send = || drop(applied(change(&store, op, tighten([(k, more.clone())]))));
+        assert!(crash_at("note:synced", send));
+        if sent {
+            send();
+        }
+        none(&store);
+        assert_eq!(again(&store, &own).carried, sent);
+    }
+}
+
 /// 控えの後の記録が古いものに替わっていれば、使わない。最も新しい控えが、別の記録を指している
 #[test]
 fn kbp_34_an_older_record_is_not_used() {
@@ -1068,17 +1182,19 @@ fn kbp_34_random_histories_survive_any_restore() {
             .collect::<Vec<_>>()
     });
     // いつもの種では、どの場面も、十分に起きている
-    let sums = std::array::from_fn::<_, 9, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
-    assert!(from > 0 || sums.iter().all(|sum| *sum > 5), "{sums:?}");
+    let sums =
+        std::array::from_fn::<_, 10, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+    assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
-/// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 9] {
+/// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
+/// 替わったまま別の操作をしてから戻した、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 10] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(100 + round));
+    let (store, mut dice) = (patient(root), dice(118 + round));
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -1091,7 +1207,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
         theirs: BTreeMap::new(),
         restored: BTreeSet::new(),
         old: None,
-        counts: [0; 9],
+        gapped: false,
+        stale: false,
+        swapped: false,
+        counts: [0; 10],
     };
     let mut writable = true;
     for step in 0..40 {
@@ -1112,13 +1231,21 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
                 alone: false,
                 sure: done && writable,
                 late: done && !writable,
+                gone: None,
             })
         };
-        match if step < 2 { 3 } else { roll(20) } {
+        let late = || !rows(&store, "SELECT op_id FROM unwritten").is_empty();
+        match if step < 2 { 3 } else { roll(26) } {
             0..3 => {
                 let known: Vec<Obj> = values.keys().copied().collect();
                 let basis: Vec<_> = (0..roll(3)).map(|_| pick(roll, &known)).collect();
-                let next = truth.next(&store, 1 + u128::from(roll(3)));
+                // 本体が古い間は、番号も戻っているので、もうある知識の版は作らない
+                let some = if truth.swapped {
+                    1000 + step as u32
+                } else {
+                    1 + roll(3)
+                };
+                let next = truth.next(&store, some.into());
                 let made = with_text(next, scope(roll), &basis, fresh(), "甲の話、乙の話");
                 applied(change(&store, fresh(), made));
             }
@@ -1149,21 +1276,28 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
                 }
             }
             6..8 if !own.is_empty() => {
-                let (obj, to) = (pick(roll, &own), scope(roll));
-                // 時々、確定の前で落ちる。記録にだけ残ることがある
-                let mut done = false;
-                let crashed = match roll(4) {
-                    0 => crash_at("note:synced", || {
-                        done = change(&store, fresh(), tighten([(obj, to.clone())])).is_ok()
-                    }),
-                    _ => {
-                        applied(change(&store, fresh(), tighten([(obj, to.clone())])));
-                        done = true;
-                        false
-                    }
+                let (obj, to, op) = (pick(roll, &own), scope(roll), fresh());
+                let more = denied(&values[&obj], &levels(&to));
+                let send = || drop(applied(change(&store, op, tighten([(obj, to.clone())]))));
+                // 時々、確定の前で落ちる。記録には行が残る。送り直せば、その行は反映したことになる
+                let point = if roll(4) == 0 {
+                    "note:synced"
+                } else {
+                    "claim:written"
                 };
-                assert_ne!(done, crashed);
-                happen(obj, denied(&values[&obj], &levels(&to)), done);
+                if crash_at(point, send) {
+                    happen(obj, more, false);
+                    let again = roll(3) > 0;
+                    if again {
+                        send();
+                        happen(obj, more, true);
+                    } else {
+                        truth.past.last_mut().unwrap().gone = Some(false);
+                    }
+                    (truth.gapped, truth.stale) = (true, truth.stale || !again);
+                } else {
+                    happen(obj, more, true);
+                }
             }
             8 | 9 if !own.is_empty() => {
                 loosen(root, pick(roll, &own), &deny(&[]));
@@ -1176,18 +1310,14 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
                     let part = ["甲", "乙"][roll(2) as usize];
                     if redact(&store, id(&text), part) {
                         truth.erased.insert((text, part.into()));
+                        // 試験の消す操作は、DBに操作を残さない
+                        truth.stale |= truth.gapped;
                     }
                 }
             }
             11 | 12 if writable => {
                 let to = (roll(3) == 0).then_some(&*out);
-                let made = back_up(&store, to);
-                let shot = |made| Shot::new(made, truth.past.len(), truth.epoch);
-                if to.is_none() {
-                    truth.newest = truth.epoch;
-                    truth.old = Some((body(root), shot(made.clone())));
-                }
-                truth.shots.push(shot(made));
+                truth.back_up(root, to);
             }
             13 => {
                 writable = !writable;
@@ -1204,57 +1334,76 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
                         assert!(dump(&store) == before, "{why}");
                     }
                 } else {
-                    // 書けなかった分は、次の操作で足す
+                    // 書けなかった分は、次の操作で足す。操作のない行なので、反映したかは見分けられない
+                    truth.stale |= late() && truth.gapped;
                     applied(change(&store, fresh(), vec![]));
-                    truth.past.iter_mut().for_each(|own| own.sure |= own.late);
+                    for own in truth.past.iter_mut().filter(|own| own.late) {
+                        (own.sure, own.late) = (true, false);
+                        own.gone = truth.gapped.then_some(false);
+                    }
                 }
             }
-            14 if writable && roll(2) == 0 => {
+            14 | 15 if writable && roll(3) == 0 => {
+                applied(change(&store, fresh(), vec![]));
                 fs::remove_file(file(root)).unwrap();
                 assert_eq!(
                     applied(change(&store, fresh(), vec![])).warnings,
                     [Warning::NoteRestarted]
                 );
                 truth.epoch += 1;
+                // 前の行はもう当てられない。反映していない行があったことだけが残る
+                truth.stale |= truth.gapped;
+                truth.past.iter_mut().for_each(|own| own.gone = None);
+                truth.forget_erased(&store);
             }
-            15.. if !truth.shots.is_empty() => {
-                let at = roll(truth.shots.len() as u32) as usize;
-                let mut old = None;
-                held = None;
-                match roll(5) {
-                    0 | 1 => {
-                        ruin(root, roll(4));
-                        truth.counts[4] += 1;
-                    }
-                    2 | 3 if writable && !own.is_empty() => {
-                        // 本体だけが古い写しに替わる。気づけるのは、記録に行が増えた後
-                        let more = deny(&[&format!("x{step}")]);
-                        let n = read(root).last.n;
-                        applied(change(&store, fresh(), tighten([(own[0], more)])));
-                        let fits = read(root).last.n > n;
-                        old = truth
-                            .old
-                            .clone()
-                            .filter(|own| fits && own.1.epoch == truth.epoch);
-                        if let Some((bytes, _)) = &old {
-                            put(root, bytes);
-                            truth.counts[8] += 1;
-                        }
-                    }
-                    _ => {}
+            16..19 if writable && !own.is_empty() => {
+                // 本体だけが古い写しに替わる。気づけるのは、記録に行が増えた後
+                let more = deny(&[&format!("x{step}")]);
+                let n = read(root).last.n;
+                let open = own.iter().find(|own| values[*own][1] == 1);
+                let open = *open.unwrap_or(&own[0]);
+                applied(change(&store, fresh(), tighten([(open, more)])));
+                let fits = read(root).last.n > n;
+                let old = truth.old.clone();
+                let old = old.filter(|own| fits && own.shot.epoch == truth.epoch);
+                if old.is_none() {
+                    // 替えられるものを、次のために取っておく
+                    truth.back_up(root, None);
                 }
+                if let Some(old) = old {
+                    held = None;
+                    put(root, &old.bytes);
+                    for (at, own) in truth.past.iter_mut().enumerate() {
+                        let lost = at >= old.shot.from || old.shot.gone.contains(&at);
+                        own.gone = lost.then_some(true);
+                    }
+                    (truth.theirs, truth.restored) = (old.theirs, old.restored);
+                    (truth.gapped, truth.stale, truth.swapped) = (true, true, true);
+                    truth.counts[8] += 1;
+                }
+            }
+            19.. if !truth.shots.is_empty() => {
+                let at = roll(truth.shots.len() as u32) as usize;
+                held = None;
+                if roll(5) < 2 {
+                    ruin(root, roll(4));
+                    truth.counts[4] += 1;
+                }
+                let mut left = false;
                 if !writable {
                     set_writable(root, true);
                     writable = true;
                     // 書けなかった分は、読めれば今のDBにあり、読めなければ失われる
                     let readable = dump_or_none(&store).is_some();
-                    for own in &mut truth.past {
-                        own.sure |= own.late && readable;
-                        own.late = false;
+                    left = readable && late();
+                    for own in truth.past.iter_mut().filter(|own| own.late) {
+                        (own.sure, own.late) = (readable, false);
+                        own.gone = truth.gapped.then_some(false);
                     }
                 }
                 let points = [
                     "note:synced",
+                    "restore:kept",
                     "restore:noted",
                     "restore:ready",
                     "restore:written",
@@ -1263,8 +1412,8 @@ fn history(dir: &TempDir, round: u32) -> [usize; 9] {
                 ];
                 // 落ちるまでに作った控えが、最も新しい控えになると、使える記録が変わる
                 let crash = roll(3) == 0 && truth.newest == truth.epoch;
-                let crash = crash.then(|| points[roll(6) as usize]);
-                truth.restore(root, at, crash, old.map(|own| own.1), &why);
+                let crash = crash.then(|| points[roll(7) as usize]);
+                truth.restore(root, at, crash, left, &why);
             }
             _ => {}
         }

@@ -18,6 +18,7 @@ use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::visibility::{External, Scope};
+use rusqlite::types::Type;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,9 @@ const AFTER: &str = "after.jsonl";
 const FORM: u64 = 1;
 /// 上限を伸ばす先。残りがこの半分を切ったら伸ばす
 const AHEAD: u32 = 1000;
+
+/// DBに残っている操作
+pub(crate) type Done = BTreeSet<Ulid>;
 
 /// 新しく不可になった分。ほかは可の値で書く
 pub(crate) type Tightened = BTreeMap<Obj, Scope>;
@@ -104,7 +108,7 @@ pub(crate) struct Line {
     pub(crate) n: u64,
     /// 前の行の照合値。1行目では、記録の番号の照合値
     pub(crate) chain: String,
-    /// 厳しくしたか、消した操作。いくつかをまとめて足した行と、始めの行では `None`
+    /// この行を書いた操作。前に書けなかった分をまとめて足した行と、始めの行では `None`
     pub(crate) op: Option<Ulid>,
     pub(crate) at: u64,
     /// ここまでの番号を使ってよい
@@ -335,22 +339,32 @@ impl Kept {
         self.id == Some(note.id) && line.is_some_and(|(_, chain)| *chain == note.chain)
     }
 
-    /// `note` の後の行のすべて。その行が、使い続けている記録になければ `None`
-    pub(crate) fn later(&self, note: &Note) -> Option<Later> {
+    /// 控えに反映していない行のすべて。`note` の行が、使い続けている記録になければ `None`
+    pub(crate) fn later(&self, note: &Note, gap: Option<u64>, done: &Done) -> Option<Later> {
         let usable = self.read.is_some() && self.holds(note);
-        usable.then(|| self.since(note.n))
+        usable.then(|| self.missing(note, gap, done).unwrap_or_default())
     }
 
-    /// 今のDBが指す行の後に、行があれば、そのすべて。当てても厳しくなるだけなので、使い続けている
-    /// 記録かは問わない
-    pub(crate) fn unseen(&self, note: &Note) -> Option<Later> {
-        let more = self.lines.last().is_some_and(|(last, _)| last.n > note.n);
-        (more && self.holds(note)).then(|| self.since(note.n))
+    /// 今のDBに反映していない行のすべて。なければ `None`。当てても厳しくなるだけなので、使い続けて
+    /// いる記録かは問わない
+    pub(crate) fn unseen(&self, note: &Note, gap: Option<u64>, done: &Done) -> Option<Later> {
+        match self.holds(note) {
+            true => self.missing(note, gap, done),
+            // 行はもう当てられないが、今のDBが古いことは変わらない
+            false => gap.map(|_| Later::default()),
+        }
     }
 
-    fn since(&self, n: u64) -> Later {
-        let mut all = Later::default();
-        for (line, _) in self.lines.iter().filter(|(line, _)| line.n > n) {
+    /// `note` の後の行と、`gap` から後で、操作がDBに残っていない行。確定の前に落ちた操作でも、
+    /// 送り直して済んでいれば、その行は入らない
+    fn missing(&self, note: &Note, gap: Option<u64>, done: &Done) -> Option<Later> {
+        let lost = |line: &&Line| {
+            let done = line.op.is_some_and(|op| done.contains(&op));
+            line.n > note.n || (gap.is_some_and(|gap| line.n >= gap) && !done)
+        };
+        let mut all = None;
+        for line in self.lines.iter().map(|(line, _)| line).filter(lost) {
+            let all = all.get_or_insert_with(Later::default);
             all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
         }
         all
@@ -376,6 +390,8 @@ pub(crate) struct Known {
     pub(crate) limit: u32,
     pub(crate) note: Option<Note>,
     generation: Ulid,
+    /// DBに反映していない行の始めの位置
+    pub(crate) gap: Option<u64>,
     /// 記録を始めた回数
     starts: i64,
     /// 前の記録が失われたことを、まだ知らせていない
@@ -384,7 +400,7 @@ pub(crate) struct Known {
 
 pub(crate) fn known(conn: &Connection) -> Result<Known, StoreError> {
     let sql = "SELECT number, note_limit, note_id, note_n, note_chain, generation, note_starts,
-                      note_lost FROM meta";
+                      note_lost, note_gap FROM meta";
     conn.query_row(sql, [], |row: &Row| {
         let read = || -> Result<Known, StoreError> {
             let note = match id_or_none(row, 2)? {
@@ -402,6 +418,10 @@ pub(crate) fn known(conn: &Connection) -> Result<Known, StoreError> {
                 generation: id(row, 5)?,
                 starts: row.get(6)?,
                 lost: row.get(7)?,
+                gap: match row.get_ref(8)?.data_type() {
+                    Type::Null => None,
+                    _ => Some(unsigned(row, 8)?),
+                },
             })
         };
         Ok(read())
@@ -471,8 +491,19 @@ impl After {
         let mut changed = false;
         match own.open(&known, store.space.name(), whole || late.is_some(), op) {
             Ok((read, started)) => {
-                let ahead = known.note.as_ref().is_none_or(|own| own.n != read.last.n);
+                let seen = known.note.as_ref().map(|own| own.n);
+                let ahead = seen != Some(read.last.n);
                 own.read = Some(read);
+                // 最後の行まで覚えると、反映していない行があることを忘れるので、始めの位置を残す。
+                // 新しく始めた記録では、始めの行から後とする。前の行はもう当てられないが、番号は飛ばす
+                let gap = match started {
+                    true => known.gap.map(|_| 1),
+                    false => known.gap.or(seen.filter(|_| ahead).map(|n| n + 1)),
+                };
+                if gap != known.gap {
+                    let gap = gap.map(i64::try_from).transpose().map_err(|_| broken())?;
+                    write(&tx, "UPDATE meta SET note_gap = ?1", [gap])?;
+                }
                 if started {
                     own.lost |= known.note.is_some();
                     let sql = "UPDATE meta SET note_starts = note_starts + 1, note_lost = ?1";
@@ -658,15 +689,14 @@ impl After {
         if self.replaced && now.number > self.number {
             return Err(Reason::NumbersRunOut.into());
         }
+        // 上限を伸ばすだけの行にも、操作を書く。後で、反映した行かを見分けられる
+        let op = own.as_ref().map(|own| own.op);
         let own = own.filter(|own| !own.tightened.is_empty());
         if own.is_none() && extended(now.number, now.limit) == now.limit {
             return Ok(());
         }
-        let (op, tightened) = own
-            .as_ref()
-            .map(|own| (own.op, tightening(own.tightened.clone())))
-            .unzip();
-        if self.append(tx, op, tightened.unwrap_or_default(), now.number)? {
+        let more = own.as_ref().map(|own| tightening(own.tightened.clone()));
+        if self.append(tx, op, more.unwrap_or_default(), now.number)? {
             return Ok(());
         }
         if let Some(own) = own {
