@@ -13,6 +13,7 @@ pub mod ids;
 mod names;
 pub mod objects;
 pub mod reason;
+pub mod restore;
 pub mod setup;
 pub mod visibility;
 pub mod written;

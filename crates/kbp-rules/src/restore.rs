@@ -1,0 +1,212 @@
+//! 控えから戻すときの判断（`docs/detail.md` の9章「控えから戻す」）。
+//!
+//! 今のDBにある対象は今のDBで、ほかは控えの後の記録で補う。今のDBが読めても、記録は要る。古い控えに
+//! 戻した後で新しい控えに戻すと、今のDBにない対象が、控えから戻ってくるため。
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+use crate::actors::{Actor, ActorKind, Actors, By, Named, Origin};
+use crate::change::Request;
+use crate::ids::{Time, Ulid};
+use crate::objects::Obj;
+use crate::reason::Reason;
+use crate::visibility::{Ledger, Scope};
+
+/// 続けて使ってきた記録がないときに、1日あたりに飛ばす番号
+const PER_DAY: u64 = 100_000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// 文章の、消した回数と、今の中身の照合値
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Text {
+    pub erasures: u32,
+    pub body: [u8; 32],
+}
+
+/// 控えか、今のDBが持つもの
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contents {
+    pub ledger: Ledger<Obj>,
+    pub texts: BTreeMap<Ulid, Text>,
+    /// 使った最も大きい番号
+    pub number: u32,
+}
+
+/// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Later {
+    /// 元にしたすべてへ伝える
+    pub tightened: BTreeMap<Obj, Scope>,
+    /// その対象だけに効く
+    pub alone: BTreeMap<Obj, Scope>,
+    pub redacted: BTreeSet<Ulid>,
+}
+
+impl Later {
+    pub fn add(
+        &mut self,
+        tightened: &BTreeMap<Obj, Scope>,
+        alone: &BTreeMap<Obj, Scope>,
+        redacted: impl IntoIterator<Item = Ulid>,
+    ) {
+        for (all, more) in [(&mut self.tightened, tightened), (&mut self.alone, alone)] {
+            for (obj, own) in more {
+                let sum = all.entry(*obj).or_insert(Scope::OPEN);
+                *sum = sum.combine(own);
+            }
+        }
+        self.redacted.extend(redacted);
+    }
+}
+
+/// 判断に要ること
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given {
+    pub backup: Contents,
+    /// 今のDBが読めなければ `None`
+    pub current: Option<Contents>,
+    /// 控えが指す行が、使い続けている記録になければ `None`
+    pub later: Option<Later>,
+    /// 控えと、残っている記録から分かる、最も大きい、使ってよい番号の上限
+    pub limit: u32,
+    /// 控えを作った日時と、今
+    pub made: Time,
+    pub now: Time,
+}
+
+/// 対象の、戻した後の値。相手の記録では、相手から最後に読んだ値も決める
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub ours: Scope,
+    pub theirs: Option<Scope>,
+}
+
+/// 文章の直し方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    /// 今のDBの内容に替える
+    Current,
+    /// 全体を消す
+    Erase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// 控えにある対象のすべて
+    pub values: BTreeMap<Obj, Value>,
+    /// 直す文章だけ
+    pub texts: BTreeMap<Ulid, Fix>,
+    /// ここまでの番号は、どの対象でも、もう使ったものとする
+    pub floor: u32,
+    /// 番号を、今のDBから正確に引き継いだか
+    pub carried: bool,
+    /// 戻すこと自体で不可になる分。書き戻す前に、記録へ書く。その対象だけに効く
+    pub alone: BTreeMap<Obj, Scope>,
+    /// 今のDBにあり、控えにはない、KBPのもの
+    pub lost: Vec<Obj>,
+    /// 今のDBでも記録でも補えない対象と文章。一つでもあれば、承知していなければ止める（KBP-34）
+    pub unknown: Vec<Obj>,
+    pub unknown_texts: Vec<Ulid>,
+}
+
+/// 何をどこから直すかを決める。断るのは、番号が足りなくなるときだけ
+pub fn plan(given: &Given) -> Result<Plan, Reason> {
+    let (backup, current) = (&given.backup, given.current.as_ref());
+    let mut ledger = backup.ledger.clone();
+    if let Some(later) = &given.later {
+        // 今のDBにある対象にも当てる。その先に、今のDBにない対象があるかもしれない
+        ledger.replay(&later.tightened, &later.alone);
+    }
+    let before = |obj: &Obj| current?.ledger.value(obj);
+    let (mut values, mut alone, mut unknown) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    for obj in backup.ledger.keys() {
+        let (Some(held), Some(noted)) = (backup.ledger.value(obj), ledger.value(obj)) else {
+            continue;
+        };
+        let now = before(obj);
+        let ours = now.map_or_else(|| noted.clone(), |now| held.combine(now));
+        // 今のDBになければ、控えの後に読んだ値は分からない。すべて可から始めれば、次の読み直しで、
+        // 相手の今の不可がすべて伝わる
+        let theirs = backup.ledger.record_of(obj).map(|_| {
+            let now = current.and_then(|own| own.ledger.record_of(obj));
+            now.map_or(Scope::OPEN, |now| now.theirs().clone())
+        });
+        let denied = ours.denied_since(now.unwrap_or(&Scope::OPEN));
+        if denied != Scope::OPEN {
+            alone.insert(*obj, denied);
+        }
+        if now.is_none() && given.later.is_none() {
+            unknown.push(*obj);
+        }
+        values.insert(*obj, Value { ours, theirs });
+    }
+
+    let (mut texts, mut unknown_texts) = (BTreeMap::new(), Vec::new());
+    for (id, held) in &backup.texts {
+        let now = current.and_then(|own| own.texts.get(id));
+        match (now, &given.later) {
+            (Some(now), _) if now == held => {}
+            (Some(now), _) if now.erasures > held.erasures => {
+                texts.insert(*id, Fix::Current);
+            }
+            // 別々に消した。どちらで消した所も残さない
+            (Some(_), _) => drop(texts.insert(*id, Fix::Erase)),
+            (None, Some(later)) if later.redacted.contains(id) => {
+                texts.insert(*id, Fix::Erase);
+            }
+            (None, Some(_)) => {}
+            (None, None) => unknown_texts.push(*id),
+        }
+    }
+
+    let sure = unknown.is_empty() && unknown_texts.is_empty();
+    let floor = match current {
+        Some(current) if sure => Some(current.number.max(backup.number)),
+        _ if sure => Some(given.limit),
+        _ => {
+            let days = given.now.0.saturating_sub(given.made.0) / DAY + 1;
+            let floor = u64::from(given.limit).checked_add(days.saturating_mul(PER_DAY));
+            floor.and_then(|own| own.try_into().ok())
+        }
+    };
+    let own = current.into_iter().flat_map(|own| own.ledger.keys());
+    let lost = own.filter(|obj| obj.kind().is_own() && !values.contains_key(obj));
+    Ok(Plan {
+        texts,
+        floor: floor.ok_or(Reason::NumbersRunOut)?,
+        carried: current.is_some() && sure,
+        alone,
+        lost: lost.copied().collect(),
+        unknown,
+        unknown_texts,
+        values,
+    })
+}
+
+/// 戻してよい人かを、今のDBで、読めなければ控えで確かめ、控えの中でのその人を返す。
+/// 戻した後は、控えの担当だけが残る
+pub fn restorer(
+    current: Option<&Actors>,
+    backup: &Actors,
+    named: Named,
+    request: &Request,
+) -> Result<By, Reason> {
+    let mut actors = current.unwrap_or(backup).clone();
+    let caller = actors.caller(named, request.checked)?;
+    caller.person().map_err(|reason| match reason {
+        Reason::NeedsPerson => Reason::RestoreNeedsPerson,
+        other => other,
+    })?;
+    actors.begin(&caller, request)?;
+    let By::Name(id) = caller.by else {
+        return Ok(caller.by);
+    };
+    let name = match actors.all.get(&id).map(|own| &own.origin) {
+        Some(Origin::Kbp { name, .. }) => name.as_ref(),
+        _ => None,
+    };
+    let same = name.and_then(|name| backup.named(name));
+    let same = same.filter(|own| own.kind == ActorKind::Person);
+    same.map(Actor::by).ok_or(Reason::RestorerNotInBackup)
+}

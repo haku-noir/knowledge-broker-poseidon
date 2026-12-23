@@ -197,6 +197,12 @@ impl Scope {
         self.combine(&change.0)
     }
 
+    /// `before` から新しく不可になった分だけが不可で、ほかは可の値
+    #[must_use]
+    pub fn denied_since(&self, before: &Self) -> Self {
+        Tightening::between(before, self).0
+    }
+
     /// 人が本人として緩める。自動の処理から呼ばない。今より厳しい所のある値は断る
     pub fn loosened_by_person(&self, to: Self) -> Result<Self, Rejected> {
         if self.combine(&to) == *self {
@@ -402,6 +408,16 @@ impl<K: Ord + Clone> LedgerBuilder<K> {
 }
 
 impl<K: Ord + Clone> Ledger<K> {
+    /// 持っている対象のすべて
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.records.keys().chain(self.items.keys())
+    }
+
+    /// 相手の記録の値
+    pub fn record_of(&self, key: &K) -> Option<&Mirror> {
+        self.records.get(key)
+    }
+
     /// KBPが使う値
     pub fn value(&self, key: &K) -> Option<&Scope> {
         let item = self.items.get(key).map(|(value, _)| value);
@@ -434,6 +450,39 @@ impl<K: Ord + Clone> Ledger<K> {
             spread,
             after,
         })
+    }
+
+    /// 前に伝えた「新しく不可になった分」を、そのまま伝え直す。`alone` は、その対象だけに当てる。
+    ///
+    /// 今の値と比べないので、値が変わらなくても先へ伝わる。合わせるだけなので、順番によらない。
+    /// 相手の記録では、使う値だけを変え、相手から最後に読んだ値は変えない
+    pub fn replay(&mut self, spread: &BTreeMap<K, Scope>, alone: &BTreeMap<K, Scope>) {
+        let mut derived: BTreeMap<K, Vec<K>> = BTreeMap::new();
+        for (key, (_, sources)) in &self.items {
+            for source in sources {
+                derived.entry(source.clone()).or_default().push(key.clone());
+            }
+        }
+        let mut total = spread.clone();
+        let mut waiting: Vec<K> = spread.keys().cloned().collect();
+        while let Some(key) = waiting.pop() {
+            let own = total.get(&key).cloned().unwrap_or(Scope::OPEN);
+            for next in derived.get(&key).into_iter().flatten() {
+                let sum = total.entry(next.clone()).or_insert(Scope::OPEN);
+                let more = sum.combine(&own);
+                if *sum != more {
+                    *sum = more;
+                    waiting.push(next.clone());
+                }
+            }
+        }
+        for (key, denied) in total.iter().chain(alone) {
+            if let Some((value, _)) = self.items.get_mut(key) {
+                *value = value.combine(denied);
+            } else if let Some(record) = self.records.get_mut(key) {
+                record.ours = record.ours.combine(denied);
+            }
+        }
     }
 
     /// 一つを当てて伝え、きっかけになった対象と、伝えた分を返す

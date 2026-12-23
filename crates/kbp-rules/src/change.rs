@@ -20,6 +20,7 @@ names! {
         ActorLink = "actor link",
         Capture = "capture",
         BackupCreate = "backup create",
+        BackupRestore = "backup restore",
     }
     /// 経路
     Channel {
@@ -34,6 +35,8 @@ names! {
         ActorLinked = "actor_linked",
         /// KBPのものの公開範囲が変わった。値を書く所だけが残す。[`Change::Event`] では渡せない
         Visibility = "visibility",
+        /// 文章を消した
+        Redacted = "redacted",
     }
     /// 文章が、対象のどの項目か
     Field {

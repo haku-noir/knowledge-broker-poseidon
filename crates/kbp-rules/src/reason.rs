@@ -73,6 +73,17 @@ reasons! {
     RecordNotCopied,
     /// 前の写しが途中で止まったか、控えと記録がそろっていない
     CopyIncomplete,
+    /// 控えから戻すのは、人だけ
+    RestoreNeedsPerson,
+    /// 操作する人が、控えの中にいない
+    RestorerNotInBackup,
+    BackupBroken,
+    /// 控えの後に厳しくしたことと消したことを、当て直せない
+    CannotReapply,
+    /// 控えの後の記録に書けない
+    RestoreNotNoted,
+    /// DBがないのに、控えの場所に何かある
+    BackupsLeft,
 }
 
 impl Reason {
@@ -164,6 +175,32 @@ impl Reason {
                 Unavailable,
                 Some(34),
                 "前の写しが途中で止まったか、控えと記録がそろっていない。残ったファイルを確かめて消し、新しい操作IDで写し直す",
+            ),
+            Self::RestoreNeedsPerson => (
+                NeedsPerson,
+                Some(34),
+                "控えから戻せるのは、人が本人として行うときだけ",
+            ),
+            Self::RestorerNotInBackup => (
+                NotPermitted,
+                None,
+                "操作する人の名前が、控えの中にない。控えにもいる人が戻す",
+            ),
+            Self::BackupBroken => (Unavailable, None, "その控えは壊れている"),
+            Self::CannotReapply => (
+                Blocked,
+                Some(34),
+                "控えの後に厳しくした公開範囲と消した本文を、当て直せない対象がある。元に戻ることを承知の上なら続けられる",
+            ),
+            Self::RestoreNotNoted => (
+                Unavailable,
+                Some(34),
+                "控えの後の記録に書けないので、戻さない。書けるようにしてから送り直す",
+            ),
+            Self::BackupsLeft => (
+                Blocked,
+                Some(34),
+                "DBがないのに、控えの場所に控えか記録が残っている。控えから戻すか、残っているものを移してから作る",
             ),
         }
     }

@@ -5,6 +5,7 @@ use kbp_rules::change::{Channel, Operation, Outcome, Request, Source};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Code, Reason};
+use kbp_rules::restore::restorer;
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, init, link};
 use kbp_rules::visibility::Reader;
 
@@ -482,11 +483,54 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
     let blocked = Reason::ALL.iter().filter(|own| own.code() == Code::Blocked);
     let blocked: Vec<_> = blocked.map(|own| (*own, own.rule())).collect();
     let expected = [
-        Reason::AlreadyAdded,
-        Reason::AlreadyLinked,
-        Reason::KindDiffers,
+        (Reason::AlreadyAdded, 40),
+        (Reason::AlreadyLinked, 40),
+        (Reason::KindDiffers, 40),
+        (Reason::CannotReapply, 34),
+        (Reason::BackupsLeft, 34),
     ];
-    assert_eq!(blocked, expected.map(|own| (own, Some(40))));
+    assert_eq!(blocked, expected.map(|(own, rule)| (own, Some(rule))));
+}
+
+/// 控えから戻せるのは人だけ。今のDBが読めれば今の担当で確かめ、控えの中の、同じ名前の人として残す
+#[test]
+fn kbp_34_only_a_person_known_to_the_backup_restores() {
+    let mut backup = World::alone();
+    let mut current = backup.clone();
+    current
+        .add(by(&named("人")), NewActor::Name(name("後の人"), Person))
+        .unwrap();
+    current
+        .add(by(&named("人")), NewActor::Name(name("係"), Agent))
+        .unwrap();
+    backup
+        .add(by(&named("人")), NewActor::Name(name("係"), Agent))
+        .unwrap();
+    let run = |given: &Given, now: Option<&World>| {
+        let request = request(Operation::BackupRestore, given.clone());
+        let named = given.named()?;
+        restorer(now.map(|own| &own.0), &backup.0, named, &request)
+    };
+    let person = Ok(By::Name(backup.by_name("人").id()));
+    for now in [Some(&current), None] {
+        assert_eq!(run(&by(&named("人")), now), person);
+        assert_eq!(run(&by(&named("係")), now), Err(Reason::RestoreNeedsPerson));
+        let mut agent = by(&named("人"));
+        agent.reader_env = Some(Reader::parse("ai:claude").unwrap());
+        assert_eq!(run(&agent, now), Err(Reason::RestoreNeedsPerson));
+    }
+    let after = by(&named("後の人"));
+    assert_eq!(
+        run(&after, Some(&current)),
+        Err(Reason::RestorerNotInBackup)
+    );
+    assert_eq!(run(&after, None), Err(Reason::NotFound));
+    // 別に始めた領域の控えでも、同じ名前なら、控えの中のその人になる
+    let mut other = backup.clone();
+    let mine = other.0.all.pop_first().unwrap().1;
+    let mine = kbp_rules::actors::Actor { id: id(7), ..mine };
+    other.0.all.insert(id(7), mine);
+    assert_eq!(run(&by(&named("人")), Some(&other)), person);
 }
 
 /// 名乗り、読む相手、種別、つなぎの、すべての組み合わせ。許す条件は、決まりの文から別に書く

@@ -1,0 +1,204 @@
+//! 控えから戻すときの判断（`docs/detail.md` の9章）。
+
+use std::collections::BTreeMap;
+
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
+use kbp_rules::restore::*;
+use kbp_rules::visibility::*;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+const NAMES: [&str; 3] = ["claude", "codex", "agy"];
+const DAY: u64 = 86_400_000;
+
+fn deny(names: &[&str]) -> Scope {
+    let deny = |own: &&str| (Provider::new(own).unwrap(), Permit::Deny);
+    Scope {
+        ai: Ai::new(Permit::Allow, names.iter().map(deny)),
+        external: External::Public,
+    }
+}
+
+fn report() -> Obj {
+    Obj::new(Kind::WmhReport, Ulid::from_bits(1), None).unwrap()
+}
+
+fn knowledge(version: u32) -> Obj {
+    Obj::new(Kind::Knowledge, Ulid::from_bits(2), Some(version)).unwrap()
+}
+
+fn proposal() -> Obj {
+    Obj::new(Kind::Proposal, Ulid::from_bits(3), Some(1)).unwrap()
+}
+
+fn contents(report_is: Scope, items: &[(Obj, Scope, Obj)], number: u32) -> Contents {
+    let mut builder = LedgerBuilder::default();
+    builder
+        .insert_record(report(), report_is.clone(), &report_is)
+        .unwrap();
+    for (obj, value, source) in items {
+        builder.insert_item(*obj, value.clone(), [*source]).unwrap();
+    }
+    Contents {
+        ledger: builder.build(),
+        texts: BTreeMap::new(),
+        number,
+    }
+}
+
+fn later(all: &[(Obj, Scope)]) -> Later {
+    let mut own = Later::default();
+    for one in all {
+        own.add(&[one.clone()].into(), &BTreeMap::new(), []);
+    }
+    own
+}
+
+fn ours(own: &Plan) -> Vec<&Scope> {
+    own.values.values().map(|own| &own.ours).collect()
+}
+
+/// 古い控えに戻し、その後で新しい控えに戻す。今のDBにない変更案へも、今のDBにある知識を通って伝わる
+#[test]
+fn kbp_34_an_old_backup_and_then_a_newer_one() {
+    let open = || deny(&[]);
+    let items = [
+        (knowledge(1), open(), report()),
+        (knowledge(2), open(), report()),
+        (proposal(), open(), knowledge(1)),
+    ];
+    let mut given = Given {
+        backup: contents(open(), &items, 2),
+        current: Some(contents(
+            deny(&["codex"]),
+            &[(knowledge(1), deny(&["codex"]), report())],
+            1001,
+        )),
+        later: Some(later(&[
+            (knowledge(2), deny(&["claude"])),
+            (report(), deny(&["codex"])),
+        ])),
+        limit: 2000,
+        made: Time(0),
+        now: Time(3 * DAY),
+    };
+    let own = plan(&given).unwrap();
+    let codex = deny(&["codex"]);
+    let both = deny(&["claude", "codex"]);
+    let expected = [&codex, &both, &codex, &codex];
+    let mut found = own.values.iter().map(|(obj, own)| (*obj, &own.ours));
+    let order = [knowledge(1), knowledge(2), proposal(), report()];
+    assert!(found.by_ref().eq(order.into_iter().zip(expected)));
+    assert_eq!(own.values[&report()].theirs, Some(codex.clone()));
+    assert_eq!((own.floor, own.carried), (1001, true));
+    // 今のDBになかったものだけが、戻すことで不可になる
+    assert_eq!(
+        own.alone,
+        [(knowledge(2), both.clone()), (proposal(), codex.clone())].into()
+    );
+    assert_eq!((own.lost.len(), own.unknown.len()), (0, 0));
+
+    // 今のDBが読めなくても、値は同じ。相手から最後に読んだ値は分からないので、すべて可から始める
+    given.current = None;
+    let own = plan(&given).unwrap();
+    assert_eq!(ours(&own), expected);
+    assert_eq!(own.values[&report()].theirs, Some(Scope::OPEN));
+    assert_eq!((own.floor, own.carried), (2000, false));
+
+    // 記録も使えなければ、どれも補えない。番号は、日数に1を足した数の10万倍を飛ばす
+    given.later = None;
+    let own = plan(&given).unwrap();
+    assert_eq!((own.unknown.len(), own.floor), (4, 402_000));
+    given.limit = u32::MAX - 1;
+    assert_eq!(plan(&given), Err(Reason::NumbersRunOut));
+
+    // 今のDBにすべてあれば、記録がなくても足りる
+    given.current = Some(contents(deny(&["agy"]), &items, 7));
+    let own = plan(&given).unwrap();
+    assert_eq!((own.unknown.len(), own.floor, own.carried), (0, 7, true));
+}
+
+/// 文章は、今のDBにあれば今の内容、なければ記録で消す。別々に消していれば、全体を消す
+#[test]
+fn kbp_34_erased_text_stays_erased() {
+    let text = |erasures, body| Text {
+        erasures,
+        body: [body; 32],
+    };
+    let id = |at| Ulid::from_bits(at);
+    let mut backup = contents(deny(&[]), &[], 0);
+    let mut current = backup.clone();
+    backup.texts = [1, 2, 3, 4, 5].map(|at| (id(at), text(1, 1))).into();
+    current.texts = [
+        (id(1), text(1, 1)),
+        (id(2), text(2, 2)),
+        (id(3), text(1, 3)),
+    ]
+    .into();
+    let mut later = Later::default();
+    later.add(&BTreeMap::new(), &BTreeMap::new(), [id(1), id(4), id(9)]);
+    let mut given = Given {
+        backup,
+        current: Some(current),
+        later: Some(later),
+        limit: 0,
+        made: Time(0),
+        now: Time(0),
+    };
+    let fixes = [
+        (id(2), Fix::Current),
+        (id(3), Fix::Erase),
+        (id(4), Fix::Erase),
+    ];
+    assert_eq!(plan(&given).unwrap().texts, fixes.into());
+    given.later = None;
+    assert_eq!(plan(&given).unwrap().unknown_texts, [id(4), id(5)]);
+}
+
+fn config() -> ProptestConfig {
+    let mut config = ProptestConfig::default();
+    if matches!(config.rng_seed, RngSeed::Random) {
+        config.rng_seed = RngSeed::Fixed(8);
+    }
+    config.failure_persistence = None;
+    config
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// 記録した「伝えた分」を、控えの台帳へまとめて当てると、一つずつ厳しくしたときと同じになる。
+    /// `alone` は先へ伝わらない
+    #[test]
+    fn replaying_equals_tightening_one_by_one(
+        links in vec(vec(0..8usize, 0..3), 8),
+        steps in vec((0..8usize, 1..8usize), 0..12),
+    ) {
+        let key = |at: usize| Obj::new(Kind::Entry, Ulid::from_bits(at as u128), None).unwrap();
+        let mut builder = LedgerBuilder::default();
+        for (at, sources) in links.iter().enumerate() {
+            builder.insert_item(key(at), deny(&[]), sources.iter().map(|own| key(*own))).unwrap();
+        }
+        let start = builder.build();
+        let (mut after, mut notes) = (start.clone(), Later::default());
+        for (at, names) in &steps {
+            let names: Vec<_> = (0..3).filter(|bit| names >> bit & 1 == 1).map(|bit| NAMES[bit]).collect();
+            let update = after.apply([Event::Tighten(key(*at), deny(&names))]).unwrap();
+            notes.add(&update.spread, &BTreeMap::new(), []);
+            after = update.after;
+        }
+        let mut replayed = start.clone();
+        replayed.replay(&notes.tightened, &BTreeMap::new());
+        prop_assert_eq!(&replayed, &after);
+
+        let mut alone = start.clone();
+        alone.replay(&BTreeMap::new(), &notes.tightened);
+        for obj in start.keys() {
+            let own = notes.tightened.get(obj).cloned().unwrap_or(Scope::OPEN);
+            prop_assert_eq!(alone.value(obj), Some(&own));
+        }
+    }
+}
