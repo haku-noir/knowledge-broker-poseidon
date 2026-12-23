@@ -17,7 +17,7 @@ serde_json = "1"
 [dev-dependencies]
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 
-# WMHの代役を渡した `kbp` にもなるので、自分で `main` を持つ
+# WMHの代役の実行ファイルにもなるので、自分で `main` を持つ
 [[test]]
 name = "stand_in"
 harness = false

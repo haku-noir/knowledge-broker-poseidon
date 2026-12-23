@@ -1,62 +1,288 @@
-//! WMHで種別を確かめる操作を、代役のWMHで確かめる。
+//! WMHに種別を尋ねる操作を、代役のWMHで確かめる。
 //!
-//! 製品に試験だけの入口は作らないので、この試験の実行ファイルが、代役を渡した `kbp` にもなる。
-//! 引数を `kbp` と同じにするため、試験の一覧と `main` を自分で持つ。
+//! この試験の実行ファイルを `wmh` の名前で写すと、代役になる。渡された環境変数しか見えないので、
+//! 振る舞いは隣の `mode` で決め、呼ばれ方を隣の `asked` に残す。試験の一覧と `main` を、自分で持つ。
 
 mod common;
 
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use common::example::{example, replaced, same};
 use common::world::{ADMIN, AGENT, AUTOMATION};
 use common::{Caller, OWNER, Place};
-use kbp_rules::actors::ActorKind;
-use kbp_rules::ids::Ulid;
 use serde_json::{Value, json};
-
-/// これがあれば、代役を渡した `kbp` として動く
-const AS_KBP: &str = "KBP_TEST_STAND_IN";
 
 /// 代役も知らない
 const UNKNOWN: &str = "wmh:actor/01QAP34GT0EBFWZC64E2P2AQ6Y";
 const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
-
-fn kind_of(id: Ulid) -> Option<ActorKind> {
-    match &*format!("wmh:actor/{id}") {
-        ADMIN => Some(ActorKind::Person),
-        AUTOMATION => Some(ActorKind::Automation),
-        AGENT => Some(ActorKind::Agent),
-        _ => None,
-    }
-}
+/// 代役の返事のどこかに入れる、断る文に出てはいけない文字
+const SECRET: &str = "代役の中身";
 
 fn main() -> ExitCode {
-    if std::env::var_os(AS_KBP).is_some() {
-        return kbp::main(kind_of);
+    let program = std::env::current_exe().unwrap();
+    if program.file_stem().unwrap() == "wmh" {
+        return stand_in(program.parent().unwrap());
     }
-    init_matches_the_example();
-    a_wmh_actor_is_added_only_when_the_kind_is_known();
-    names_are_linked_one_to_one();
+    let tests: [fn(); 6] = [
+        init_matches_the_example,
+        a_wmh_actor_is_added_only_when_the_kind_is_known,
+        names_are_linked_one_to_one,
+        only_the_chosen_environment_is_passed,
+        an_answer_that_cannot_be_used_is_refused,
+        the_program_is_found_only_where_it_is_told,
+    ];
+    std::thread::scope(|scope| tests.into_iter().for_each(|test| drop(scope.spawn(test))));
     ExitCode::SUCCESS
 }
 
-fn with_stand_in(place: &Place) -> Caller<'_> {
-    let mut own = place.with(&[(AS_KBP, "1")]);
-    own.program = std::env::current_exe().unwrap();
-    own
+// ---- 代役 ----
+
+fn stand_in(folder: &Path) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env: serde_json::Map<String, Value> = std::env::vars()
+        .map(|(name, own)| (name, own.into()))
+        .collect();
+    let mut asked = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(folder.join("asked"))
+        .unwrap();
+    writeln!(asked, "{}", json!({"args": args, "env": env})).unwrap();
+
+    let mode = fs::read_to_string(folder.join("mode")).unwrap();
+    let known = |own: &str| match own {
+        ADMIN => Some("person"),
+        AUTOMATION => Some("automation"),
+        AGENT => Some("agent"),
+        _ => None,
+    };
+    let refs = args[1..].iter().skip_while(|own| *own != "index").skip(1);
+    let items = refs
+        .take_while(|own| *own != "--space")
+        .map(|own| match known(own) {
+            Some(_) if mode == "kind" => json!({"ref": own, "status": "ok", "actor_kind": SECRET}),
+            Some(_) if mode == "withheld" => json!({"ref": own, "status": "withheld"}),
+            Some(kind) => json!({"ref": own, "status": "ok", "actor_kind": kind, "title": SECRET}),
+            None => json!({"ref": own, "status": "not_found"}),
+        });
+    let contract = match &*mode {
+        "old" => "0.8",
+        "new" => "0.10",
+        "patch" => "0.9.7",
+        _ => "0.9",
+    };
+    let items: Vec<Value> = items.collect();
+    let mut reply = json!({"contract": contract, "ok": true, "data": {"items": items}});
+    match &*mode {
+        "refused" => {
+            reply["ok"] = json!(false);
+            reply["error"] = json!({"code": "internal", "message": SECRET});
+        }
+        "large" => reply["more"] = json!("多".repeat(3 << 20)),
+        "slow" => {
+            std::thread::sleep(Duration::from_millis(900));
+            fs::write(folder.join("survived"), "").unwrap();
+        }
+        "endless" => loop {
+            if std::io::stdout().write_all(&[b'x'; 1 << 16]).is_err() {
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => {}
+    }
+    let text = reply.to_string();
+    let text = match &*mode {
+        "torn" => &text[..text.len() / 2],
+        "words" => SECRET,
+        "twice" => &text.replacen('{', "{\"ok\":true,", 1),
+        _ => &text,
+    };
+    println!("{text}");
+    ExitCode::from(if mode == "crash" { 3 } else { 0 })
 }
+
+/// 代役を `folder` に置く
+fn put_stand_in(folder: &Path, mode: &str) -> PathBuf {
+    fs::create_dir_all(folder).unwrap();
+    let to = folder.join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    let from = std::env::current_exe().unwrap();
+    if fs::hard_link(&from, &to).is_err() {
+        fs::copy(from, &to).unwrap();
+    }
+    fs::write(folder.join("mode"), mode).unwrap();
+    to
+}
+
+/// `kbp.toml` に、代役の場所と、待つ上限を書いた場所。`KBP_FOR` などは、呼ぶ側が渡す
+fn with_stand_in<'a>(place: &'a Place, mode: &str) -> Caller<'a> {
+    let program = put_stand_in(&place.dir.join("bin"), mode);
+    let wait = if mode == "slow" || mode == "endless" {
+        "0.4"
+    } else {
+        "20"
+    };
+    let text = format!("wmh = {}\npeer_wait_seconds = {wait}\n", json!(program));
+    let config = place.root_of("APPDATA");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("kbp.toml"), text).unwrap();
+    place.with(&[])
+}
+
+/// 代役が呼ばれた記録
+fn asked(place: &Place) -> Vec<Value> {
+    let text = fs::read_to_string(place.dir.join("bin/asked")).unwrap_or_default();
+    text.lines()
+        .map(|own| serde_json::from_str(own).unwrap())
+        .collect()
+}
+
+const INIT: [&str; 4] = ["--admin", ADMIN, "--automation", AUTOMATION];
+
+/// エージェントから渡されたものは、代役から一つも見えない。名乗りは、自動処理の担当になる
+fn only_the_chosen_environment_is_passed() {
+    let place = Place::new();
+    let own = with_stand_in(&place, "");
+    own.ok("init", &INIT, None);
+    let mut agent = own.set("KBP_ACTOR", AGENT).set("KBP_FOR", "ai:claude");
+    let given = ["WMH", "KBP", "ACZ"]
+        .map(|own| ["ACTOR", "FOR", "AI", "SOURCE", "KEY"].map(|name| format!("{own}_{name}")));
+    for name in given
+        .iter()
+        .flatten()
+        .filter(|own| !own.starts_with("KBP_"))
+    {
+        agent = agent.set(name, SECRET);
+    }
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "RUST_LOG",
+        "WMH_SPACE",
+    ] {
+        agent = agent.set(name, SECRET);
+    }
+    agent.ok("capture", &["--body", "気づき"], None);
+    let all = asked(&place);
+    // `init` は二人をまとめて尋ね、投入は、初めて来た担当だけを尋ねる
+    assert_eq!(all.len(), 2);
+    for (own, refs) in all.iter().zip([vec![ADMIN, AUTOMATION], vec![AGENT]]) {
+        let wanted = [
+            vec!["resolve", "--as", AUTOMATION, "--for", "index"],
+            refs,
+            vec!["--space", "main", "--json"],
+        ];
+        assert_eq!(own["args"], json!(wanted.concat()));
+        for (name, value) in own["env"].as_object().unwrap() {
+            let name = name.to_uppercase();
+            let wanted = match &*name {
+                "WMH_DATA" => place.root_of("LOCALAPPDATA"),
+                "WMH_CONFIG" => place.root_of("APPDATA"),
+                "SYSTEMROOT" | "TEMP" | "TMP" | "TMPDIR" | "TZ" => continue,
+                // macOSが、起動するプロセスに自分で足す
+                "__CF_USER_TEXT_ENCODING" => continue,
+                _ => panic!("渡してはいけない環境変数: {name}"),
+            };
+            assert_eq!(Path::new(value.as_str().unwrap()), wanted);
+        }
+        assert!(own["env"]["WMH_DATA"].is_string() && own["env"]["WMH_CONFIG"].is_string());
+    }
+    // もう覚えた担当は、尋ねない
+    agent.ok("capture", &["--body", "続き"], None);
+    assert_eq!(asked(&place).len(), 2);
+}
+
+/// 遅い、落ちる、形が違う、版が違う、大量に出す。使えなければ `unavailable` で、何も作らず、返事の中身も
+/// 出さない（KBP-20）
+fn an_answer_that_cannot_be_used_is_refused() {
+    let modes = [
+        "slow", "endless", "crash", "torn", "words", "twice", "refused", "kind", "withheld", "old",
+        "new", "patch", "large",
+    ];
+    std::thread::scope(|scope| {
+        for mode in modes {
+            scope.spawn(move || {
+                let place = Place::new();
+                let own = with_stand_in(&place, mode);
+                if mode == "patch" || mode == "large" {
+                    own.ok("init", &INIT, None);
+                    return;
+                }
+                let start = Instant::now();
+                let error = own.refused("init", &INIT, None, "unavailable");
+                let took = start.elapsed();
+                let message = error["message"].as_str().unwrap();
+                assert!(!error.to_string().contains(SECRET), "{mode}: {error}");
+                let update = ["WMH を更新", "KBP を更新"].map(|own| message.contains(own));
+                assert_eq!(update, [mode == "old", mode == "new"], "{mode}: {message}");
+                assert!(
+                    !place.db().exists() && !place.root_of("APPDATA").join("cosmos.toml").exists()
+                );
+                if mode == "slow" {
+                    // 上限で止めたので、続きを行っていない
+                    std::thread::sleep(Duration::from_millis(1200).saturating_sub(took));
+                    assert!(!place.dir.join("bin/survived").exists() && asked(&place).len() == 1);
+                }
+                // WMHを使わない操作は動く
+                own.ok("init", &["--admin-name", OWNER], None);
+            });
+        }
+    });
+}
+
+/// 今のフォルダの `wmh` と、相対パスの `PATH` は使わない。設定に書いた場所になければ、ほかを探さない
+fn the_program_is_found_only_where_it_is_told() {
+    let place = Place::new();
+    put_stand_in(&place.dir, "");
+    let own = place.with(&[]);
+    for path in ["", ".", "bin", "./"] {
+        own.clone()
+            .set("PATH", path)
+            .refused("init", &INIT, None, "unavailable");
+    }
+    own.clone()
+        .unset("PATH")
+        .refused("init", &INIT, None, "unavailable");
+    let found = place.dir.join("bin");
+    put_stand_in(&found, "");
+    let paths = std::env::join_paths([Path::new("."), &place.dir.join("none"), &found]).unwrap();
+    let own = own.set("PATH", paths.to_str().unwrap());
+    let config = place.root_of("APPDATA");
+    fs::create_dir_all(&config).unwrap();
+    let missing = format!("wmh = {}\n", json!(place.dir.join("none/wmh")));
+    fs::write(config.join("kbp.toml"), missing).unwrap();
+    own.refused("init", &INIT, None, "unavailable");
+    fs::remove_file(config.join("kbp.toml")).unwrap();
+    own.ok("init", &INIT, None);
+}
+
+// ---- 操作 ----
 
 fn init_matches_the_example() {
     let place = Place::new();
     let ours = place.path("ours").replace('\\', "/");
     let config = place.root_of("APPDATA");
-    std::fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&config).unwrap();
     let text = format!("data_root = \"{ours}\"\n");
-    std::fs::write(config.join("cosmos.toml"), &text).unwrap();
+    fs::write(config.join("cosmos.toml"), &text).unwrap();
     let own = replaced(&example("init.ok"), &[("D:/cosmos", &ours)]);
-    let first = same(&with_stand_in(&place), &own);
+    let first = same(&with_stand_in(&place, ""), &own);
+    fs::remove_file(config.join("kbp.toml")).unwrap();
     // KBP-5。一度できていれば、WMHに届かなくても、再送には最初の返事を返す
     assert_eq!(same(&place.with(&[]), &own), first);
+}
+
+/// 設定ファイルを別の場所にし、代役を見つけられなくした呼び出し
+fn without_stand_in(place: &Place) -> Caller<'_> {
+    let data = place.root_of("LOCALAPPDATA");
+    place.with(&[
+        ("KBP_CONFIG", &place.path("empty")),
+        ("KBP_DATA", data.to_str().unwrap()),
+    ])
 }
 
 fn listed(own: &Caller) -> Value {
@@ -65,16 +291,16 @@ fn listed(own: &Caller) -> Value {
 
 /// WMHにつないだ領域と、代役
 fn connected(place: &Place) -> Caller<'_> {
-    let own = with_stand_in(place);
-    let args = ["--admin", ADMIN, "--automation", AUTOMATION];
-    own.ok("init", &args, None);
+    let own = with_stand_in(place, "");
+    own.ok("init", &INIT, None);
     own
 }
 
 fn a_wmh_actor_is_added_only_when_the_kind_is_known() {
     let place = Place::new();
     let own = connected(&place);
-    let alone = place.with(&[]);
+    // 代役を外した呼び出し
+    let alone = without_stand_in(&place);
     let me = ["--as", ADMIN, "--actor"];
     let args = [&me[..], &[AGENT]].concat();
     alone.refused("actor add", &args, None, "unavailable");
@@ -116,7 +342,9 @@ fn a_wmh_actor_is_added_only_when_the_kind_is_known() {
         ),
         (vec![("KBP_ACTOR", ADMIN)], vec![], Some("invalid_input")),
     ] {
-        let own = place.with(&env);
+        let own = env
+            .iter()
+            .fold(alone.clone(), |own, (name, value)| own.set(name, value));
         match code {
             None => drop(own.ok("actor list", &args, None)),
             Some(code) => drop(own.refused("actor list", &args, None, code)),
@@ -133,13 +361,13 @@ fn a_wmh_actor_is_added_only_when_the_kind_is_known() {
 fn names_are_linked_one_to_one() {
     let place = Place::new();
     place.init();
-    let own = with_stand_in(&place);
+    let own = with_stand_in(&place, "");
     let me = format!("name:{OWNER}");
     let link = ["--as", &me, "--name", OWNER, "--actor", ADMIN, "--op", OP];
     let error = own.refused("actor link", &link, None, "invalid_input");
     assert_eq!(error["missing"][0]["field"], "automation");
     let link = [&link[..], &["--automation", AUTOMATION]].concat();
-    let alone = place.with(&[]);
+    let alone = without_stand_in(&place);
     alone.refused("actor link", &link, None, "unavailable");
     let first = own.ok("actor link", &link, None);
     let refs = [0, 1].map(|at| {

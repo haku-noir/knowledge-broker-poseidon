@@ -1,5 +1,7 @@
 //! 一回の呼び出し。引数と環境変数から、どの操作にも共通のものを読む（約束の3章）。
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 
@@ -12,13 +14,13 @@ use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
 use kbp_store::{Space, Store, data_root, settings};
 
-use crate::KindOf;
 use crate::args::{Args, SECRET_CHECKED};
 use crate::input::{Fields, ai_argument};
 use crate::ops::{self, Operation, Run};
+use crate::peer::{Peer, Unread};
 use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
-use crate::reply::{Reply, SPACE};
+use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now};
 
 pub struct Call {
@@ -26,12 +28,13 @@ pub struct Call {
     /// 変更の操作だけにある
     pub op: Option<Ulid>,
     space: Space,
-    kind_of: KindOf,
+    /// WMHと約束の版が合わなかったときの、更新する製品
+    update: Cell<Option<&'static str>>,
 }
 
 impl Call {
     /// 引数を解釈し、領域と操作IDを決める
-    pub fn new(args: &[OsString], kind_of: KindOf) -> Result<Self, Refusal> {
+    pub fn new(args: &[OsString]) -> Result<Self, Refusal> {
         let args = Args::parse(args)?;
         let space = match args.value("space") {
             Some(own) => Some(own.to_owned()),
@@ -55,7 +58,7 @@ impl Call {
             args,
             op,
             space,
-            kind_of,
+            update: Cell::new(None),
         })
     }
 
@@ -69,8 +72,14 @@ impl Call {
             Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
         };
         done.map_err(|mut own| {
-            if own.rule == Some(30) {
-                own.next = vec![format!("{} --secret-checked", self.args.operation.name)];
+            match (own.reason, self.update.get()) {
+                (Some(Reason::SecretFound), _) => {
+                    own.next = vec![format!("{} --secret-checked", self.args.operation.name)];
+                }
+                (Some(Reason::KindUnknown), Some(update)) => {
+                    own.message += &format!("。WMHと約束の版が合わないので、{update} を更新する");
+                }
+                _ => {}
             }
             match own.refs.is_empty() || self.for_human() {
                 true => own,
@@ -135,7 +144,7 @@ impl Call {
             op: self.op.ok_or_else(internal)?,
             operation: change::Operation::from_name(self.args.operation.name)
                 .ok_or_else(internal)?,
-            checked: self.claimed_kind(&given, actors),
+            checked: self.claimed_kind(&given, actors)?,
             given,
             channel: self
                 .args
@@ -149,29 +158,77 @@ impl Call {
         })
     }
 
-    /// 名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
-    fn claimed_kind(&self, given: &Given, actors: Option<&Actors>) -> Option<ActorKind> {
-        match (
-            given.actor_env.as_ref().or(given.actor_arg.as_ref()),
-            actors,
-        ) {
-            (Some(Claim::Wmh(id)), None) => (self.kind_of)(*id),
-            (Some(Claim::Wmh(id)), Some(own)) if own.connected() => self.checked(*id, own).kind,
-            _ => None,
+    /// 名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる。今のDBが読めなければ、尋ねるときに
+    /// 名乗る担当も分からないので、尋ねない
+    fn claimed_kind(
+        &self,
+        given: &Given,
+        actors: Option<&Actors>,
+    ) -> Result<Option<ActorKind>, Refusal> {
+        let claim = given.actor_env.as_ref().or(given.actor_arg.as_ref());
+        match (claim, actors) {
+            (Some(Claim::Wmh(id)), Some(own)) if own.connected() => {
+                Ok(self.checked(*id, own)?.kind)
+            }
+            _ => Ok(None),
         }
     }
 
     /// WMHのActorと種別。もう覚えているものは、尋ねない
-    pub fn checked(&self, id: Ulid, actors: &Actors) -> Checked {
-        let known = actors.all.get(&id).map(|own| own.kind);
-        let kind = known.or_else(|| (self.kind_of)(id));
-        Checked { id, kind }
+    pub fn checked(&self, id: Ulid, actors: &Actors) -> Result<Checked, Refusal> {
+        let [own] = self.checked_by(actors.automation, [id], actors)?;
+        Ok(own)
+    }
+
+    /// 自動処理の担当 `by` として、まとめて尋ねる。確かめられなければ、種別は `None`（KBP-20）
+    pub fn checked_by<const N: usize>(
+        &self,
+        by: Option<Ulid>,
+        ids: [Ulid; N],
+        actors: &Actors,
+    ) -> Result<[Checked; N], Refusal> {
+        let known = |id: &Ulid| actors.all.get(id).map(|own| own.kind);
+        let asked: Vec<Ulid> = ids.into_iter().filter(|id| known(id).is_none()).collect();
+        let found = match by {
+            Some(by) if !asked.is_empty() => self.ask_kinds(by, &asked)?,
+            _ => BTreeMap::new(),
+        };
+        Ok(ids.map(|id| Checked {
+            id,
+            kind: known(&id).or_else(|| found.get(&id).copied()),
+        }))
+    }
+
+    fn ask_kinds(&self, by: Ulid, ids: &[Ulid]) -> Result<BTreeMap<Ulid, ActorKind>, Refusal> {
+        let places = places(self.args.value("data"))?;
+        let wmh = Peer::wmh(&places, &settings(&places.config_dir)?)?;
+        let refs: Vec<String> = ids.iter().map(|id| wmh_actor(*id)).collect();
+        let by = wmh_actor(by);
+        let mut args = vec!["resolve", "--as", &by, "--for", "index"];
+        args.extend(refs.iter().map(String::as_str));
+        let data = match wmh.ask(&args) {
+            Ok(own) => own,
+            Err(Unread::Unreachable) => return Ok(BTreeMap::new()),
+            Err(Unread::Mismatch { update }) => {
+                self.update.set(Some(update));
+                return Ok(BTreeMap::new());
+            }
+        };
+        let items = data["items"].as_array().into_iter().flatten();
+        let kinds = items.filter_map(|own| {
+            let at = refs.iter().position(|id| own["ref"] == **id)?;
+            let kind = own["actor_kind"]
+                .as_str()
+                .filter(|_| own["status"] == "ok")?;
+            Some((ids[at], ActorKind::from_name(kind)?))
+        });
+        Ok(kinds.collect())
     }
 
     /// 読むだけの操作の、読む相手を確かめる
     pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
         let given = self.given()?;
-        let kind = self.claimed_kind(&given, Some(actors));
+        let kind = self.claimed_kind(&given, Some(actors))?;
         Ok(actors.reader(given.named()?, kind)?)
     }
 

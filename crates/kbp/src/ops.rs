@@ -155,10 +155,12 @@ fn init(call: &Call) -> Result<Reply, Refusal> {
     let nobody = Actors::default();
     let first = match (name, admin, automation) {
         (Some(name), None, None) => First::Name(Name::new(&name)?),
-        (None, Some(admin), Some(automation)) => First::Wmh {
-            admin: call.checked(admin, &nobody),
-            automation: call.checked(automation, &nobody),
-        },
+        (None, Some(admin), Some(automation)) => {
+            agree(call.args.value("data"))?;
+            let asked = [admin, automation];
+            let [admin, automation] = call.checked_by(Some(automation), asked, &nobody)?;
+            First::Wmh { admin, automation }
+        }
         (None, Some(_), None) => {
             return Err(Reason::MissingAutomation.into());
         }
@@ -214,7 +216,7 @@ fn actor_add(call: &Call) -> Result<Reply, Refusal> {
     let actors = store.actors()?;
     let new = match (name, kind, id) {
         (Some(name), Some(kind), None) => NewActor::Name(Name::new(&name)?, kind),
-        (None, None, Some(id)) => NewActor::Wmh(call.checked(id, &actors)),
+        (None, None, Some(id)) => NewActor::Wmh(call.checked(id, &actors)?),
         (Some(_), None, None) => return Err(Refusal::lacking("kind", "担当の種別がない")),
         (None, _, None) => return Err(Refusal::lacking("name", "担当の指定がない")),
         _ => {
@@ -244,10 +246,20 @@ fn actor_link(call: &Call) -> Result<Reply, Refusal> {
     let to = to.ok_or_else(|| Refusal::lacking("actor", "結ぶ相手がない"))?;
     let store = call.store()?;
     let actors = store.actors()?;
+    let name = Name::new(&name)?;
+    let (to, automation) = match automation {
+        None => (call.checked(to, &actors)?, None),
+        // まだつないでいなければ、渡された自動処理の担当として尋ねる
+        Some(own) => {
+            let by = actors.automation.or(Some(own));
+            let [to, own] = call.checked_by(by, [to, own], &actors)?;
+            (to, Some(own))
+        }
+    };
     let link = Link {
-        name: Name::new(&name)?,
-        to: call.checked(to, &actors),
-        automation: automation.map(|own| call.checked(own, &actors)),
+        name,
+        to,
+        automation,
     };
     let request = call.request(Some(&actors))?;
     let done = store.change(&request, &input, |now| {

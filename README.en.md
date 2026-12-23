@@ -23,6 +23,8 @@ kbp backup restore --as "name:<your name>" --for human --backup <backup id> --dr
 
 `show`, `resolve` and `links` return only what every AI provider may see, unless you name the reader with `--for` (for example `ai:claude`, or `human` together with `--as`). `--dry-run` works with every changing operation except `init`: it shows the result and saves nothing. For a restore, it shows what would be lost. Add `--json` to get a single JSON object on standard output.
 
+To connect to Work Manager Hades, pass its administrator and an automation actor: `kbp init --admin wmh:actor/<id> --automation wmh:actor/<id>`. KBP asks `wmh` for the kind of each actor. It uses the absolute path in `wmh` of `kbp.toml`, or else looks in `PATH`.
+
 The documents are written in Japanese. Start with [docs/design.md](docs/design.md) and [docs/detail.md](docs/detail.md). To report a bug, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License

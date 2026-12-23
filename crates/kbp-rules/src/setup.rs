@@ -129,6 +129,10 @@ pub fn link(
     if taken || actors.linked(name.id).is_some() {
         return Err(Reason::AlreadyLinked);
     }
+    // 担当がなければWMHに尋ねられないので、種別より先に確かめる
+    if !actors.connected() && link.automation.is_none() {
+        return Err(Reason::MissingAutomation);
+    }
     let kind = link.to.known(actors)?;
     if kind != name.kind {
         return Err(Reason::KindDiffers);

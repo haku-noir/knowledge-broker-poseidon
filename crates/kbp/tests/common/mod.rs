@@ -65,10 +65,13 @@ impl Place {
         let dir = std::env::temp_dir().join(name);
         fs::create_dir(&dir).unwrap();
         let env = PLACES.map(|name| (name.into(), dir.join(name).to_str().unwrap().into()));
-        Self {
+        let mut own = Self {
             dir,
             env: env.into(),
-        }
+        };
+        // このPCに本物の `wmh` があっても、呼ばない
+        own.env.push(("PATH".into(), own.path("PATH")));
+        own
     }
 
     pub fn path(&self, name: &str) -> String {

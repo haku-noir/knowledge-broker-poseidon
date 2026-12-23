@@ -34,7 +34,13 @@ kbp backup restore --as "name:<自分の名前>" --for human --backup <控えの
 - `backup restore --dry-run` は、戻すと失われるものと、当て直せないものを示すだけで、何も変えません。`--dry-run` を外すと戻します。戻す前の内容は、控えとして残ります。
 - `--json` を付けると、標準出力にJSONを一つだけ返します。長い入力は `--input <ファイル>` か `--input -` で渡します。
 - 変更の操作は、始める前に、標準エラーへ `op: <操作ID>` を出します。途中で切れたら、同じ指定に `--op <操作ID>` を足して送り直せば、二重には行われません。
-- Work Manager Hades につなぐ `init` と `actor link` は、まだ `unavailable` で断ります。
+- Work Manager Hades（WMH）につなぐときは、WMHの管理者と、自動処理の担当を渡します。
+
+  ```sh
+  kbp init --admin wmh:actor/<管理者のID> --automation wmh:actor/<自動処理の担当のID>
+  ```
+
+  もう名前で始めた領域は、`kbp actor link --as "name:<自分の名前>" --name "<自分の名前>" --actor wmh:actor/<自分のID> --automation wmh:actor/<自動処理の担当のID>` でつなぎます。担当の種別は、`wmh` に尋ねて確かめます。`wmh` は、設定ファイル `kbp.toml` の `wmh = "<絶対パス>"`、なければ `PATH` から探します。返事を待つのは、初めの値で2秒までです（`peer_wait_seconds`）。
 
 ## できるようにすること
 

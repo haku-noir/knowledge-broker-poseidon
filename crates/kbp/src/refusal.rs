@@ -6,6 +6,8 @@ use kbp_store::{ChangeError, ConfigError, StoreError};
 
 #[derive(Debug)]
 pub struct Refusal {
+    /// 規則が断ったなら、その理由
+    pub reason: Option<Reason>,
     pub code: &'static str,
     pub message: String,
     /// `docs/detail.md` の12章の番号
@@ -22,6 +24,7 @@ pub struct Refusal {
 impl Refusal {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
+            reason: None,
             code,
             message: message.into(),
             rule: None,
@@ -93,6 +96,7 @@ impl From<Reason> for Refusal {
             _ => Vec::new(),
         };
         Self {
+            reason: Some(reason),
             rule: reason.rule(),
             next,
             ..own
