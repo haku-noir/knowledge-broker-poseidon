@@ -34,7 +34,7 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
     }))
 }
 
-/// 版の行を書く。中の文章は、先に書いておく
+/// 版を書く。中の文章は、先に書いておく。版の行は最後に書く。先に書くと、DBが、目次とファイルを断る
 pub(crate) fn save(
     tx: &Transaction,
     obj: Obj,
@@ -43,6 +43,18 @@ pub(crate) fn save(
 ) -> Result<(), StoreError> {
     let version = obj.part().ok_or_else(|| internal("版のない資料"))?;
     let (id, text) = (obj.id().to_string(), |own: &Ulid| own.to_string());
+    for ([heading, place], at) in own.toc.iter().zip(1_u32..) {
+        let sql = "INSERT INTO source_toc(id, version, n, heading, place)
+                   VALUES (?1, ?2, ?3, ?4, ?5)";
+        write(tx, sql, (&id, version, at, text(heading), text(place)))?;
+    }
+    for (own, at) in own.files.iter().zip(1_u32..) {
+        let sql = "INSERT INTO source_files(id, version, n, name, sha256, bytes)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        let bytes = i64::try_from(own.bytes).map_err(|_| internal("大きすぎるファイル"))?;
+        let row = (&id, version, at, text(&own.name), &own.sha256, bytes);
+        write(tx, sql, row)?;
+    }
     write(
         tx,
         "INSERT INTO source_versions(id, version, class, title, summary, place, caution, terms,
@@ -61,20 +73,7 @@ pub(crate) fn save(
             own.own,
             op
         ],
-    )?;
-    for ([heading, place], at) in own.toc.iter().zip(1_u32..) {
-        let sql = "INSERT INTO source_toc(id, version, n, heading, place, op_id)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-        write(tx, sql, (&id, version, at, text(heading), text(place), op))?;
-    }
-    for (own, at) in own.files.iter().zip(1_u32..) {
-        let sql = "INSERT INTO source_files(id, version, n, name, sha256, bytes, op_id)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-        let bytes = i64::try_from(own.bytes).map_err(|_| internal("大きすぎるファイル"))?;
-        let row = (&id, version, at, text(&own.name), &own.sha256, bytes, op);
-        write(tx, sql, row)?;
-    }
-    Ok(())
+    )
 }
 
 /// 版を書いた日時

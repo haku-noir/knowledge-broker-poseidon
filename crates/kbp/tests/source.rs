@@ -353,6 +353,93 @@ fn kbp_33_a_lost_version_is_never_reused() {
     assert_eq!(revise(&own, &versions[0], &tool("続き")), versions[3]);
 }
 
+/// KBP-11。指した版の値が分からなければ、どの書き方の参照からも、文字を除く。資料ごと、投入ごと失われても同じ
+#[test]
+fn kbp_11_words_pointing_at_a_lost_version_are_left_out() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let person = place.with(&[("KBP_FOR", "human")]);
+    let back_up = || {
+        let made = person.ok("backup create", &["--as", ADMIN], None);
+        made["data"]["backup"]["id"].as_str().unwrap().to_owned()
+    };
+    let empty = back_up();
+    let one = add(&own, &tool("道具"));
+    let whole = one.replace("@1", "");
+    let entry = made(&own.ok("capture", &["--body", "a"], None));
+    let first = back_up();
+    let closed = json!({"ai": {"all": "allow", "except": {"codex": "deny"}}});
+    revise(&own, &one, &with(tool("道具"), closed));
+    let small = whole.to_lowercase();
+    let to_lost = [
+        (format!("{whole}@2#sec=目印"), format!("{whole}@2")),
+        (format!("{whole}@2/目印"), format!("{whole}@2")),
+        (format!("{small}@2#sec=目印"), format!("{whole}@2")),
+        (format!("{whole}%402%23sec=目印"), format!("{whole}@2")),
+        // 版を読み取れない
+        (format!("{whole}@2x/目印"), whole.clone()),
+        (format!("{whole}@02#sec=目印"), whole.clone()),
+        (format!("{whole}/目印"), whole.clone()),
+        (format!("{whole}#sec=目印"), whole.clone()),
+    ];
+    let to_first = [
+        format!("{one}#sec=見出し"),
+        format!("{one}/見出し"),
+        format!("{small}@1#sec=見出し"),
+    ];
+    let to_entry = [format!("{entry}#sec=見出し"), format!("{entry}/見出し")];
+    // 発端は、一つずつ別の投入で確かめる
+    let check = |lost: &dyn Fn(&str) -> bool, readers: &[&str]| {
+        let mut refs: Vec<(String, String)> = to_lost.to_vec();
+        refs.extend(to_first.iter().map(|own| (own.clone(), one.clone())));
+        refs.extend(to_entry.iter().map(|own| (own.clone(), entry.clone())));
+        let given: Vec<&String> = refs.iter().map(|own| &own.0).collect();
+        let expected = |human: bool| -> Vec<String> {
+            let rows = refs.iter();
+            rows.map(|(given, plain)| match human || !lost(plain) {
+                true => given.clone(),
+                false => plain.clone(),
+            })
+            .collect()
+        };
+        let input = json!({"body": "引く", "refs": given}).to_string();
+        let whole = made(&own.ok("capture", &[], Some(&input)));
+        let sources: Vec<String> = given[..3]
+            .iter()
+            .map(|source| {
+                let own = own.clone().set("KBP_SOURCE", source);
+                made(&own.ok("capture", &["--body", "引く"], None))
+            })
+            .collect();
+        for reader in readers {
+            let reading = agent(&place, reader);
+            let got = show(&reading, &whole);
+            assert_eq!(got["detail"]["refs"], json!(expected(false)), "{reader}");
+            for (at, source) in sources.iter().enumerate() {
+                let got = show(&reading, source);
+                assert_eq!(
+                    got["detail"]["source"],
+                    json!(expected(false)[at]),
+                    "{reader}"
+                );
+            }
+        }
+        let got = person.ok("show", &["--as", ADMIN, &whole], None);
+        let shown = &got["data"]["items"][0]["detail"]["refs"];
+        assert_eq!(*shown, json!(expected(true)));
+    };
+    let ends = |own: &str| own.ends_with("@1") || own == entry;
+    check(&|own| !ends(own), &["ai:codex"]);
+    let restore = |id: &str| {
+        let args = ["--as", ADMIN, "--backup", id];
+        person.ok("backup restore", &args, None);
+    };
+    restore(&first);
+    check(&|own| !ends(own), &["ai:codex", "ai:claude", "ai"]);
+    restore(&empty);
+    check(&|_| true, &["ai:codex", "ai:claude", "ai"]);
+}
+
 /// 断る文は、場所だけを知らせ、渡されたものを出さない（KBP-11、KBP-30）
 #[test]
 fn refusals_never_echo_what_was_given() {
@@ -432,6 +519,19 @@ fn the_list_is_paged_and_never_tightens_the_conversation() {
             _ => json!({}),
         };
         all.insert(0, add(&own, &with(tool(&format!("道具{at:02}")), more)));
+    }
+    // 送れない資料の件数は、種類で絞っても、続きを読んでも変わらない。種類も、登録した順も分からない
+    let plain = agent(&place, "ai:claude");
+    let hidden = |args: &[&str]| plain.ok("source list", args, None)["more"]["withheld"].clone();
+    let after = |at: usize| all[at].replace("kbp:source/", "").replace("@1", "");
+    for args in [
+        vec!["--class", "tool"],
+        vec!["--class", "skill"],
+        vec!["--class", "paper"],
+        vec!["--after", &after(0)],
+        vec!["--after", &after(11)],
+    ] {
+        assert_eq!(hidden(&args), 1, "{args:?}");
     }
     let last = revise(&own, &all[0], &tool("改めた道具"));
     all[0] = last;

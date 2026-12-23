@@ -241,7 +241,8 @@ impl Ref {
         Some((how, differs))
     }
 
-    /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す
+    /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す。KBPのものなら、
+    /// パーセント符号と大文字、小文字の違いも読み、版も、読み取れれば返す
     pub fn object(&self) -> Option<(Target, Ulid, Option<u32>)> {
         match self {
             Self::Object {
@@ -249,6 +250,9 @@ impl Ref {
             } => Some((*kind, *id, *version)),
             Self::Git { .. } => None,
             Self::Unknown(text) => {
+                if let Some(own) = own_object(&String::from_utf8_lossy(&decoded(text))) {
+                    return Some(own);
+                }
                 let (kind, rest) = text.split_once('/')?;
                 let id = rest.get(..26)?.to_ascii_uppercase();
                 Some((Target::from_name(kind)?, Ulid::parse(&id)?, None))
@@ -335,6 +339,23 @@ impl Ref {
             }
         }
     }
+}
+
+/// 形の分からない参照の始まりが指す、KBPのもの
+fn own_object(text: &str) -> Option<(Target, Ulid, Option<u32>)> {
+    let (kind, rest) = text.split_once('/')?;
+    let kind = Target::from_name(&kind.to_ascii_lowercase())?;
+    if !Kind::from_name(kind.name())?.is_own() {
+        return None;
+    }
+    let (id, rest) = rest.split_at_checked(26)?;
+    let version = rest.strip_prefix('@').and_then(|own| {
+        let end = own.find(|c: char| !c.is_ascii_digit());
+        let (version, rest) = own.split_at(end.unwrap_or(own.len()));
+        let ended = !rest.starts_with(char::is_alphanumeric);
+        ended.then(|| number(version))?
+    });
+    Some((kind, Ulid::parse(&id.to_ascii_uppercase())?, version))
 }
 
 fn is_bare(text: &str) -> bool {

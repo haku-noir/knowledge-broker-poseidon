@@ -164,21 +164,35 @@ fn fits(field: Field, text: &str) -> bool {
     text.chars().all(one_line) && text.chars().count() <= most
 }
 
-/// `text` の中に、利用者のフォルダ `home` か、その下の絶対パスがあるか。パーセント符号を解いた形でも見る。
-/// ドライブのある場所では、大文字と小文字を区別せず、`/c/…` の書き方も同じものとする
+/// `text` の中に、利用者のフォルダ `home` か、その下の絶対パスがあるか。パーセント符号を解いた形と、
+/// `.` と `..` を整理した形でも見る。ドライブのある場所では、大文字と小文字を区別せず、`/c/…` の書き方も同じものとする
 fn is_under(text: &str, home: &str) -> bool {
     let named = |own: char| own.is_ascii_alphanumeric() || matches!(own, '_' | '-' | '.');
-    let plain = |own: &str| {
-        let parts = own.split(['/', '\\']);
+    // `root` は、その終わりの文字なら、パスの始まりで、`..` では上がれない
+    type Root = Option<fn(char) -> bool>;
+    let plain = |own: &str, root: Root| {
         let mut kept: Vec<&str> = Vec::new();
-        for (at, part) in parts.enumerate() {
-            if at == 0 || !part.is_empty() {
-                kept.push(part);
+        for (at, part) in own.split(['/', '\\']).enumerate() {
+            match (part, root) {
+                ("", _) | (".", Some(_)) if at > 0 => {}
+                ("..", Some(root)) if at > 0 => {
+                    if kept.len() > 1 && !kept[kept.len() - 1].ends_with(root) {
+                        kept.pop();
+                    }
+                }
+                _ => kept.push(part),
             }
         }
         kept.join("/")
     };
-    let home = plain(home);
+    // 前に文のあるパスでは、どこが始まりかを決め切れない。ドライブの後だけを始まりとみなす読み方と、
+    // 名前に使わない文字の後を、すべて始まりとみなす読み方の、両方で見る
+    let roots: [Root; 3] = [
+        None,
+        Some(|c| c == ':'),
+        Some(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.')),
+    ];
+    let home = plain(home, roots[1]);
     let mut parts = home.splitn(2, '/');
     let (drive, below) = (
         parts.next().unwrap_or_default(),
@@ -192,8 +206,8 @@ fn is_under(text: &str, home: &str) -> bool {
         Some(_) => ["/", &below.to_lowercase()].concat(),
         None => ["/", below].concat(),
     };
-    let found = |text: &str| {
-        let text = plain(text);
+    let found = |text: &str, root| {
+        let text = plain(text, root);
         let text = match &letter {
             Some(_) => text.to_lowercase(),
             None => text,
@@ -209,7 +223,9 @@ fn is_under(text: &str, home: &str) -> bool {
             begins && !after.starts_with(named)
         })
     };
-    found(text) || found(&String::from_utf8_lossy(&decoded(text)))
+    let decoded = String::from_utf8_lossy(&decoded(text)).into_owned();
+    let mut roots = roots.into_iter();
+    roots.any(|root| found(text, root) || found(&decoded, root))
 }
 
 /// 改訂する資料の、今の版

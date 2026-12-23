@@ -36,6 +36,12 @@ const NUMBERED: [(&str, &str, &str, &str); 2] = [
     ("entries", "rev", "'kbp:entry/' || NEW.id", "NEW.rev"),
 ];
 
+/// 版の一部になる表と、その版の表。どちらも `id` と `version` で指す。版の行を書いた後は、足せない
+const PARTS: [(&str, &str); 2] = [
+    ("source_toc", "source_versions"),
+    ("source_files", "source_versions"),
+];
+
 const TABLES: &str = "
 CREATE TABLE meta(
   one            INTEGER PRIMARY KEY CHECK (one = 1),
@@ -208,7 +214,8 @@ CREATE TABLE entries(
   FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
--- 資料の、版ごとの行。種類も含めて、版によらない項目はない
+-- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
+-- 最後に書く。この行があれば、もう足せない
 CREATE TABLE source_versions(
   id        TEXT NOT NULL CHECK (length(id) = 26),
   version   INTEGER NOT NULL CHECK (version >= 1),
@@ -225,7 +232,6 @@ CREATE TABLE source_versions(
   own       TEXT AS ('kbp:source/' || id || '@' || version)
             REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (id, version),
-  UNIQUE (id, version, op_id),
   FOREIGN KEY (title, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (summary, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (place, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
@@ -234,18 +240,15 @@ CREATE TABLE source_versions(
   FOREIGN KEY (version_check, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
--- 目次とファイルは、版を書いた操作だけが足せる
 CREATE TABLE source_toc(
   id      TEXT NOT NULL,
   version INTEGER NOT NULL,
   n       INTEGER NOT NULL CHECK (n >= 1),
   heading TEXT NOT NULL,
   place   TEXT NOT NULL,
-  op_id   TEXT NOT NULL,
   own     TEXT AS ('kbp:source/' || id || '@' || version),
   PRIMARY KEY (id, version, n),
-  FOREIGN KEY (id, version, op_id) REFERENCES source_versions(id, version, op_id)
-    DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (id, version) REFERENCES source_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (heading, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (place, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
@@ -257,11 +260,9 @@ CREATE TABLE source_files(
   name    TEXT NOT NULL,
   sha256  TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
   bytes   INTEGER NOT NULL CHECK (bytes >= 0),
-  op_id   TEXT NOT NULL,
   own     TEXT AS ('kbp:source/' || id || '@' || version),
   PRIMARY KEY (id, version, n),
-  FOREIGN KEY (id, version, op_id) REFERENCES source_versions(id, version, op_id)
-    DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (id, version) REFERENCES source_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (name, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX source_files_sha256 ON source_files(sha256);
@@ -396,6 +397,13 @@ pub(crate) fn schema() -> String {
              CREATE TRIGGER {table}_once BEFORE INSERT ON {table}
              WHEN EXISTS (SELECT 1 FROM {table} WHERE {key} = {new})
              BEGIN SELECT RAISE(ABORT, '使った番号'); END;\n"
+        );
+    }
+    for (part, whole) in PARTS {
+        sql += &format!(
+            "CREATE TRIGGER {part}_late BEFORE INSERT ON {part}
+             WHEN EXISTS (SELECT 1 FROM {whole} WHERE id = NEW.id AND version = NEW.version)
+             BEGIN SELECT RAISE(ABORT, '確定した版には足せない'); END;\n"
         );
     }
     for (table, column, key, number) in NUMBERED {

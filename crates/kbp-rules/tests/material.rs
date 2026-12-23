@@ -179,6 +179,8 @@ fn a_path_under_the_home_folder_is_refused() {
     let unix = ["", "home", "kakuu"].join("/");
     let (to, slash) = (windows.replace('\\', "/"), "/tool/a.exe");
     let below = &to[2..];
+    // 名前の前に、`.` や `..` を挟む
+    let before = |own: &str, more: &str| own.replace("kakuu", &format!("{more}kakuu"));
     let refused_all = [
         (&windows, windows.clone()),
         (&windows, format!("{windows}\\tool")),
@@ -194,6 +196,16 @@ fn a_path_under_the_home_folder_is_refused() {
         ),
         (&windows, windows.replace('\\', "\\\\")),
         (&windows, format!("道具は{to}の中")),
+        (&windows, before(&to, "./") + slash),
+        (&windows, before(&to, "x/../") + slash),
+        (&windows, before(&to, "/a/b/../..//.\\")),
+        (&windows, to.replace("C:/", "tool C:/../")),
+        (&windows, before(&to, "x)/../")),
+        (&windows, to.replace("C:/", "/c/./x/%2E%2E/")),
+        (&windows, format!("{to}/a/../../b")),
+        (&unix, before(&unix, "./x/../")),
+        (&unix, unix.replace("/home/", "/../home/")),
+        (&unix, unix.replace("/home/", "a/b /../home/")),
         (&unix, format!("{unix}{slash}")),
         (&unix, format!("file://{unix}")),
     ];
@@ -203,6 +215,9 @@ fn a_path_under_the_home_folder_is_refused() {
         (&windows, format!("D:{below}")),
         (&windows, format!("<home>{slash}")),
         (&windows, "C:/tools/a".into()),
+        (&windows, "../../a/./b..c/...".into()),
+        (&windows, before(&to, "../")),
+        (&unix, before(&unix, "../")),
         (&unix, format!("/srv{unix}")),
         (&unix, format!("{unix}-2")),
         (&unix, unix.to_uppercase()),

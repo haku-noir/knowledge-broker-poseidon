@@ -9,12 +9,12 @@ use kbp_rules::change::Stricter;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::material::{Class, Material};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
-use crate::after::next_version;
+use crate::after::last_version;
 use crate::change::{broken, cited, id, read_by, words};
 use crate::changes::unsigned;
 use crate::{Reply, Store, StoreError, material, scopes};
@@ -169,14 +169,17 @@ impl View<'_> {
                 own,
             })
         })?;
-        let used = next_version(self.tx, obj.kind(), id)?;
+        let last = last_version(self.tx, obj.kind(), id)?;
         Ok(match found {
-            Found::Missing if version.is_some_and(|own| own < used) => Found::Lost(newest),
+            Found::Missing if version.is_some_and(|own| own <= last) => Found::Lost(newest),
             found => found,
         })
     }
 
-    /// 台帳の資料の今の版を、新しく登録した順に。`after` は、前に返した最後のもの
+    /// 台帳の資料の今の版を、新しく登録した順に。`after` は、前に返した最後のもの。
+    ///
+    /// 送れない件数は、いつも全部を数える。`class` や `after` で変われば、送れない資料の種類や、登録した
+    /// 順が分かる
     pub fn sources(
         &self,
         class: Option<Class>,
@@ -185,11 +188,9 @@ impl View<'_> {
     ) -> Result<Page, StoreError> {
         let sql = "SELECT id, version, class FROM source_versions AS own
                    WHERE version = (SELECT max(version) FROM source_versions WHERE id = own.id)
-                     AND (?1 IS NULL OR class = ?1) AND (?2 IS NULL OR id < ?2)
                    ORDER BY id DESC";
         let mut found = self.tx.prepare_cached(sql)?;
-        let after = after.map(|own| own.to_string());
-        let mut rows = found.query((class.map(Class::name), after))?;
+        let mut rows = found.query([])?;
         let mut page = Page {
             items: Vec::new(),
             limited: 0,
@@ -197,8 +198,11 @@ impl View<'_> {
         };
         while let Some(row) = rows.next()? {
             let obj = material::object(id(row, 0)?, row.get(1)?)?;
+            let own: String = row.get(2)?;
+            let asked = class.is_none_or(|class| class.name() == own)
+                && after.is_none_or(|after| obj.id() < after);
             let own = self.pass(obj, |value| {
-                if page.items.len() == limit {
+                if !asked || page.items.len() == limit {
                     return Ok(None);
                 }
                 let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
@@ -206,7 +210,7 @@ impl View<'_> {
             })?;
             match own {
                 Found::Shown(Some(own)) => page.items.push(own),
-                Found::Shown(None) => page.limited += 1,
+                Found::Shown(None) => page.limited += usize::from(asked),
                 Found::Withheld => page.withheld += 1,
                 Found::Missing | Found::Lost(_) => return Err(broken()),
             }
@@ -226,31 +230,29 @@ impl View<'_> {
         Ok(all)
     }
 
-    /// 参照を返せる形にする。参照は伏せないが、指す対象を送れないと分かっていれば、箇所とパスの文字を
-    /// 除く。見出しから、中身が分かることがあるため
+    /// 参照を返せる形にする。参照は伏せないが、箇所とパスの文字は、送れないと分かっていれば除く。見出しから、
+    /// 中身が分かることがあるため。KBPのものでは、指した版の値が分かって送れるときのほかは、人だけに返す。
+    /// 失われた版にも、送れなかったものがある
     fn reference(&self, column: &str) -> Result<Shown, StoreError> {
         let own = cited(self.tx, column)?.map(|own| own.body);
-        let Some((kind, id, version)) = own.object() else {
+        let Some((target, id, version)) = own.object() else {
             return Ok(Shown(own));
         };
-        let mut known = scopes::values_of(self.tx, &format!("{}/{id}", kind.name()))?;
-        // 版ごとに値があり、その版の値が分かれば、それだけで決める
-        if known
-            .iter()
-            .any(|(obj, _)| obj.kind().is_own() && obj.part() == version)
-        {
-            known.retain(|(obj, _)| obj.part() == version);
-        }
-        // 版ごとに値があるのに、その版だけがなければ、失われたか、まだない版。値が分からないので、
-        // 送れないものとする
-        let unknown = |(obj, _): &(Obj, Scope)| {
-            obj.kind().is_own()
-                && version.is_some()
-                && obj.part().is_some_and(|own| Some(own) != version)
+        let readable = |own: &Scope| own.ai.readable_by(self.reader);
+        let sent = match Kind::from_name(target.name()).filter(|own| own.is_own()) {
+            _ if *self.reader == Reader::Human => true,
+            Some(kind) => {
+                // 版のない種類では、書かれた版を見ない。版のある種類で、版が分からなければ、対象が決まらない
+                let obj = Obj::new(kind, id, None).or_else(|| Obj::new(kind, id, version));
+                let value = obj.map(|obj| scopes::value(self.tx, obj)).transpose()?;
+                value.flatten().is_some_and(|own| readable(&own))
+            }
+            None => {
+                let whole = format!("{}/{id}", target.name());
+                let known = scopes::values_of(self.tx, &whole)?;
+                known.iter().all(|(_, own)| readable(own))
+            }
         };
-        let person = *self.reader == Reader::Human;
-        let mut all = known.iter();
-        let sent = all.all(|one| one.1.ai.readable_by(self.reader) && (person || !unknown(one)));
         Ok(Shown(if sent { own } else { own.without_words() }))
     }
 

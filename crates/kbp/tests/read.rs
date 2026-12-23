@@ -175,11 +175,11 @@ fn kbp_11_words_pointing_into_a_withheld_entry_are_left_out() {
     let writer = claude.clone().set("KBP_SOURCE", &head);
     let b = capture(&writer, json!({"body": "広い", "refs": refs}));
     let detail = |own: &Caller| own.ok("show", &[&b], None)["data"]["items"][0]["detail"].clone();
+    // ない投入を指すものは、失われたものと見分けられないので、書いた相手にも、文字を除いて返す
     let shown = detail(&claude);
-    assert_eq!(
-        (&shown["refs"], &shown["source"]),
-        (&json!(refs), &json!(head))
-    );
+    let unread = unread.replace("#sec=知らない", "");
+    let known = json!([head, refs[1], refs[2], refs[3], unread]);
+    assert_eq!((&shown["refs"], &shown["source"]), (&known, &json!(head)));
     let shown = detail(&codex);
     let plain = json!([a, format!("{a}#line=3"), a, format!("{a}@2"), unread]);
     assert_eq!((&shown["refs"], &shown["source"]), (&plain, &json!(a)));

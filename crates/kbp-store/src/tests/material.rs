@@ -97,30 +97,45 @@ fn kbp_2_versions_of_a_source_never_change() {
     let conn = raw(&root);
     conn.execute_batch("PRAGMA foreign_keys = 1").unwrap();
     let before = dump(&store);
-    let id = one.id();
-    let text = "(SELECT title FROM source_versions WHERE version = 1)";
-    let other = "(SELECT op_id FROM source_versions WHERE version = 2)";
     for edit in [
-        "UPDATE source_versions SET class = 'tool'".to_owned(),
-        "UPDATE source_toc SET n = n + 5".into(),
-        "UPDATE source_files SET bytes = 8".into(),
-        "DELETE FROM source_versions".into(),
-        "DELETE FROM source_toc".into(),
-        "DELETE FROM source_files".into(),
-        "INSERT OR REPLACE INTO source_files(id, version, n, name, sha256, bytes, op_id)
-         SELECT id, version, n, name, sha256, 8, op_id FROM source_files"
-            .into(),
-        format!(
-            "INSERT INTO source_toc(id, version, n, heading, place, op_id)
-                 VALUES ('{id}', 1, 9, {text}, {text}, {other})"
-        ),
-        // ほかの版の文章は指せない
-        format!(
-            "INSERT INTO source_toc(id, version, n, heading, place, op_id)
-                 VALUES ('{id}', 2, 9, {text}, {text}, {other})"
-        ),
+        "UPDATE source_versions SET class = 'tool'",
+        "UPDATE source_toc SET n = n + 5",
+        "UPDATE source_files SET bytes = 8",
+        "DELETE FROM source_versions",
+        "DELETE FROM source_toc",
+        "DELETE FROM source_files",
+        "INSERT OR REPLACE INTO source_files(id, version, n, name, sha256, bytes)
+         SELECT id, version, n, name, sha256, 8 FROM source_files",
     ] {
-        assert!(conn.execute(&edit, []).is_err(), "{edit}");
+        assert!(conn.execute(edit, []).is_err(), "{edit}");
     }
+    // 確定した版には、その版の文章を指していても、目次とファイルを足せない
+    for late in [
+        "INSERT INTO source_toc(id, version, n, heading, place)
+         SELECT id, version, 9, title, place FROM source_versions",
+        "INSERT INTO source_files(id, version, n, name, sha256, bytes)
+         SELECT id, version, 9, title, printf('%064d', 0), 1 FROM source_versions",
+    ] {
+        let error = conn.execute(late, []).map_err(|own| own.to_string());
+        assert!(error.is_err_and(|own| own.contains("確定した版")), "{late}");
+    }
+    assert!(dump(&store) == before);
+}
+
+/// 番号を使い切っても、今ある版は読める。作れなくなるだけ
+#[test]
+fn kbp_33_versions_can_be_read_when_numbers_run_out() {
+    let dir = TempDir::new("material-end");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let own = given("道具", &Scope::OPEN);
+    let one = made(put(&store, None, &own));
+    let end = "UPDATE meta SET number = 4294967295; UPDATE numbers SET last = 4294967295;";
+    raw(&root).execute_batch(end).unwrap();
+    let [two, last] = [2, u32::MAX].map(|at| Obj::new(one.kind(), one.id(), Some(at)).unwrap());
+    let expected = [Ok(own.material.clone()), Err("lost"), Err("lost")];
+    assert_eq!(read(&store, &[one, two, last]), expected);
+    let before = dump(&store);
+    assert!(put(&store, Some(one), &own).is_err());
     assert!(dump(&store) == before);
 }
