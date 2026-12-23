@@ -8,7 +8,6 @@ mod input;
 mod ops;
 mod peer;
 mod place;
-#[allow(dead_code, reason = "変更案の操作は、まだない")]
 mod proposal_file;
 mod refusal;
 mod reply;

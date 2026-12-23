@@ -76,7 +76,7 @@ pub fn read(store: &Store, all: &[Obj]) -> Vec<Result<Material, &'static str>> {
     found.collect()
 }
 
-/// 開けない訳。知識でも確かめる
+/// 開けない訳。知識と変更案でも確かめる
 pub fn status(store: &Store, all: &[Obj]) -> Vec<Option<&'static str>> {
     fn why<T>(own: Found<T>) -> Option<&'static str> {
         match own {
@@ -89,6 +89,7 @@ pub fn status(store: &Store, all: &[Obj]) -> Vec<Option<&'static str>> {
     let found = store.view(&Reader::Human, |view| {
         let all = all.iter().map(|own| match own.kind() {
             Kind::Source => view.source(own.id(), own.part()).map(why),
+            Kind::Proposal => view.proposal(own.id(), own.part()).map(why),
             _ => view.knowledge(own.id(), own.part()).map(why),
         });
         all.collect()

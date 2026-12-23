@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use kbp_rules::actors::Claim;
 use kbp_rules::change::{Change, Operation, Request};
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Proof, Relation, relate};
+use kbp_rules::knowledge::{Draft, Proof, Relation, relate};
 use kbp_rules::objects::Kind;
+use kbp_rules::proposal::{Action, Proposal};
 use kbp_rules::reason::Reason;
 use rusqlite::types::Value as Cell;
 use serde_json::Value;
@@ -48,6 +49,18 @@ fn filled(dir: &TempDir, name: &str) -> PathBuf {
     applied(super::knowledge::adopt(&store, |_, _| {
         Ok(relate(&mut fresh, one, None, &tie)?)
     }));
+    let link = Proposal {
+        action: Action::Link,
+        draft: Draft::default(),
+        ..super::proposal::draft_of(
+            "案",
+            Some(other),
+            &[],
+            &[super::knowledge::evidence(last, "案", Proof::Case)],
+        )
+    };
+    let made = applied(super::proposal::propose(&store, &link, None));
+    applied(super::proposal::withdraw(&store, made.items[0].obj));
     let (doc, item) = (obj(Kind::WmhDoc, 1), obj(Kind::Knowledge, 2));
     reread(&store, 1, doc, deny(&["codex"]));
     let made = Change::Create([(item, new(deny(&[]), &[doc]))].into());
@@ -170,7 +183,7 @@ fn every_row_of_every_table_comes_back() {
         assert_eq!(got, wanted, "{name}");
     }
     assert!(all.is_empty());
-    assert_eq!((&head["objects"], done.objects), (&5.into(), 5));
+    assert_eq!((&head["objects"], done.objects), (&6.into(), 6));
     assert_eq!(head["generation"], GENERATION);
 }
 

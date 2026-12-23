@@ -22,6 +22,7 @@ use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
 use super::knowledge::{adopt, evidence, made as made_knowledge, revs, talk, write};
 use super::material::{given, made as made_one, put as put_source, status as opened};
+use super::proposal::{draft_of, propose, withdraw};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -271,7 +272,7 @@ struct Truth {
     stale: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 11],
+    counts: [usize; 12],
 }
 
 /// DBの本体と、そのときの内容
@@ -352,7 +353,7 @@ impl Truth {
         assert_eq!(numbers_of(rows(store, NUMBERS)), self.numbers, "{why}");
         // 本体が古ければ、失われた版も、まだない版に見える
         let written = |own: &&Obj| match own.kind() {
-            Kind::Source => true,
+            Kind::Source | Kind::Proposal => true,
             // 値の行だけの知識もある
             Kind::Knowledge => self.numbers.contains_key(&own.to_string()[..40]),
             _ => false,
@@ -1253,7 +1254,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
     }
 }
 
-/// KBP-33、34。作る、資料を登録して改訂する、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
+/// KBP-33、34。作る、資料を登録して改訂する、変更案を書いて直し、取り下げる、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
 /// 記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
@@ -1276,8 +1277,27 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 11, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 12, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
+}
+
+/// 変更案を作るか、直すか、取り下げる。挙げるのは、`own` のどれか
+fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) {
+    let kinds = [Kind::Entry, Kind::Source, Kind::Proposal];
+    let near = own.iter().filter(|own| kinds.contains(&own.kind()));
+    let near: Vec<Obj> = near.copied().chain([obj(Kind::WmhReport, 1)]).collect();
+    let mut pick = || near[roll(near.len() as u32) as usize];
+    let (basis, proof) = (pick(), evidence(pick(), "甲の話、乙の話", Proof::Case));
+    let made = draft_of("甲の話、乙の話", None, &[basis], &[proof]);
+    let open = "SELECT id || '@' || max(version) FROM proposal_versions JOIN proposals USING (id)
+                WHERE state = 'open' GROUP BY id";
+    let open = rows(store, open);
+    let last = open.first().filter(|_| !old && roll(4) > 0);
+    let last = last.map(|own| Obj::parse(&format!("kbp:proposal/{own}")).unwrap());
+    drop(applied(match last {
+        Some(last) if roll(3) == 0 => withdraw(store, last),
+        last => propose(store, &made, last),
+    }));
 }
 
 /// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか
@@ -1359,12 +1379,12 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
-/// 替わったまま別の操作をしてから戻した、失われた版を開いた、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 11] {
+/// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 12] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(618 + round));
+    let (store, mut dice) = (patient(root), dice(624 + round));
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -1382,7 +1402,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
         gapped: false,
         stale: false,
         swapped: false,
-        counts: [0; 11],
+        counts: [0; 12],
     };
     let mut writable = true;
     for step in 0..40 {
@@ -1608,7 +1628,11 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
                 let crash = crash.then(|| points[roll(7) as usize]);
                 truth.restore(root, at, crash, left, &why);
             }
-            _ => {}
+            // ほかに何もしない番
+            _ => {
+                plan(&store, roll, &own, truth.swapped);
+                truth.counts[11] += 1;
+            }
         }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);

@@ -15,6 +15,7 @@ mod export;
 mod knowledge;
 mod lock;
 mod material;
+mod proposal;
 mod restore;
 mod revs;
 mod schema;
@@ -45,7 +46,7 @@ pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};
 pub use value::GivenAi;
-pub use view::{Entry, Found, Known, Linked, Listed, Page, Shown, Sourced, View};
+pub use view::{Entry, Found, Known, Linked, Listed, Page, Proposed, Shown, Sourced, View};
 
 /// DBの形の版
 pub const SCHEMA_VERSION: u32 = 1;

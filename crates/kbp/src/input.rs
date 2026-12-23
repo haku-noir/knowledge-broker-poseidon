@@ -111,6 +111,10 @@ pub fn refs(name: &str, all: &[String]) -> Result<Vec<Ref>, Refusal> {
 pub struct Fields(Map<String, Value>);
 
 impl Fields {
+    pub fn new(own: Map<String, Value>) -> Self {
+        Self(own)
+    }
+
     pub fn parse(text: &str) -> Result<Self, Refusal> {
         match serde_json::from_str(text) {
             Ok(Strict(Value::Object(own))) => Ok(Self(own)),

@@ -4,7 +4,7 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, and make, check and restore backups. Knowledge can be read, but there is no operation to create it yet.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, write proposals to change knowledge, and make, check and restore backups. Proposals cannot be accepted yet, so there is no way to create knowledge.**
 
 ```sh
 kbp version
@@ -15,6 +15,10 @@ kbp capture --as "name:<your name>" --body "<note>" --basis <entry or source it 
 kbp source add --as "name:<your name>" --class tool --title "<name>" --summary "<purpose>" --place "<where it is>"
 kbp source version <source@current version> --as "name:<your name>" --input <file>
 kbp source list --class tool
+kbp proposal check --file <proposal file>
+kbp proposal add --as "name:<your name>" --file <proposal file>
+kbp proposal revise <proposal@current version> --as "name:<your name>" --file <proposal file>
+kbp proposal withdraw <proposal@current version> --as "name:<your name>"
 kbp show <entry or source>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -26,6 +30,8 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 ```
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
+
+`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. `resolve` gives the title and state of a proposal. Showing its full content, listing, templates, similar knowledge, accepting and rejecting are not there yet, and `links` does not return proposals yet.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`; without a version, the current one). `links` returns the entries and the knowledge that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 

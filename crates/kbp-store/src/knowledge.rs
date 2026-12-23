@@ -88,6 +88,22 @@ pub(crate) fn evidence(
     Ok(all)
 }
 
+/// 前提、一般化、置き換えのすべて。置き換えには、置き換え先も入れる
+pub(crate) fn edges(conn: &Connection) -> Result<Vec<(Relation, Ulid, Ulid)>, StoreError> {
+    let sql = "SELECT kind, knowledge, other FROM relations
+                 WHERE removed IS NULL AND kind IN ('premise', 'general', 'supersedes')
+               UNION SELECT 'supersedes', replaced_by, id FROM knowledge
+                 WHERE replaced_by IS NOT NULL";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind = Relation::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        all.push((kind, id(row, 1)?, id(row, 2)?));
+    }
+    Ok(all)
+}
+
 /// 外していない関係を、種類と、足した順に
 pub(crate) fn relations(
     conn: &Connection,

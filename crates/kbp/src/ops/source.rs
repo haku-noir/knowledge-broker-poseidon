@@ -113,14 +113,19 @@ fn given(fields: &mut Fields) -> Result<Given, Refusal> {
         toc: fields.read("toc", toc)?.unwrap_or_default(),
         files: fields.read("files", files)?.unwrap_or_default(),
     };
-    let homes = ["USERPROFILE", "HOME"].map(std::env::var_os).into_iter();
-    let homes = homes.flatten().chain(std::env::home_dir().map(Into::into));
     Ok(Given {
         material,
         ai: fields.read("ai", input::ai)?,
         external: fields.read("external", |own| External::from_name(own.as_str()?))?,
-        homes: homes.map(|own| own.to_string_lossy().into()).collect(),
+        homes: homes(),
     })
+}
+
+/// このPCの利用者のフォルダ
+pub fn homes() -> Vec<String> {
+    let homes = ["USERPROFILE", "HOME"].map(std::env::var_os).into_iter();
+    let homes = homes.flatten().chain(std::env::home_dir().map(Into::into));
+    homes.map(|own| own.to_string_lossy().into()).collect()
 }
 
 fn class(own: &Value) -> Option<Class> {

@@ -75,16 +75,20 @@ impl Reply {
 
 impl Refusal {
     pub fn json(&self, space: Option<&str>, op: Option<Ulid>) -> Value {
-        let missing = self.missing.iter();
-        let missing = missing.map(|(field, message)| json!({"field": field, "message": message}));
         json!({
             "contract": CONTRACT, "ok": false, "space": space, "op": op.map(|op| op.to_string()),
             "error": {
                 "code": self.code, "message": self.message,
                 "rule": self.rule.map(|rule| format!("KBP-{rule}")),
-                "missing": missing.collect::<Vec<_>>(), "next": self.next, "refs": self.refs,
+                "missing": self.missing_json(), "next": self.next, "refs": self.refs,
             },
         })
+    }
+
+    pub fn missing_json(&self) -> Value {
+        let all = self.missing.iter();
+        all.map(|(field, message)| json!({"field": field, "message": message}))
+            .collect()
     }
 
     pub fn text(&self) -> String {

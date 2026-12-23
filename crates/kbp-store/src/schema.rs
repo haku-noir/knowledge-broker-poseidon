@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 20] = [
+const KEPT: [(&str, &str); 26] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -21,6 +21,12 @@ const KEPT: [(&str, &str); 20] = [
     ("version_exceptions", "(id, version, n)"),
     ("relations", "id"),
     ("evidence", "id"),
+    ("proposals", "id"),
+    ("proposal_versions", "(id, version)"),
+    ("proposal_texts", "(id, version, field, n)"),
+    ("proposal_evidence", "(id, version, act, n)"),
+    ("proposal_relations", "(id, version, act, n)"),
+    ("decisions", "id"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -33,7 +39,7 @@ const KEPT: [(&str, &str); 20] = [
 /// 進む。番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）。版の番号は、
 /// 値を持つどの種類でも `scopes` の鍵に付くので、種類を足しても、ここは変わらない。更新番号を持つ表を
 /// 足すときは、ここに1行を足す。控えから戻すときの引き継ぎは、`numbers` の全部の行に効く
-const NUMBERED: [(&str, &str, &str, &str); 3] = [
+const NUMBERED: [(&str, &str, &str, &str); 4] = [
     (
         "scopes",
         "key",
@@ -42,19 +48,23 @@ const NUMBERED: [(&str, &str, &str, &str); 3] = [
     ),
     ("entries", "rev", "'kbp:entry/' || NEW.id", "NEW.rev"),
     ("knowledge", "rev", "'kbp:knowledge/' || NEW.id", "NEW.rev"),
+    ("proposals", "rev", "'kbp:proposal/' || NEW.id", "NEW.rev"),
 ];
 
 /// 版の一部になる表と、その版の表。どちらも `id` と `version` で指す。版の行を書いた後は、足せない
-const PARTS: [(&str, &str); 5] = [
+const PARTS: [(&str, &str); 8] = [
     ("version_works", "knowledge_versions"),
     ("version_words", "knowledge_versions"),
     ("version_exceptions", "knowledge_versions"),
     ("source_toc", "source_versions"),
     ("source_files", "source_versions"),
+    ("proposal_texts", "proposal_versions"),
+    ("proposal_evidence", "proposal_versions"),
+    ("proposal_relations", "proposal_versions"),
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 11] = [
+const FIXED: [&str; 16] = [
     "knowledge_versions",
     "version_works",
     "version_words",
@@ -62,6 +72,11 @@ const FIXED: [&str; 11] = [
     "source_versions",
     "source_toc",
     "source_files",
+    "proposal_versions",
+    "proposal_texts",
+    "proposal_evidence",
+    "proposal_relations",
+    "decisions",
     "basis",
     "refs",
     "scope_changes",
@@ -69,13 +84,14 @@ const FIXED: [&str; 11] = [
 ];
 
 /// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
-const REVISED: [(&str, &str, &str); 2] = [
+const REVISED: [(&str, &str, &str); 3] = [
     ("entries", "kbp:entry/", "rev, changed"),
     (
         "knowledge",
         "kbp:knowledge/",
         "rev, changed, state, replaced_by",
     ),
+    ("proposals", "kbp:proposal/", "rev, changed, state"),
 ];
 
 const TABLES: &str = "
@@ -373,6 +389,125 @@ CREATE TABLE evidence(
 CREATE INDEX evidence_knowledge ON evidence(knowledge);
 CREATE INDEX evidence_target ON evidence(target);
 
+-- 変更案の、版によらない所。第1版と一緒に作る。種類と対象の知識は変えられない
+CREATE TABLE proposals(
+  id      TEXT PRIMARY KEY CHECK (length(id) = 26),
+  action  TEXT NOT NULL CHECK (action IN ('new', 'revise', 'link', 'retire')),
+  target  TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  state   TEXT NOT NULL
+          CHECK (state IN ('open', 'returned', 'accepted', 'rejected', 'withdrawn')),
+  rev     INTEGER NOT NULL CHECK (rev >= 1),
+  -- 最後に変えた操作と、作った操作
+  changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  op_id   TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  first   INTEGER AS (1),
+  CHECK ((action = 'new') = (target IS NULL)),
+  FOREIGN KEY (id, first) REFERENCES proposal_versions(id, version)
+    DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE proposal_versions(
+  id        TEXT NOT NULL REFERENCES proposals DEFERRABLE INITIALLY DEFERRED,
+  version   INTEGER NOT NULL CHECK (version >= 1),
+  -- 対象の知識と、見ていた版。置き換え先と、見ていた版
+  target    TEXT,
+  base      INTEGER,
+  next      TEXT,
+  next_version INTEGER,
+  kind      TEXT CHECK (kind IN ('finding', 'method')),
+  support   TEXT CHECK (support IN ('hypothesis', 'confirmed', 'refuted')),
+  impact    TEXT CHECK (impact IN ('high', 'normal')),
+  -- 作業の種類を、空白で区切る
+  works     TEXT NOT NULL CHECK (works NOT GLOB '*[^a-z ]*'),
+  author_kind TEXT NOT NULL CHECK (author_kind IN ('wmh', 'name')),
+  author_id TEXT NOT NULL CHECK (length(author_id) = 26),
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  author_name TEXT AS (CASE author_kind WHEN 'name' THEN author_id END)
+            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  own       TEXT AS ('kbp:proposal/' || id || '@' || version)
+            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (id, version),
+  CHECK ((target IS NULL) = (base IS NULL) AND (next IS NULL) = (next_version IS NULL)),
+  FOREIGN KEY (target, base) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (next, next_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE proposal_texts(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  field   TEXT NOT NULL,
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  body    TEXT NOT NULL,
+  own     TEXT AS ('kbp:proposal/' || id || '@' || version),
+  PRIMARY KEY (id, version, field, n),
+  FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+-- 足す根拠と、取り消す根拠。抜粋、補足、取り消す理由は、別の値を持つ文章で、採用すると、根拠が引き継ぐ
+CREATE TABLE proposal_evidence(
+  id        TEXT NOT NULL,
+  version   INTEGER NOT NULL,
+  act       TEXT NOT NULL CHECK (act IN ('add', 'cancel')),
+  n         INTEGER NOT NULL CHECK (n >= 1),
+  -- 足す根拠のIDか、取り消す根拠
+  evidence  TEXT NOT NULL CHECK (length(evidence) = 26),
+  ref       TEXT CHECK (ref NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
+  role      TEXT CHECK (role IN ('origin', 'support', 'counter', 'case', 'applied')),
+  depth     TEXT CHECK (depth IN ('checked', 'secondary', 'summary', 'unchecked')),
+  excerpt   TEXT,
+  note      TEXT,
+  reason    TEXT,
+  target    TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
+                       WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
+                       ELSE '' END),
+  cancelled TEXT AS (CASE act WHEN 'cancel' THEN evidence END)
+            REFERENCES evidence DEFERRABLE INITIALLY DEFERRED,
+  excerpt_own TEXT AS ('kbp:text/' || excerpt),
+  note_own  TEXT AS ('kbp:text/' || note),
+  reason_own TEXT AS ('kbp:text/' || reason),
+  PRIMARY KEY (id, version, act, n),
+  CHECK ((act = 'add') = (ref IS NOT NULL AND role IS NOT NULL AND depth IS NOT NULL)),
+  CHECK ((act = 'cancel') = (reason IS NOT NULL)),
+  FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (excerpt, excerpt_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (note, note_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+CREATE INDEX proposal_evidence_target ON proposal_evidence(target);
+
+-- 足す関係、外す関係、置き換える知識
+CREATE TABLE proposal_relations(
+  id        TEXT NOT NULL,
+  version   INTEGER NOT NULL,
+  act       TEXT NOT NULL CHECK (act IN ('add', 'remove', 'replace')),
+  n         INTEGER NOT NULL CHECK (n >= 1),
+  kind      TEXT CHECK (kind IN ('premise', 'general', 'exception', 'conflict')),
+  other     TEXT,
+  other_version INTEGER,
+  relation  TEXT REFERENCES relations DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (id, version, act, n),
+  CHECK ((act = 'add') = (kind IS NOT NULL)),
+  CHECK ((act = 'remove') = (relation IS NOT NULL)),
+  CHECK ((act = 'remove') = (other IS NULL) AND (other IS NULL) = (other_version IS NULL)),
+  FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (other, other_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+-- 変更案の判断。判断した人は、操作した人
+CREATE TABLE decisions(
+  id       TEXT PRIMARY KEY CHECK (length(id) = 26),
+  proposal TEXT NOT NULL,
+  version  INTEGER NOT NULL,
+  result   TEXT NOT NULL CHECK (result IN ('withdrawn')),
+  -- 別の値を持つ文章
+  reason   TEXT,
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  reason_own TEXT AS ('kbp:text/' || reason),
+  FOREIGN KEY (proposal, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない
 CREATE TABLE source_versions(
@@ -461,6 +596,8 @@ CREATE TRIGGER refs_late BEFORE INSERT ON refs
 WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.obj)
 BEGIN SELECT RAISE(ABORT, '使った参照は、作るときにだけ決められる'); END;
 CREATE TRIGGER knowledge_fixed BEFORE UPDATE OF id, op_id ON knowledge
+BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER proposals_fixed BEFORE UPDATE OF id, action, target, op_id ON proposals
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER relations_removed BEFORE UPDATE ON relations
 WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL

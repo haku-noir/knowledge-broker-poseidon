@@ -2,6 +2,7 @@
 
 mod backup;
 mod capture;
+mod proposal;
 mod read;
 mod source;
 mod written;
@@ -122,6 +123,33 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Read(source::list),
         texts: &["class", "limit", "after"],
         flags: &["show_restricted"],
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal check",
+        run: Run::Read(proposal::check),
+        texts: &["file", "input"],
+        flags: &["secret_checked"],
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal add",
+        run: Run::Change(proposal::add),
+        texts: &["file"],
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal revise",
+        run: Run::Change(proposal::revise),
+        texts: &["file"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal withdraw",
+        run: Run::Change(proposal::withdraw),
+        texts: &["reason"],
+        target: Some(proposal::REVISED),
         ..PLAIN
     },
     Operation {

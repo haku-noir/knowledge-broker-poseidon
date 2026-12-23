@@ -14,6 +14,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
 use kbp_rules::material::Current;
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::proposal;
 use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
@@ -74,6 +75,24 @@ impl Now<'_> {
     /// 知識の次の版の番号。版を作るときだけに求める。番号を使い切っても、ほかの変更はできる
     pub fn next_version(&self, id: Ulid) -> Result<u32, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Knowledge, id))
+    }
+
+    /// 直すか取り下げる変更案の、今の状態。変更案がなければ `None`
+    pub fn proposal(&self, id: Ulid) -> Result<Option<proposal::Current>, StoreError> {
+        crate::proposal::current(&self.view(), id)
+    }
+
+    /// 変更案の次の版の番号
+    pub fn next_proposal(&self, id: Ulid) -> Result<u32, StoreError> {
+        next_number(self.tx, Counter::Version(Kind::Proposal, id))
+    }
+
+    /// 操作する人が読む相手として、同じ取引の中を読む
+    pub fn view(&self) -> View<'_> {
+        View {
+            tx: self.tx,
+            reader: &self.caller.named.reader,
+        }
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う

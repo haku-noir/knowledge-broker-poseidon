@@ -22,7 +22,7 @@ use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError, knowledge};
+use crate::{CosmosFile, Shown, StoreError, knowledge, proposal};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -341,11 +341,23 @@ pub(crate) fn apply(
                 Ok(())
             }
             Change::Validity { id, state, to } => {
-                revised.state(*id, *state, *to);
+                revised.state(Kind::Knowledge, *id, *state, *to);
                 Ok(())
             }
-            Change::Proposal(_) | Change::Decide { .. } => {
-                Err(internal("変更案は、まだ保存できない"))
+            Change::Proposal(own) => {
+                let id = own.obj.id();
+                match own.obj.part() {
+                    Some(1) => revised.made(Kind::Proposal, id),
+                    _ => {
+                        revised.changed(Kind::Proposal, id);
+                        revised.state(Kind::Proposal, id, State::Open, None);
+                    }
+                }
+                proposal::save(tx, own, &op)
+            }
+            Change::Decide { id, of, to, reason } => {
+                revised.state(Kind::Proposal, of.id(), *to, None);
+                proposal::decide(tx, (*id, *of, *to, *reason), &op)
             }
             Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {

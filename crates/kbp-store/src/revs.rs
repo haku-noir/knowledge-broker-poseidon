@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::after::use_number;
 use crate::change::{id_or_none, internal};
-use crate::{ChangeError, StoreError, knowledge};
+use crate::{ChangeError, StoreError, knowledge, proposal};
 
 /// 番号の数え方。`numbers` の鍵になる
 #[derive(Clone, Copy)]
@@ -47,6 +47,7 @@ fn table(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Knowledge => Some("knowledge"),
         Kind::Entry => Some("entries"),
+        Kind::Proposal => Some("proposals"),
         _ => None,
     }
 }
@@ -57,8 +58,8 @@ pub(crate) struct Revised {
     /// この操作で作ったもの。番号は1のまま
     made: BTreeSet<(Kind, Ulid)>,
     changed: BTreeSet<(Kind, Ulid)>,
-    /// 知識の、終わりの有効性と置き換え先
-    states: BTreeMap<Ulid, (State, Option<Ulid>)>,
+    /// 知識の、終わりの有効性と置き換え先。変更案の、終わりの状態
+    states: BTreeMap<(Kind, Ulid), (State, Option<Ulid>)>,
 }
 
 impl Revised {
@@ -70,11 +71,11 @@ impl Revised {
         self.changed.insert((kind, id));
     }
 
-    pub(crate) fn state(&mut self, id: Ulid, state: State, to: Option<Ulid>) {
-        self.states.insert(id, (state, to));
+    pub(crate) fn state(&mut self, kind: Kind, id: Ulid, state: State, to: Option<Ulid>) {
+        self.states.insert((kind, id), (state, to));
     }
 
-    /// 番号を上げる。`values` は、値が変わったもの。抜粋や補足なら、それを持つ知識を上げる。
+    /// 番号を上げる。`values` は、値が変わったもの。抜粋、補足、理由なら、それを持つ知識と変更案を上げる。
     ///
     /// 値の行だけがあって、中身の行のないものには、番号がない
     pub(crate) fn settle(
@@ -88,23 +89,37 @@ impl Revised {
                 self.changed(obj.kind(), obj.id());
                 continue;
             }
-            let sql =
-                "SELECT knowledge FROM evidence WHERE excerpt = ?1 OR note = ?1 OR reason = ?1";
+            let sql = "SELECT knowledge, NULL FROM evidence
+                         WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+                       UNION SELECT NULL, id FROM proposal_evidence
+                         WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+                       UNION SELECT NULL, proposal FROM decisions WHERE reason = ?1";
             let mut found = tx.prepare_cached(sql)?;
             let mut rows = found.query([obj.id().to_string()])?;
             while let Some(row) = rows.next()? {
-                self.changed
-                    .extend(id_or_none(row, 0)?.map(|id| (Kind::Knowledge, id)));
+                for (at, kind) in [(0, Kind::Knowledge), (1, Kind::Proposal)] {
+                    self.changed
+                        .extend(id_or_none(row, at)?.map(|id| (kind, id)));
+                }
             }
         }
-        for (id, (state, to)) in &self.states {
-            let before = knowledge::whole(tx, *id)?.ok_or(Reason::NoKnowledge)?;
-            if (before.state, before.replaced_by) != (*state, *to) {
-                // 作ったばかりの知識は、番号を上げずに変えることになる
-                if self.made.contains(&(Kind::Knowledge, *id)) {
-                    return Err(internal("作ったばかりの知識の有効性を変えた").into());
+        for (own @ (kind, id), end) in &self.states {
+            let before = match kind {
+                Kind::Proposal => {
+                    let own = proposal::whole(tx, *id)?.ok_or(Reason::NoProposal)?;
+                    (own.state, None)
                 }
-                self.changed.insert((Kind::Knowledge, *id));
+                _ => {
+                    let own = knowledge::whole(tx, *id)?.ok_or(Reason::NoKnowledge)?;
+                    (own.state, own.replaced_by)
+                }
+            };
+            if before != *end {
+                // 作ったばかりのものは、番号を上げずに変えることになる
+                if self.made.contains(own) {
+                    return Err(internal("作ったばかりのものの状態を変えた").into());
+                }
+                self.changed.insert(*own);
             }
         }
         for (kind, id) in self.changed.difference(&self.made) {
@@ -121,7 +136,13 @@ impl Revised {
             use_number(tx, next)?;
             #[cfg(test)]
             crate::stop::part();
-            match self.states.get(id).filter(|_| *kind == Kind::Knowledge) {
+            match self.states.get(&(*kind, *id)) {
+                Some((state, _)) if *kind == Kind::Proposal => {
+                    let sql =
+                        "UPDATE proposals SET rev = ?2, changed = ?3, state = ?4 WHERE id = ?1";
+                    let row = (key, next, op, state.name());
+                    tx.prepare_cached(sql)?.execute(row)?
+                }
                 Some((state, to)) => {
                     let sql = "UPDATE knowledge SET rev = ?2, changed = ?3, state = ?4,
                                                     replaced_by = ?5 WHERE id = ?1";

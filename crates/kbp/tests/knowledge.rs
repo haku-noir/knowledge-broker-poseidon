@@ -1,7 +1,7 @@
 //! 知識を開く操作と逆引きを、約束の例と、`docs/detail.md` の8章で確かめる。
 //!
-//! 知識を作る公開の操作は、まだないので、採用が呼ぶ部品を直に呼ぶ。例のうち、変更案とGitの文書の行は、まだ
-//! 作れないので除く。
+//! 知識を作る公開の操作は、まだないので、採用が呼ぶ部品を直に呼ぶ。例のうち、`links` の変更案の行と、Gitの文書の
+//! 行は、まだ返せないので除く。
 
 mod common;
 
@@ -139,11 +139,20 @@ fn reading_matches_the_examples() {
     same(&shown, &ids[..2]);
     same(&old, &ids[..2]);
     let others = ["kbp:proposal", "kbp:entry", "kbp:source", "git:"];
-    let mut resolved = without("resolve.ok", &others, 1);
+    let mut resolved = without("resolve.ok", &others[1..], 1);
+    let plan = &resolved["stdout"]["data"]["items"][1];
+    let input = json!({
+        "action": "link", "target": k1, "about": plan["summary"], "reason": "足りないため",
+        "evidence": [{"ref": R4, "role": "反例", "depth": "未照合"}],
+    });
+    let plan = plan["ref"].as_str().unwrap().replace("@1", "");
+    let made = agent(&place, "ai:claude").ok("proposal add", &[], Some(&input.to_string()));
+    let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let made = made.replace("@1", "");
     let missing = "kbp:knowledge/01QAP32P703NMFZYR0R9TQ9C5T";
     assert!(resolved.to_string().contains(missing));
     // 例では、どの版も、今の版と同じ題と要点を持つ
-    same(&mut resolved, &[ids[0], ids[2]]);
+    same(&mut resolved, &[ids[0], ids[2], (&plan, &made)]);
     // R4 を根拠にした知識は、次の試験で比べる
     let mut linked = example("links.ok");
     let results = linked["stdout"]["data"]["results"].as_array_mut().unwrap();

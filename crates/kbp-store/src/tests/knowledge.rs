@@ -142,12 +142,20 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u32, String)> {
                   WHERE knowledge = k.id AND value IS NOT NULL)",
     );
     let entry = values("key = 'kbp:entry/' || id");
+    let plan = values("key > 'kbp:proposal/' || id AND key < 'kbp:proposal/' || id || 'A'");
+    let held = values(
+        "key IN (SELECT 'kbp:text/' || value FROM proposal_evidence AS e, json_each(json_array(excerpt, note, reason))
+                  WHERE e.id = p.id AND value IS NOT NULL
+                 UNION SELECT reason_own FROM decisions WHERE proposal = p.id)",
+    );
     let sql = format!(
         "SELECT 'kbp:knowledge/' || id || '|' || rev || '|' || concat_ws(' ', state, replaced_by,
            (SELECT group_concat(id || ifnull(cancelled, ''), ' ' ORDER BY id) FROM evidence
             WHERE knowledge = k.id),
            (SELECT group_concat(id || ifnull(removed, ''), ' ' ORDER BY id) FROM relations
             WHERE knowledge = k.id), {own}, {apart}) FROM knowledge AS k
+         UNION ALL SELECT 'kbp:proposal/' || id || '|' || rev || '|' ||
+           concat_ws(' ', state, {plan}, {held}) FROM proposals AS p
          UNION ALL SELECT 'kbp:entry/' || id || '|' || rev || '|' || {entry} FROM entries"
     );
     let split = |own: String| {

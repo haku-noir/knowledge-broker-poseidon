@@ -1,11 +1,11 @@
-//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識。
+//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識、変更案。
 
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::Ai;
-use kbp_store::{Entry, Found, Known, Linked, Shown, Sourced, StoreError, View};
+use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -108,6 +108,15 @@ fn answer(
             view.knowledge(*id, *version)?
                 .map(|found| knowledge(given, &opened(own, found.obj), &found, whole)),
         ),
+        Ref::Object {
+            kind: Target::KbpProposal,
+            id,
+            version,
+            ..
+        } => answered(
+            view.proposal(*id, *version)?
+                .map(|found| proposal(given, &opened(own, found.obj), &found)),
+        ),
         own if own.is_foreign() => closed("foreign", ""),
         own if own.is_git() => closed(
             "unavailable",
@@ -123,6 +132,11 @@ fn answer(
 
 fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let (given, refs) = targets(call)?;
+    let proposal = |own: &Ref| matches!(own.object(), Some((Target::KbpProposal, ..)));
+    if whole && refs.iter().any(proposal) {
+        let message = "変更案の show は、この版では扱えない。resolve で見出しを返す";
+        return Err(Refusal::new("unsupported", message));
+    }
     let (store, actors, reader) = call.opened()?;
     let whole = whole.then_some(&actors);
     let mut answers = store.view(&reader, |view| {
@@ -214,6 +228,21 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>) -> 
             "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
         });
     }
+    Open {
+        ai: value.ai.clone(),
+        told: told.to_string(),
+        item,
+    }
+}
+
+fn proposal(given: &str, told: &Ref, own: &Proposed) -> Open {
+    let (version, value) = (own.obj.part(), &own.value);
+    let item = json!({
+        "ref": given, "status": "ok", "title": own.title, "summary": own.about,
+        "state": own.state.name(), "version": version, "current_version": own.newest,
+        "changed": version != Some(own.newest), "rev": own.rev, "replaced_by": null,
+        "updated_at": rfc3339(own.at), "ai": ai_json(&value.ai), "external": value.external.name(),
+    });
     Open {
         ai: value.ai.clone(),
         told: told.to_string(),

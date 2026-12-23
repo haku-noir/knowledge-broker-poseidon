@@ -41,7 +41,7 @@ mod tests {
     use super::*;
     use crate::ops;
 
-    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当と台帳の操作は、KBPだけが持つ
+    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当と台帳、変更案を書く操作は、KBPだけが持つ
     #[test]
     fn every_operation_is_listed_once() {
         let all = include_str!("../../../contracts/kbp-io/ops.json");
@@ -50,8 +50,10 @@ mod tests {
         let all: BTreeSet<&str> = all.map(|own| own["op"].as_str().unwrap()).collect();
         let ours = ops::OPERATIONS.iter().map(|own| own.name);
         let ours = ours.filter(|name| {
+            let write = ["check", "add", "revise", "withdraw"].map(|own| format!("proposal {own}"));
             !["actor ", "source "]
-                .iter()
+                .into_iter()
+                .chain(write.iter().map(|own| &**own))
                 .any(|own| name.starts_with(own))
         });
         let listed: Vec<&str> = ours.chain(OPERATIONS.iter().copied()).collect();

@@ -25,9 +25,15 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
         told.push(warning);
     }
     let items = done.items.iter().map(|own| {
-        json!({"ref": own.obj.to_string(), "state": own.state.map(|own| own.name()),
-               "version": own.obj.part(), "rev": own.rev, "made": own.made,
-               "ai": own.ai.as_ref().map(ai_json)})
+        let mut item = json!({
+            "ref": own.obj.to_string(), "state": own.state.map(|own| own.name()),
+            "version": own.obj.part(), "rev": own.rev, "made": own.made,
+        });
+        // 公開範囲が決まったものにだけ付ける
+        if let Some(ai) = &own.ai {
+            item["ai"] = ai_json(ai);
+        }
+        item
     });
     Reply {
         warnings: told,

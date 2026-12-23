@@ -19,7 +19,7 @@ use rusqlite::{OptionalExtension, Row, Transaction};
 use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
-use crate::{Reply, Store, StoreError, knowledge, material, scopes};
+use crate::{Reply, Store, StoreError, knowledge, material, proposal, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -111,6 +111,20 @@ pub struct Known {
     pub proofs: BTreeMap<Proof, usize>,
 }
 
+/// 変更案の、一つの版の見出しと、版によらない今の状態
+pub struct Proposed {
+    pub obj: Obj,
+    pub newest: u32,
+    pub value: Scope,
+    pub title: String,
+    /// 何を変えるか
+    pub about: String,
+    pub state: State,
+    pub rev: u32,
+    /// 更新番号が最後に上がった日時
+    pub at: Time,
+}
+
 /// 引いた参照を使っている投入か知識と、使い方の一つ
 pub struct Linked {
     pub obj: Obj,
@@ -149,7 +163,7 @@ impl Store {
 
 impl View<'_> {
     /// 送れなければ、`load` を呼ばない
-    fn pass<T>(
+    pub(crate) fn pass<T>(
         &self,
         obj: Obj,
         load: impl FnOnce(Scope) -> Result<T, StoreError>,
@@ -161,12 +175,12 @@ impl View<'_> {
         }
     }
 
-    fn readable(&self, own: &Scope) -> bool {
+    pub(crate) fn readable(&self, own: &Scope) -> bool {
         own.ai.readable_by(self.reader)
     }
 
     /// 根拠の指す先の値。送れないか、値が分からなければ `None`。人には、分からなくても返す
-    fn evidence(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
+    pub(crate) fn evidence(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
         let own = knowledge::pointed(self.tx, to)?;
         Ok(match own {
             None if *self.reader == Reader::Human => Some(Scope::OPEN),
@@ -175,7 +189,7 @@ impl View<'_> {
     }
 
     /// 版のある対象。`version` を省けば、今の版
-    fn version<T>(
+    pub(crate) fn version<T>(
         &self,
         kind: Kind,
         id: Ulid,
@@ -317,8 +331,16 @@ impl View<'_> {
         Ok(page)
     }
 
+    /// 変更案。`version` を省けば、今の版
+    pub fn proposal(&self, id: Ulid, version: Option<u32>) -> Result<Found<Proposed>, StoreError> {
+        let newest = proposal::newest(self.tx, id)?;
+        self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
+            proposal::load(self.tx, obj, value)
+        })
+    }
+
     /// 対象が使った参照を、書かれた順に
-    fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Shown>, StoreError> {
+    pub(crate) fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Shown>, StoreError> {
         let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([&*obj.to_string(), role.name()])?;
@@ -365,14 +387,14 @@ impl View<'_> {
     }
 
     /// `asked` を、本文の元、発端、根拠にしている投入と知識の今の版と、送れずに省いた件数。結び方ごとに
-    /// 1件とし、同じ版のものを先に並べる。取り消した根拠は返さない
+    /// 1件とし、同じ版のものを先に並べる。取り消した根拠は返さない。変更案の行は、まだ返さない
     pub fn linked(
         &self,
         asked: &Ref,
         same_version: bool,
     ) -> Result<(Vec<Linked>, usize), StoreError> {
         let sql = "SELECT obj, role, ref, NULL AS excerpt, 0 AS proof, n FROM refs
-                   WHERE target = ?1 AND role <> 'cited'
+                   WHERE target = ?1 AND role <> 'cited' AND obj NOT GLOB 'kbp:proposal/*'
                    UNION ALL
                    SELECT 'kbp:knowledge/' || knowledge || '@' ||
                           (SELECT max(version) FROM knowledge_versions AS own

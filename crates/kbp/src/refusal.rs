@@ -93,6 +93,25 @@ fn hint(field: &str) -> &'static str {
     }
 }
 
+/// 変更案の、足りない項目の説明
+fn proposal_hint(field: &str) -> &'static str {
+    match field {
+        "kind" => "知見か方法",
+        "title" => "知識の題",
+        "summary" => "知識の要点",
+        "works" | "applies_when" | "not_when" => "方法では要る",
+        "checked_scope" => "確認範囲と欠落",
+        "body" => "本文",
+        "support" => "仮説、確認済み、反証あり のどれか",
+        "impact" => "大か通常",
+        "target" => "対象の知識と、見ていた版。kbp:knowledge/<ID>@<版>",
+        "about" => "何を変えるか",
+        "reason" => "変える理由",
+        "show" | "hide" => "照合例。方法では、出るべき作業と、出るべきでない作業の文が要る",
+        _ => "必ず要る",
+    }
+}
+
 impl From<Reason> for Refusal {
     fn from(reason: Reason) -> Self {
         let own = match reason.missing() {
@@ -103,6 +122,7 @@ impl From<Reason> for Refusal {
             Reason::CannotReapply => vec!["backup restore --accept-loss".into()],
             Reason::BackupsLeft => vec!["backup restore".into()],
             Reason::MaterialChanged => vec!["show".into()],
+            Reason::KnowledgeChanged | Reason::ProposalChanged => vec!["resolve".into()],
             _ => Vec::new(),
         };
         Self {
@@ -123,7 +143,7 @@ impl From<Reject> for Refusal {
             (_, Some(place)) => format!("{}（{place}）", own.message),
         };
         let missing = reject.missing.iter();
-        let mut missing: Vec<_> = missing.map(|name| (*name, hint(name))).collect();
+        let mut missing: Vec<_> = missing.map(|name| (*name, proposal_hint(name))).collect();
         missing.extend(own.missing);
         Self {
             missing,

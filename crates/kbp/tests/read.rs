@@ -1,6 +1,6 @@
 //! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs`、知識は `knowledge.rs` で確かめる。
 //!
-//! 知識、変更案、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
+//! 知識、`links` の変更案の行、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
 //! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`：取り込み元
 //! - `resolve.lost-version`：知識。`resolve.old-refs`：旧い参照の対応表
 //! - `links.ok`、`links.other-version`、`links.restricted`、`links.codex`、`links.commit`：知識と変更案
@@ -344,7 +344,7 @@ fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
     assert_eq!(counts, entries.into_iter().map(|own| (own, 36)).collect());
 }
 
-/// KBP-11。値の違う投入、資料、知識を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
+/// KBP-11。値の違う投入、資料、知識、変更案を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
 /// 出ない。抜粋と補足は、送れるものも、開く操作がまだないので出ない
 #[test]
 fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
@@ -361,6 +361,9 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let (mut entries, mut sources, mut twice) = (Vec::new(), Vec::new(), 0);
     // 知識の今の版と、その根拠の指す先に送れるか
     let mut known: Vec<(String, Vec<[bool; 4]>)> = Vec::new();
+    // 変更案の版と、その目印と、送れるか。値は、本文の元、根拠、前の版から決まる
+    let mut plans: Vec<(String, String, [bool; 4])> = Vec::new();
+    let person = place.with(&[]);
     for at in 0..30 {
         // 三つと、後から増えたものに、それぞれ送れるか
         let allowed = [0; 4].map(|_| roll(3) > 0);
@@ -420,6 +423,26 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             known.push((made.clone(), proofs));
             sources.push(made.clone());
             entries.push((made, mark, allowed));
+            let (basis, _, own) = entries[roll(entries.len())].clone();
+            let (proof, _, other) = entries[roll(entries.len())].clone();
+            let mut allowed = std::array::from_fn(|at| own[at] && other[at]);
+            let mark = format!("案{at:02}");
+            let input = json!({
+                "action": "new", "kind": "知見", "title": format!("{mark}の題"), "about": mark,
+                "summary": "裏の要点", "checked_scope": "裏の範囲", "body": "裏の本文", "reason": "裏の理由",
+                "support": "仮説", "impact": "大", "basis": [format!("{basis}#sec=裏")],
+                "evidence": [{"ref": proof, "role": "由来", "depth": "未照合", "excerpt": "裏の抜粋"}],
+            });
+            let last = plans.last().filter(|_| at % 4 != 0).cloned();
+            let mut args = vec!["--as", ADMIN, "--for", "human"];
+            let op = last.as_ref().map_or("proposal add", |_| "proposal revise");
+            if let Some((own, _, was)) = &last {
+                args.push(own);
+                allowed = std::array::from_fn(|at| allowed[at] && was[at]);
+            }
+            let made = person.ok(op, &args, Some(&input.to_string()));
+            let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+            plans.push((made.into(), mark, allowed));
             continue;
         }
         let mut source = format!("{THREAD}#{mark}");
@@ -455,7 +478,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         json!({"all": "deny", "except": {"claude": "allow"}}),
     ];
     let (mut hidden, mut seen) = (0, 0);
-    for _ in 0..45 {
+    for _ in 0..60 {
         let reader = ["ai:claude", "ai:codex", "ai:agy", "ai:new", "ai", "index"][roll(6)];
         let may = |allowed: &[bool; 4]| may(reader, allowed);
         let mut own = agent(&place, reader);
@@ -466,9 +489,17 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         if roll(4) > 0 {
             own = own.set(AI_FILE.0, AI_FILE.1);
         }
-        let op = ["show", "resolve", "links", "list"][roll(4)];
+        let op = ["show", "resolve", "links", "list", "check"][roll(5)];
         let mut args = vec![op];
+        // 知識の今の版への改訂。送れなければ、対象と比べた答えを、何も返さない
+        let target = &known[roll(known.len())].0;
+        let input = json!({"action": "revise", "target": target, "basis": refs}).to_string();
         match op {
+            "check" => args = vec!["proposal", "check", "--input", "-"],
+            "resolve" => {
+                args.extend(&refs);
+                args.extend(plans.iter().map(|own| &*own.0));
+            }
             "list" => args = vec!["source", "list", "--limit", "50"],
             "links" => {
                 args.extend([THREAD, TURN, "new:目印"]);
@@ -476,17 +507,25 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             }
             _ => args.extend(&refs),
         }
-        let listed = ["links", "list"].contains(&op);
-        if listed && roll(2) == 0 {
+        let listed = ["links", "list", "check"].contains(&op);
+        if listed && op != "check" && roll(2) == 0 {
             args.push("--show-restricted");
         }
         if roll(2) == 0 {
             args.push("--json");
         }
-        let out = own.run(&args, None);
+        let out = own.run(&args, Some(input.as_bytes()));
         assert_eq!(out.code, 0, "{}", out.stderr);
         let told = out.stdout + &out.stderr;
         assert!(!told.contains('裏'), "{told}");
+        if op == "check" {
+            let (.., allowed) = entries.iter().find(|own| own.0 == *target).unwrap();
+            assert_eq!(told.contains("送れない"), !may(allowed), "{reader} {told}");
+        }
+        for (_, mark, allowed) in &plans {
+            let shown = op == "resolve" && may(allowed);
+            assert_eq!(told.contains(mark), shown, "{reader} {args:?} {told}");
+        }
         for (entry, mark, allowed) in &entries {
             match may(allowed) {
                 true if !listed => {
@@ -594,6 +633,13 @@ fn reading_and_trying_change_nothing() {
     ];
     let added = dry(&own, "source add", &tool);
     assert_eq!(added["data"]["items"][0]["version"], 1);
+    let plan = json!({"action": "new", "kind": "知見", "title": "題", "summary": "要点", "reason": "理由",
+                      "checked_scope": "範囲", "body": "本文", "support": "仮説", "impact": "通常"});
+    fs::write(place.path("plan.json"), plan.to_string()).unwrap();
+    let plan = ["--input", &place.path("plan.json")];
+    let planned = dry(&own, "proposal add", &plan);
+    assert_eq!(planned["data"]["items"][0]["state"], "open");
+    own.ok("proposal check", &plan, None);
     let next = [&[&*source], &tool[..]].concat();
     let revised = dry(&own, "source version", &next);
     let made = dry(&person, "backup create", &["--as", ADMIN]);

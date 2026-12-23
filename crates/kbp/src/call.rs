@@ -244,7 +244,7 @@ impl Call {
     pub fn fields(&self) -> Result<Fields, Refusal> {
         let mut fields = match self.args.value("input") {
             None => Fields::default(),
-            Some(from) => Fields::parse(read_input(from)?.trim_start_matches('\u{feff}'))?,
+            Some(from) => Fields::parse(&read_input(from)?)?,
         };
         let Operation {
             texts,
@@ -281,11 +281,13 @@ impl Call {
     }
 }
 
-fn read_input(from: &str) -> Result<String, Refusal> {
+/// 渡されたファイルか、標準入力（`-`）。始めのBOMは除く
+pub fn read_input(from: &str) -> Result<String, Refusal> {
     let mut text = String::new();
     let read = match from {
         "-" => std::io::stdin().read_to_string(&mut text).map(|_| text),
         path => std::fs::read_to_string(path),
     };
-    read.map_err(|_| Refusal::invalid("--input を、UTF-8の文章として読めない"))
+    let read = read.map(|own| own.trim_start_matches('\u{feff}').into());
+    read.map_err(|_| Refusal::invalid("渡されたファイルを、UTF-8の文章として読めない"))
 }

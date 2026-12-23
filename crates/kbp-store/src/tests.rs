@@ -27,6 +27,7 @@ mod entry;
 mod export;
 mod knowledge;
 mod material;
+mod proposal;
 mod restore;
 mod scopes;
 use change::init;
