@@ -84,6 +84,7 @@ CREATE TABLE scopes(
   external       TEXT NOT NULL CHECK (external IN ('none', 'limited', 'public')),
   their_ai       TEXT,
   their_external TEXT CHECK (their_external IN ('none', 'limited', 'public')),
+  generation     TEXT CHECK (length(generation) = 26),
   reads          INTEGER CHECK (reads >= 1),
   checked_at     INTEGER CHECK (checked_at >= 0),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -92,6 +93,7 @@ CREATE TABLE scopes(
   CHECK (key NOT GLOB 'actor/*'),
   CHECK ((side = 'peer') = (their_ai IS NOT NULL)),
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
+  CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
   CHECK ((side = 'peer') = (reads IS NOT NULL)),
   CHECK ((side = 'peer') = (checked_at IS NOT NULL))
 ) STRICT;
@@ -127,7 +129,7 @@ BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER scopes_fixed BEFORE UPDATE OF key, op_id ON scopes
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER scopes_read
-BEFORE UPDATE OF their_ai, their_external, reads, checked_at ON scopes
+BEFORE UPDATE OF their_ai, their_external, generation, reads, checked_at ON scopes
 WHEN NEW.reads <> OLD.reads + 1
 BEGIN SELECT RAISE(ABORT, '相手の値を書いたら、読んだ回数を一つ進める'); END;
 CREATE UNIQUE INDEX events_visibility ON events(op_id, obj) WHERE kind = 'visibility';

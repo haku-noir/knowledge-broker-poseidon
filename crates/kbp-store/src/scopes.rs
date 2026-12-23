@@ -12,9 +12,16 @@ use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{New, Written, written};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::change::{broken, internal, write};
+use crate::change::{broken, id_or_none, internal, write};
 use crate::value::{ai_text, read_ai, scope_text};
 use crate::{ChangeError, StoreError};
+
+/// 相手の `changes` の世代。値を尋ねる前と、尋ねた後に見たもの
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub before: Ulid,
+    pub after: Ulid,
+}
 
 /// 相手の記録を一つ読んだもの
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +29,8 @@ pub struct Reading {
     pub obj: Obj,
     /// 尋ねる前に控えた、読んだ回数
     pub reads: Option<u64>,
+    /// 世代のない種類（Gitとフォルダの文書）では `None`
+    pub seen: Option<Seen>,
     pub value: Scope,
 }
 
@@ -42,10 +51,11 @@ struct Saved {
     peer: Option<Peer>,
 }
 
-/// 相手から最後に読んだ値、読んだ回数、確かめた日時（示すためだけに持つ）
+/// 相手から最後に読んだ値、それを尋ねる前に見た世代、読んだ回数、確かめた日時（示すためだけに持つ）
 #[derive(Clone, PartialEq)]
 struct Peer {
     theirs: Scope,
+    generation: Option<Ulid>,
     reads: i64,
     at: i64,
 }
@@ -61,7 +71,7 @@ impl Saved {
     }
 }
 
-const COLUMNS: &str = "key, ai, external, their_ai, their_external, reads, checked_at";
+const COLUMNS: &str = "key, ai, external, their_ai, their_external, generation, reads, checked_at";
 
 /// 行を読む。同じ文字の値は多いので、一度だけ解釈する
 #[derive(Default)]
@@ -87,8 +97,9 @@ impl Reader {
             None => None,
             Some(theirs) => Some(Peer {
                 theirs,
-                reads: row.get(5)?,
-                at: row.get(6)?,
+                generation: id_or_none(row, 5)?,
+                reads: row.get(6)?,
+                at: row.get(7)?,
             }),
         };
         let value = self.scope(row, 1)?.ok_or_else(broken)?;
@@ -258,9 +269,13 @@ impl<'a> Values<'a> {
         let events = to.iter().map(|(obj, to)| Event::Tighten(*obj, to.clone()));
         let update = ledger.apply(events);
         let update = update.map_err(|_| internal("KBPのものではない対象"))?;
-        for obj in to.keys() {
-            let reason = reason.map(|id| id.to_string());
-            self.causes.insert(*obj, ("tighten", reason));
+        for (obj, to) in to {
+            // 今の値を何も変えない指定は、きっかけではない。前のきっかけと理由を残す
+            let now = &all.get(obj).ok_or_else(broken)?.value;
+            if now.combine(to) != *now {
+                let reason = reason.map(|id| id.to_string());
+                self.causes.insert(*obj, ("tighten", reason));
+            }
         }
         let items = update.items.into_iter();
         self.save(
@@ -270,32 +285,39 @@ impl<'a> Values<'a> {
     }
 
     /// 読んだ値を取り込み、元にしたすべてへ伝える。尋ね直す対象を返す
-    pub(crate) fn reread(
-        &mut self,
-        read: &[Reading],
-        resync: bool,
-    ) -> Result<Vec<Obj>, StoreError> {
+    pub(crate) fn reread(&mut self, read: &[Reading]) -> Result<Vec<Obj>, StoreError> {
         let mut once = BTreeSet::new();
         for own in read {
             must_be_peer(own.obj)?;
             if !once.insert(own.obj) {
                 return Err(internal("一つの読み直しに、同じ対象が二度ある"));
             }
+            if own.obj.kind().has_generation() != own.seen.is_some() {
+                return Err(internal("対象の種類と、世代の有無が合わない"));
+            }
         }
         let (all, ledger) = reached(self.tx, once)?;
-        let reads = |obj| all.get(&obj)?.peer.as_ref().map(|own| own.reads);
+        let peer = |obj| all.get(&obj)?.peer.as_ref();
+        let reads = |obj| peer(obj).map(|own| own.reads);
+        // 覚えている世代と、尋ねる前か後のどちらかが違えば、相手は控えから戻った
+        let restored =
+            |own: &Reading| match (peer(own.obj).and_then(|own| own.generation), own.seen) {
+                (Some(known), Some(seen)) => seen.before != known || seen.after != known,
+                _ => false,
+            };
         let (fresh, late): (Vec<_>, Vec<_>) = read.iter().partition(|own| {
             let known = own.reads.map(|reads| i64::try_from(reads).ok());
             known == reads(own.obj).map(Some)
         });
-        let update = ledger.apply(fresh.iter().map(|own| match resync {
+        let update = ledger.apply(fresh.iter().map(|own| match restored(own) {
             true => Event::Resync(own.obj, own.value.clone()),
             false => Event::Reread(own.obj, own.value.clone()),
         }));
         let mut update = update.map_err(|_| broken())?;
 
         let mut after = BTreeMap::new();
-        for obj in fresh.iter().map(|own| own.obj) {
+        for read in fresh {
+            let obj = read.obj;
             let before = all.get(&obj);
             // 値が同じでも、回数は進める
             let (theirs, value) = match (update.records.remove(&obj), before.map(Saved::scopes)) {
@@ -303,11 +325,16 @@ impl<'a> Values<'a> {
                 (None, Some((ours, Some(theirs)))) => (theirs.clone(), ours.clone()),
                 (None, _) => return Err(broken()),
             };
-            let (reads, at) = (reads(obj).unwrap_or(0) + 1, self.at);
-            let peer = Some(Peer { theirs, reads, at });
+            let peer = Some(Peer {
+                theirs,
+                // 後の方を覚えると、尋ねている間に相手が戻ったときに、次の読み直しで不可が消える
+                generation: read.seen.map(|seen| seen.before),
+                reads: reads(obj).unwrap_or(0) + 1,
+                at: self.at,
+            });
             let own = Saved { value, peer };
             if before.is_some_and(|before| before.scopes() != own.scopes()) {
-                let cause = if resync { "resync" } else { "reread" };
+                let cause = if restored(read) { "resync" } else { "reread" };
                 self.causes.insert(obj, (cause, None));
             }
             after.insert(obj, own);
@@ -329,12 +356,19 @@ impl<'a> Values<'a> {
                 self.insert(obj, &after)?;
                 continue;
             };
-            if let Some(Peer { theirs, reads, at }) = &after.peer {
-                let sql = "UPDATE scopes SET their_ai = ?2, their_external = ?3, reads = ?4,
-                                             checked_at = ?5
+            if let Some(own) = &after.peer {
+                let sql = "UPDATE scopes SET their_ai = ?2, their_external = ?3, generation = ?4,
+                                             reads = ?5, checked_at = ?6
                            WHERE key = ?1";
-                let (ai, external) = (ai_text(&theirs.ai), theirs.external.name());
-                write(self.tx, sql, (obj.to_string(), ai, external, reads, at))?;
+                let row = params![
+                    obj.to_string(),
+                    ai_text(&own.theirs.ai),
+                    own.theirs.external.name(),
+                    own.generation.map(|id| id.to_string()),
+                    own.reads,
+                    own.at
+                ];
+                write(self.tx, sql, row)?;
             }
             if before.scopes() == after.scopes() {
                 continue;
@@ -352,15 +386,16 @@ impl<'a> Values<'a> {
         let peer = own.peer.as_ref();
         write(
             self.tx,
-            "INSERT INTO scopes(key, ai, external, their_ai, their_external, reads, checked_at,
-                                op_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO scopes(key, ai, external, their_ai, their_external, generation, reads,
+                                checked_at, op_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 obj.to_string(),
                 ai_text(&own.value.ai),
                 own.value.external.name(),
                 peer.map(|own| ai_text(&own.theirs.ai)),
                 peer.map(|own| own.theirs.external.name()),
+                peer.and_then(|own| own.generation).map(|id| id.to_string()),
                 peer.map(|own| own.reads),
                 peer.map(|own| own.at),
                 self.op,

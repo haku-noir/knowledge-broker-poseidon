@@ -169,18 +169,13 @@ impl Store {
     /// 人やエージェントの操作ではないので、操作した人は、自動処理の担当か、「いない」になる。
     /// 値が一つも変わらなければ、回数と、確かめた日時だけを新しくし、操作としては残さない。
     ///
-    /// `resync` は、相手が控えから戻ったとき。値を尋ねた後に、相手の世代をもう一度見て決める
-    pub fn reread(
-        &self,
-        op: Ulid,
-        at: Time,
-        read: &[Reading],
-        resync: bool,
-    ) -> Result<Reread, ChangeError> {
+    /// 相手が控えから戻ったかは、対象ごとに、覚えている世代と [`Reading::seen`] から決める。
+    /// 戻っていれば、厳しくなる向きだけを取り込む
+    pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
         let at = millis(at)?;
         self.locked(|tx| {
             let mut values = Values::new(tx, op.to_string(), at);
-            let again = values.reread(read, resync)?;
+            let again = values.reread(read)?;
             if values.changed() {
                 let entry = Entry {
                     op,

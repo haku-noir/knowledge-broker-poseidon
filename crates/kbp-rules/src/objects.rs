@@ -48,6 +48,11 @@ impl Kind {
     pub fn is_own(self) -> bool {
         self.name().starts_with("kbp:")
     }
+
+    /// 相手の製品の記録で、控えから戻ると世代が変わるか。Gitとフォルダの文書には、世代がない
+    pub fn has_generation(self) -> bool {
+        self.name().starts_with("wmh:") || self.name().starts_with("acz:")
+    }
 }
 
 /// 対象
