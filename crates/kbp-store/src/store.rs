@@ -368,7 +368,8 @@ impl Store {
         let beside = |end| exists(&self.folder.join(format!("{DB}{end}")));
         // 本体より先に見る。後に見ると、間にほかのプロセスがDBを作って開いたときに、残り物と見誤る
         // 空のジャーナルには、戻すものがない
-        let journal = match fs::metadata(self.folder.join(format!("{DB}-journal"))) {
+        let journal = self.folder.join(format!("{DB}-journal"));
+        let journal = match settled(|| fs::metadata(&journal)) {
             Err(error) if error.kind() == ErrorKind::NotFound => false,
             found => found?.len() > 0,
         };
@@ -505,14 +506,32 @@ pub(crate) fn damaged(why: &str) -> StoreError {
     StoreError::Damaged(why.into())
 }
 
+/// ファイルを見る。Windowsでは、ほかのプロセスがDBを閉じて、隣のファイルを消している間に触れると、少しの間
+/// だけ、アクセスを断られる。使えない場所とみなさないように、短い間、見直す
+pub(crate) fn settled<T>(look: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        match look() {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == ErrorKind::PermissionDenied
+                    && Instant::now() < end =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 pub(crate) fn exists(path: &Path) -> Result<bool, StoreError> {
-    Ok(fs::exists(path)?)
+    Ok(settled(|| fs::exists(path))?)
 }
 
 /// SQLiteのファイルの先頭の100バイト。ファイルがなければ空
 pub(crate) fn read_header(path: &Path) -> Result<Vec<u8>, StoreError> {
     let mut header = Vec::new();
-    match File::open(path) {
+    match settled(|| File::open(path)) {
         Ok(file) => {
             let read = file.take(100).read_to_end(&mut header);
             read.map_err(|_| damaged("先頭を読み取れない"))?

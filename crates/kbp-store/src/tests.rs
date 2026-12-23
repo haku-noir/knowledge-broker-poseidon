@@ -466,6 +466,24 @@ fn newer(error: &StoreError) -> bool {
         }
 }
 
+/// 消えかけのファイルに触れて断られても、少し待って見直す。断られ続ければ、そのまま伝える
+#[test]
+fn a_brief_refusal_by_the_os_is_looked_at_again() {
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let times = std::cell::Cell::new(0);
+    let look = || {
+        times.set(times.get() + 1);
+        if times.get() < 4 {
+            Err(denied())
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(crate::store::settled(look).is_ok(), cfg!(windows));
+    let refused = crate::store::settled(|| Err::<(), _>(denied())).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
 /// 落ちた後のように、閉じてもWALを残す接続
 fn raw(root: &Path) -> Connection {
     fs::create_dir_all(folder(root)).unwrap();
