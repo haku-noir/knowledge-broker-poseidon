@@ -1,30 +1,18 @@
 //! 断る理由。渡された値も文章も持たない（KBP-11）。
 
-/// 断る理由の記号（約束1章）
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Code {
-    InvalidInput,
-    NotFound,
-    NotPermitted,
-    NeedsPerson,
-    Blocked,
-    OpMismatch,
-    Resync,
-    Unavailable,
-}
+use crate::names::names;
 
-impl Code {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::InvalidInput => "invalid_input",
-            Self::NotFound => "not_found",
-            Self::NotPermitted => "not_permitted",
-            Self::NeedsPerson => "needs_person",
-            Self::Blocked => "blocked",
-            Self::OpMismatch => "op_mismatch",
-            Self::Resync => "resync",
-            Self::Unavailable => "unavailable",
-        }
+names! {
+    /// 断る理由の記号（約束1章）
+    Code {
+        InvalidInput = "invalid_input",
+        NotFound = "not_found",
+        NotPermitted = "not_permitted",
+        NeedsPerson = "needs_person",
+        Blocked = "blocked",
+        OpMismatch = "op_mismatch",
+        Resync = "resync",
+        Unavailable = "unavailable",
     }
 }
 

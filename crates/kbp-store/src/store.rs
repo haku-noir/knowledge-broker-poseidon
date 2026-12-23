@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use kbp_rules::actors::{Actors, Caller};
 use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::Ulid;
-use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -30,6 +29,12 @@ pub(crate) const APPLICATION_ID: i32 = 0x4b42_5064;
 const DB: &str = "kbp.sqlite3";
 /// 作っている途中のDBの名前の、世代の前の部分
 const UNFINISHED: &str = "kbp.sqlite3.init-";
+
+/// 変更を決めるときに読めるもの。どれも、変更と同じ取引の中の、一つの時点の内容
+pub struct Now {
+    pub actors: Actors,
+    pub caller: Caller,
+}
 
 /// 一つの領域の保存先。作っただけでは、何も開かない
 #[derive(Debug, Clone)]
@@ -81,7 +86,7 @@ impl Store {
         let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
         self.remove_unfinished()?;
         self.create(&generation.to_string(), deadline, |tx| {
-            apply(tx, request, &key, by, outcome, Some(settings))
+            apply(tx, request, &key, Some(by), outcome, Some(settings))
         })
         .map(Done::Applied)
         .map_err(|error| {
@@ -97,11 +102,11 @@ impl Store {
     ///
     /// `input` は、入力の内容。発端、経路、会話の値、秘密ではないと確かめた印、WMHで確かめた
     /// 種別は、送り直すときに変わり得るので入れない
-    pub fn change(
+    pub fn change<E: Into<ChangeError>>(
         &self,
         request: &Request,
         input: &Value,
-        decide: impl FnOnce(&Actors, &Caller) -> Result<Outcome, Reason>,
+        decide: impl FnOnce(&Now) -> Result<Outcome, E>,
     ) -> Result<Done, ChangeError> {
         let named = request.given.named()?;
         if !exists(&self.folder)? {
@@ -124,12 +129,13 @@ impl Store {
             return Ok(Done::Replayed(reply));
         }
         let mut outcome = actors.begin(&caller, request)?;
-        let decided = decide(&actors, &caller)?;
+        let by = Some(caller.by);
+        let decided = decide(&Now { actors, caller }).map_err(Into::into)?;
         outcome.changes.extend(decided.changes);
         outcome.items.extend(decided.items);
         #[cfg(test)]
         crate::stop::at("change:decided");
-        let reply = apply(&tx, request, &key, caller.by, outcome, None)?;
+        let reply = apply(&tx, request, &key, by, outcome, None)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
         tx.commit().map_err(StoreError::from)?;

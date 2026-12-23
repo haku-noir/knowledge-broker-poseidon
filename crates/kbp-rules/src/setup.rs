@@ -1,8 +1,9 @@
 //! 最初の人、担当を足す、担当を結ぶ。どれも、人が本人として行う。
 
 use crate::actors::{Actor, ActorKind, Actors, By, Caller, Name, Origin};
-use crate::change::{Change, Event, EventKind, Field, Item, NewText, Outcome, Request};
+use crate::change::{Change, Event, EventKind, Field, NewText, Outcome, Request};
 use crate::ids::Ulid;
+use crate::objects::Obj;
 use crate::reason::Reason;
 
 /// WMHのActorと、WMHで確かめた種別。確かめられなければ `None`
@@ -58,10 +59,7 @@ pub fn init(
             By::Wmh(admin.id)
         }
     };
-    outcome.items.push(Item {
-        actor: by,
-        made: true,
-    });
+    outcome.reply_actor(by.id(), true);
     Ok((by, outcome))
 }
 
@@ -81,25 +79,25 @@ pub fn add(
 ) -> Result<Outcome, Reason> {
     caller.person()?;
     let mut outcome = Outcome::default();
-    let actor = match new {
+    let id = match new {
         NewActor::Name(..) if actors.connected() => return Err(Reason::NameAfterConnect),
         NewActor::Wmh(_) if !actors.connected() => return Err(Reason::NotConnected),
         NewActor::Name(name, _) if actors.named(name).is_some() => {
             return Err(Reason::AlreadyAdded);
         }
         // もう `begin` が足した。この操作で新しく作ったことに変わりはない
-        NewActor::Wmh(own) if caller.just_added(own.id) => By::Wmh(own.id),
+        NewActor::Wmh(own) if caller.just_added(own.id) => own.id,
         NewActor::Wmh(own) if actors.all.contains_key(&own.id) => {
             return Err(Reason::AlreadyAdded);
         }
-        NewActor::Name(name, kind) => add_name(&mut outcome, ids, request, name, *kind),
+        NewActor::Name(name, kind) => add_name(&mut outcome, ids, request, name, *kind).id(),
         NewActor::Wmh(own) => {
             let kind = own.known(actors)?;
             outcome.add_actor(request, Actor::from_wmh(own.id, kind, request));
-            By::Wmh(own.id)
+            own.id
         }
     };
-    outcome.items.push(Item { actor, made: true });
+    outcome.reply_actor(id, true);
     Ok(outcome)
 }
 
@@ -158,20 +156,12 @@ pub fn link(
         },
         Change::Event(Event {
             kind: EventKind::ActorLinked,
-            of: name.id,
+            obj: Obj::actor(name.id),
             source: name.source.clone(),
         }),
     ]);
-    outcome.items.extend([
-        Item {
-            actor: By::Name(name.id),
-            made: false,
-        },
-        Item {
-            actor: By::Wmh(link.to.id),
-            made: new || caller.just_added(link.to.id),
-        },
-    ]);
+    outcome.reply_actor(name.id, false);
+    outcome.reply_actor(link.to.id, new || caller.just_added(link.to.id));
     Ok(outcome)
 }
 
@@ -194,8 +184,8 @@ fn add_name(
     let (id, text) = (ids(), ids());
     outcome.changes.push(Change::Text(NewText {
         id: text,
-        of: id,
-        field: Field::ActorName,
+        obj: Obj::actor(id),
+        field: Field::Name,
         body: name.as_str().into(),
     }));
     let own = Actor {

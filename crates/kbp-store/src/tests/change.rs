@@ -7,16 +7,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kbp_rules::actors::{ActorKind, By, Claim, Given, Name};
-use kbp_rules::change::{Change, Channel, EventKind, Operation, Outcome, Request, Source};
+use kbp_rules::change::{
+    Change, Channel, EventKind, Item, Operation, Outcome, Request, Source, State,
+};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, link};
-use kbp_rules::visibility::{Provider, Reader};
+use kbp_rules::visibility::{Ai, Permit, Provider, Reader};
 use rusqlite::types::Value as Cell;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{ChangeError, Done, Position, Reply};
+use crate::value::{ai_text, read_ai};
+use crate::{ChangeError, Done, GivenAi, Position, Reply};
 
 type Changed = Result<Done, ChangeError>;
 
@@ -87,8 +91,8 @@ pub fn init(store: &Store, generation: &str) -> Result<(), StoreError> {
 
 fn add_name(store: &Store, request: &Request, own: &str, kind: ActorKind) -> Changed {
     let new = NewActor::Name(name(own), kind);
-    store.change(request, &json!({"name": own}), |actors, caller| {
-        add(&mut fresh, request, actors, caller, &new)
+    store.change(request, &json!({"name": own}), |now| {
+        add(&mut fresh, request, &now.actors, &now.caller, &new)
     })
 }
 
@@ -121,14 +125,14 @@ fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
         automation: Some(checked(AUTOMATION, ActorKind::Automation)),
     };
     let input = json!({"name": OWNER, "to": OWNER_AT_WMH, "automation": AUTOMATION});
-    store.change(&request, &input, |actors, caller| {
-        link(&request, actors, caller, &own)
+    store.change(&request, &input, |now| {
+        link(&request, &now.actors, &now.caller, &own)
     })
 }
 
 /// 何も変えない操作。頼みだけが残る
 fn capture(store: &Store, request: &Request, input: &Value) -> Changed {
-    store.change(request, input, |_, _| Ok(Outcome::default()))
+    store.change(request, input, |_| Ok::<_, Reason>(Outcome::default()))
 }
 
 fn applied(changed: Changed) -> Reply {
@@ -206,17 +210,17 @@ fn kbp_4_a_change_that_fails_leaves_nothing() {
         ("いない担当の変化", |own| {
             for change in &mut own.changes {
                 if let Change::Event(event) = change {
-                    event.of = fresh();
+                    event.obj = Obj::actor(fresh());
                 }
             }
         }),
     ];
     for (what, edit) in edits {
         let new = NewActor::Name(name("担当"), ActorKind::Agent);
-        let changed = store.change(&request, &json!({}), |actors, caller| {
-            let mut own = add(&mut fresh, &request, actors, caller, &new)?;
+        let changed = store.change(&request, &json!({}), |now| {
+            let mut own = add(&mut fresh, &request, &now.actors, &now.caller, &new)?;
             edit(&mut own);
-            Ok(own)
+            Ok::<_, Reason>(own)
         });
         let internal = matches!(changed, Err(ChangeError::Store(StoreError::Internal(_))));
         assert!(internal, "{what}: {changed:?}");
@@ -233,18 +237,18 @@ fn kbp_40_one_outcome_cannot_hold_the_same_name_twice() {
     let before = dump(&store);
     let put = |names: [&str; 2], swapped: [bool; 2]| {
         let own = request(Operation::ActorAdd, Some(owner()));
-        store.change(&own, &json!({}), |actors, caller| {
+        store.change(&own, &json!({}), |now| {
             let mut both = Outcome::default();
             for (text, swapped) in names.into_iter().zip(swapped) {
                 let new = NewActor::Name(name(text), ActorKind::Agent);
-                let mut one = add(&mut fresh, &own, actors, caller, &new)?;
+                let mut one = add(&mut fresh, &own, &now.actors, &now.caller, &new)?;
                 if swapped {
                     // 「文章→担当」を「担当→文章」にする
                     one.changes.swap(0, 1);
                 }
                 both.changes.extend(one.changes);
             }
-            Ok(both)
+            Ok::<_, Reason>(both)
         })
     };
     for first in [false, true] {
@@ -274,15 +278,18 @@ fn a_newcomer_adding_itself_is_saved_once() {
         kind: own.checked,
     });
     let add_self = || {
-        store.change(&own, &json!({"id": me.to_string()}), |actors, caller| {
-            add(&mut fresh, &own, actors, caller, &new)
+        store.change(&own, &json!({"id": me.to_string()}), |now| {
+            add(&mut fresh, &own, &now.actors, &now.caller, &new)
         })
     };
     let before = store.position().unwrap().seq;
     let reply = applied(add_self());
-    let item = kbp_rules::change::Item {
-        actor: By::Wmh(me),
+    let item = Item {
+        obj: Obj::actor(me),
+        state: None,
+        rev: None,
         made: true,
+        ai: None,
     };
     assert_eq!(reply.items, [item]);
     assert_eq!(add_self(), Ok(Done::Replayed(reply)));
@@ -372,7 +379,9 @@ fn kbp_5_a_resend_gets_the_first_reply() {
     ];
     for erased in [false, true] {
         let never = |own: &Request, input: &Value| {
-            store.change(own, input, |_, _| panic!("もう一度判断した"))
+            store.change(own, input, |_| -> Result<_, Reason> {
+                panic!("もう一度判断した")
+            })
         };
         assert_eq!(never(&same, &moved), Ok(Done::Replayed(reply.clone())));
         for other in &others {
@@ -398,6 +407,98 @@ fn kbp_5_a_resend_gets_the_first_reply() {
 
 fn claude() -> Reader {
     Reader::Provider(Provider::new("claude").unwrap())
+}
+
+/// 残した返事は、どの項目があっても、同じものに読み戻せる
+#[test]
+fn kbp_5_every_field_of_a_reply_is_read_back() {
+    let dir = TempDir::new("reply");
+    let store = patient(&made(&dir, "root"));
+    let own = request(Operation::Capture, Some(owner()));
+    let mut kinds = Kind::ALL.into_iter().cycle();
+    let items: Vec<Item> = State::ALL
+        .into_iter()
+        .map(Some)
+        .chain([None; 6])
+        .enumerate()
+        .map(|(at, state)| {
+            let (kind, part) = (kinds.next().unwrap(), at as u32 + 1);
+            let version = Obj::new(kind, fresh(), Some(part));
+            Item {
+                obj: version.or_else(|| Obj::new(kind, fresh(), None)).unwrap(),
+                state,
+                rev: (at % 2 == 0).then_some(u32::MAX),
+                made: at % 3 == 0,
+                ai: (at % 2 == 1).then(|| Ai::new(Permit::Deny, [(codex(), Permit::Allow)])),
+            }
+        })
+        .collect();
+    let first = store.change(&own, &json!({}), |_| {
+        Ok::<_, Reason>(Outcome {
+            changes: Vec::new(),
+            items: items.clone(),
+        })
+    });
+    let reply = applied(first);
+    assert_eq!(reply.items, items);
+    assert_eq!(capture(&store, &own, &json!({})), Ok(Done::Replayed(reply)));
+}
+
+fn codex() -> Provider {
+    Provider::new("codex").unwrap()
+}
+
+/// 公開範囲の値は、読み方が部品で分かれる書き方を断り、決まった並びでだけ残す
+#[test]
+fn a_value_is_read_strictly_and_written_one_way() {
+    let read = |text: &str| serde_json::from_str::<GivenAi>(text).ok();
+    let own = |all, except: &[Permit]| {
+        let except = except.iter().map(|own| (codex(), *own));
+        Some(GivenAi(Ai::new(all, except)))
+    };
+    use Permit::{Allow, Deny};
+    for (text, expected) in [
+        (r#"{"all":"allow"}"#, own(Allow, &[])),
+        (r#"{"except":{},"all":"deny"}"#, own(Deny, &[])),
+        (
+            r#"{"all":"allow","except":{"codex":"deny"}}"#,
+            own(Allow, &[Deny]),
+        ),
+        (r#"{"all":"allow","all":"allow"}"#, None),
+        (r#"{"all":"deny","\u0061ll":"allow"}"#, None),
+        (
+            r#"{"all":"allow","except":{"codex":"deny","codex":"allow"}}"#,
+            None,
+        ),
+        (r#"{"all":"allow","except":{},"except":{}}"#, None),
+        (r#"{"all":"allow","other":"deny"}"#, None),
+        (r#"{"all":"allow","except":"deny"}"#, None),
+        (r#"{"all":"allow","except":{"codex":{}}}"#, None),
+        (r#"{"all":"allow","except":{"CODEX":"deny"}}"#, None),
+        (r#"{"all":"allow","except":null}"#, None),
+        (r#"{"all":"Allow"}"#, None),
+        (r#"{"all":true}"#, None),
+        (r#"{"all":{}}"#, None),
+        (r#"{"except":{}}"#, None),
+        (r#"{}"#, None),
+        (r#""allow""#, None),
+        (r#"{"all":"allow"} "x""#, None),
+    ] {
+        assert_eq!(read(text), expected, "{text}");
+        if let Some(GivenAi(ai)) = expected {
+            assert_eq!(read_ai(&ai_text(&ai)), Some(ai));
+        }
+    }
+    let kept = r#"{"all":"allow","except":{"agy":"deny","codex":"deny"}}"#;
+    assert_eq!(read_ai(kept).map(|ai| ai_text(&ai)).as_deref(), Some(kept));
+    for other in [
+        r#"{"all":"allow"}"#,
+        r#"{"all":"allow","except":{"codex":"deny","agy":"deny"}}"#,
+        r#"{"all":"allow","except":{"codex":"allow"}}"#,
+        r#"{"all": "allow","except":{}}"#,
+    ] {
+        assert_eq!(read_ai(other), None, "{other}");
+    }
 }
 
 /// KBP-35。再送でも、食い違いと名乗りを先に確かめる。人が受けた返事を、エージェントは受け取れない
@@ -495,22 +596,18 @@ fn kbp_2_kept_rows_cannot_be_rewritten() {
     ];
     for table in ["operations", "texts", "actors", "events"] {
         wrong.push(format!("DELETE FROM {table}"));
-        let columns = match table {
-            "operations" => "op_id, name, who, input, reply, by_kind, by_id, channel, source, at",
-            _ => "*",
-        };
+        // 計算列は、一覧に入らない
+        let columns = "SELECT group_concat(name) FROM pragma_table_info(?1)";
+        let columns: String = conn.query_row(columns, [table], |r| r.get(0)).unwrap();
         wrong.push(format!(
-            "INSERT OR REPLACE INTO {table} {} SELECT {columns} FROM {table}",
-            if columns == "*" {
-                String::new()
-            } else {
-                format!("({columns})")
-            }
+            "INSERT OR REPLACE INTO {table}({columns}) SELECT {columns} FROM {table}"
         ));
     }
     for sql in &wrong {
-        let refused = conn.execute(sql, []);
-        assert!(refused.is_err(), "{sql}: {refused:?}");
+        let refused = conn.execute(sql, []).unwrap_err();
+        let by_trigger = Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER);
+        let code = refused.sqlite_extended_error_code();
+        assert_eq!(code, by_trigger, "{sql}: {refused:?}");
     }
     assert!(dump(&store) == before);
 
@@ -590,8 +687,8 @@ fn kbp_39_changes_read_in_pieces_are_complete() {
                         }),
                         false => NewActor::Name(name(&roll(40).to_string()), ActorKind::Agent),
                     };
-                    store.change(&own, &json!(step), |actors, caller| {
-                        add(&mut fresh, &own, actors, caller, &new)
+                    store.change(&own, &json!(step), |now| {
+                        add(&mut fresh, &own, &now.actors, &now.caller, &new)
                             .inspect(|made| expected.apply(&made.changes))
                     })
                 }

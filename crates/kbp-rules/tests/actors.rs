@@ -3,6 +3,7 @@
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Claim, Given, Name};
 use kbp_rules::change::{Channel, Operation, Outcome, Request, Source};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Code, Reason};
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, init, link};
 use kbp_rules::visibility::Reader;
@@ -444,7 +445,7 @@ fn a_newcomer_can_add_or_link_itself() {
         .unwrap();
     let made = |outcome: Outcome| -> Vec<_> {
         let items = outcome.items.iter();
-        items.map(|own| (own.actor, own.made)).collect()
+        items.map(|own| (own.obj.id(), own.made)).collect()
     };
     let newcomer = |number, operation| Request {
         checked: Some(Person),
@@ -457,7 +458,7 @@ fn a_newcomer_can_add_or_link_itself() {
             add(&mut || id(50), &request, actors, caller, &own)
         })
     };
-    assert_eq!(add_self().map(made), Ok(vec![(By::Wmh(id(7)), true)]));
+    assert_eq!(add_self().map(made), Ok(vec![(id(7), true)]));
     assert_eq!(add_self(), Err(Reason::AlreadyAdded));
 
     let request = newcomer(8, Operation::ActorLink);
@@ -469,8 +470,8 @@ fn a_newcomer_can_add_or_link_itself() {
     let linked = world.run(&request, |actors, caller| {
         link(&request, actors, caller, &own)
     });
-    let other = world.by_name("別の人");
-    let expected = vec![(other, false), (By::Wmh(id(8)), true)];
+    let other = world.by_name("別の人").id();
+    let expected = vec![(other, false), (id(8), true)];
     assert_eq!(linked.map(made), Ok(expected));
 }
 
@@ -580,5 +581,40 @@ fn only_the_decided_forms_are_read() {
         &format!("wmh:other/{ulid}"),
     ] {
         assert_eq!(Source::parse(wrong), Err(Reason::SourceNotYet), "{wrong}");
+    }
+}
+
+/// 対象の書き方は一通りで、種類に合わない番号を付けたものは受けない
+#[test]
+fn an_object_has_one_spelling() {
+    let ulid = "01QAP30VM0WSGZ9J9NX2JTGCT9";
+    for kind in Kind::ALL {
+        let [plain, version, turn] = ["", "@2", "#turn=2"].map(|end| {
+            let text = format!("{}/{ulid}{end}", kind.name());
+            let read = Obj::parse(&text);
+            assert!(read.is_none_or(|own| own.to_string() == text), "{text}");
+            read.is_some()
+        });
+        let expected = match kind {
+            Kind::Knowledge | Kind::Proposal => [false, true, false],
+            Kind::Turn => [false, false, true],
+            _ => [true, false, false],
+        };
+        assert_eq!([plain, version, turn], expected, "{kind:?}");
+    }
+    let wrong = [
+        "",
+        "kbp:entry",
+        "kbp:entry/x",
+        "kbp:other/01QAP30VM0WSGZ9J9NX2JTGCT9",
+        "kbp:entry/01QAP30VM0WSGZ9J9NX2JTGCT9/",
+        "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@0",
+        "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@02",
+        "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@+2",
+        "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@",
+        "acz:thread/01QAP30VM0WSGZ9J9NX2JTGCT9#turn=2-3",
+    ];
+    for text in wrong {
+        assert_eq!(Obj::parse(text), None, "{text}");
     }
 }

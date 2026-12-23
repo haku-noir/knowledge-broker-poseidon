@@ -13,6 +13,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::names::names;
+
 /// 断る理由
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
@@ -48,19 +50,18 @@ impl Provider {
     }
 }
 
-/// 送ってよいか。小さいほど厳しい
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Permit {
-    Deny,
-    Allow,
-}
-
-/// 外部へ公開してよいか。小さいほど厳しい
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum External {
-    None,
-    Limited,
-    Public,
+names! {
+    /// 送ってよいか。小さいほど厳しい
+    Permit {
+        Deny = "deny",
+        Allow = "allow",
+    }
+    /// 外部へ公開してよいか。小さいほど厳しい
+    External {
+        None = "none",
+        Limited = "limited",
+        Public = "public",
+    }
 }
 
 /// 読む相手

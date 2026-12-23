@@ -12,6 +12,7 @@ mod error;
 mod lock;
 mod schema;
 mod store;
+mod value;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -28,7 +29,8 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
-pub use store::Store;
+pub use store::{Now, Store};
+pub use value::GivenAi;
 
 /// DBの形の版
 pub const SCHEMA_VERSION: u32 = 1;

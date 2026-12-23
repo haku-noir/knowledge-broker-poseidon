@@ -3,14 +3,16 @@
 use std::fmt;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
-use kbp_rules::change::{Change, Field, Item, Outcome, Request, Source};
+use kbp_rules::change::{Change, Item, Outcome, Request, Source, State};
 use kbp_rules::ids::Ulid;
+use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::value::{ai_text, read_ai};
 use crate::{CosmosFile, StoreError};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
@@ -77,7 +79,7 @@ impl Key {
             Reader::AnyAi => "ai".into(),
             Reader::Provider(own) => format!("ai:{}", own.as_str()),
         };
-        let by = by.map(|by| (by_kind(by), by_id(by).to_string()));
+        let by = by.map(|by| (by_kind(by), by.id().to_string()));
         Self {
             who: digest(json!([request.operation.name(), by, reader])),
             input: digest(input.clone()),
@@ -115,7 +117,7 @@ pub(crate) fn apply(
     tx: &Transaction,
     request: &Request,
     key: &Key,
-    by: By,
+    by: Option<By>,
     outcome: Outcome,
     settings: Option<CosmosFile>,
 ) -> Result<Reply, StoreError> {
@@ -136,8 +138,8 @@ pub(crate) fn apply(
             key.who,
             key.input,
             text,
-            by_kind(by),
-            by_id(by).to_string(),
+            by.map(by_kind),
+            by.map(|by| by.id().to_string()),
             request.channel.name(),
             source(&request.source),
             at
@@ -149,14 +151,11 @@ pub(crate) fn apply(
         match change {
             Change::Text(own) => write(
                 tx,
-                "INSERT INTO texts(id, of_kind, of_id, field, body, op_id)
-                 VALUES (?1, 'actor', ?2, ?3, ?4, ?5)",
+                "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     own.id.to_string(),
-                    own.of.to_string(),
-                    match own.field {
-                        Field::ActorName => "name",
-                    },
+                    own.obj.to_string(),
+                    own.field.name(),
                     own.body,
                     op
                 ],
@@ -183,9 +182,13 @@ pub(crate) fn apply(
             }
             Change::Event(own) => write(
                 tx,
-                "INSERT INTO events(kind, obj_kind, obj_id, source, op_id)
-                 VALUES (?1, 'actor', ?2, ?3, ?4)",
-                params![own.kind.name(), own.of.to_string(), source(&own.source), op],
+                "INSERT INTO events(kind, obj, source, op_id) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    own.kind.name(),
+                    own.obj.to_string(),
+                    source(&own.source),
+                    op
+                ],
             ),
         }?;
     }
@@ -227,10 +230,7 @@ pub(crate) fn read_actors(conn: &Connection) -> Result<Actors, StoreError> {
         };
         let own = Actor {
             id: id(row, 0)?,
-            kind: ActorKind::ALL
-                .into_iter()
-                .find(|own| own.name() == kind)
-                .ok_or_else(broken)?,
+            kind: ActorKind::from_name(&kind).ok_or_else(broken)?,
             origin,
             source: source(row, 4)?,
         };
@@ -263,12 +263,6 @@ fn by_kind(by: By) -> &'static str {
     }
 }
 
-fn by_id(by: By) -> Ulid {
-    match by {
-        By::Wmh(id) | By::Name(id) | By::Thread(id) => id,
-    }
-}
-
 pub(crate) fn read_by(kind: &str, id: Ulid) -> Option<By> {
     [By::Wmh(id), By::Name(id), By::Thread(id)]
         .into_iter()
@@ -285,28 +279,39 @@ fn settings_name(own: CosmosFile) -> &'static str {
 /// `operations` に残す返事。人が書いた文章は入れず、名前だけの担当もIDで指す
 fn reply_text(reply: &Reply) -> String {
     let items = reply.items.iter().map(|own| {
-        json!({"by": by_kind(own.actor), "id": by_id(own.actor).to_string(), "made": own.made})
+        json!({"obj": own.obj.to_string(), "state": own.state.map(State::name), "rev": own.rev,
+               "made": own.made, "ai": own.ai.as_ref().map(ai_text)})
     });
     let items: Vec<_> = items.collect();
     json!({"items": items, "settings": reply.settings.map(settings_name)}).to_string()
 }
 
 fn read_reply(text: &str) -> Option<Reply> {
+    /// `null` なら `None`。値があるのに読めなければ、全体を読めないとする
+    fn optional<T>(own: &Value, read: impl Fn(&Value) -> Option<T>) -> Option<Option<T>> {
+        match own.is_null() {
+            true => Some(None),
+            false => read(own).map(Some),
+        }
+    }
     let value: Value = serde_json::from_str(text).ok()?;
     let item = |own: &Value| {
-        let id = Ulid::parse(own["id"].as_str()?)?;
         Some(Item {
-            actor: read_by(own["by"].as_str()?, id)?,
+            obj: Obj::parse(own["obj"].as_str()?)?,
+            state: optional(&own["state"], |own| State::from_name(own.as_str()?))?,
+            rev: optional(&own["rev"], |own| own.as_u64()?.try_into().ok())?,
             made: own["made"].as_bool()?,
+            ai: optional(&own["ai"], |own| read_ai(own.as_str()?))?,
         })
     };
+    let settings = |own: &Value| {
+        let mut all = [CosmosFile::Created, CosmosFile::Same].into_iter();
+        all.find(|file| Some(settings_name(*file)) == own.as_str())
+    };
     let items = value["items"].as_array()?.iter().map(item);
-    let settings = value["settings"].as_str();
     Some(Reply {
         items: items.collect::<Option<_>>()?,
-        settings: [CosmosFile::Created, CosmosFile::Same]
-            .into_iter()
-            .find(|own| Some(settings_name(*own)) == settings),
+        settings: optional(&value["settings"], settings)?,
     })
 }
 

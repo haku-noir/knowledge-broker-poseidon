@@ -1,7 +1,7 @@
 //! 表の定義。値の範囲、参照の整合、書き換えの禁止を、DBでも守る。
 //!
 //! 操作、文章、担当は互いに指し合うので、外部キーは確定のときに確かめる。種類で指す先が変わる列は、
-//! 種類ごとの計算列に外部キーを付ける。
+//! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
 const KEPT: [(&str, &str); 4] = [
@@ -27,24 +27,26 @@ CREATE TABLE operations(
   who     BLOB NOT NULL CHECK (length(who) = 32),
   input   BLOB CHECK (length(input) = 32),
   reply   TEXT NOT NULL CHECK (json_valid(reply)),
-  by_kind TEXT NOT NULL CHECK (by_kind IN ('wmh', 'name', 'thread')),
-  by_id   TEXT NOT NULL CHECK (length(by_id) = 26),
+  by_kind TEXT CHECK (by_kind IN ('wmh', 'name', 'thread')),
+  by_id   TEXT CHECK (length(by_id) = 26),
   channel TEXT NOT NULL CHECK (channel IN ('cli', 'screen')),
   source  TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=-]*'),
   at      INTEGER NOT NULL CHECK (at >= 0),
   by_name TEXT AS (CASE by_kind WHEN 'name' THEN by_id END)
-          REFERENCES actors DEFERRABLE INITIALLY DEFERRED
+          REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  CHECK ((by_kind IS NULL) = (by_id IS NULL))
 ) STRICT;
 
 CREATE TABLE texts(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
-  of_kind  TEXT NOT NULL CHECK (of_kind = 'actor'),
-  of_id    TEXT NOT NULL REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*'),
   field    TEXT NOT NULL CHECK (field = 'name'),
   body     TEXT NOT NULL,
   erasures INTEGER NOT NULL DEFAULT 0 CHECK (erasures >= 0),
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
-  UNIQUE (id, of_id)
+  actor    TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
+           REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  UNIQUE (id, actor)
 ) STRICT;
 
 CREATE TABLE actors(
@@ -55,17 +57,17 @@ CREATE TABLE actors(
   linked_to TEXT UNIQUE REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   CHECK ((home = 'kbp') = (name_text IS NOT NULL)),
-  FOREIGN KEY (name_text, id) REFERENCES texts(id, of_id) DEFERRABLE INITIALLY DEFERRED
+  FOREIGN KEY (name_text, id) REFERENCES texts(id, actor) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
 CREATE TABLE events(
-  seq      INTEGER PRIMARY KEY CHECK (seq >= 1),
-  kind     TEXT NOT NULL,
-  obj_kind TEXT NOT NULL CHECK (obj_kind = 'actor'),
-  obj_id   TEXT NOT NULL REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
-  version  INTEGER CHECK (version >= 1),
-  source   TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=-]*'),
-  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED
+  seq    INTEGER PRIMARY KEY CHECK (seq >= 1),
+  kind   TEXT NOT NULL,
+  obj    TEXT NOT NULL CHECK (obj GLOB 'actor/*'),
+  source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=-]*'),
+  op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
+         REFERENCES actors DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
 CREATE TRIGGER events_fixed BEFORE UPDATE ON events
@@ -75,7 +77,7 @@ BEFORE UPDATE OF op_id, name, who, reply, by_kind, by_id, channel, source, at ON
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER operations_input BEFORE UPDATE OF input ON operations WHEN NEW.input IS NOT NULL
 BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
-CREATE TRIGGER texts_fixed BEFORE UPDATE OF id, of_kind, of_id, field, op_id ON texts
+CREATE TRIGGER texts_fixed BEFORE UPDATE OF id, obj, field, op_id ON texts
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER texts_erased BEFORE UPDATE OF body, erasures ON texts
 WHEN NEW.erasures <> OLD.erasures + 1 OR instr(NEW.body, '［消去］') = 0 OR NEW.body = OLD.body

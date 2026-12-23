@@ -5,6 +5,7 @@ use alloc::string::String;
 
 use crate::change::{Change, Operation, Outcome, Request, Source};
 use crate::ids::Ulid;
+use crate::names::names;
 use crate::reason::Reason;
 use crate::visibility::Reader;
 
@@ -113,23 +114,12 @@ impl Named {
     }
 }
 
-/// 種別。後から変えられない
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActorKind {
-    Person,
-    Agent,
-    Automation,
-}
-
-impl ActorKind {
-    pub const ALL: [Self; 3] = [Self::Person, Self::Agent, Self::Automation];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Person => "person",
-            Self::Agent => "agent",
-            Self::Automation => "automation",
-        }
+names! {
+    /// 種別。後から変えられない
+    ActorKind {
+        Person = "person",
+        Agent = "agent",
+        Automation = "automation",
     }
 }
 
@@ -139,6 +129,14 @@ pub enum By {
     Wmh(Ulid),
     Name(Ulid),
     Thread(Ulid),
+}
+
+impl By {
+    pub fn id(self) -> Ulid {
+        match self {
+            Self::Wmh(id) | Self::Name(id) | Self::Thread(id) => id,
+        }
+    }
 }
 
 /// `actors` の行

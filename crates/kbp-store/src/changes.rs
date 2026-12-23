@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use kbp_rules::actors::By;
 use kbp_rules::change::{Event, EventKind};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use rusqlite::{Connection, Row};
 
@@ -42,7 +43,8 @@ impl fmt::Display for Position {
 pub struct Recorded {
     pub seq: u64,
     pub event: Event,
-    pub by: By,
+    /// 元の値に合わせて自動で変わり、自動処理の担当もいなければ `None`
+    pub by: Option<By>,
     pub op: Ulid,
     pub at: Time,
 }
@@ -89,7 +91,7 @@ pub(crate) fn changes(
         let chosen = "FROM events AS e JOIN operations AS o USING (op_id)
              WHERE seq > ?1 AND kind IN (SELECT value FROM json_each(?2))";
         let mut all = conn.prepare(&format!(
-            "SELECT seq, kind, obj_id, e.source, by_kind, by_id, op_id, at {chosen}
+            "SELECT seq, kind, obj, e.source, by_kind, by_id, op_id, at {chosen}
              ORDER BY seq LIMIT ?3"
         ))?;
         let mut rows = all.query((from, kinds.to_string(), limit.get()))?;
@@ -122,16 +124,17 @@ fn unsigned(row: &Row, at: usize) -> Result<u64, StoreError> {
 }
 
 fn recorded(row: &Row) -> Result<Recorded, StoreError> {
-    let (kind, by): (String, String) = (row.get(1)?, row.get(4)?);
-    let kind = EventKind::ALL.into_iter().find(|own| own.name() == kind);
+    let (kind, obj): (String, String) = (row.get(1)?, row.get(2)?);
+    let by: Option<String> = row.get(4)?;
+    let by = by.map(|by| read_by(&by, id(row, 5)?).ok_or_else(broken));
     Ok(Recorded {
         seq: unsigned(row, 0)?,
         event: Event {
-            kind: kind.ok_or_else(broken)?,
-            of: id(row, 2)?,
+            kind: EventKind::from_name(&kind).ok_or_else(broken)?,
+            obj: Obj::parse(&obj).ok_or_else(broken)?,
             source: source(row, 3)?,
         },
-        by: read_by(&by, id(row, 5)?).ok_or_else(broken)?,
+        by: by.transpose()?,
         op: id(row, 6)?,
         at: Time(unsigned(row, 7)?),
     })

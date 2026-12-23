@@ -3,43 +3,54 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::actors::{Actor, ActorKind, By, Given};
+use crate::actors::{Actor, ActorKind, Given};
 use crate::ids::{Time, Ulid};
+use crate::names::names;
+use crate::objects::{Obj, number};
 use crate::reason::Reason;
+use crate::visibility::Ai;
 
-/// 変更の操作
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operation {
-    Init,
-    ActorAdd,
-    ActorLink,
-    Capture,
-}
-
-impl Operation {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Init => "init",
-            Self::ActorAdd => "actor add",
-            Self::ActorLink => "actor link",
-            Self::Capture => "capture",
-        }
+names! {
+    /// 変更の操作
+    Operation {
+        Init = "init",
+        ActorAdd = "actor add",
+        ActorLink = "actor link",
+        Capture = "capture",
     }
-}
-
-/// 経路
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Channel {
-    Cli,
-    Screen,
-}
-
-impl Channel {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Cli => "cli",
-            Self::Screen => "screen",
-        }
+    /// 経路
+    Channel {
+        Cli = "cli",
+        Screen = "screen",
+    }
+    /// 変化の種類
+    EventKind {
+        /// 担当を足した。約束の `changes` にはないので、外へは返さない
+        ActorAdded = "actor_added",
+        /// 担当を結んだ。同じく、外へは返さない
+        ActorLinked = "actor_linked",
+    }
+    /// 文章が、対象のどの項目か
+    Field {
+        /// 担当の名前
+        Name = "name",
+    }
+    /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
+    State {
+        // 知識
+        Current = "current",
+        Superseded = "superseded",
+        Retired = "retired",
+        // 変更案
+        Open = "open",
+        Returned = "returned",
+        Accepted = "accepted",
+        Rejected = "rejected",
+        Withdrawn = "withdrawn",
+        // 投入
+        Unhandled = "unhandled",
+        Used = "used",
+        Dropped = "dropped",
     }
 }
 
@@ -70,10 +81,6 @@ impl Source {
         let (whole, turns) = match text.split_once("#turn=") {
             Some((whole, turns)) => (whole, Some(turns)),
             None => (text, None),
-        };
-        let number = |text: &str| match text.starts_with(|c: char| c.is_ascii_digit()) {
-            true if !text.starts_with('0') => text.parse::<u32>().ok(),
-            _ => None,
         };
         let range = |turns: &str| {
             let (from, to) = turns.split_once('-').unwrap_or((turns, turns));
@@ -110,37 +117,11 @@ pub struct Request {
     pub at: Time,
 }
 
-/// 変化の種類
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventKind {
-    /// 担当を足した。約束の `changes` にはないので、外へは返さない
-    ActorAdded,
-    /// 担当を結んだ。同じく、外へは返さない
-    ActorLinked,
-}
-
-impl EventKind {
-    pub const ALL: [Self; 2] = [Self::ActorAdded, Self::ActorLinked];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ActorAdded => "actor_added",
-            Self::ActorLinked => "actor_linked",
-        }
-    }
-}
-
-/// 文章がどの対象の、どの項目か
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    ActorName,
-}
-
 /// `texts` の行
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewText {
     pub id: Ulid,
-    pub of: Ulid,
+    pub obj: Obj,
     pub field: Field,
     pub body: String,
 }
@@ -149,7 +130,7 @@ pub struct NewText {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub kind: EventKind,
-    pub of: Ulid,
+    pub obj: Obj,
     /// 対象の発端
     pub source: Option<Source>,
 }
@@ -167,12 +148,16 @@ pub enum Change {
     Event(Event),
 }
 
-/// 返事に出す、変わった対象
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 返事に出す、変わった対象（約束の `data.items`）。担当では、状態、更新番号、値はない
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
-    pub actor: By,
+    pub obj: Obj,
+    pub state: Option<State>,
+    /// 更新番号
+    pub rev: Option<u32>,
     /// 新しく作ったか
     pub made: bool,
+    pub ai: Option<Ai>,
 }
 
 /// 操作の結果。`changes` は、並びの順に当てる
@@ -186,10 +171,20 @@ impl Outcome {
     pub(crate) fn add_actor(&mut self, request: &Request, own: Actor) {
         let event = Event {
             kind: EventKind::ActorAdded,
-            of: own.id,
+            obj: Obj::actor(own.id),
             source: request.source.clone(),
         };
         self.changes
             .extend([Change::Actor(own), Change::Event(event)]);
+    }
+
+    pub(crate) fn reply_actor(&mut self, id: Ulid, made: bool) {
+        self.items.push(Item {
+            obj: Obj::actor(id),
+            state: None,
+            rev: None,
+            made,
+            ai: None,
+        });
     }
 }
