@@ -22,6 +22,7 @@ names! {
         Capture = "capture",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
+        Export = "export",
     }
     /// 経路
     Channel {

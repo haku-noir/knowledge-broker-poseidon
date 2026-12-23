@@ -76,12 +76,18 @@ reasons! {
     NumbersRunOut,
     /// 控えをほかの場所へ写すのは、人だけ
     CopyNeedsPerson,
+    /// 全部を書き出すのは、人だけ
+    ExportNeedsPerson,
+    /// 書き出す先に使えない
+    BadFile,
+    /// 書き出す先に、もうファイルがある
+    FileTaken,
     /// 控えを写す先に使えない
     BadPlace,
     BackupNotFound,
     /// 控えの後の記録を読めないので、一緒に写せない
     RecordNotCopied,
-    /// 前の写しが途中で止まったか、控えと記録がそろっていない
+    /// 前の写しか書き出しが途中で止まったか、ファイルが、書いたときのままそろっていない
     CopyIncomplete,
     /// 控えから戻すのは、人だけ
     RestoreNeedsPerson,
@@ -186,6 +192,21 @@ impl Reason {
                 Some(37),
                 "控えをほかの場所へ書けるのは、人が本人として行うときだけ",
             ),
+            Self::ExportNeedsPerson => (
+                NeedsPerson,
+                Some(37),
+                "全部の本文を書き出せるのは、人が本人として行うときだけ",
+            ),
+            Self::BadFile => (
+                InvalidInput,
+                None,
+                "書き出す先は、KBPのフォルダの外の、今あるフォルダの中のファイルを、絶対パスで渡す",
+            ),
+            Self::FileTaken => (
+                InvalidInput,
+                None,
+                "書き出す先に、もうファイルか書きかけがある。上書きはしない",
+            ),
             Self::BadPlace => (
                 InvalidInput,
                 None,
@@ -200,7 +221,7 @@ impl Reason {
             Self::CopyIncomplete => (
                 Unavailable,
                 Some(34),
-                "前の写しが途中で止まったか、控えと記録がそろっていない。残ったファイルを確かめて消し、新しい操作IDで写し直す",
+                "前に頼んだファイルが、途中で止まったか、そのときのままではない。残ったファイルを確かめて消し、新しい操作IDでやり直す",
             ),
             Self::RestoreNeedsPerson => (
                 NeedsPerson,

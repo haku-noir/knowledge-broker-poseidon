@@ -90,7 +90,10 @@ CREATE TABLE copies(
   done       INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
   at         INTEGER NOT NULL CHECK (at >= 0),
   generation TEXT NOT NULL CHECK (length(generation) = 26),
-  who        BLOB NOT NULL CHECK (length(who) = 32)
+  who        BLOB NOT NULL CHECK (length(who) = 32),
+  -- 書き出したファイルの照合値。書き終えたときに決まる
+  sha256     TEXT CHECK (length(sha256) = 64),
+  CHECK ((kind = 'export' AND done = 1) = (sha256 IS NOT NULL))
 ) STRICT;
 
 CREATE TABLE operations(
@@ -231,7 +234,7 @@ BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
 WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name, NEW.at, NEW.generation, NEW.who)
      <> (OLD.op_id, OLD.kind, OLD.place, OLD.name, OLD.at, OLD.generation, OLD.who)
-  OR NEW.done < OLD.done
+  OR NEW.done < OLD.done OR (OLD.sha256 IS NOT NULL AND NEW.sha256 IS NOT OLD.sha256)
 BEGIN SELECT RAISE(ABORT, '書き終えた印のほかは、書き換えられない'); END;
 CREATE TRIGGER scope_changes_fixed BEFORE UPDATE ON scope_changes
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;

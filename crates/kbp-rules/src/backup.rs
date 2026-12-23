@@ -34,6 +34,14 @@ pub fn maker(caller: &Caller, elsewhere: bool) -> Result<Maker, Reason> {
     })
 }
 
+/// 全部を書き出してよいか。人が本人として行うときだけ（KBP-37）
+pub fn exporter(caller: &Caller) -> Result<(), Reason> {
+    caller.person().map_err(|reason| match reason {
+        Reason::NeedsPerson => Reason::ExportNeedsPerson,
+        other => other,
+    })
+}
+
 /// PCの時刻の暦の日時。その暦の1970年1月1日0時からの分で持つ
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Local(pub i64);

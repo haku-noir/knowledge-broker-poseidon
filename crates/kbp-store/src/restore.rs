@@ -606,16 +606,18 @@ impl Store {
 
 /// ほかの場所へ写したことを、今のDBから引き継ぐ。戻しても、写したファイルは残っている
 fn keep_copies(from: &Connection, to: &Transaction) -> Result<(), StoreError> {
-    let sql = "SELECT op_id, kind, place, name, done, at, generation, who FROM copies";
+    let sql = "SELECT op_id, kind, place, name, done, at, generation, who, sha256 FROM copies";
     let mut found = from.prepare(sql)?;
     let mut rows = found.query([])?;
     while let Some(row) = rows.next()? {
-        let own = (0..8).map(|at| row.get::<_, Cell>(at));
+        let own = (0..9).map(|at| row.get::<_, Cell>(at));
         let own = own.collect::<Result<Vec<_>, _>>()?;
-        let sql = "UPDATE copies SET done = max(done, ?2) WHERE op_id = ?1";
-        if to.execute(sql, [&own[0], &own[4]])? == 0 {
-            let sql = "INSERT INTO copies(op_id, kind, place, name, done, at, generation, who)
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let sql = "UPDATE copies SET done = max(done, ?2), sha256 = coalesce(sha256, ?3)
+                   WHERE op_id = ?1";
+        if to.execute(sql, [&own[0], &own[4], &own[8]])? == 0 {
+            let sql =
+                "INSERT INTO copies(op_id, kind, place, name, done, at, generation, who, sha256)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
             write(to, sql, params_from_iter(own))?;
         }
     }

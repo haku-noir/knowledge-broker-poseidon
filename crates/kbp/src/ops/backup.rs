@@ -1,15 +1,15 @@
-//! 控えを作る、並べる、確かめる、控えから戻す。
+//! 控えを作る、並べる、確かめる、控えから戻す。全部を書き出す。
 
 use std::path::{Path, PathBuf};
 
 use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
-use kbp_store::{Origin, Problem, Store, StoreError, Which};
+use kbp_store::{Origin, Problem, SCHEMA_VERSION, Store, StoreError, Which};
 use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::refusal::{Refusal, reference};
-use crate::reply::{Reply, actor, by_ref, warnings};
+use crate::reply::{CONTRACT, Reply, actor, by_ref, warnings};
 use crate::stamp::{NewIds, rfc3339};
 
 /// `backup verify` に渡す、控えの番号
@@ -25,6 +25,25 @@ pub fn create(call: &Call) -> Result<Reply, Refusal> {
     Ok(Reply {
         warnings: warnings(&made.warnings),
         ..Reply::new(json!({"backup": shown(&store, &(&made.backup).into())}))
+    })
+}
+
+pub fn export(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    let to = fields.text("to")?.map(PathBuf::from);
+    fields.finish()?;
+    let to = to.ok_or_else(|| Refusal::lacking("to", "書き出す先の指定がない"))?;
+    let store = call.store()?;
+    let request = call.request(Some(&store.actors()?))?;
+    let made = store.export(&request, &to, CONTRACT)?;
+    let file = made.file.as_ref();
+    Ok(Reply {
+        warnings: warnings(&made.warnings),
+        ..Reply::new(json!({
+            "place": place_of(&store, &made.path), "at": rfc3339(made.at), "schema": SCHEMA_VERSION,
+            "objects": made.objects, "bytes": file.map(|own| own.bytes),
+            "sha256": file.map(|own| &own.sha256),
+        }))
     })
 }
 

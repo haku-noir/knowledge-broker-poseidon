@@ -68,6 +68,72 @@ fn reading_and_making_match_the_examples() {
     assert!(copied.starts_with(&outside) && fs::exists(copied).unwrap());
 }
 
+/// 大きさと照合値は、書いたファイルのもの。人が頼んでも、今あるファイルには触れない
+#[test]
+fn exporting_matches_the_example() {
+    let place = Place::new();
+    connected(&place);
+    knowledge(&place, ADMIN);
+    let own = place.with(&[]);
+    let before = back_up(&own, ADMIN);
+    let outside = place.path("外").replace('\\', "/");
+    fs::create_dir(&outside).unwrap();
+    let wanted = replaced(&example("export.ok"), &[("外付けの保存場所", &*outside)]);
+    let got = same(&own, &wanted);
+    let path = got["data"]["place"].as_str().unwrap();
+    assert_eq!(path, wanted["stdout"]["data"]["place"]);
+    let bytes = fs::read(path).unwrap();
+    let head: Value = serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let part = [
+        &got["data"]["bytes"],
+        &got["data"]["objects"],
+        &head["objects"],
+        &head["contract"],
+    ];
+    assert_eq!(
+        part,
+        [&json!(bytes.len()), &json!(1), &json!(1), &json!("0.9")]
+    );
+    assert_eq!(same(&own, &wanted), got);
+    // 書き出す前の控えに戻しても、書き出したことは残っている
+    own.ok(
+        "backup restore",
+        &["--as", ADMIN, "--backup", &before],
+        None,
+    );
+    assert_eq!(same(&own, &wanted), got);
+
+    let person = ["--as", ADMIN, "--to"];
+    for (to, code) in [
+        (path, "invalid_input"),
+        (&*outside, "invalid_input"),
+        ("all.jsonl", "invalid_input"),
+        (&place.path("ない/all.jsonl"), "invalid_input"),
+        (&format!("{outside}/a:b.jsonl"), "invalid_input"),
+        (
+            folder(&place).join("all.jsonl").to_str().unwrap(),
+            "invalid_input",
+        ),
+    ] {
+        let error = own.refused("export", &[&person[..], &[to]].concat(), None, code);
+        assert!(!error.to_string().contains("jsonl"), "{error}");
+    }
+    let error = own.refused("export", &["--as", ADMIN], None, "invalid_input");
+    assert_eq!(error["missing"][0]["field"], "to");
+    let new = format!("{outside}/new.jsonl");
+    let tried = own.ok(
+        "export",
+        &[&person[..], &[&new, "--dry-run"]].concat(),
+        None,
+    );
+    assert_eq!(
+        (&tried["data"]["objects"], &tried["data"]["sha256"]),
+        (&json!(1), &Value::Null)
+    );
+    assert_eq!(names(&outside.into()).len(), 1);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
 /// 会話の値のファイルは、読みも書きもしない
 #[test]
 fn agents_are_refused_as_in_the_examples() {
@@ -75,7 +141,11 @@ fn agents_are_refused_as_in_the_examples() {
     connected(&place);
     let file = place.dir.join("run/thread-K/ai.jsonl");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    for name in ["backup-create.to-by-agent", "backup-restore.agent"] {
+    for name in [
+        "backup-create.to-by-agent",
+        "backup-restore.agent",
+        "export.agent",
+    ] {
         let own = example(name);
         let lines = |at: &str| {
             let all = own["ai_file"][at].as_array().unwrap().iter();
@@ -150,7 +220,7 @@ fn every_example_is_compared() {
         "/../../contracts/kbp-io/examples"
     );
     let ours = |own: &String| {
-        ["version.", "init.", "backup-"]
+        ["version.", "init.", "backup-", "export."]
             .iter()
             .any(|op| own.starts_with(op))
     };

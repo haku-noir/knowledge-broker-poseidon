@@ -51,6 +51,7 @@ impl Refusal {
     pub fn lacking(field: &'static str, message: &str) -> Self {
         let hint = match field {
             "body" => "投入する本文",
+            "to" => "書き出すファイルの絶対パス",
             "admin_name" => "自分の名前。WMHにつなぐなら、admin と automation",
             "admin" => "WMHの管理者",
             "kind" => "person、agent、automation のどれか",

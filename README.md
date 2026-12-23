@@ -21,6 +21,7 @@ kbp backup create --as "name:<自分の名前>"
 kbp backup list
 kbp backup verify <控えの番号>
 kbp backup restore --as "name:<自分の名前>" --for human --backup <控えの番号> --dry-run
+kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対パス>
 ```
 
 - `init` は、データの置き場所を決め、最初の人を作ります。置き場所は、`--data`、環境変数 `KBP_DATA`、設定ファイル `cosmos.toml`、OSごとの決まった場所の順に見ます。`cosmos.toml` がなければ、作って場所を書きます。
@@ -32,6 +33,7 @@ kbp backup restore --as "name:<自分の名前>" --for human --backup <控えの
 - `init` のほかの変更の操作は、`--dry-run` を付けると、結果だけを返し、何も保存しません。
 - 控えは、その日の最初の変更の前にも自動で作ります。`backup create --to <フォルダ>` で、ほかの場所へも写せます。写した控えから戻すときは、`--backup` の代わりに `--place <ファイル>` を渡します。
 - `backup restore --dry-run` は、戻すと失われるものと、当て直せないものを示すだけで、何も変えません。`--dry-run` を外すと戻します。戻す前の内容は、控えとして残ります。
+- `export` は、全部の表の全部の行を、1行に1件のJSONで書き出します。本文も、公開範囲によらずすべて入るので、人が本人として行うときだけ使えます。今あるファイルは上書きしません。
 - `--json` を付けると、標準出力にJSONを一つだけ返します。長い入力は `--input <ファイル>` か `--input -` で渡します。
 - 変更の操作は、始める前に、標準エラーへ `op: <操作ID>` を出します。途中で切れたら、同じ指定に `--op <操作ID>` を足して送り直せば、二重には行われません。
 - Work Manager Hades（WMH）につなぐときは、WMHの管理者と、自動処理の担当を渡します。

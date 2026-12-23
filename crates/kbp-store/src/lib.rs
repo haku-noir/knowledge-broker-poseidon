@@ -11,6 +11,7 @@ mod change;
 mod changes;
 mod config;
 mod error;
+mod export;
 mod lock;
 mod restore;
 mod schema;
@@ -36,6 +37,7 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
+pub use export::{Exported, Sum};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};

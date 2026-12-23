@@ -266,7 +266,7 @@ impl Store {
     }
 
     /// `work` を行い、確定せずに取り消す。控えも、控えの後の記録も、作らない
-    fn tried<T>(
+    pub(crate) fn tried<T>(
         &self,
         work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
     ) -> Result<T, ChangeError> {
@@ -281,7 +281,7 @@ impl Store {
     ///
     /// 先に、記録を使えるようにし、その日の最初の変更なら控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
     /// 確定の前に、控えの後の記録へ書く
-    fn locked<T>(
+    pub(crate) fn locked<T>(
         &self,
         op: Ulid,
         at: Time,

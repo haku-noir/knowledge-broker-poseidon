@@ -16,7 +16,6 @@ const OPERATIONS: &[&str] = &[
     "visibility",
     "review",
     "redact",
-    "export",
     "changes",
 ];
 

@@ -99,7 +99,8 @@ fn loosen(own: &mut Value) {
             ) => {
                 *text = form(text);
             }
-            ("objects" | "visibility" | "redacted", Value::Number(_)) => *own = 0.into(),
+            ("objects" | "visibility" | "redacted" | "bytes", Value::Number(_)) => *own = 0.into(),
+            ("sha256", Value::String(text)) => *own = text.len().into(),
             _ => loosen(own),
         }
     }

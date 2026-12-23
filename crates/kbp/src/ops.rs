@@ -110,6 +110,12 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "export",
+        run: Run::Change(backup::export),
+        texts: &["to"],
+        ..PLAIN
+    },
+    Operation {
         name: "backup create",
         run: Run::Change(backup::create),
         texts: &["to"],

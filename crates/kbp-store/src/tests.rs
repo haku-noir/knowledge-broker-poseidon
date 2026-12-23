@@ -24,6 +24,7 @@ mod after;
 mod backup;
 mod change;
 mod entry;
+mod export;
 mod restore;
 mod scopes;
 use change::init;
@@ -148,6 +149,10 @@ fn child_process() {
         "capture" => println!(
             "result={:?}",
             entry::put(&patient(root), change::id(change::OP), "架空の気づき")
+        ),
+        "export" => println!(
+            "{:?}",
+            export::write_to(&patient(root), change::id(change::OP), Path::new(&value))
         ),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),

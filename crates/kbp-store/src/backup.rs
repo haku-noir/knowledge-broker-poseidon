@@ -73,18 +73,24 @@ pub struct BackedUp {
     pub warnings: Vec<Warning>,
 }
 
-/// ほかの場所へ写した控えの、`copies` の行
-struct Copied {
-    name: String,
+/// ほかの場所へ写した控えか、書き出したものの、`copies` の行
+pub(crate) struct Copied {
+    pub(crate) name: String,
     done: bool,
-    at: u64,
+    pub(crate) at: u64,
     generation: Ulid,
+    /// 書き終えた書き出しだけにある
+    pub(crate) sha256: Option<String>,
 }
 
 impl Copied {
     /// 行と、操作の照合値と、写した先
-    fn find(conn: &Connection, op: Ulid) -> Result<Option<(Self, [u8; 32], String)>, StoreError> {
-        let sql = "SELECT name, done, at, generation, who, place FROM copies WHERE op_id = ?1";
+    pub(crate) fn find(
+        conn: &Connection,
+        op: Ulid,
+    ) -> Result<Option<(Self, [u8; 32], String)>, StoreError> {
+        let sql = "SELECT name, done, at, generation, who, place, sha256 FROM copies
+                   WHERE op_id = ?1";
         let read = |row: &Row| {
             let (name, done) = (row.get(0)?, row.get(1)?);
             let (at, generation) = (unsigned(row, 2)?, id(row, 3)?);
@@ -93,6 +99,7 @@ impl Copied {
                 done,
                 at,
                 generation,
+                sha256: row.get(6)?,
             };
             Ok((own, row.get(4)?, row.get(5)?))
         };
@@ -374,7 +381,7 @@ impl Store {
     }
 
     /// 写す先を確かめ、`copies` に残す文字にする
-    fn outside(&self, to: &Path) -> Result<String, ChangeError> {
+    pub(crate) fn outside(&self, to: &Path) -> Result<String, ChangeError> {
         let ours = fs::canonicalize(&self.folder)?;
         let fits = to.is_absolute() && to.is_dir() && !fs::canonicalize(to)?.starts_with(ours);
         let place = to.to_str().filter(|_| fits);
@@ -640,7 +647,7 @@ fn backup_files(folder: &Path, start: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 /// KBPのものの数。版と、補足の文章は、分けて数えない
-fn count(conn: &Connection) -> Result<u64, StoreError> {
+pub(crate) fn count(conn: &Connection) -> Result<u64, StoreError> {
     let sql = "SELECT count(DISTINCT substr(key, 1, instr(key, '/') + 26)) FROM scopes
                WHERE side = 'own' AND key NOT GLOB 'kbp:text/*'";
     conn.query_row(sql, [], |row| Ok(unsigned(row, 0)))?
