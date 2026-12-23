@@ -1,0 +1,131 @@
+//! 入力のJSON。知らない項目、二度ある項目、形の違う値を断る。
+
+use std::fmt;
+
+use kbp_rules::actors::Claim;
+use kbp_rules::ids::Ulid;
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+
+use crate::refusal::Refusal;
+
+/// 同じ鍵が二度あるオブジェクトを断って読んだ値
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(StrictVisitor).map(Self)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSONの値")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, own: bool) -> Result<Value, E> {
+        Ok(own.into())
+    }
+
+    fn visit_i64<E>(self, own: i64) -> Result<Value, E> {
+        Ok(own.into())
+    }
+
+    fn visit_u64<E>(self, own: u64) -> Result<Value, E> {
+        Ok(own.into())
+    }
+
+    fn visit_f64<E>(self, own: f64) -> Result<Value, E> {
+        Ok(own.into())
+    }
+
+    fn visit_str<E>(self, own: &str) -> Result<Value, E> {
+        Ok(own.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut all = Vec::new();
+        while let Some(Strict(own)) = from.next_element()? {
+            all.push(own);
+        }
+        Ok(all.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut all = Map::new();
+        while let Some((key, Strict(own))) = from.next_entry()? {
+            if all.insert(key, own).is_some() {
+                return Err(A::Error::custom("同じ鍵が二度ある"));
+            }
+        }
+        Ok(all.into())
+    }
+}
+
+/// 操作の項目。読んだものから取り除き、残ったものを知らない項目として断る
+#[derive(Default)]
+pub struct Fields(Map<String, Value>);
+
+impl Fields {
+    pub fn parse(text: &str) -> Result<Self, Refusal> {
+        match serde_json::from_str(text) {
+            Ok(Strict(Value::Object(own))) => Ok(Self(own)),
+            Ok(_) => Err(Refusal::invalid("入力が、JSONのオブジェクトではない")),
+            Err(_) => Err(Refusal::invalid(
+                "入力がJSONとして読めないか、同じ項目が二度ある",
+            )),
+        }
+    }
+
+    /// 引数で渡された項目を足す
+    pub fn put(&mut self, name: &'static str, value: Value) -> Result<(), Refusal> {
+        match self.0.insert(name.into(), value) {
+            None => Ok(()),
+            Some(_) => Err(Refusal::invalid(format!(
+                "同じ項目が、引数と --input の両方にある: {name}"
+            ))),
+        }
+    }
+
+    /// 入力の全体。同じ操作IDの送り直しで、内容が同じかを比べる
+    pub fn value(&self) -> Value {
+        self.0.clone().into()
+    }
+
+    pub fn finish(self) -> Result<(), Refusal> {
+        match self.0.is_empty() {
+            true => Ok(()),
+            false => Err(Refusal::invalid("知らない項目がある")),
+        }
+    }
+
+    pub fn read<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&Value) -> Option<T>,
+    ) -> Result<Option<T>, Refusal> {
+        let bad = || Refusal::invalid(format!("項目の形が違う: {name}"));
+        let value = self.0.remove(name);
+        value.map(|own| read(&own).ok_or_else(bad)).transpose()
+    }
+
+    pub fn text(&mut self, name: &'static str) -> Result<Option<String>, Refusal> {
+        self.read(name, |own| own.as_str().map(Into::into))
+    }
+
+    /// WMHのActor。`wmh:actor/<ID>` だけを受ける
+    pub fn actor(&mut self, name: &'static str) -> Result<Option<Ulid>, Refusal> {
+        self.read(name, |own| match Claim::parse(own.as_str()?) {
+            Ok(Claim::Wmh(id)) => Some(id),
+            _ => None,
+        })
+    }
+}

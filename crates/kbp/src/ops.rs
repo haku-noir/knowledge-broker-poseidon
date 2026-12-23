@@ -1,0 +1,200 @@
+//! 扱える操作の一覧。操作を足すときは、[`OPERATIONS`] に1件を足す。
+
+use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
+use kbp_rules::setup::{self, First, Link, NewActor};
+use kbp_store::{CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root};
+use serde_json::{Value, json};
+
+use crate::call::Call;
+use crate::place::{agree, places};
+use crate::refusal::Refusal;
+use crate::reply::{CONTRACT, Reply, actor, warnings, wmh_actor};
+use crate::stamp::NewIds;
+
+#[derive(Clone, Copy)]
+pub enum Run {
+    Version,
+    Read(fn(&Call) -> Result<Reply, Refusal>),
+    Change(fn(&Call) -> Result<Reply, Refusal>),
+}
+
+pub struct Operation {
+    pub name: &'static str,
+    pub run: Run,
+    /// `--input` でなく、引数でも渡せる項目。値は文字
+    pub texts: &'static [&'static str],
+}
+
+pub const OPERATIONS: &[Operation] = &[
+    Operation {
+        name: "version",
+        run: Run::Version,
+        texts: &[],
+    },
+    Operation {
+        name: "init",
+        run: Run::Change(init),
+        texts: &["admin", "automation", "admin_name"],
+    },
+    Operation {
+        name: "actor add",
+        run: Run::Change(actor_add),
+        texts: &["name", "kind", "actor"],
+    },
+    Operation {
+        name: "actor link",
+        run: Run::Change(actor_link),
+        texts: &["name", "actor", "automation"],
+    },
+    Operation {
+        name: "actor list",
+        run: Run::Read(actor_list),
+        texts: &[],
+    },
+];
+
+pub fn version() -> Reply {
+    let product = env!("CARGO_PKG_VERSION");
+    Reply {
+        text: Some(format!(
+            "kbp {product}（約束 {CONTRACT}、DBの形 {SCHEMA_VERSION}）"
+        )),
+        ..Reply::new(json!({"product": product, "contract": CONTRACT, "schema": SCHEMA_VERSION}))
+    }
+}
+
+/// 領域と最初の人を作る。断るものは、`cosmos.toml` を書く前に、できるだけ確かめる
+fn init(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    let input = fields.value();
+    let (admin, automation) = (fields.actor("admin")?, fields.actor("automation")?);
+    let name = fields.text("admin_name")?;
+    fields.finish()?;
+    let nobody = Actors::default();
+    let first = match (name, admin, automation) {
+        (Some(name), None, None) => First::Name(Name::new(&name)?),
+        (None, Some(admin), Some(automation)) => First::Wmh {
+            admin: call.checked(admin, &nobody),
+            automation: call.checked(automation, &nobody),
+        },
+        (None, Some(_), None) => {
+            return Err(kbp_rules::reason::Reason::MissingAutomation.into());
+        }
+        (None, None, automation) => {
+            let field = automation.map_or("admin_name", |_| "admin");
+            return Err(Refusal::lacking(field, "最初の人の指定がない"));
+        }
+        _ => {
+            return Err(Refusal::invalid(
+                "admin_name は、admin と automation とは一緒に渡せない",
+            ));
+        }
+    };
+    let request = call.request(&nobody)?;
+    request.given.named()?.for_init()?;
+    agree(call.args.value("data"))?;
+    let (store, mut ids) = (call.store()?, NewIds::new(request.at)?);
+    // DBがもうあれば、同じ操作の送り直しかもしれないので、種別を確かめられなくても進む
+    if store.actors() == Err(StoreError::Missing) {
+        setup::init(&mut || ids.next(), &request, &first)?;
+    }
+    let (root, file) = claim_data_root(&places(call.args.value("data"))?)?;
+    let generation = ids.next();
+    let done = store.init(
+        generation,
+        &mut || ids.next(),
+        &request,
+        &input,
+        &first,
+        file,
+    )?;
+    let (Done::Applied(own) | Done::Replayed(own)) = done;
+    let settings = own.settings.map(|own| match own {
+        CosmosFile::Created => "created",
+        CosmosFile::Same => "same",
+    });
+    let actors = store.actors()?;
+    let admin = own.items.first().map(|own| actor(&actors, own.obj.id()));
+    let root = root.path().to_string_lossy();
+    Ok(Reply {
+        warnings: warnings(&own.warnings),
+        ..Reply::new(json!({"data_root": root, "settings": settings, "admin": admin}))
+    })
+}
+
+fn actor_add(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    let input = fields.value();
+    let (name, id) = (fields.text("name")?, fields.actor("actor")?);
+    let kind = fields.read("kind", |own| ActorKind::from_name(own.as_str()?))?;
+    fields.finish()?;
+    let store = call.store()?;
+    let actors = store.actors()?;
+    let new = match (name, kind, id) {
+        (Some(name), Some(kind), None) => NewActor::Name(Name::new(&name)?, kind),
+        (None, None, Some(id)) => NewActor::Wmh(call.checked(id, &actors)),
+        (Some(_), None, None) => return Err(Refusal::lacking("kind", "担当の種別がない")),
+        (None, _, None) => return Err(Refusal::lacking("name", "担当の指定がない")),
+        _ => {
+            return Err(Refusal::invalid(
+                "actor は、name と kind とは一緒に渡せない",
+            ));
+        }
+    };
+    let request = call.request(&actors)?;
+    let mut ids = NewIds::new(request.at)?;
+    let done = store.change(&request, &input, |now| {
+        setup::add(&mut || ids.next(), &request, &now.actors, &now.caller, &new)
+    })?;
+    changed(&store, done)
+}
+
+fn actor_link(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    let input = fields.value();
+    let (name, to) = (fields.text("name")?, fields.actor("actor")?);
+    let automation = fields.actor("automation")?;
+    fields.finish()?;
+    let name = name.ok_or_else(|| Refusal::lacking("name", "結ぶ名前がない"))?;
+    let to = to.ok_or_else(|| Refusal::lacking("actor", "結ぶ相手がない"))?;
+    let store = call.store()?;
+    let actors = store.actors()?;
+    let link = Link {
+        name: Name::new(&name)?,
+        to: call.checked(to, &actors),
+        automation: automation.map(|own| call.checked(own, &actors)),
+    };
+    let request = call.request(&actors)?;
+    let done = store.change(&request, &input, |now| {
+        setup::link(&request, &now.actors, &now.caller, &link)
+    })?;
+    changed(&store, done)
+}
+
+/// 担当の変更の返事。担当には、版も更新番号もない
+fn changed(store: &Store, done: Done) -> Result<Reply, Refusal> {
+    let (Done::Applied(own) | Done::Replayed(own)) = done;
+    let actors = store.actors()?;
+    let items = own.items.iter().map(|own| {
+        json!({"ref": actor(&actors, own.obj.id()), "state": "active", "version": null,
+               "rev": null, "made": own.made})
+    });
+    Ok(Reply {
+        warnings: warnings(&own.warnings),
+        ..Reply::new(json!({"items": items.collect::<Vec<_>>()}))
+    })
+}
+
+fn actor_list(call: &Call) -> Result<Reply, Refusal> {
+    let actors = call.store()?.actors()?;
+    call.reader(&actors)?;
+    let items = actors.all.values().map(|own| {
+        let linked = match own.origin {
+            Origin::Kbp { linked, .. } => linked.map(wmh_actor),
+            Origin::Wmh => None,
+        };
+        json!({"ref": actor(&actors, own.id), "actor_kind": own.kind.name(), "linked_to": linked,
+               "automation": actors.automation == Some(own.id)})
+    });
+    Ok(Reply::new(json!({"items": items.collect::<Vec<Value>>()})))
+}

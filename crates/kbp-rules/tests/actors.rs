@@ -798,3 +798,31 @@ fn an_object_has_one_spelling() {
         assert_eq!(Obj::parse(text), None, "{text}");
     }
 }
+
+/// 読むだけなら、操作する人の指定はなくてもよい。`human` と `index` は、使える人かを確かめる
+#[test]
+fn readers_are_checked_without_a_change() {
+    let mut world = World::alone();
+    world
+        .add(by(&named("人")), NewActor::Name(name("係"), Agent))
+        .unwrap();
+    for (actor, reader, expected) in [
+        ("", "ai", Ok(())),
+        ("", "ai:claude", Ok(())),
+        ("", "human", Err(Reason::MissingActor)),
+        ("", "index", Err(Reason::MissingActor)),
+        ("name:人", "human", Ok(())),
+        ("name:係", "human", Err(Reason::ReaderNotAllowed)),
+        ("name:人", "index", Err(Reason::ReaderNotAllowed)),
+        ("name:いない", "ai", Err(Reason::NotFound)),
+    ] {
+        let given = Given {
+            actor_arg: (!actor.is_empty()).then(|| Claim::parse(actor).unwrap()),
+            reader_arg: Some(Reader::parse(reader).unwrap()),
+            ..Given::default()
+        };
+        let got = world.0.reader(given.named().unwrap(), None);
+        let expected = expected.map(|()| Reader::parse(reader).unwrap());
+        assert_eq!(got, expected, "{actor} {reader}");
+    }
+}

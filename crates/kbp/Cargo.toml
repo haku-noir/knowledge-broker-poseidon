@@ -1,0 +1,23 @@
+[package]
+name = "kbp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "error-context", "string"] }
+getrandom = { version = "0.4", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+kbp-rules = { path = "../kbp-rules" }
+kbp-store = { path = "../kbp-store" }
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+
+[dev-dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+
+# WMHの代役を渡した `kbp` にもなるので、自分で `main` を持つ
+[[test]]
+name = "stand_in"
+harness = false

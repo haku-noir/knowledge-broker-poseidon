@@ -1,0 +1,66 @@
+//! 約束にあるが、まだ扱えない操作の一覧。扱えるようにしたら、ここから外す。
+
+use crate::refusal::Refusal;
+
+const OPERATIONS: &[&str] = &[
+    "resolve",
+    "show",
+    "search",
+    "match",
+    "open",
+    "links",
+    "kinds",
+    "inbox",
+    "proposal show",
+    "proposal accept",
+    "proposal return",
+    "proposal reject",
+    "source check",
+    "capture",
+    "visibility",
+    "review",
+    "redact",
+    "export",
+    "changes",
+    "backup list",
+    "backup verify",
+    "backup create",
+    "backup restore",
+];
+
+/// まだ扱えない操作か、知らない操作
+pub fn operation(words: &[String]) -> Refusal {
+    let known = OPERATIONS.iter().find(|name| {
+        let mut words = words.iter();
+        name.split(' ')
+            .all(|own| words.next().is_some_and(|word| word == own))
+    });
+    // 知らない語は、渡された値なので、文に出さない
+    let message = match known {
+        Some(name) => format!("{name} は、この版では扱えない"),
+        None => "知らない操作".into(),
+    };
+    Refusal::new("unsupported", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::ops;
+
+    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当の操作は、KBPだけが持つ
+    #[test]
+    fn every_operation_is_listed_once() {
+        let all = include_str!("../../../contracts/kbp-io/ops.json");
+        let all: serde_json::Value = serde_json::from_str(all).unwrap();
+        let all = all["ops"].as_array().unwrap().iter();
+        let all: BTreeSet<&str> = all.map(|own| own["op"].as_str().unwrap()).collect();
+        let ours = ops::OPERATIONS.iter().map(|own| own.name);
+        let ours = ours.filter(|name| !name.starts_with("actor "));
+        let listed: Vec<&str> = ours.chain(OPERATIONS.iter().copied()).collect();
+        assert_eq!(listed.len(), all.len());
+        assert_eq!(BTreeSet::from_iter(listed), all);
+    }
+}

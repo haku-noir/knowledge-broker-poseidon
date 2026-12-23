@@ -1,0 +1,173 @@
+//! 返事の外側と、人向けの表示。
+
+use std::fmt::Write;
+
+use kbp_rules::actors::{Actors, Name, Origin};
+use kbp_rules::ids::Ulid;
+use kbp_store::Warning;
+use serde_json::{Value, json};
+
+use crate::refusal::Refusal;
+
+/// 製品間の約束の版
+pub const CONTRACT: &str = "0.9";
+/// 扱う領域。一つだけ
+pub const SPACE: &str = "main";
+
+/// 操作の返事
+pub struct Reply {
+    pub data: Value,
+    pub warnings: Vec<Value>,
+    /// 人向けの文を、`data` から作らずに決めるとき
+    pub text: Option<String>,
+}
+
+impl Reply {
+    pub fn new(data: Value) -> Self {
+        Self {
+            data,
+            warnings: Vec::new(),
+            text: None,
+        }
+    }
+
+    pub fn json(&self, op: Option<Ulid>) -> Value {
+        json!({
+            "contract": CONTRACT, "ok": true, "space": SPACE, "op": op.map(|op| op.to_string()),
+            "data": self.data, "warnings": self.warnings,
+            "more": {"limited": 0, "withheld": 0, "next": null},
+        })
+    }
+
+    /// 人向けの文章。返事と同じだけの情報を出す
+    pub fn text(&self, op: Option<Ulid>) -> String {
+        if let Some(text) = &self.text {
+            return text.clone();
+        }
+        let mut out = String::new();
+        lines(&self.data, 0, &mut out);
+        for warning in &self.warnings {
+            let part = |key: &str| warning[key].as_str().unwrap_or_default();
+            let _ = writeln!(out, "知らせ: {}（{}）", part("message"), part("code"));
+        }
+        if let Some(op) = op {
+            let _ = writeln!(out, "操作ID: {op}");
+        }
+        plain(out.trim_end())
+    }
+}
+
+impl Refusal {
+    pub fn json(&self, space: Option<&str>, op: Option<Ulid>) -> Value {
+        let missing = self.missing.iter();
+        let missing = missing.map(|(field, message)| json!({"field": field, "message": message}));
+        json!({
+            "contract": CONTRACT, "ok": false, "space": space, "op": op.map(|op| op.to_string()),
+            "error": {
+                "code": self.code, "message": self.message,
+                "rule": self.rule.map(|rule| format!("KBP-{rule}")),
+                "missing": missing.collect::<Vec<_>>(), "next": self.next, "refs": [],
+            },
+        })
+    }
+
+    pub fn text(&self) -> String {
+        let rule = self.rule.map(|rule| format!("、KBP-{rule}"));
+        let mut out = format!(
+            "kbp: {}（{}{}）",
+            self.message,
+            self.code,
+            rule.unwrap_or_default()
+        );
+        for (field, message) in &self.missing {
+            let _ = write!(out, "\n  足りない項目 {field}: {message}");
+        }
+        if !self.next.is_empty() {
+            let _ = write!(out, "\n  次にできること: {}", self.next.join("、"));
+        }
+        plain(&out)
+    }
+}
+
+/// 担当の参照
+pub fn actor(actors: &Actors, id: Ulid) -> String {
+    match actors.all.get(&id).map(|own| &own.origin) {
+        // 消去した名前は、消した後の文で示す
+        Some(Origin::Kbp { name, .. }) => {
+            let name = name.as_ref().map_or("［消去］", Name::as_str);
+            format!("name:{name}")
+        }
+        _ => wmh_actor(id),
+    }
+}
+
+pub fn wmh_actor(id: Ulid) -> String {
+    format!("wmh:actor/{id}")
+}
+
+/// 保存の側の知らせを、約束の形にする
+pub fn warnings(all: &[Warning]) -> Vec<Value> {
+    let written = all.iter().map(|own| {
+        let (code, message) = match own {
+            Warning::NoteFailed => (
+                "backup_note_failed",
+                "控えの後の記録を書けなかった。次の操作で足す。その前にDBが壊れると、戻したときに緩む",
+            ),
+            Warning::NoteRestarted => (
+                "backup_note_restarted",
+                "控えの後の記録が失われていたので、新しく始めた。この後にDBが壊れると、前の控えには当て直せない",
+            ),
+            Warning::BackupFailed => (
+                "backup_failed",
+                "その日の最初の変更の前の控えを作れなかった。次の変更で、また試す",
+            ),
+            Warning::RestoredUnread => (
+                "restore_may_miss",
+                "今のDBが読めないまま戻した。厳しくしたことを、前に控えの後の記録へ書けないままになっていれば、その分は戻っていない",
+            ),
+        };
+        json!({"code": code, "message": message})
+    });
+    written.collect()
+}
+
+/// 端末を操作する文字を、見える字に替える。記録の中身で、表示を偽れないようにするため
+fn plain(text: &str) -> String {
+    let shown = |c: char| {
+        if c.is_control() && c != '\n' && c != '\t' {
+            '\u{fffd}'
+        } else {
+            c
+        }
+    };
+    text.chars().map(shown).collect()
+}
+
+/// 値を、項目ごとに1行で書く。中の並びは字下げする
+fn lines(value: &Value, depth: usize, out: &mut String) {
+    let pad = "  ".repeat(depth);
+    let mut put = |head: String, own: &Value| match own {
+        Value::Array(all) if all.is_empty() => _ = writeln!(out, "{pad}{head} なし"),
+        Value::Object(all) if all.is_empty() => _ = writeln!(out, "{pad}{head} なし"),
+        Value::Array(_) | Value::Object(_) => {
+            let _ = writeln!(out, "{pad}{}", head.trim_end());
+            lines(own, depth + 1, out);
+        }
+        Value::Null => _ = writeln!(out, "{pad}{head} なし"),
+        Value::Bool(own) => {
+            _ = writeln!(out, "{pad}{head} {}", if *own { "はい" } else { "いいえ" })
+        }
+        Value::Number(own) => _ = writeln!(out, "{pad}{head} {own}"),
+        Value::String(own) => {
+            let own = own.replace('\n', &format!("\n{pad}    "));
+            let _ = writeln!(out, "{pad}{head} {own}");
+        }
+    };
+    match value {
+        Value::Object(all) => all
+            .iter()
+            .for_each(|(key, own)| put(format!("{key}:"), own)),
+        Value::Array(all) => all.iter().for_each(|own| put("-".into(), own)),
+        _ => {}
+    }
+}

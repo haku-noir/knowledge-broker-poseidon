@@ -259,6 +259,14 @@ impl Actors {
         }
     }
 
+    /// 読むだけの操作の、読む相手。操作する人の指定は、`human` と `index` のときだけ要る
+    pub fn reader(&self, named: Named, checked: Option<ActorKind>) -> Result<Reader, Reason> {
+        match (&named.claim, &named.reader) {
+            (None, Reader::Provider(_) | Reader::AnyAi) => Ok(named.reader),
+            _ => self.caller(named, checked).map(|own| own.named.reader),
+        }
+    }
+
     /// 新しい操作を始めてよいかを確かめ、初めて来たWMHのActorを足す。再送の照合の後に行う
     pub fn begin(&mut self, caller: &Caller, request: &Request) -> Result<Outcome, Reason> {
         match caller.by {

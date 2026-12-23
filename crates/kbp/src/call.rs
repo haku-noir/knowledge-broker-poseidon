@@ -1,0 +1,169 @@
+//! 一回の呼び出し。引数と環境変数から、どの操作にも共通のものを読む（約束の3章）。
+
+use std::ffi::OsString;
+use std::io::Read;
+
+use kbp_rules::actors::{ActorKind, Actors, Claim, Given};
+use kbp_rules::change::{Channel, Operation, Request, Source};
+use kbp_rules::ids::Ulid;
+use kbp_rules::setup::Checked;
+use kbp_rules::visibility::Reader;
+use kbp_store::{Space, Store, data_root, settings};
+
+use crate::KindOf;
+use crate::args::Args;
+use crate::input::Fields;
+use crate::ops::{self, Run};
+use crate::place::{bad_variable, places, variable};
+use crate::refusal::Refusal;
+use crate::reply::{Reply, SPACE};
+use crate::stamp::{NewIds, local, now};
+
+pub struct Call {
+    pub args: Args,
+    /// 変更の操作だけにある
+    pub op: Option<Ulid>,
+    space: Space,
+    kind_of: KindOf,
+}
+
+impl Call {
+    /// 引数を解釈し、領域と操作IDを決める
+    pub fn new(args: &[OsString], kind_of: KindOf) -> Result<Self, Refusal> {
+        let args = Args::parse(args)?;
+        let space = match args.value("space") {
+            Some(own) => Some(own.to_owned()),
+            None => variable("KBP_SPACE")?,
+        };
+        let space = Space::new(space.as_deref().unwrap_or(SPACE))?;
+        if space.name() != SPACE {
+            return Err(Refusal::new(
+                "unsupported",
+                "この版で扱える領域は main だけ",
+            ));
+        }
+        let op = match args.operation.run {
+            Run::Version | Run::Read(_) => None,
+            Run::Change(_) => Some(match args.read("op", Ulid::parse)? {
+                Some(own) => own,
+                None => NewIds::new(now())?.next(),
+            }),
+        };
+        Ok(Self {
+            args,
+            op,
+            space,
+            kind_of,
+        })
+    }
+
+    pub fn run(&self) -> Result<Reply, Refusal> {
+        match self.args.operation.run {
+            Run::Version => Ok(ops::version()),
+            Run::Change(_) if self.args.dry_run() => Err(Refusal::new(
+                "unsupported",
+                "この操作の --dry-run は、この版では扱えない",
+            )),
+            Run::Read(run) | Run::Change(run) => run(self),
+        }
+    }
+
+    /// 環境変数と引数を分けて渡す。替えたかは、規則が確かめる（KBP-35）
+    pub fn given(&self) -> Result<Given, Refusal> {
+        let actor = |own: Option<&str>| own.map(Claim::parse).transpose();
+        let reader = |own: &str| Reader::parse(own).ok();
+        let reader_env = variable("KBP_FOR")?;
+        let reader_env = reader_env.map(|own| reader(&own).ok_or_else(|| bad_variable("KBP_FOR")));
+        Ok(Given {
+            actor_env: actor(variable("KBP_ACTOR")?.as_deref())?,
+            actor_arg: actor(self.args.value("as"))?,
+            reader_env: reader_env.transpose()?,
+            reader_arg: self.args.read("for", reader)?,
+        })
+    }
+
+    /// 発端。`@<ファイル>` なら、操作のたびにファイルを読む
+    fn source(&self) -> Result<Option<Source>, Refusal> {
+        let given = match self.args.value("source") {
+            Some(own) => Some(own.to_owned()),
+            None => variable("KBP_SOURCE")?,
+        };
+        let Some(own) = given else { return Ok(None) };
+        let own = match own.strip_prefix('@') {
+            None => own,
+            Some(path) => std::fs::read_to_string(path)
+                .map_err(|_| Refusal::new("unavailable", "発端のファイルを読めない"))?,
+        };
+        Ok(Some(Source::parse(own.trim())?))
+    }
+
+    /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため
+    pub fn request(&self, actors: &Actors) -> Result<Request, Refusal> {
+        let internal = || Refusal::new("internal", "変更の操作ではない");
+        let given = self.given()?;
+        Ok(Request {
+            op: self.op.ok_or_else(internal)?,
+            operation: Operation::from_name(self.args.operation.name).ok_or_else(internal)?,
+            checked: self.claimed_kind(&given, actors),
+            given,
+            channel: self
+                .args
+                .read("channel", Channel::from_name)?
+                .unwrap_or(Channel::Cli),
+            source: self.source()?,
+            at: now(),
+        })
+    }
+
+    /// 名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
+    fn claimed_kind(&self, given: &Given, actors: &Actors) -> Option<ActorKind> {
+        match given.actor_env.as_ref().or(given.actor_arg.as_ref()) {
+            Some(Claim::Wmh(id)) if actors.connected() => self.checked(*id, actors).kind,
+            _ => None,
+        }
+    }
+
+    /// WMHのActorと種別。もう覚えているものは、尋ねない
+    pub fn checked(&self, id: Ulid, actors: &Actors) -> Checked {
+        let known = actors.all.get(&id).map(|own| own.kind);
+        let kind = known.or_else(|| (self.kind_of)(id));
+        Checked { id, kind }
+    }
+
+    /// 読むだけの操作の、読む相手を確かめる
+    pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
+        let given = self.given()?;
+        let kind = self.claimed_kind(&given, actors);
+        Ok(actors.reader(given.named()?, kind)?)
+    }
+
+    /// 引数と `--input` の項目を合わせる
+    pub fn fields(&self) -> Result<Fields, Refusal> {
+        let mut fields = match self.args.value("input") {
+            None => Fields::default(),
+            Some(from) => Fields::parse(read_input(from)?.trim_start_matches('\u{feff}'))?,
+        };
+        for name in self.args.operation.texts {
+            if let Some(own) = self.args.value(name) {
+                fields.put(name, own.into())?;
+            }
+        }
+        Ok(fields)
+    }
+
+    /// 今ある領域
+    pub fn store(&self) -> Result<Store, Refusal> {
+        let places = places(self.args.value("data"))?;
+        let (root, settings) = (data_root(&places)?, settings(&places.config_dir)?);
+        Ok(Store::new(&root, &self.space, &settings, local))
+    }
+}
+
+fn read_input(from: &str) -> Result<String, Refusal> {
+    let mut text = String::new();
+    let read = match from {
+        "-" => std::io::stdin().read_to_string(&mut text).map(|_| text),
+        path => std::fs::read_to_string(path),
+    };
+    read.map_err(|_| Refusal::invalid("--input を、UTF-8の文章として読めない"))
+}
