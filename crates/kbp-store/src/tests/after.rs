@@ -11,7 +11,8 @@ use serde_json::json;
 
 use super::change::{applied, dump, fresh, owner, request};
 use super::scopes::{
-    change, deny, dice, levels, loosen, new, now, obj, reading_in, reread, rows, scope, tighten,
+    change, deny, dice, levels, loosen, new, now, obj, reading_in, reread, rows, rows_of, scope,
+    tighten,
 };
 use super::*;
 use crate::after::{Line, Read, add_line};
@@ -67,9 +68,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn take(store: &Store, root: &Path) -> Self {
+    pub fn take(reader: &Connection, root: &Path) -> Self {
         let n = file(root).exists().then(|| read(root).last.n);
-        let values = values(store);
+        let values = values_of(&rows_of(reader, VALUES));
         Self {
             values,
             n: n.unwrap_or(0),
@@ -78,15 +79,15 @@ impl Snapshot {
 
     /// KBPのものの今の値は、前の値に、自分と元のどれかの行の分を合わせたものと、ちょうど同じ。
     /// 相手の記録も、厳しくなった所は、自分の行にある。元は、保存とは別に、素朴にたどる
-    pub fn assert_explained(&self, store: &Store, root: &Path) {
+    pub fn assert_explained(&self, reader: &Connection, root: &Path) {
         let noted: Vec<_> = noted(root, self.n);
         let mut basis: BTreeMap<Obj, Vec<Obj>> = BTreeMap::new();
-        for own in rows(store, "SELECT item || ' ' || source FROM basis") {
+        for own in rows_of(reader, "SELECT item || ' ' || source FROM basis") {
             let (item, source) = own.split_once(' ').unwrap();
             let [item, source] = [item, source].map(|own| Obj::parse(own).unwrap());
             basis.entry(item).or_default().push(source);
         }
-        for (obj, after) in values(store) {
+        for (obj, after) in values_of(&rows_of(reader, VALUES)) {
             let Some(before) = self.values.get(&obj) else {
                 continue;
             };
@@ -114,10 +115,6 @@ impl Snapshot {
 }
 
 const VALUES: &str = "SELECT key || ' ' || external || ' ' || ai FROM scopes";
-
-fn values(store: &Store) -> BTreeMap<Obj, [u8; 5]> {
-    values_of(&rows(store, VALUES))
-}
 
 fn values_of(all: &[String]) -> BTreeMap<Obj, [u8; 5]> {
     let read = |own: &String| {
@@ -273,6 +270,10 @@ fn a_torn_last_line_is_dropped_and_not_joined() {
     let old = &lines(&root)[1].chain;
     let next = next.replace("\"n\":2", "\"n\":3");
     let next = next.replace(old.as_str(), &read(&root).chain);
+    let lines_of = |own: Option<Read>| {
+        let own = own.unwrap().lines().into_iter();
+        own.map(|(line, _)| line).collect::<Vec<_>>()
+    };
     for end in 0..line.len() {
         // 切れただけのものと、長さだけが先に伸びて、中身が届かなかったもの
         let zeros = [vec![0; line.len() - end - 1], vec![b'\n']].concat();
@@ -281,15 +282,16 @@ fn a_torn_last_line_is_dropped_and_not_joined() {
             if torn == line {
                 continue;
             }
-            fs::write(&path, [&good[..], &torn].concat()).unwrap();
-            let lines = || {
-                let own = Read::open(&path, None, true).unwrap().unwrap().lines();
-                own.into_iter().map(|(line, _)| line).collect::<Vec<_>>()
-            };
-            assert_eq!(lines(), kept, "{end}");
-            add_line(&path, good.len(), &next).unwrap();
-            let own = lines();
-            assert_eq!((own.len(), &own[..2]), (3, &kept[..]), "{end}");
+            let torn = [&good[..], &torn].concat();
+            let own = Read::parse(torn.clone(), None, true).unwrap();
+            assert_eq!(lines_of(own), kept, "{end}");
+            // 書き足すときは、残りの長さだけが効く
+            if end % 40 == 0 || end + 1 == line.len() {
+                fs::write(&path, torn).unwrap();
+                add_line(&path, good.len(), &next).unwrap();
+                let own = lines_of(Read::open(&path, None, true).unwrap());
+                assert_eq!((own.len(), &own[..2]), (3, &kept[..]), "{end}");
+            }
         }
     }
     // 保存を通しても同じ
@@ -633,12 +635,6 @@ impl Held {
     }
 }
 
-fn rows_of(conn: &Connection, sql: &str) -> Vec<String> {
-    let mut all = conn.prepare(sql).unwrap();
-    let rows = all.query_map([], |row| row.get(0)).unwrap();
-    rows.map(Result::unwrap).collect()
-}
-
 /// KBP-33、34。作る、厳しくする、読み直す、人が緩める、断られる、途中で落ちる、記録を書けない、
 /// フォルダを動かす、記録が消えるか別のものに替わる、を無作為に行う。どの控えに、その後の行を当てても、
 /// 書けていない分がなければ、本当の値より緩くない。記録の上限は、いつも確定した番号以上
@@ -673,6 +669,7 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
     let (mut held, mut counts): (Vec<Held>, _) = (Vec::new(), [0; 5]);
     let (mut writable, mut fork, mut old): (_, Option<PathBuf>, _) =
         (true, None, fs::read(file(&root)).unwrap());
+    let mut reader = Some(super::reader(&root));
     for step in 0..110 {
         let store = patient(&root);
         let mut some = vec![];
@@ -720,22 +717,18 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
                     "note:written",
                     "note:synced",
                 ];
-                interrupt(points[roll(4) as usize], || {
-                    std::panic::resume_unwind(Box::new(()))
-                });
                 let mut both = create;
+                let at = points[roll(4) as usize];
                 both.extend(
                     own.into_iter()
                         .flat_map(|own| tighten([(own, scope(roll))])),
                 );
-                let run = || change(&store, fresh(), both).map(drop);
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                // 着かなかった割り込みを、残さない
-                interrupt("claim:written", || ());
-                match run {
-                    Err(_) => counts[2] += 1,
-                    Ok(Ok(())) => (last, _) = (next.part().unwrap(), items.push(next)),
-                    Ok(Err(_)) => {}
+                let mut saved = false;
+                let run = || saved = change(&store, fresh(), both).is_ok();
+                if crash_at(at, run) {
+                    counts[2] += 1;
+                } else if saved {
+                    (last, _) = (next.part().unwrap(), items.push(next));
                 }
             }
             14 => {
@@ -751,6 +744,8 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
             16 => {
                 moves += 1;
                 let to = place(moves);
+                // 開いたままでは、動かせない
+                reader = None;
                 fs::rename(&root, &to).unwrap();
                 root = to;
             }
@@ -792,19 +787,21 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
             }
             _ => made(create),
         }
-        let store = patient(&root);
-        let [number, limit] = number(&store);
+        let reader = reader.get_or_insert_with(|| super::reader(&root));
+        let sql = "SELECT concat_ws(' ', number, note_limit, note_n,
+                                    (SELECT count(*) FROM unwritten)) FROM meta";
+        let known = rows_of(reader, sql).remove(0);
+        let known = known.split(' ').map(|own| own.parse().unwrap());
+        let [number, limit, n, late]: [u64; 4] = known.collect::<Vec<_>>().try_into().unwrap();
         let read = read(&root);
         assert!(
-            read.last.limit >= limit && limit >= number,
+            u64::from(read.last.limit) >= limit && limit >= number,
             "{round} {step}"
         );
-        let known = rows(&store, "SELECT cast(note_n AS TEXT) FROM meta").remove(0);
-        counts[4] += usize::from(known != read.last.n.to_string());
-        let all = read.lines();
-        let late = !rows(&store, "SELECT op_id FROM unwritten").is_empty();
+        counts[4] += usize::from(n != read.last.n);
+        let (all, late) = (read.lines(), late > 0);
         counts[1] += usize::from(late);
-        let real = values(&store);
+        let real = values_of(&rows_of(reader, VALUES));
         for own in &mut held {
             assert!(own.follow(&all), "{round} {step}");
             for (obj, value) in own.values.iter().filter(|_| !late) {
@@ -816,4 +813,61 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
     }
     set_writable(&root, true);
     counts
+}
+
+/// 名前を変えられないようにする。返したものを捨てるまで続く
+#[cfg(windows)]
+fn pin(root: &Path) -> impl Drop {
+    use std::os::windows::fs::OpenOptionsExt;
+    struct Held(#[allow(dead_code)] fs::File);
+    impl Drop for Held {
+        fn drop(&mut self) {}
+    }
+    // 読み書きは許し、消すことと名前を変えることを許さない
+    Held(
+        fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(file(root))
+            .unwrap(),
+    )
+}
+
+#[cfg(unix)]
+fn pin(root: &Path) -> impl Drop {
+    use std::os::unix::fs::PermissionsExt;
+    struct Held(PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let folder = folder(root).join("backups");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    Held(folder)
+}
+
+/// 記録が別のものに替わっていて、よけることもできなければ、番号を進める操作を、上限の前でも断る。
+/// 番号を進めない操作は続け、よけられるようになれば、新しく始める
+#[test]
+fn kbp_33_no_number_is_used_beside_a_foreign_record() {
+    let dir = TempDir::new("foreign");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    done(&store, vec![make(version(1))]);
+    let old = fs::read(file(&root)).unwrap();
+    done(&store, vec![make(version(3000))]);
+    fs::write(file(&root), old).unwrap();
+    let held = pin(&root);
+    let refused = Err(ChangeError::Refused(Reason::NumbersRunOut.into()));
+    let more = || change(&store, fresh(), vec![make(version(3001))]);
+    assert_eq!(more(), refused);
+    let same = done(&store, tighten([(version(1), deny(&["codex"]))]));
+    assert_eq!(same.warnings, FAILED);
+    assert_eq!(number(&store), [3000, 4000]);
+    assert_eq!(read(&root).last.limit, 1000);
+    drop(held);
+    assert_eq!(applied(more()).warnings, RESTARTED);
+    assert_eq!(read(&root).last.limit, 4000);
+    assert_eq!(noted(&root, 0), [(version(1), deny(&["codex"]))]);
 }

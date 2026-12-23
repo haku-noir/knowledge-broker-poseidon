@@ -130,11 +130,13 @@ pub fn now(store: &Store, obj: Obj) -> Option<Scope> {
 }
 
 pub fn rows(store: &Store, sql: &str) -> Vec<String> {
-    view(store, |tx| {
-        let mut all = tx.prepare(sql).unwrap();
-        let rows = all.query_map([], |row| row.get(0)).unwrap();
-        rows.map(Result::unwrap).collect()
-    })
+    view(store, |tx| rows_of(tx, sql))
+}
+
+pub fn rows_of(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut all = conn.prepare(sql).unwrap();
+    let rows = all.query_map([], |row| row.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
 }
 
 /// 人が緩めた形。緩める操作は、まだない
@@ -420,7 +422,8 @@ fn kbp_9_overlapping_readers_neither_forget_nor_miss() {
     let counts = std::thread::scope(|scope| {
         let rounds = [0, 1, 2, 3].map(|round| {
             let store = patient(&made(&dir, &round.to_string()));
-            scope.spawn(move || overlap(&store, &mut dice(round)))
+            let reader = reader(&dir.join(round.to_string()));
+            scope.spawn(move || overlap(&store, &reader, &mut dice(round)))
         });
         rounds.map(|own| own.join().unwrap())
     });
@@ -430,7 +433,7 @@ fn kbp_9_overlapping_readers_neither_forget_nor_miss() {
 }
 
 /// 尋ね直し、戻ったとみなした、緩んだ、一緒に読んだ中で戻ったかが分かれた、のそれぞれの回数を返す
-fn overlap(store: &Store, roll: &mut impl FnMut(u32) -> u32) -> [usize; 4] {
+fn overlap(store: &Store, reader: &Connection, roll: &mut impl FnMut(u32) -> u32) -> [usize; 4] {
     const READERS: usize = 3;
     let kinds = [
         Kind::WmhReport,
@@ -506,11 +509,7 @@ fn overlap(store: &Store, roll: &mut impl FnMut(u32) -> u32) -> [usize; 4] {
                     // 尋ねた後に、世代をもう一度見る
                     let seen = [before, truth.generation()];
                     let values = &truth.0[asked].0;
-                    let values_now = || {
-                        view(store, |tx| {
-                            records.map(|own| value(tx, own).unwrap().unwrap())
-                        })
-                    };
+                    let values_now = || records.map(|own| value(reader, own).unwrap().unwrap());
                     let was = values_now();
                     let read = noted.iter().map(|(own, reads)| {
                         reading_in(records[*own], *reads, values[*own].clone(), seen)
@@ -541,7 +540,7 @@ fn overlap(store: &Store, roll: &mut impl FnMut(u32) -> u32) -> [usize; 4] {
                     counts[1] += usize::from(restored.contains(&true));
                     counts[3] += usize::from(restored.len() == 2);
                     // 元にしたものは、緩まず、使う値より緩くない
-                    let derived = now(store, item).unwrap();
+                    let derived = value(reader, item).unwrap().unwrap();
                     for value in is {
                         assert_eq!(derived.combine(&value), derived, "{step}");
                     }
@@ -561,7 +560,7 @@ fn overlap(store: &Store, roll: &mut impl FnMut(u32) -> u32) -> [usize; 4] {
                     format!("SELECT their_ai || their_external FROM scopes WHERE key = '{record}'");
                 let value = &truth.now()[own];
                 let expected = crate::value::ai_text(&value.ai) + value.external.name();
-                assert_eq!(rows(store, &sql), [expected], "{step}");
+                assert_eq!(rows_of(reader, &sql), [expected], "{step}");
             }
         }
     }
@@ -874,6 +873,7 @@ pub fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
 
 fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
     let store = patient(root);
+    let reader = reader(root);
     let mut world = World::default();
     let mut counts = [0; 3];
     let thread = Ulid::from_bits(5);
@@ -884,7 +884,7 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
     for step in 0..100 {
         let at = Time(100 + step);
         let from: Position = store.position().unwrap();
-        let before = super::after::Snapshot::take(&store, root);
+        let before = super::after::Snapshot::take(&reader, root);
         let own: Vec<Obj> = world.items.keys().copied().collect();
         let mut changed = BTreeSet::new();
         match roll(12) {
@@ -1031,9 +1031,9 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
             .chain(world.items.keys())
             .copied()
             .collect();
-        let saved = view(&store, |tx| ledger(tx, &all).unwrap());
+        let saved = ledger(&reader, &all).unwrap();
         assert!(saved == world.ledger(), "{step}");
-        before.assert_explained(&store, root);
+        before.assert_explained(&reader, root);
         let events = store.changes(from, &EventKind::ALL, std::num::NonZeroU32::MAX);
         let mut events: Vec<Obj> = events
             .unwrap()

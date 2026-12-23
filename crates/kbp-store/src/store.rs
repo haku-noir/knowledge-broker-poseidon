@@ -261,6 +261,7 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("change:applied");
         after.settle(&tx, Some(Entry { op, tightened }))?;
+        after.told(&tx)?;
         let warnings = after.warnings;
         tx.commit()?;
         #[cfg(test)]

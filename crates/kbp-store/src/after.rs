@@ -194,10 +194,17 @@ impl Read {
     /// `known` があれば、その行が同じ照合値で中にあることも確かめる。その後ろの行は、確定しなかった
     /// 操作のもの。`whole` でなければ、`known` より前の行は調べない
     pub(crate) fn open(path: &Path, known: Option<&Note>, whole: bool) -> io::Result<Option<Self>> {
-        let mut text = match fs::read(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            read => read?,
-        };
+        match fs::read(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            read => Self::parse(read?, known, whole),
+        }
+    }
+
+    pub(crate) fn parse(
+        mut text: Vec<u8>,
+        known: Option<&Note>,
+        whole: bool,
+    ) -> io::Result<Option<Self>> {
         let mut lines = text.split_inclusive(|b| *b == b'\n');
         let Some(first) = lines.next().filter(|own| own.ends_with(b"\n")) else {
             return Ok(None);
@@ -259,14 +266,6 @@ impl Read {
         let lines = lines.map(|line| (Line::read(line).unwrap(), digest(line)));
         lines.collect()
     }
-}
-
-/// 見出しの書き出し
-const HEAD: &[u8] = b"{\"copied_at\":";
-
-/// `whole` を書いている途中で止まったものか。長さだけが先に伸びて、中身が届かないこともある
-pub(crate) fn is_part(text: &[u8], whole: &[u8]) -> bool {
-    whole.starts_with(text) || text.iter().all(|b| *b == 0)
 }
 
 /// 照合値
@@ -336,6 +335,10 @@ pub(crate) struct After {
     read: Option<Read>,
     /// 失われたことを、この変更で知らせる
     lost: bool,
+    /// 別のものに替わっていて、よけることも、新しく始めることもできない
+    replaced: bool,
+    /// この変更の前に使っていた、最も大きい番号
+    number: u32,
     pub(crate) warnings: Vec<Warning>,
 }
 
@@ -358,6 +361,8 @@ impl After {
             at,
             read: None,
             lost: known.lost,
+            replaced: false,
+            number: known.number,
             warnings: Vec::new(),
         };
         let late = unwritten(&tx)?;
@@ -397,7 +402,13 @@ impl After {
 
     /// 記録を開く。DBが覚えている行がなければ、今あるものをよけて、新しく始める。
     /// 二つ目は、新しく始めたか
-    fn open(&self, known: &Known, space: &str, whole: bool, op: Ulid) -> io::Result<(Read, bool)> {
+    fn open(
+        &mut self,
+        known: &Known,
+        space: &str,
+        whole: bool,
+        op: Ulid,
+    ) -> io::Result<(Read, bool)> {
         let folder = self.path.parent().ok_or(ErrorKind::NotFound)?;
         fs::create_dir_all(folder)?;
         let place = place(folder)?;
@@ -436,13 +447,15 @@ impl After {
             tightened: Tightened::new(),
             redacted: Vec::new(),
         };
-        if fs::exists(&self.path)? {
+        self.replaced = fs::exists(&self.path)?;
+        if self.replaced {
             // この記録を始めた操作が、確定しなかったときもここに来る。それを指す控えは、まだない
             self.put_aside(&self.path)?;
         }
         let line = last.text();
         let whole = (head.text() + &line).into_bytes();
         self.replace(&whole)?;
+        self.replaced = false;
         let read = Read {
             head,
             last,
@@ -458,20 +471,14 @@ impl After {
     }
 
     /// 控えと一緒に写すもの。見出しに、写した日時を入れる
-    pub(crate) fn copied(&self, at: Time) -> Option<Vec<u8>> {
+    pub(crate) fn copied(&self) -> Option<Vec<u8>> {
         let read = self.read.as_ref()?;
         let head = Head {
-            copied_at: Some(at.0),
+            copied_at: Some(self.at.0),
             ..read.head.clone()
         };
-        let rest = read.whole.split_inclusive(|b| *b == b'\n').skip(1);
-        Some(
-            [head.text().as_bytes()]
-                .into_iter()
-                .chain(rest)
-                .collect::<Vec<_>>()
-                .concat(),
-        )
+        let first = read.whole.iter().position(|b| *b == b'\n')?;
+        Some([head.text().as_bytes(), &read.whole[first + 1..]].concat())
     }
 
     /// 記録の場所にあるものを、まだない名前に変える
@@ -487,16 +494,13 @@ impl After {
         Ok(())
     }
 
-    /// 別の名前で書き終えてから、記録の名前に変える。書きかけは、次に同じ名前で書き直す。
-    /// 書きかけだと分からないものがあれば、消さずによける
+    /// 別の名前で書き終えてから、記録の名前に変える。その名前のものが残っていれば、よける
     fn replace(&self, whole: &[u8]) -> io::Result<()> {
         let new = self.path.with_file_name(format!("{AFTER}.new"));
-        match fs::read(&new) {
-            Ok(text) if !is_part(&text, HEAD) && !text.starts_with(HEAD) => self.put_aside(&new)?,
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
+        if fs::exists(&new)? {
+            self.put_aside(&new)?;
         }
-        let mut file = File::create(&new)?;
+        let mut file = File::create_new(&new)?;
         file.write_all(whole)?;
         file.sync_all()?;
         drop(file);
@@ -511,16 +515,17 @@ impl After {
 
     /// 確定の直前に、厳しくした分を書き、上限を確かめる。書くものがなければ、記録に触れない。
     ///
-    /// 厳しくしたことを書けなければ、DBに残して続ける。使った番号が上限を超えていれば断る（KBP-33）
+    /// 厳しくしたことを書けなければ、DBに残して続ける。使った番号が上限を超えていれば断る（KBP-33）。
+    /// 残っている記録が別のものなら、その上限は小さいかもしれないので、番号を進めるだけでも断る
     pub(crate) fn settle(
         &mut self,
         tx: &Transaction,
         own: Option<Entry>,
     ) -> Result<(), ChangeError> {
-        if self.lost {
-            write(tx, "UPDATE meta SET note_lost = 0", [])?;
-        }
         let now = known(tx)?;
+        if self.replaced && now.number > self.number {
+            return Err(Reason::NumbersRunOut.into());
+        }
         let own = own.filter(|own| !own.tightened.is_empty());
         if own.is_none() && extended(now.number, now.limit) == now.limit {
             return Ok(());
@@ -541,6 +546,14 @@ impl After {
             true => Err(Reason::NumbersRunOut.into()),
             false => Ok(()),
         }
+    }
+
+    /// 記録が失われたことは、これで知らせた。知らせが届く操作の、最後に呼ぶ
+    pub(crate) fn told(&self, conn: &Connection) -> Result<(), StoreError> {
+        if self.lost {
+            conn.execute("UPDATE meta SET note_lost = 0", [])?;
+        }
+        Ok(())
     }
 
     /// 1行を足し、ディスクに届いたら、DBにも覚えさせる。書けなければ、知らせて偽を返す

@@ -412,6 +412,15 @@ fn copy_to(from: &Path, root: &Path) {
     }
 }
 
+/// このプロセスの中で、`point` で落ちたことにする。取引は取り消される。着いたかを返す
+fn crash_at(point: &'static str, work: impl FnOnce()) -> bool {
+    interrupt(point, || std::panic::resume_unwind(Box::new(())));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    // 着かなかった割り込みを、残さない
+    interrupt("claim:written", || ());
+    done.is_err()
+}
+
 /// 読んでも、`init` でも、変更でも、`expected` で断り、何も変えない
 fn assert_left_alone(root: &Path, name: &str, expected: impl Fn(&StoreError) -> bool) {
     // `init` が作る鍵のファイルは、先に置いておく
@@ -447,6 +456,14 @@ fn raw(root: &Path) -> Connection {
     fs::create_dir_all(folder(root)).unwrap();
     let conn = Connection::open(db(root)).unwrap();
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    conn
+}
+
+/// 開いたままにする、読むだけの接続。操作のたびにWALを書き戻して消すのを、省く
+fn reader(root: &Path) -> Connection {
+    let conn = Connection::open_with_flags(db(root), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row("SELECT 1 FROM meta", [], |_| Ok(()))
         .unwrap();
     conn
 }

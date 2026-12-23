@@ -695,7 +695,8 @@ fn kbp_39_changes_read_in_pieces_are_complete() {
     };
     let dir = TempDir::new("pieces");
     for round in 0..4 {
-        let store = patient(&made(&dir, &round.to_string()));
+        let root = made(&dir, &round.to_string());
+        let (store, _open) = (patient(&root), reader(&root));
         let mut at = Position {
             seq: 0,
             ..store.position().unwrap()

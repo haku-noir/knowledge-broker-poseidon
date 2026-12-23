@@ -1,6 +1,7 @@
 //! 一つの操作の照合と、結果をDBに当てる所。
 
 use std::fmt;
+use std::path::PathBuf;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
 use kbp_rules::change::{Change, Channel, EventKind, Item, Outcome, Request, Source, State};
@@ -53,6 +54,9 @@ pub enum Done {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeError {
     Refused(Reject),
+    /// 前の写しがそろっていないので、断った（[`Reason::CopyIncomplete`]）。何にも触れていない。
+    /// 人が確かめて消せるように、残した名前を返す
+    CopyIncomplete(Vec<PathBuf>),
     Store(StoreError),
 }
 
@@ -60,6 +64,7 @@ impl fmt::Display for ChangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(own) => f.write_str(own.reason.message()),
+            Self::CopyIncomplete(_) => f.write_str(Reason::CopyIncomplete.message()),
             Self::Store(error) => error.fmt(f),
         }
     }
