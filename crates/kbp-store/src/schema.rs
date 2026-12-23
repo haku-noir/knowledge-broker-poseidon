@@ -36,7 +36,12 @@ CREATE TABLE meta(
   number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 4294967295),
   note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 4294967295),
   note_id        TEXT CHECK (length(note_id) = 26),
-  note_n         INTEGER NOT NULL DEFAULT 0 CHECK (note_n >= 0)
+  note_n         INTEGER CHECK (note_n >= 1),
+  note_chain     TEXT CHECK (length(note_chain) = 32),
+  -- 記録を始めた回数と、前の記録が失われたことを、まだ知らせていないか
+  note_starts    INTEGER NOT NULL DEFAULT 0 CHECK (note_starts >= 0),
+  note_lost      INTEGER NOT NULL DEFAULT 0 CHECK (note_lost IN (0, 1)),
+  CHECK ((note_id IS NULL) = (note_n IS NULL) AND (note_id IS NULL) = (note_chain IS NULL))
 ) STRICT;
 
 -- 控えの後の記録に、まだ書けていないもの
@@ -58,9 +63,10 @@ CREATE TABLE backup(
   objects INTEGER NOT NULL CHECK (objects >= 0),
   note_id TEXT CHECK (length(note_id) = 26),
   note_n  INTEGER CHECK (note_n >= 1),
+  note_chain TEXT CHECK (length(note_chain) = 32),
   CHECK ((maker = 'auto') = (by_kind IS NULL)),
   CHECK ((by_kind IS NULL) = (by_id IS NULL)),
-  CHECK ((note_id IS NULL) = (note_n IS NULL))
+  CHECK ((note_id IS NULL) = (note_n IS NULL) AND (note_id IS NULL) = (note_chain IS NULL))
 ) STRICT;
 
 -- ほかの場所へ書いたもの。日時は、操作のもの
@@ -212,8 +218,9 @@ WHEN OLD.linked_to IS NOT NULL OR OLD.home <> 'kbp'
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.linked_to AND home = 'wmh' AND kind = OLD.kind)
 BEGIN SELECT RAISE(ABORT, '結べない担当'); END;
-CREATE TRIGGER meta_number BEFORE UPDATE OF number ON meta WHEN NEW.number < OLD.number
-BEGIN SELECT RAISE(ABORT, '使った番号は、小さくならない'); END;
+CREATE TRIGGER meta_number BEFORE UPDATE OF number, note_limit ON meta
+WHEN NEW.number < OLD.number OR NEW.note_limit < OLD.note_limit
+BEGIN SELECT RAISE(ABORT, '使った番号と上限は、小さくならない'); END;
 CREATE TRIGGER meta_automation BEFORE UPDATE OF automation ON meta
 WHEN OLD.automation IS NOT NULL
   OR NOT EXISTS (SELECT 1 FROM actors

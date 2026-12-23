@@ -8,7 +8,7 @@ use kbp_rules::objects::Kind;
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::Reader;
 
-use super::after::{lines, read};
+use super::after::read;
 use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
 use super::scopes::{change_at, deny, new, obj, rows, tighten};
 use super::*;
@@ -76,13 +76,13 @@ fn the_first_change_of_a_day_is_backed_up_before() {
     use_on(&store, 1);
     back_up(&store, 2, fresh(), owner(), None).unwrap();
     use_on(&store, 2);
-    let read = [crate::Reading {
+    let first = [crate::Reading {
         obj: obj(Kind::Document, 1),
         reads: None,
         seen: None,
         value: deny(&[]),
     }];
-    store.reread(fresh(), day(3), &read).unwrap();
+    store.reread(fresh(), day(3), &first).unwrap();
     let all = assert_sound(&store, &backups(&root), true);
     let brief: Vec<_> = all.iter().map(|own| (own.maker, own.objects)).collect();
     use Maker::{Auto, Person};
@@ -98,8 +98,9 @@ fn the_first_change_of_a_day_is_backed_up_before() {
         }
     );
     // 記録の、どこから後を当てればよいかが分かる
-    let note = (super::after::read(&root).head.id, 1);
-    assert_eq!(all[0].note, Some(note));
+    let note = all[0].note.clone().unwrap();
+    assert_eq!((note.id, note.n), (read(&root).head.id, 1));
+    assert_eq!(all[3].note, Some(note));
     assert_eq!((all[0].by, all[2].by.is_some()), (None, true));
 }
 
@@ -139,9 +140,9 @@ fn kbp_37_only_a_person_copies_a_backup_elsewhere() {
     assert_eq!(names(&out).len(), 5);
     let kept = fs::read_to_string(out.join("kbp-20261211-1440.after.jsonl"));
     assert_eq!(kept.unwrap(), "前の記録");
-    let copy = Read::open(&out.join("kbp-20261211-1440-2.after.jsonl"));
+    let copy = Read::open(&out.join("kbp-20261211-1440-2.after.jsonl"), None, true);
     let copy = copy.unwrap().unwrap();
-    assert_eq!(copy.lines().unwrap(), lines(&root));
+    assert_eq!(copy.lines(), read(&root).lines());
     assert_eq!(copy.head.copied_at, Some(day(0).0));
     assert_eq!(read(&root).head.copied_at, None);
     let place = out.to_str().unwrap();
@@ -233,7 +234,12 @@ fn backups_are_listed_without_the_database() {
     assert_eq!(store.verify(fresh()), missing);
 
     let mut bytes = fs::read(&all[0].path).unwrap();
-    let from = bytes.len() / 2;
+    // 一覧では読まない、文章の表の最初のページ
+    let page = "SELECT rootpage FROM sqlite_schema WHERE name = 'texts'";
+    let conn = Connection::open(&all[0].path).unwrap();
+    let page: u32 = conn.query_row(page, [], |row| row.get(0)).unwrap();
+    drop(conn);
+    let from = (page as usize - 1) * 4096;
     bytes[from..from + 4096].fill(0xff);
     fs::write(&all[0].path, bytes).unwrap();
     assert_eq!(store.verify(all[0].id).unwrap().1, [Problem::Damaged]);
@@ -278,11 +284,11 @@ fn a_failed_backup_is_told_and_tried_again() {
     let broken = text.replacen("\"n\":1,", "\"n\":x,", 1);
     assert_ne!(text, broken);
     fs::write(folder.join("after.jsonl"), broken).unwrap();
-    let old = store.backups().unwrap()[0].note;
+    let old = store.backups().unwrap()[0].note.clone();
     assert_eq!(use_on(&store, 40).warnings, [Warning::NoteRestarted]);
     let new = store.backups().unwrap().pop().unwrap();
     assert_eq!(new.at, day(40));
-    assert_eq!(new.note, Some((read(&root).head.id, 1)));
+    assert_eq!(new.note, Some(read(&root).note()));
     assert_ne!(new.note, old);
 }
 
@@ -293,7 +299,7 @@ pub fn child(store: &Store, root: &Path, task: &str) {
         return;
     }
     let [x, y] = [1, 2].map(|at| obj(Kind::Knowledge, at));
-    for at in 1..=WRITES {
+    for at in (1..).take_while(|_| !root.join("止める").exists()) {
         // 一つの操作で、同じ不可を二つのものに足し、投入を一つ作る
         let name = format!("p{at}");
         let mut changes = tighten([x, y].map(|own| (own, deny(&[&name]))));
@@ -303,8 +309,6 @@ pub fn child(store: &Store, root: &Path, task: &str) {
     }
     println!("finished");
 }
-
-const WRITES: u128 = 60;
 
 /// 変更を続けるプロセスと、控えを作るプロセスを重ねる。どの控えも、ある一つの操作の直後の内容になる
 #[test]
@@ -322,7 +326,7 @@ fn a_backup_holds_one_point_in_time() {
     ));
     let mut child = Process::start(&root, None, Some(("backup", "write")));
     let mut points = Vec::new();
-    while points.last() != Some(&WRITES) {
+    while points.len() < 12 {
         let own = back_up(&store, 0, fresh(), owner(), None).unwrap().backup;
         let conn = Connection::open(&own.path).unwrap();
         let count =
@@ -335,15 +339,17 @@ fn a_backup_holds_one_point_in_time() {
             let own = crate::scopes::value(&conn, own).unwrap().unwrap();
             assert_eq!(own.ai.except().count() as u128, done);
         }
-        points.push(done);
+        assert!(points.last().is_none_or(|last| *last <= done));
+        if points.last() != Some(&done) {
+            points.push(done);
+        }
         drop(conn);
         assert_eq!(store.problems_of(&own.path), Ok(vec![]));
         // 溜まると、一覧に時間がかかる。もう一方のプロセスが開いていれば、残る
         let _ = fs::remove_file(own.path);
     }
+    fs::write(root.join("止める"), "").unwrap();
     child.wait_for("finished");
-    points.dedup();
-    assert!(points.is_sorted() && points.len() > 10, "{points:?}");
 }
 
 /// 途中の停止の試験でする操作。次の月の、最初の変更、手で作る控え、ほかの場所へ写す控え
@@ -385,8 +391,8 @@ fn stopped_anywhere_only_whole_backups_are_listed() {
                     let copied = |all: Vec<Backup>| {
                         for own in &all {
                             let record = own.path.with_extension("after.jsonl");
-                            let record = Read::open(&record).unwrap().unwrap();
-                            assert_eq!(record.lines().unwrap(), lines(&root));
+                            let record = Read::open(&record, None, true).unwrap().unwrap();
+                            assert_eq!(record.lines(), read(&root).lines());
                             assert!(record.head.copied_at.is_some());
                         }
                         all.len()

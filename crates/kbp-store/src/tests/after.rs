@@ -3,13 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::change::{Change, Item, Operation, Outcome, Request};
+use kbp_rules::ids::Time;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::{External, Scope};
 use serde_json::json;
 
 use super::change::{applied, dump, fresh, owner, request};
-use super::scopes::{change, deny, levels, loosen, new, now, obj, reread, rows, tighten};
+use super::scopes::{
+    change, deny, dice, levels, loosen, new, now, obj, reading_in, reread, rows, scope, tighten,
+};
 use super::*;
 use crate::after::{Line, Read, add_line};
 use crate::{ChangeError, Reply, Warning};
@@ -22,12 +25,14 @@ fn file(root: &Path) -> PathBuf {
 }
 
 pub fn read(root: &Path) -> Read {
-    Read::open(&file(root)).unwrap().expect("記録を読めない")
+    let own = Read::open(&file(root), None, true);
+    own.unwrap().expect("記録を読めない")
 }
 
-/// すべての行。途中に読めない行があれば失敗
+/// すべての行。つながっていなければ失敗
 pub fn lines(root: &Path) -> Vec<Line> {
-    read(root).lines().expect("途中の行が壊れている")
+    let all = read(root).lines().into_iter();
+    all.map(|(line, _)| line).collect()
 }
 
 /// `n` より後の行の、厳しくした分をすべて合わせたもの
@@ -108,11 +113,13 @@ impl Snapshot {
     }
 }
 
+const VALUES: &str = "SELECT key || ' ' || external || ' ' || ai FROM scopes";
+
 fn values(store: &Store) -> BTreeMap<Obj, [u8; 5]> {
-    let all = rows(
-        store,
-        "SELECT key || ' ' || external || ' ' || ai FROM scopes",
-    );
+    values_of(&rows(store, VALUES))
+}
+
+fn values_of(all: &[String]) -> BTreeMap<Obj, [u8; 5]> {
     let read = |own: &String| {
         let own: Vec<_> = own.splitn(3, ' ').collect();
         let external = External::from_name(own[1]).unwrap();
@@ -185,8 +192,13 @@ fn kbp_34_only_the_new_denials_are_noted() {
 }
 
 /// 強制終了の試験でする操作。初めは記録を作り、上限を伸ばし、厳しくする
-pub fn child(root: &Path) {
-    println!("result={:?}", tighten_far(&patient(root)));
+/// `first` は、初めの変更だけを行う
+pub fn child(root: &Path, task: &str) {
+    let store = patient(root);
+    match task {
+        "first" => drop(done(&store, vec![make(version(600))])),
+        _ => println!("result={:?}", tighten_far(&store)),
+    }
 }
 
 fn tighten_far(store: &Store) -> Result<Reply, ChangeError> {
@@ -205,7 +217,8 @@ fn kbp_34_stopped_anywhere_the_record_is_ahead_of_the_database() {
             for point in POINTS.iter().filter(|own| {
                 let used = own.starts_with("change:") || own.starts_with("note:");
                 used && (**own != "note:aside" || lost == Some("broken"))
-                    && (lost.is_some() || !["note:ready", "note:placed"].contains(own))
+                    && (lost.is_some()
+                        || !["note:ready", "note:placed", "note:started"].contains(own))
             }) {
                 let root = made(
                     &dir,
@@ -257,7 +270,9 @@ fn a_torn_last_line_is_dropped_and_not_joined() {
     let path = dir.join("copy.jsonl");
     let line = good.split_inclusive(|b| *b == b'\n').next_back().unwrap();
     let next = String::from_utf8(line.to_vec()).unwrap();
+    let old = &lines(&root)[1].chain;
     let next = next.replace("\"n\":2", "\"n\":3");
+    let next = next.replace(old.as_str(), &read(&root).chain);
     for end in 0..line.len() {
         // 切れただけのものと、長さだけが先に伸びて、中身が届かなかったもの
         let zeros = [vec![0; line.len() - end - 1], vec![b'\n']].concat();
@@ -267,10 +282,13 @@ fn a_torn_last_line_is_dropped_and_not_joined() {
                 continue;
             }
             fs::write(&path, [&good[..], &torn].concat()).unwrap();
-            let own = Read::open(&path).unwrap().unwrap();
-            assert_eq!(own.lines().unwrap(), kept, "{end}");
+            let lines = || {
+                let own = Read::open(&path, None, true).unwrap().unwrap().lines();
+                own.into_iter().map(|(line, _)| line).collect::<Vec<_>>()
+            };
+            assert_eq!(lines(), kept, "{end}");
             add_line(&path, good.len(), &next).unwrap();
-            let own = Read::open(&path).unwrap().unwrap().lines().unwrap();
+            let own = lines();
             assert_eq!((own.len(), &own[..2]), (3, &kept[..]), "{end}");
         }
     }
@@ -401,7 +419,10 @@ fn kbp_33_every_number_is_within_the_noted_limit() {
     let put = |number| conn.execute(copy, [version(number).to_string()]);
     assert_eq!(put(20_000), Ok(1));
     assert!(put(20_001).is_err());
-    assert!(conn.execute("UPDATE meta SET number = 1", []).is_err());
+    for smaller in ["number = 1", "note_limit = note_limit - 1"] {
+        let smaller = format!("UPDATE meta SET {smaller}");
+        assert!(conn.execute(&smaller, []).is_err());
+    }
 }
 
 /// フォルダごと動かした後は、場所だけを直して続ける。記録だけが古いものか、別のものに替わるか、
@@ -449,4 +470,350 @@ fn kbp_34_a_replaced_record_is_noticed_and_a_moved_one_is_not() {
             []
         );
     }
+}
+
+/// 二組に写して別々に進め、一方の記録をもう一方に置いても、同じ番号と大きい `n` にだまされない
+#[test]
+fn kbp_34_a_record_that_went_another_way_is_not_continued() {
+    let dir = TempDir::new("forked");
+    let root = made(&dir, "root");
+    done(&patient(&root), vec![make(version(1)), make(version(2))]);
+    let other = dir.join("other");
+    copy_to(&root, &other);
+    done(&patient(&root), tighten([(version(1), deny(&["codex"]))]));
+    done(&patient(&root), vec![make(version(3000))]);
+    for name in ["claude", "agy", "p1"] {
+        done(&patient(&other), tighten([(version(2), deny(&[name]))]));
+    }
+    let (ours, theirs) = (read(&root), read(&other));
+    assert_eq!(ours.head.id, theirs.head.id);
+    assert!(theirs.last.n > ours.last.n);
+    fs::copy(file(&other), file(&root)).unwrap();
+    assert_eq!(done(&patient(&root), vec![]).warnings, RESTARTED);
+    assert_ne!(read(&root).head.id, ours.head.id);
+    assert!(read(&root).last.limit >= 4000);
+    // 二組のどちらで新しく始めても、同じ番号にはならない
+    let op = fresh();
+    for root in [&root, &other] {
+        fs::remove_file(file(root)).unwrap();
+        let again = applied(change(&patient(root), op, vec![]));
+        assert_eq!(again.warnings, RESTARTED);
+    }
+    assert_ne!(read(&root).head.id, read(&other).head.id);
+}
+
+/// 記録が消えた後に、それを始めた操作を同じ時刻で送り直しても、同じ番号の記録にはならない
+#[test]
+fn kbp_34_a_resend_does_not_forge_the_lost_record() {
+    let dir = TempDir::new("resent");
+    let root = made(&dir, "root");
+    let (store, op) = (patient(&root), fresh());
+    applied(change(&store, op, vec![make(version(1))]));
+    let noted = store.backups().unwrap()[0].note.clone().unwrap();
+    done(&store, tighten([(version(1), deny(&["codex"]))]));
+    assert_eq!(read(&root).head.id, noted.id);
+    fs::remove_file(file(&root)).unwrap();
+    match change(&store, op, vec![make(version(1))]) {
+        Ok(crate::Done::Replayed(own)) => assert_eq!(own.warnings, RESTARTED),
+        other => panic!("{other:?}"),
+    }
+    assert_ne!(read(&root).head.id, noted.id);
+}
+
+/// 断られた操作が始めた記録は、確定した記録になる。後から古いものに戻されても、続きには使わず、
+/// 上限は小さくならない。失われたことは、確定した変更が知らせるまで残る
+#[test]
+fn kbp_33_the_record_of_a_refused_change_does_not_lower_the_limit() {
+    let dir = TempDir::new("refused");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    done(&store, vec![make(version(1))]);
+    let first = fs::read(file(&root)).unwrap();
+    fs::remove_file(file(&root)).unwrap();
+    // 担当のいない結びつけ。当てる所で断られる
+    let wrong = || {
+        vec![Change::Link {
+            name: fresh(),
+            to: fresh(),
+        }]
+    };
+    assert!(change(&store, fresh(), wrong()).is_err());
+    let second = fs::read(file(&root)).unwrap();
+    assert!(change(&store, fresh(), wrong()).is_err());
+    assert_eq!(fs::read(file(&root)).unwrap(), second);
+    assert_eq!(done(&store, vec![make(version(9000))]).warnings, RESTARTED);
+    assert_eq!(done(&store, vec![]).warnings, []);
+    for old in [first, second] {
+        fs::write(file(&root), old).unwrap();
+        assert_eq!(done(&store, vec![]).warnings, RESTARTED);
+        assert_eq!(read(&root).last.limit, 10_000);
+        assert_eq!(number(&store), [9000, 10_000]);
+    }
+}
+
+/// 記録を始め、それを指す控えを作った直後に落ちて、フォルダを動かしても、同じ記録を続ける
+#[test]
+fn kbp_34_a_record_named_by_a_backup_survives_a_crash_and_a_move() {
+    let dir = TempDir::new("crash-move");
+    for point in ["note:started", "backup:placed", "note:synced"] {
+        let root = made(&dir, &point.replace(':', "-"));
+        let mut child = Process::start(&root, Some(point), Some(("after", "first")));
+        child.wait_for(REACHED);
+        child.kill();
+        let first = read(&root).head.id;
+        let moved = dir.join(format!("moved-{}", point.replace(':', "-")));
+        fs::rename(&root, &moved).unwrap();
+        let store = patient(&moved);
+        assert_eq!(done(&store, vec![make(version(1))]).warnings, []);
+        assert_eq!(read(&moved).head.id, first);
+        let noted = store.backups().unwrap()[0].note.clone().unwrap();
+        let all = read(&moved).lines();
+        assert!(
+            all.iter()
+                .any(|(line, chain)| (line.n, chain) == (noted.n, &noted.chain))
+        );
+    }
+}
+
+/// 控え一つと、その後の行だけから、値を組み立てる単純な計算
+struct Held {
+    note: crate::Note,
+    /// 当て終わった行
+    n: u64,
+    values: BTreeMap<Obj, [u8; 5]>,
+    derived: BTreeMap<Obj, Vec<Obj>>,
+}
+
+impl Held {
+    fn new(own: &crate::Backup) -> Self {
+        let conn = Connection::open(&own.path).unwrap();
+        let note = own.note.clone().unwrap();
+        let mut derived: BTreeMap<Obj, Vec<Obj>> = BTreeMap::new();
+        for own in rows_of(&conn, "SELECT source || ' ' || item FROM basis") {
+            let (source, item) = own.split_once(' ').unwrap();
+            let [source, item] = [source, item].map(|own| Obj::parse(own).unwrap());
+            derived.entry(source).or_default().push(item);
+        }
+        Self {
+            n: note.n,
+            note,
+            values: values_of(&rows_of(&conn, VALUES)),
+            derived,
+        }
+    }
+
+    /// 控えが指す行が、記録の中にあるか。あれば、まだ当てていない行を当てる
+    fn follow(&mut self, all: &[(Line, String)]) -> bool {
+        let same =
+            |(line, chain): &(Line, String)| (line.n, chain) == (self.note.n, &self.note.chain);
+        if !all.iter().any(same) {
+            return false;
+        }
+        let from = self.n;
+        for (line, _) in all.iter().filter(|(line, _)| line.n > from) {
+            for (root, own) in &line.tightened {
+                let (mut reached, mut waiting) = (BTreeSet::new(), vec![*root]);
+                while let Some(obj) = waiting.pop() {
+                    if reached.insert(obj) {
+                        waiting.extend(self.derived.get(&obj).into_iter().flatten());
+                    }
+                }
+                for obj in reached {
+                    let Some(value) = self.values.get_mut(&obj) else {
+                        continue;
+                    };
+                    for (level, own) in value.iter_mut().zip(levels(own)) {
+                        *level = own.min(*level);
+                    }
+                }
+            }
+            self.n = line.n;
+        }
+        true
+    }
+}
+
+fn rows_of(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut all = conn.prepare(sql).unwrap();
+    let rows = all.query_map([], |row| row.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// KBP-33、34。作る、厳しくする、読み直す、人が緩める、断られる、途中で落ちる、記録を書けない、
+/// フォルダを動かす、記録が消えるか別のものに替わる、を無作為に行う。どの控えに、その後の行を当てても、
+/// 書けていない分がなければ、本当の値より緩くない。記録の上限は、いつも確定した番号以上
+#[test]
+fn kbp_34_a_backup_and_the_later_lines_are_never_looser() {
+    let dir = TempDir::new("replay");
+    let counts = std::thread::scope(|scope| {
+        let rounds = [10, 11, 12, 13, 14, 15].map(|round| {
+            let dir = &dir;
+            scope.spawn(move || replay(dir, round))
+        });
+        rounds.map(|own| own.join().unwrap())
+    });
+    // どの場面も、十分に起きている
+    let sums = [0, 1, 2, 3, 4].map(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+    assert!(sums.iter().all(|sum| *sum > 10), "{counts:?}");
+}
+
+/// 控えと比べた、書けていない分があった、途中で落ちた、新しく始めた、確定しなかった行が残った、の
+/// それぞれの回数を返す
+fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
+    let mut dice = dice(round);
+    let roll = &mut dice;
+    let place = |at: u32| dir.join(format!("{round}-{at}"));
+    let (mut root, mut moves) = (made(dir, &format!("{round}-0")), 0);
+    let peers = [1, 2, 3].map(|at| obj(Kind::WmhReport, at));
+    let mut world = [1_u128; 3];
+    for peer in peers {
+        reread(&patient(&root), 1, peer, deny(&[]));
+    }
+    let (mut items, mut last): (Vec<Obj>, u32) = (Vec::new(), 0);
+    let (mut held, mut counts): (Vec<Held>, _) = (Vec::new(), [0; 5]);
+    let (mut writable, mut fork, mut old): (_, Option<PathBuf>, _) =
+        (true, None, fs::read(file(&root)).unwrap());
+    for step in 0..110 {
+        let store = patient(&root);
+        let mut some = vec![];
+        for _ in 0..1 + roll(2) {
+            some.push(match items.is_empty() || roll(4) == 0 {
+                true => peers[roll(3) as usize],
+                false => items[roll(items.len() as u32) as usize],
+            });
+        }
+        let own = some.iter().copied().find(|own| own.kind().is_own());
+        let next = Obj::new(Kind::Knowledge, version(1).id(), Some(last + 1 + roll(400)));
+        let next = next.unwrap();
+        let create = vec![Change::Create([(next, new(scope(roll), &some))].into())];
+        // 番号が上限に届いて断られるのも、あってよい
+        let mut made = |changes| match change(&store, fresh(), changes) {
+            Ok(_) => (last, _) = (next.part().unwrap(), items.push(next)),
+            Err(error) => {
+                assert_eq!(error, ChangeError::Refused(Reason::NumbersRunOut.into()));
+            }
+        };
+        match roll(18) {
+            0..4 => made(create),
+            4..7 if own.is_some() => {
+                done(&store, tighten([(own.unwrap(), scope(roll))]));
+            }
+            7..10 => {
+                // 時々、相手が控えから戻る
+                let at = roll(3) as usize;
+                world[at] += u128::from(roll(3) == 0);
+                let reads = store.reads(&[peers[at]]).unwrap()[&peers[at]];
+                let read = [reading_in(peers[at], reads, scope(roll), [world[at]; 2])];
+                store.reread(fresh(), Time(1), &read).unwrap();
+            }
+            10 if own.is_some() => loosen(&root, own.unwrap(), &deny(&[])),
+            11 => {
+                let (name, to) = (fresh(), fresh());
+                let wrong = [create, vec![Change::Link { name, to }]].concat();
+                assert!(change(&store, fresh(), wrong).is_err());
+            }
+            12 | 13 => {
+                // 途中で落ちる。取引は取り消され、足した行だけが残ることがある
+                let points = [
+                    "change:decided",
+                    "change:applied",
+                    "note:written",
+                    "note:synced",
+                ];
+                interrupt(points[roll(4) as usize], || {
+                    std::panic::resume_unwind(Box::new(()))
+                });
+                let mut both = create;
+                both.extend(
+                    own.into_iter()
+                        .flat_map(|own| tighten([(own, scope(roll))])),
+                );
+                let run = || change(&store, fresh(), both).map(drop);
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                // 着かなかった割り込みを、残さない
+                interrupt("claim:written", || ());
+                match run {
+                    Err(_) => counts[2] += 1,
+                    Ok(Ok(())) => (last, _) = (next.part().unwrap(), items.push(next)),
+                    Ok(Err(_)) => {}
+                }
+            }
+            14 => {
+                writable = !writable;
+                set_writable(&root, writable);
+            }
+            15 => {
+                if writable {
+                    let request = request(Operation::BackupCreate, Some(owner()));
+                    held.push(Held::new(&store.back_up(&request, None).unwrap().backup));
+                }
+            }
+            16 => {
+                moves += 1;
+                let to = place(moves);
+                fs::rename(&root, &to).unwrap();
+                root = to;
+            }
+            17 if writable => {
+                // 記録が、古いもの、別に進んだもの、ないもののどれかに替わる
+                let theirs = fork.as_ref().map(|own| fs::read(file(own)).unwrap());
+                match (roll(3), theirs) {
+                    (0, _) => fs::remove_file(file(&root)).unwrap(),
+                    (1, Some(theirs)) => fs::write(file(&root), theirs).unwrap(),
+                    _ => fs::write(file(&root), &old).unwrap(),
+                }
+                let kept = rows(&store, "SELECT note_n || ' ' || note_chain FROM meta").remove(0);
+                let found = Read::open(&file(&root), None, true).unwrap();
+                let fits = found.is_some_and(|own| {
+                    let mut all = own.lines().into_iter();
+                    all.any(|(line, chain)| format!("{} {chain}", line.n) == kept)
+                });
+                let told = done(&store, vec![]).warnings.contains(&RESTARTED[0]);
+                assert_eq!(told, !fits, "{round} {step}");
+                if told {
+                    counts[3] += 1;
+                    let all = read(&root).lines();
+                    assert!(
+                        held.iter_mut().all(|own| !own.follow(&all)),
+                        "{round} {step}"
+                    );
+                    held.clear();
+                }
+                // 次に使う、古い記録と、これから別に進む写し
+                old = fs::read(file(&root)).unwrap();
+                let other = place(1000 + step);
+                copy_to(&root, &other);
+                for name in ["claude", "codex", "agy"] {
+                    if let Some(own) = own {
+                        done(&patient(&other), tighten([(own, deny(&[name]))]));
+                    }
+                }
+                fork = Some(other);
+            }
+            _ => made(create),
+        }
+        let store = patient(&root);
+        let [number, limit] = number(&store);
+        let read = read(&root);
+        assert!(
+            read.last.limit >= limit && limit >= number,
+            "{round} {step}"
+        );
+        let known = rows(&store, "SELECT cast(note_n AS TEXT) FROM meta").remove(0);
+        counts[4] += usize::from(known != read.last.n.to_string());
+        let all = read.lines();
+        let late = !rows(&store, "SELECT op_id FROM unwritten").is_empty();
+        counts[1] += usize::from(late);
+        let real = values(&store);
+        for own in &mut held {
+            assert!(own.follow(&all), "{round} {step}");
+            for (obj, value) in own.values.iter().filter(|_| !late) {
+                let looser = value.iter().zip(real[obj]).any(|(own, real)| *own > real);
+                assert!(!looser, "{round} {step} {obj}");
+                counts[0] += 1;
+            }
+        }
+    }
+    set_writable(&root, true);
+    counts
 }

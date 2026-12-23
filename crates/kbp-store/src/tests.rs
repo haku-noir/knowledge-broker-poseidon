@@ -139,7 +139,7 @@ fn child_process() {
             let claimed = claim_data_root(&places(root, Path::new(&value)));
             println!("result={claimed:?}");
         }
-        "after" => after::child(root),
+        "after" => after::child(root, &value),
         "backup" => backup::child(&patient(root), root, &value),
         "scopes" => scopes::child(&patient(root), &value),
         "link" => change::child(&patient(root), "link"),

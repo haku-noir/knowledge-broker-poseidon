@@ -97,7 +97,7 @@ fn reading(obj: Obj, reads: Option<u64>, value: Scope) -> Reading {
 }
 
 /// `seen` は、尋ねる前と後に見た世代。世代のない種類では使わない
-fn reading_in(obj: Obj, reads: Option<u64>, value: Scope, seen: [u128; 2]) -> Reading {
+pub fn reading_in(obj: Obj, reads: Option<u64>, value: Scope, seen: [u128; 2]) -> Reading {
     let [before, after] = seen.map(generation);
     let seen = obj
         .kind()
@@ -846,7 +846,7 @@ fn kbp_10_the_database_follows_the_whole_ledger() {
 }
 
 /// 種ごとに決まった、無作為の数
-fn dice(round: u32) -> impl FnMut(u32) -> u32 {
+pub fn dice(round: u32) -> impl FnMut(u32) -> u32 {
     let mut seed = 0x9e37_79b9_u32.wrapping_mul(round + 1);
     move |sides| {
         seed ^= seed << 13;
@@ -856,7 +856,7 @@ fn dice(round: u32) -> impl FnMut(u32) -> u32 {
     }
 }
 
-fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
+pub fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
     let names = ["claude", "codex", "agy"].into_iter();
     let except = names
         .filter(|_| roll(4) == 0)

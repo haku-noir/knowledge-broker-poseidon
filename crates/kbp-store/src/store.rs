@@ -240,7 +240,7 @@ impl Store {
 
     /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
     ///
-    /// その日の最初の変更なら、先に控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
+    /// 先に、記録を使えるようにし、その日の最初の変更なら控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
     /// 確定の前に、控えの後の記録へ書く
     fn locked<T>(
         &self,
@@ -249,19 +249,18 @@ impl Store {
         work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
     ) -> Result<(T, Vec<Warning>), ChangeError> {
         let (_lock, mut conn) = self.hold()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        #[cfg(test)]
-        crate::stop::at("change:begun");
         let due = self.backup_due(at);
-        let mut after = After::ready(&tx, self, op, at, due)?;
-        // 控えは、別の接続で、この変更の前の内容を読む
+        let mut after = After::ready(&mut conn, self, op, at, due)?;
         if due && self.back_up_today(op, at, after.note()).is_err() {
             after.warnings.push(Warning::BackupFailed);
         }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        #[cfg(test)]
+        crate::stop::at("change:begun");
         let (done, tightened) = work(&tx)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
-        after.settle(Some(Entry { op, tightened }))?;
+        after.settle(&tx, Some(Entry { op, tightened }))?;
         let warnings = after.warnings;
         tx.commit()?;
         #[cfg(test)]
@@ -421,10 +420,9 @@ pub(crate) fn remove_unfinished(folder: &Path, start: &str) -> Result<(), StoreE
     Ok(())
 }
 
-/// 操作から決まるID。送り直しても、同じ時刻なら同じになる
-pub(crate) fn derived_id(at: Time, what: &str, op: Ulid) -> Ulid {
-    let hash = Sha256::digest(format!("{what} {op}"));
-    let low = hash[..10]
+/// `from` から決まるID。送り直しても、同じ時刻なら同じになる
+pub(crate) fn hashed_id(at: Time, from: &str) -> Ulid {
+    let low = Sha256::digest(from)[..10]
         .iter()
         .fold(0, |sum, b| sum << 8 | u128::from(*b));
     Ulid::from_bits(u128::from(at.0 & 0xffff_ffff_ffff) << 80 | low)

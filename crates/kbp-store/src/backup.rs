@@ -16,14 +16,16 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::after::After;
-use crate::change::{Key, apply, broken, by_kind, id, millis, read_actors, read_by, seen, write};
+use crate::change::{
+    Key, apply, broken, by_kind, id, id_or_none, millis, read_actors, read_by, seen, write,
+};
 use crate::changes::{position, unsigned};
 use crate::config::sync_folder;
 use crate::store::{
-    Store, check_form, check_mark, configure, connect, derived_id, exists, read_header,
+    Store, check_form, check_mark, configure, connect, exists, hashed_id, read_header,
     remove_unfinished, set_journal_mode, unavailable,
 };
-use crate::{ChangeError, Position, SCHEMA_VERSION, StoreError, Warning};
+use crate::{ChangeError, Note, Position, SCHEMA_VERSION, StoreError, Warning};
 
 /// 作っている途中の控えの名前の、IDの前の部分。控えには見えない名前にする
 const UNFINISHED: &str = "kbp-backup.new-";
@@ -44,9 +46,9 @@ pub struct Backup {
     pub position: Position,
     /// KBPのものの数。版は分けて数えない
     pub objects: u64,
-    /// 控えの後の記録の番号と、そのときの最後の行。この後の行を、戻すときに当てる。
+    /// 控えの後の記録の、そのときの最後の行。この行がある記録の、後の行を、戻すときに当てる。
     /// 記録を使えないときに作ったものなら `None`
-    pub note: Option<(Ulid, u64)>,
+    pub note: Option<Note>,
 }
 
 /// 控えの壊れ方
@@ -73,7 +75,7 @@ struct Making<'a> {
     at: Time,
     by: Option<By>,
     maker: Maker,
-    note: Option<(Ulid, u64)>,
+    note: Option<Note>,
     folder: &'a Path,
     /// 一緒に写す、控えの後の記録
     record: Option<Vec<u8>>,
@@ -139,12 +141,15 @@ impl Store {
             true => None,
             false => Some(actors.begin(&caller, request)?),
         };
-        let mut after = After::ready(&tx, self, request.op, request.at, true)?;
+        drop(tx);
+        let mut after = After::ready(&mut conn, self, request.op, request.at, true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let (Some(place), Some(outcome)) = (&place, begun) {
             apply(&tx, request, &key, caller.by, outcome, None)?;
             let sql = "INSERT INTO copies(op_id, kind, place) VALUES (?1, 'backup', ?2)";
             write(&tx, sql, (request.op.to_string(), place))?;
         }
+        after.settle(&tx, None)?;
         warnings.append(&mut after.warnings);
         let making = Making {
             op: request.op,
@@ -155,7 +160,6 @@ impl Store {
             folder,
             record: to.and_then(|_| after.copied()),
         };
-        drop(after);
         tx.commit()?;
         #[cfg(test)]
         crate::stop::at("backup:noted");
@@ -187,7 +191,7 @@ impl Store {
         &self,
         op: Ulid,
         at: Time,
-        note: Option<(Ulid, u64)>,
+        note: Option<Note>,
     ) -> Result<(), StoreError> {
         let backup = self.make(&Making {
             op,
@@ -208,7 +212,7 @@ impl Store {
             fs::create_dir_all(own.folder)?;
             self.clean()?;
         }
-        let id = derived_id(own.at, "backup", own.op);
+        let id = hashed_id(own.at, &format!("backup {}", own.op));
         let new = own.folder.join(format!("{UNFINISHED}{id}"));
         let remove = || {
             for end in ["", "-journal", "-wal", "-shm"] {
@@ -237,7 +241,7 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("backup:copied");
         configure(&conn)?;
-        let (note, n) = own.note.unzip();
+        let note = own.note.as_ref();
         let row = params![
             id.to_string(),
             own.op.to_string(),
@@ -247,13 +251,16 @@ impl Store {
             own.by.map(by_kind),
             own.by.map(|by| by.id().to_string()),
             i64::try_from(objects).map_err(|_| broken())?,
-            note.map(|id| id.to_string()),
-            n.map(i64::try_from).transpose().map_err(|_| broken())?,
+            note.map(|own| own.id.to_string()),
+            note.map(|own| i64::try_from(own.n))
+                .transpose()
+                .map_err(|_| broken())?,
+            note.map(|own| &own.chain),
         ];
         conn.execute(
             "INSERT INTO backup(one, id, op_id, at, local, maker, by_kind, by_id, objects, note_id,
-                                note_n)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                note_n, note_chain)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             row,
         )?;
         // 一つのファイルにし、読むだけで隣にファイルができないようにする
@@ -354,17 +361,21 @@ impl Store {
         let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline())?;
         check_form(&conn, &self.space)?;
         let position = position(&conn)?;
-        let sql = "SELECT id, op_id, at, local, maker, by_kind, by_id, objects, note_id, note_n
-                   FROM backup";
+        let sql = "SELECT id, op_id, at, local, maker, by_kind, by_id, objects, note_id, note_n,
+                          note_chain FROM backup";
         let own = conn.query_row(sql, [], |row| {
             let read = || -> Result<Backup, StoreError> {
                 let by = match row.get::<_, Option<String>>(5)? {
                     None => None,
                     Some(kind) => Some(read_by(&kind, id(row, 6)?).ok_or_else(broken)?),
                 };
-                let note = match row.get::<_, Option<String>>(8)? {
+                let note = match id_or_none(row, 8)? {
                     None => None,
-                    Some(_) => Some((id(row, 8)?, unsigned(row, 9)?)),
+                    Some(id) => Some(Note {
+                        id,
+                        n: unsigned(row, 9)?,
+                        chain: row.get(10)?,
+                    }),
                 };
                 Ok(Backup {
                     id: id(row, 0)?,

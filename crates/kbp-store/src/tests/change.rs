@@ -147,7 +147,8 @@ fn refused(reason: Reason) -> Changed {
     Err(ChangeError::Refused(reason.into()))
 }
 
-/// すべての表の、すべての行。控えの後の記録をどこまで書いたかは、止めた所で変わるので除く
+/// すべての表の、すべての行。控えの後の記録は、変更より先に始めて
+/// 確定し、どこまで書いたかも止めた所で変わるので、除く
 pub fn dump(store: &Store) -> Vec<String> {
     let read = |conn: &rusqlite::Transaction| -> Result<_, StoreError> {
         let mut all = Vec::new();
@@ -164,7 +165,7 @@ pub fn dump(store: &Store) -> Vec<String> {
             "copies",
         ] {
             let columns = match table {
-                "meta" => "space, schema_version, generation, automation, number, note_limit",
+                "meta" => "space, schema_version, generation, automation, number",
                 _ => "*",
             };
             let mut rows = conn.prepare(&format!("SELECT {columns} FROM {table}"))?;

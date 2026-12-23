@@ -25,6 +25,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+pub use after::Note;
 pub use backup::{BackedUp, Backup, Problem};
 pub use change::{ChangeError, Done, Reply, Warning};
 pub use changes::{Changes, Position, Recorded};
