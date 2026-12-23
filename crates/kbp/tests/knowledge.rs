@@ -1,0 +1,333 @@
+//! 知識を開く操作と逆引きを、約束の例と、`docs/detail.md` の8章で確かめる。
+//!
+//! 知識を作る公開の操作は、まだないので、採用が呼ぶ部品を直に呼ぶ。例のうち、変更案とGitの文書の行は、まだ
+//! 作れないので除く。
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
+use common::world::{self, ADMIN, AGENT, adopt, draft, knows, prove, supersede, write};
+use common::{Caller, Place};
+use kbp_rules::knowledge::{Draft, Impact, Proof, Sort, Support, Work, cancel_evidence};
+use kbp_rules::objects::Obj;
+use kbp_rules::visibility::{Ai, Conversation, Permit, Provider};
+use serde_json::{Value, json};
+
+/// 例の知識、報告、文書
+const K1: &str = "kbp:knowledge/01QAP6EQ80VG2FJF7161CT8TCR";
+const K4: &str = "kbp:knowledge/01QAP5K8B07FB7RC9R9TR25VVN";
+const K5: &str = "kbp:knowledge/01QAP6SPT0GGHTZ1X9J5EK0YYZ";
+const K7: &str = "kbp:knowledge/01QAP63QP0RW8FGP0885WWP7PX";
+const R2: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
+const R4: &str = "wmh:report/01QAP71160XHZ012TZ9M2W8EJK";
+const N1: &str = "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV";
+const N3: &str = "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE";
+const AI_FILE: (&str, &str) = ("KBP_AI", "@run/thread-K/ai.jsonl");
+
+fn place() -> Place {
+    let place = Place::new();
+    world::connected(&place);
+    for own in [R2, R4, N1] {
+        world::read_from_peer(&place, own, None);
+    }
+    world::read_from_peer(&place, N3, Some("codex"));
+    place
+}
+
+fn agent<'a>(place: &'a Place, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", reader)])
+}
+
+fn open() -> Ai {
+    deny(&[])
+}
+
+fn deny(names: &[&str]) -> Ai {
+    let deny = |own: &&str| (Provider::new(own).unwrap(), Permit::Deny);
+    Ai::new(Permit::Allow, names.iter().map(deny))
+}
+
+/// 例の `show` の返事から、同じ中身を作る
+fn draft_of(item: &Value) -> Draft {
+    let own = &item["detail"];
+    let text = |own: &Value| own.as_str().unwrap().to_owned();
+    let texts = |own: &Value| own.as_array().unwrap().iter().map(text).collect::<Vec<_>>();
+    let works = texts(&own["works"]).into_iter();
+    Draft {
+        sort: Sort::from_name(own["kind"].as_str().unwrap()),
+        title: text(&item["title"]),
+        summary: text(&item["summary"]),
+        applies_when: text(&own["applies_when"]),
+        not_when: text(&own["not_when"]),
+        env_note: text(&own["env_note"]),
+        exceptions: texts(&own["exceptions"]),
+        checked_scope: text(&own["checked_scope"]),
+        body: text(&own["body"]),
+        works: works.map(|own| Work::from_name(&own).unwrap()).collect(),
+        topics: texts(&own["topics"]),
+        cues: texts(&own["cues"]),
+        support: Support::from_name(own["support"].as_str().unwrap()),
+        impact: Impact::from_name(own["impact"].as_str().unwrap()),
+    }
+}
+
+/// 例から、`drop` の入る参照の項目を除く
+fn without(name: &str, drop: &[&str], withheld: u64) -> Value {
+    let mut own = example(name);
+    let dropped = |own: &Value| {
+        let own = own.as_str().unwrap_or_default();
+        drop.iter().any(|head| own.starts_with(head))
+    };
+    let keep = |own: &mut Value| {
+        let all = own.as_array_mut().into_iter();
+        all.for_each(|all| all.retain(|own| !dropped(own) && !dropped(&own["ref"])));
+    };
+    keep(&mut own["argv"]);
+    keep(&mut own["ai_file"]["after"]);
+    let data = &mut own["stdout"]["data"];
+    if let Some(items) = data.get_mut("items") {
+        keep(items);
+    }
+    for result in data
+        .get_mut("results")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        keep(&mut result["items"]);
+        keep(&mut result["restricted"]);
+    }
+    own["stdout"]["more"]["withheld"] = json!(withheld);
+    own
+}
+
+/// 約束の例。知識は、例と同じ順に、作り、改訂し、根拠を結び、置き換える
+#[test]
+fn reading_matches_the_examples() {
+    let place = place();
+    let (shown, old) = (example("show.knowledge"), example("show.superseded"));
+    let item = |own: &Value| draft_of(&own["stdout"]["data"]["items"][0]);
+    let n1 = format!("{N1}@2");
+    let n3 = format!("{N3}@1");
+    let k4 = knows(&place, None, &write(&item(&old), open(), &[]));
+    let k1 = knows(&place, None, &write(&item(&shown), open(), &[]));
+    let k1 = knows(&place, Some(&k1), &write(&item(&shown), open(), &[R2, &n1]));
+    let quotes = [
+        "撮影日のある写真20枚と、ない写真5枚で確かめた。",
+        "写真の中の記録を先に見る。なければ、日付なしとする。",
+        "預かった写真でも、同じ場所に記録があった。",
+    ];
+    prove(&place, &k1, &[(R2, Proof::Origin, quotes[0], None)]);
+    prove(&place, &k1, &[(&n1, Proof::Origin, quotes[1], None)]);
+    let cases = [
+        (R4, Proof::Case, "", None),
+        (&*n3, Proof::Case, quotes[2], None),
+    ];
+    prove(&place, &k1, &cases);
+    supersede(&place, &k1, &k4);
+    let k5 = knows(&place, None, &write(&draft("預かった写真"), open(), &[&n3]));
+    prove(&place, &k5, &[(&n3, Proof::Origin, "", None)]);
+
+    let own = place.with(&[]);
+    let ids =
+        [(K1, &k1), (K4, &k4), (K5, &k5)].map(|(from, to)| (from, to.split('@').next().unwrap()));
+    let same = |example: &Value, ids: &[(&str, &str)]| {
+        same_with_file(&own, &replaced(example, ids));
+    };
+    same(&shown, &ids[..2]);
+    same(&old, &ids[..2]);
+    let others = ["kbp:proposal", "kbp:entry", "kbp:source", "git:"];
+    let mut resolved = without("resolve.ok", &others, 1);
+    let missing = "kbp:knowledge/01QAP32P703NMFZYR0R9TQ9C5T";
+    assert!(resolved.to_string().contains(missing));
+    // 例では、どの版も、今の版と同じ題と要点を持つ
+    same(&mut resolved, &[ids[0], ids[2]]);
+    // R4 を根拠にした知識は、次の試験で比べる
+    let mut linked = example("links.ok");
+    let results = linked["stdout"]["data"]["results"].as_array_mut().unwrap();
+    results.pop();
+    linked["argv"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|own| own != R4);
+    linked["ai_file"]["after"].as_array_mut().unwrap().pop();
+    same(&linked, &ids[..1]);
+    same(&example("links.other-version"), &ids[..1]);
+    // 送れない行は、知識を読めて根拠だけを送れないものも、件数に入れる
+    same(&without("links.codex", &others, 3), &[]);
+    same(&without("links.restricted", &others, 0), &[ids[0], ids[2]]);
+}
+
+/// 控えから戻して失われた版は、番号だけが残る（KBP-33）。戻した後の改訂は、その続きになる
+#[test]
+fn kbp_33_a_lost_version_of_knowledge_matches_the_example() {
+    let place = place();
+    let person = place.with(&[]);
+    let example = example("resolve.lost-version");
+    let item = &example["stdout"]["data"]["items"][1];
+    let text = |own: &Value| own.as_str().unwrap().to_owned();
+    let own = Draft {
+        title: text(&item["title"]),
+        summary: text(&item["summary"]),
+        impact: Some(Impact::Normal),
+        ..draft("取り込み")
+    };
+    let own = write(&own, open(), &[R4]);
+    let mut last = knows(&place, None, &own);
+    for _ in 2..=3 {
+        last = knows(&place, Some(&last), &own);
+    }
+    let quote = "1000枚の取り込み中に一覧を3回開き、どれも2秒以内だった。";
+    prove(&place, &last, &[(R4, Proof::Origin, quote, None)]);
+    prove(&place, &last, &[(R2, Proof::Case, "", None)]);
+    let whole = last.replace("@3", "");
+    let ids = [(K7, &*whole)];
+    let mut linked = without("links.ok", &["kbp:proposal"], 0);
+    let results = linked["stdout"]["data"]["results"].as_array_mut().unwrap();
+    results.remove(0);
+    linked["argv"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|own| own != R2);
+    linked["ai_file"]["after"].as_array_mut().unwrap().remove(1);
+    same_with_file(&person, &replaced(&linked, &ids));
+
+    let made = person.ok("backup create", &["--as", ADMIN], None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap().to_owned();
+    knows(&place, Some(&last), &own);
+    let args = ["--as", ADMIN, "--for", "human", "--backup", &backup];
+    let done = person.ok("backup restore", &args, None);
+    assert_eq!(done["data"]["numbers"], "carried");
+    same_with_file(&person, &replaced(&example, &ids));
+    let next = knows(&place, Some(&last), &own);
+    assert_eq!(next, format!("{whole}@5"));
+    let got = agent(&place, "ai").ok("resolve", &[&whole], None);
+    assert_eq!(got["data"]["items"][0]["rev"], 7);
+}
+
+fn linked(own: &Caller, args: &[&str]) -> (Vec<(String, String, u64)>, Value) {
+    let got = own.ok("links", args, None);
+    let text = |own: &Value| own.as_str().unwrap().to_owned();
+    let rows = got["data"]["results"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter();
+    let row = |own: &Value| {
+        (
+            text(&own["ref"]),
+            text(&own["role"]),
+            own["excerpt_bytes"].as_u64().unwrap(),
+        )
+    };
+    (rows.map(row).collect(), got["more"]["withheld"].clone())
+}
+
+/// 逆引きは、今の版と、取り消していない根拠だけを返す。知識を元にした投入も通り、値が伝わる
+#[test]
+fn links_follow_the_current_version() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let one = knows(&place, None, &write(&draft("一"), open(), &[R2]));
+    let two = knows(
+        &place,
+        Some(&one),
+        &write(&draft("二"), deny(&["codex"]), &[R4]),
+    );
+    assert_eq!(linked(&own, &[R2]).0, []);
+    assert_eq!(linked(&own, &[R4]).0, [(two.clone(), "basis".into(), 0)]);
+    prove(&place, &one, &[(R2, Proof::Applied, "抜粋", Some("補足"))]);
+    assert_eq!(linked(&own, &[R2]).0, [(two.clone(), "applied".into(), 6)]);
+    adopt(&place, |now, asked| {
+        let now = now.knowledge(Obj::parse(&two).unwrap().id())?.unwrap();
+        let talk = Some(Conversation::NoFile);
+        let mut next = 1_u128 << 100;
+        let mut ids = || {
+            next += 1;
+            kbp_rules::ids::Ulid::from_bits(next)
+        };
+        Ok(cancel_evidence(
+            &mut ids,
+            asked,
+            &now,
+            now.evidence[0].0,
+            "誤り",
+            talk,
+        )?)
+    });
+    assert_eq!(linked(&own, &[R2]).0, []);
+
+    let entry = own.ok("capture", &["--body", "気づき", "--basis", &two], None);
+    let entry = &entry["data"]["items"][0];
+    assert_eq!(entry["ai"]["except"], json!({"codex": "deny"}));
+    let whole = two.replace("@2", "");
+    let row = (
+        entry["ref"].as_str().unwrap().to_owned(),
+        "basis".to_owned(),
+        0,
+    );
+    assert_eq!(linked(&own, &[&whole]).0, [row]);
+    // 元が厳しくなれば、投入の更新番号と、最後に変わった日時も進む
+    world::read_from_peer(&place, R4, Some("agy"));
+    let got = own.ok("show", &[&linked(&own, &[&whole]).0[0].0], None);
+    let item = &got["data"]["items"][0];
+    assert_eq!(
+        (&item["rev"], &item["ai"]["except"]["agy"]),
+        (&json!(2), &json!("deny"))
+    );
+    assert!(item["updated_at"].as_str() > item["detail"]["created_at"].as_str());
+    // 版を省けば、今の版の値で決まる
+    let codex = agent(&place, "ai:codex");
+    let got = codex.ok("show", &[&one, &two, &whole], None);
+    let state = [0, 1, 2].map(|at| got["data"]["items"][at]["status"].clone());
+    assert_eq!(state, ["ok", "withheld", "withheld"]);
+    assert!(!got.to_string().contains('二'));
+}
+
+/// KBP-11。指す先を送れない根拠は、`show` の件数に入れず、`links` では省いた件数に入れる。抜粋だけを送れない
+/// ときは、大きさを返さない。`--show-restricted` では、根拠の値も、会話の値のファイルに書く
+#[test]
+fn kbp_11_evidence_that_cannot_be_sent_is_not_counted() {
+    let place = place();
+    let k = knows(&place, None, &write(&draft("公開"), open(), &[]));
+    let n3 = format!("{N3}@1");
+    let hidden = [
+        (&*n3, Proof::Case, "目印の抜粋", Some("目印の補足")),
+        (R2, Proof::Case, "広い", None),
+    ];
+    prove(&place, &k, &hidden);
+    prove(&place, &k, &[(&n3, Proof::Counter, "", None)]);
+    let counts = |reader: &str| {
+        let own = agent(&place, reader);
+        let got = own.ok("show", &[&k], None);
+        got["data"]["items"][0]["detail"]["evidence_counts"].clone()
+    };
+    assert_eq!(counts("ai:claude"), json!({"case": 2, "counter": 1}));
+    for reader in ["ai:codex", "ai"] {
+        assert_eq!(counts(reader), json!({"case": 1}), "{reader}");
+        assert_eq!(linked(&agent(&place, reader), &[&n3]), (vec![], json!(2)));
+    }
+    let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
+    let start = || write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    start();
+    assert_eq!(linked(&own, &[&n3]).0, []);
+    assert_eq!(ai_file(&own).len(), 1);
+    prove(&place, &k, &[(&format!("{N3}@2"), Proof::Origin, "", None)]);
+    let all = linked(&own, &[N3, &k, "--show-restricted"]).0;
+    assert_eq!(all.len(), 3);
+    let told: BTreeMap<String, Value> = ai_file(&own)[1..]
+        .iter()
+        .map(|own| (own["ai"].to_string(), own["ref"].clone()))
+        .collect();
+    assert_eq!(told.len(), 1);
+    assert!(told.keys().all(|own| own.contains("codex")));
+
+    // 指す先が可に戻っても、抜粋は不可のまま。行は返し、大きさは返さない
+    world::read_from_peer(&place, N3, None);
+    let rows = linked(&agent(&place, "ai:codex"), &[&n3, "--same-version"]).0;
+    let row = |role: &str| (k.clone(), role.to_owned(), 0);
+    assert_eq!(rows, [row("case"), row("counter")]);
+    let rows = linked(&agent(&place, "ai:claude"), &[&n3]).0;
+    assert_eq!(rows[0].2, "目印の抜粋".len() as u64);
+}

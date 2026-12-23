@@ -3,12 +3,17 @@
 use kbp_rules::actors::By;
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Current, Evidence, Knowledge, Proof, Relation};
+use kbp_rules::knowledge::{
+    Current, Evidence, Impact, Knowledge, Proof, Relation, Sort, Support, Work,
+};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
+use kbp_rules::refs::Ref;
+use kbp_rules::visibility::Scope;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::change::{broken, by_kind, cited, id, internal, write};
+use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, write};
+use crate::changes::unsigned;
 use crate::revs::{Counter, next_number};
 use crate::{ChangeError, StoreError, scopes};
 
@@ -26,15 +31,21 @@ pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u32>, StoreE
 /// 知識の行
 pub(crate) struct Whole {
     pub(crate) state: State,
+    pub(crate) replaced_by: Option<Ulid>,
     pub(crate) rev: u32,
+    /// 最後に変えた操作の日時
+    pub(crate) at: u64,
 }
 
 pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Whole, StoreError> {
-    let sql = "SELECT state, rev FROM knowledge WHERE id = ?1";
+    let sql = "SELECT state, replaced_by, rev, at FROM knowledge
+               JOIN operations ON operations.op_id = changed WHERE id = ?1";
     let read = |row: &Row| {
         Ok(Whole {
             state: State::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
-            rev: row.get(1)?,
+            replaced_by: id_or_none(row, 1)?,
+            rev: row.get(2)?,
+            at: unsigned(row, 3)?,
         })
     };
     let mut found = conn.prepare_cached(sql)?;
@@ -48,7 +59,22 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
         return Ok(None);
     };
     let whole = whole(conn, own)?;
-    let mut evidence = Vec::new();
+    Ok(Some(Current {
+        version,
+        next: next_number(conn, Counter::Version(Kind::Knowledge, own))?,
+        rev: whole.rev,
+        state: whole.state,
+        evidence: evidence(conn, own)?,
+        relations: relations(conn, own)?,
+    }))
+}
+
+/// 取り消していない根拠を、足した順に
+pub(crate) fn evidence(
+    conn: &Connection,
+    own: Ulid,
+) -> Result<Vec<(Ulid, Ref, Proof)>, StoreError> {
+    let mut all = Vec::new();
     let sql = "SELECT id, ref, role FROM evidence WHERE knowledge = ?1 AND cancelled IS NULL
                ORDER BY id";
     let mut found = conn.prepare_cached(sql)?;
@@ -56,16 +82,9 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
     while let Some(row) = rows.next()? {
         let to = cited(conn, &row.get::<_, String>(1)?)?;
         let role = Proof::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?;
-        evidence.push((id(row, 0)?, to.map(|own| own.body), role));
+        all.push((id(row, 0)?, to.map(|own| own.body), role));
     }
-    Ok(Some(Current {
-        version,
-        next: next_number(conn, Counter::Version(Kind::Knowledge, own))?,
-        rev: whole.rev,
-        state: whole.state,
-        evidence,
-        relations: relations(conn, own)?,
-    }))
+    Ok(all)
 }
 
 /// 外していない関係を、種類と、足した順に
@@ -203,4 +222,87 @@ pub(crate) fn end(
     }
     let sql = format!("SELECT knowledge FROM {table} WHERE id = ?1");
     tx.query_row(&sql, [key], |row| Ok(id(row, 0)))?
+}
+
+/// 版の中身。文章は、IDのまま
+pub(crate) fn load(conn: &Connection, obj: Obj) -> Result<Knowledge<Ulid>, StoreError> {
+    let key = (obj.id().to_string(), obj.part());
+    let texts = |sql: &str| -> Result<Vec<Ulid>, StoreError> {
+        let mut found = conn.prepare_cached(sql)?;
+        let mut rows = found.query((&key.0, key.1))?;
+        let mut all = Vec::new();
+        while let Some(row) = rows.next()? {
+            all.push(id(row, 0)?);
+        }
+        Ok(all)
+    };
+    let word = |kind: &str| {
+        texts(&format!(
+            "SELECT word FROM version_words
+             WHERE id = ?1 AND version = ?2 AND kind = '{kind}' ORDER BY n"
+        ))
+    };
+    let (topics, cues) = (word("topic")?, word("cue")?);
+    let sql = "SELECT body FROM version_exceptions WHERE id = ?1 AND version = ?2 ORDER BY n";
+    let exceptions = texts(sql)?;
+    let sql = "SELECT work FROM version_works WHERE id = ?1 AND version = ?2 ORDER BY n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query((&key.0, key.1))?;
+    let mut works = Vec::new();
+    while let Some(row) = rows.next()? {
+        works.push(Work::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?);
+    }
+    let sql = "SELECT kind, title, summary, applies_when, not_when, env_note, checked_scope, body,
+                      support, impact
+               FROM knowledge_versions WHERE id = ?1 AND version = ?2";
+    let read = |row: &Row| -> Result<_, StoreError> {
+        let name = |at: usize| row.get::<_, String>(at);
+        Ok(Knowledge {
+            sort: Sort::from_name(&name(0)?).ok_or_else(broken)?,
+            title: id(row, 1)?,
+            summary: id(row, 2)?,
+            applies_when: id_or_none(row, 3)?,
+            not_when: id_or_none(row, 4)?,
+            env_note: id_or_none(row, 5)?,
+            exceptions,
+            checked_scope: id(row, 6)?,
+            body: id(row, 7)?,
+            works,
+            topics,
+            cues,
+            support: Support::from_name(&name(8)?).ok_or_else(broken)?,
+            impact: Impact::from_name(&name(9)?).ok_or_else(broken)?,
+        })
+    };
+    let mut found = conn.prepare_cached(sql)?;
+    let found = found.query_row((&key.0, key.1), |row| Ok(read(row)));
+    found.optional()?.ok_or_else(broken)?
+}
+
+/// 第1版を書いた人と、作った日時
+pub(crate) fn first(conn: &Connection, own: Ulid) -> Result<(By, u64), StoreError> {
+    let sql = "SELECT author_kind, author_id, at FROM knowledge_versions
+               JOIN operations USING (op_id) WHERE id = ?1 AND version = 1";
+    let read = |row: &Row| {
+        let by = read_by(&row.get::<_, String>(0)?, id(row, 1)?).ok_or_else(broken)?;
+        Ok((by, unsigned(row, 2)?))
+    };
+    let mut found = conn.prepare_cached(sql)?;
+    let found = found.query_row([own.to_string()], |row| Ok(read(row)));
+    found.optional()?.ok_or_else(broken)?
+}
+
+/// 参照が指す対象の、合わせた値。消去で範囲が読めなくなったか、値を知らないものがあれば `None`
+pub(crate) fn pointed(conn: &Connection, to: &Ref) -> Result<Option<Scope>, StoreError> {
+    let Some(basis) = to.basis().ok().flatten() else {
+        return Ok(None);
+    };
+    let mut sum = Scope::OPEN;
+    for obj in basis.objects() {
+        let Some(own) = scopes::value(conn, obj)? else {
+            return Ok(None);
+        };
+        sum = sum.combine(&own);
+    }
+    Ok(Some(sum))
 }

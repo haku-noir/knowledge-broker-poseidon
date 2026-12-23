@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use kbp_rules::actors::Claim;
 use kbp_rules::change::{Change, Operation, Request};
 use kbp_rules::ids::Ulid;
+use kbp_rules::knowledge::{Proof, Relation, relate};
 use kbp_rules::objects::Kind;
 use kbp_rules::reason::Reason;
 use rusqlite::types::Value as Cell;
@@ -24,7 +25,7 @@ pub fn write_to(store: &Store, op: Ulid, to: &Path) -> Result<Exported, ChangeEr
     store.export(&own, to, "0.9")
 }
 
-/// 投入、二つの版のある資料、参照、相手の記録、厳しくしたこと、写した控えのあるDB
+/// 投入、二つの版のある資料と知識、参照、相手の記録、厳しくしたこと、写した控えのあるDB
 fn filled(dir: &TempDir, name: &str) -> PathBuf {
     let root = made(dir, name);
     let store = patient(&root);
@@ -36,6 +37,17 @@ fn filled(dir: &TempDir, name: &str) -> PathBuf {
     let own = given("資料", &deny(&["codex"]));
     let last = made_one(put(&store, None, &own));
     made_one(put(&store, Some(last), &own));
+    // 二つの版、根拠、関係のある知識
+    let known = super::knowledge::write("知識", deny(&[]), &[]);
+    let one = super::knowledge::made(&store, &known);
+    super::knowledge::revised(&store, one, &known);
+    let proof = super::knowledge::evidence(last, "根拠", Proof::Case);
+    applied(super::knowledge::prove(&store, one, &[proof]));
+    let other = super::knowledge::made(&store, &known);
+    let tie = [(Relation::Premise, other)];
+    applied(super::knowledge::adopt(&store, |_, _| {
+        Ok(relate(&mut fresh, one, None, &tie)?)
+    }));
     let (doc, item) = (obj(Kind::WmhDoc, 1), obj(Kind::Knowledge, 2));
     reread(&store, 1, doc, deny(&["codex"]));
     let made = Change::Create([(item, new(deny(&[]), &[doc]))].into());
@@ -158,7 +170,7 @@ fn every_row_of_every_table_comes_back() {
         assert_eq!(got, wanted, "{name}");
     }
     assert!(all.is_empty());
-    assert_eq!((&head["objects"], done.objects), (&3.into(), 3));
+    assert_eq!((&head["objects"], done.objects), (&5.into(), 5));
     assert_eq!(head["generation"], GENERATION);
 }
 

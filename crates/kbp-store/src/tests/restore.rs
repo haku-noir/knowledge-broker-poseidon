@@ -21,7 +21,7 @@ use serde_json::json;
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
 use super::knowledge::{adopt, evidence, made as made_knowledge, revs, talk, write};
-use super::material::{given, made as made_one, put as put_source, read as opened};
+use super::material::{given, made as made_one, put as put_source, status as opened};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -351,7 +351,13 @@ impl Truth {
         }
         assert_eq!(numbers_of(rows(store, NUMBERS)), self.numbers, "{why}");
         // 本体が古ければ、失われた版も、まだない版に見える
-        let all = self.used.keys().filter(|own| own.kind() == Kind::Source);
+        let written = |own: &&Obj| match own.kind() {
+            Kind::Source => true,
+            // 値の行だけの知識もある
+            Kind::Knowledge => self.numbers.contains_key(&own.to_string()[..40]),
+            _ => false,
+        };
+        let all = self.used.keys().filter(written);
         let all: Vec<Obj> = all.filter(|_| !self.swapped).copied().collect();
         for (obj, found) in all.iter().zip(opened(store, &all)) {
             let any = now.iter().any(|own| own.id() == obj.id());
@@ -360,7 +366,7 @@ impl Truth {
                 false if any => Some("lost"),
                 false => Some("not_found"),
             };
-            assert_eq!(found.err(), expected, "{why}: {obj}");
+            assert_eq!(found, expected, "{why}: {obj}");
             self.counts[10] += usize::from(expected == Some("lost"));
         }
         for own in rows(store, "SELECT id || ' ' || body FROM texts") {

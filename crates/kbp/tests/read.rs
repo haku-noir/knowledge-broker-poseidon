@@ -1,4 +1,4 @@
-//! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs` で確かめる。
+//! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs`、知識は `knowledge.rs` で確かめる。
 //!
 //! 知識、変更案、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
 //! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`：取り込み元
@@ -16,6 +16,8 @@ use std::fs;
 use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION};
 use common::{Caller, Place};
+use kbp_rules::knowledge::Proof;
+use kbp_rules::visibility::{Ai, Permit, Provider};
 use serde_json::{Value, json};
 
 const THREAD: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A";
@@ -342,7 +344,8 @@ fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
     assert_eq!(counts, entries.into_iter().map(|own| (own, 36)).collect());
 }
 
-/// KBP-11。値の違う投入と資料を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも出ない
+/// KBP-11。値の違う投入、資料、知識を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
+/// 出ない。抜粋と補足は、送れるものも、開く操作がまだないので出ない
 #[test]
 fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let place = place();
@@ -356,7 +359,9 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let providers = ["claude", "codex", "agy"];
     let writer = agent(&place, "ai:claude");
     let (mut entries, mut sources, mut twice) = (Vec::new(), Vec::new(), 0);
-    for at in 0..36 {
+    // 知識の今の版と、その根拠の指す先に送れるか
+    let mut known: Vec<(String, Vec<[bool; 4]>)> = Vec::new();
+    for at in 0..30 {
         // 三つと、後から増えたものに、それぞれ送れるか
         let allowed = [0; 4].map(|_| roll(3) > 0);
         let name = |own: bool| if own { "allow" } else { "deny" };
@@ -375,12 +380,44 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
                 "place": mark, "caution": mark, "toc": [{"heading": mark, "place": mark}],
                 "files": [{"name": mark, "sha256": "a".repeat(64), "bytes": 1}], "ai": input["ai"],
             });
-            let last = sources.last().filter(|_| at % 2 == 0);
+            let own = |own: &&String| own.starts_with("kbp:source");
+            let last = sources.iter().rfind(own).filter(|_| at % 2 == 0);
             let mut args = vec!["--as", ADMIN, "--for", "human"];
             let op = last.map_or("source add", |_| "source version");
             args.extend(last.map(|own: &String| &**own));
             let made = place.with(&[]).ok(op, &args, Some(&input.to_string()));
             let made = made["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+            sources.push(made.clone());
+            entries.push((made, mark, allowed));
+            continue;
+        }
+        // 三つに一つは知識。その半分は次の版で、元の版より緩くはならない。根拠は、ほかの対象を指す
+        if at % 3 == 2 {
+            let ai = providers.into_iter().zip(allowed.map(permit));
+            let ai = ai.map(|(name, own)| (Provider::new(name).unwrap(), own));
+            let own = world::write(&world::draft(&mark), Ai::new(permit(allowed[3]), ai), &[]);
+            let last = known.last().filter(|_| at % 2 == 1);
+            let before = last.map(|(own, _)| own.clone());
+            let made = world::knows(&place, before.as_deref(), &own);
+            let mut allowed = allowed;
+            if let Some(before) = &before {
+                let (.., was) = entries.iter().find(|own| own.0 == *before).unwrap();
+                allowed = std::array::from_fn(|at| allowed[at] && was[at]);
+            }
+            let mut proofs = known
+                .pop_if(|_| before.is_some())
+                .map_or(vec![], |own| own.1);
+            let near = entries.iter().rev().take(3);
+            let to: Vec<String> = near
+                .clone()
+                .map(|(own, mark, _)| format!("{own}#sec={mark}"))
+                .collect();
+            let new = to
+                .iter()
+                .map(|to| (&**to, Proof::Case, "裏の抜粋", Some("裏の補足")));
+            world::prove(&place, &made, &new.collect::<Vec<_>>());
+            proofs.extend(near.map(|own| own.2));
+            known.push((made.clone(), proofs));
             sources.push(made.clone());
             entries.push((made, mark, allowed));
             continue;
@@ -403,10 +440,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     // 版を省いた参照は、今の版を開く
     for (at, own) in sources.iter().enumerate() {
         let (whole, version) = own.split_once('@').unwrap();
-        if sources
-            .get(at + 1)
-            .is_none_or(|next| !next.starts_with(whole))
-        {
+        if !sources[at + 1..].iter().any(|next| next.starts_with(whole)) {
             let same = entries.iter().find(|(one, ..)| one == own).unwrap();
             let (_, mark, allowed) = same.clone();
             entries.push((whole.into(), mark, allowed));
@@ -421,18 +455,9 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         json!({"all": "deny", "except": {"claude": "allow"}}),
     ];
     let (mut hidden, mut seen) = (0, 0);
-    for _ in 0..60 {
+    for _ in 0..45 {
         let reader = ["ai:claude", "ai:codex", "ai:agy", "ai:new", "ai", "index"][roll(6)];
-        let may = |allowed: &[bool; 4]| match reader {
-            "ai" => allowed.iter().all(|own| *own),
-            "index" => allowed.iter().any(|own| *own),
-            own => {
-                allowed[providers
-                    .iter()
-                    .position(|name| own.ends_with(name))
-                    .unwrap_or(3)]
-            }
-        };
+        let may = |allowed: &[bool; 4]| may(reader, allowed);
         let mut own = agent(&place, reader);
         if reader == "index" {
             own = own.set("KBP_ACTOR", AUTOMATION);
@@ -461,6 +486,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let out = own.run(&args, None);
         assert_eq!(out.code, 0, "{}", out.stderr);
         let told = out.stdout + &out.stderr;
+        assert!(!told.contains('裏'), "{told}");
         for (entry, mark, allowed) in &entries {
             match may(allowed) {
                 true if !listed => {
@@ -476,6 +502,39 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         }
     }
     assert!(hidden > 300 && seen > 300, "{hidden} {seen}");
+    // 根拠の件数にも、送れないものは入らない
+    let known_refs: Vec<&str> = known.iter().map(|own| &*own.0).collect();
+    let (mut all, mut told) = (0, 0);
+    for reader in ["ai:claude", "ai:codex", "ai:new", "ai"] {
+        let got = agent(&place, reader).ok("show", &known_refs, None);
+        for (item, (_, proofs)) in got["data"]["items"].as_array().unwrap().iter().zip(&known) {
+            if item["status"] == "ok" {
+                let count = proofs.iter().filter(|own| may(reader, own)).count();
+                let shown = &item["detail"]["evidence_counts"]["case"];
+                assert_eq!(shown.as_u64().unwrap_or(0), count as u64, "{reader} {item}");
+                (all, told) = (all + proofs.len(), told + count);
+            }
+        }
+    }
+    assert!(told > 5 && all > told + 5, "{all} {told}");
+}
+
+/// `allowed` は、claude、codex、agy、後から増えたものに、それぞれ送れるか
+fn may(reader: &str, allowed: &[bool; 4]) -> bool {
+    let at = |own: &str| {
+        ["claude", "codex", "agy"]
+            .iter()
+            .position(|name| own.ends_with(name))
+    };
+    match reader {
+        "ai" => allowed.iter().all(|own| *own),
+        "index" => allowed.iter().any(|own| *own),
+        own => allowed[at(own).unwrap_or(3)],
+    }
+}
+
+fn permit(own: bool) -> Permit {
+    if own { Permit::Allow } else { Permit::Deny }
 }
 
 /// DBと控えのフォルダの、すべてのファイルの中身。共有メモリと、空のWALは除く

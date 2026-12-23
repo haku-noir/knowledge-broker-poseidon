@@ -2,7 +2,7 @@
 
 use kbp_rules::change::{Operation, Request};
 use kbp_rules::material::{self, Class, File, Given, Material};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::visibility::{Conversation, Reader, Scope};
 use serde_json::json;
 
@@ -74,6 +74,26 @@ pub fn read(store: &Store, all: &[Obj]) -> Vec<Result<Material, &'static str>> {
         Found::Lost(_) => Err("lost"),
     });
     found.collect()
+}
+
+/// 開けない訳。知識でも確かめる
+pub fn status(store: &Store, all: &[Obj]) -> Vec<Option<&'static str>> {
+    fn why<T>(own: Found<T>) -> Option<&'static str> {
+        match own {
+            Found::Shown(_) => None,
+            Found::Withheld => Some("withheld"),
+            Found::Missing => Some("not_found"),
+            Found::Lost(_) => Some("lost"),
+        }
+    }
+    let found = store.view(&Reader::Human, |view| {
+        let all = all.iter().map(|own| match own.kind() {
+            Kind::Source => view.source(own.id(), own.part()).map(why),
+            _ => view.knowledge(own.id(), own.part()).map(why),
+        });
+        all.collect()
+    });
+    found.unwrap()
 }
 
 /// KBP-2、KBP-30。文章は `texts` にだけある。改訂しても前の版は変わらず、DBも、書き換え、消すこと、

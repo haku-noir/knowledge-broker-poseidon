@@ -1,10 +1,11 @@
-//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入と資料。
+//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識。
 
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
+use kbp_rules::objects::Obj;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::Ai;
-use kbp_store::{Entry, Found, Linked, Shown, Sourced, StoreError, View};
+use kbp_store::{Entry, Found, Known, Linked, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -51,6 +52,15 @@ fn targets(call: &Call) -> Result<(Vec<String>, Vec<Ref>), Refusal> {
     Ok((given, refs))
 }
 
+/// 渡された参照に、開いた版を付けたもの
+fn opened(own: &Ref, obj: Obj) -> Ref {
+    let mut own = own.clone();
+    if let Ref::Object { version, .. } = &mut own {
+        *version = obj.part();
+    }
+    own
+}
+
 /// `whole` があれば、全体を付ける
 fn answer(
     view: &View,
@@ -84,17 +94,20 @@ fn answer(
             kind: Target::KbpSource,
             id,
             version,
-            spot,
-        } => answered(view.source(*id, *version)?.map(|own| {
-            let version = own.obj.part();
-            let told = Ref::Object {
-                kind: Target::KbpSource,
-                id: *id,
-                version,
-                spot: spot.clone(),
-            };
-            source(given, &told, &own, whole.is_some())
-        })),
+            ..
+        } => answered(
+            view.source(*id, *version)?
+                .map(|found| source(given, &opened(own, found.obj), &found, whole.is_some())),
+        ),
+        Ref::Object {
+            kind: Target::KbpKnowledge,
+            id,
+            version,
+            ..
+        } => answered(
+            view.knowledge(*id, *version)?
+                .map(|found| knowledge(given, &opened(own, found.obj), &found, whole)),
+        ),
         own if own.is_foreign() => closed("foreign", ""),
         own if own.is_git() => closed(
             "unavailable",
@@ -155,14 +168,11 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
     let mut item = json!({
         "ref": given, "status": "ok", "title": title(&own.body), "summary": null,
         "state": "unhandled", "version": null, "current_version": null, "changed": false,
-        "rev": own.rev, "replaced_by": null, "updated_at": at, "ai": ai_json(&own.value.ai),
+        "rev": own.rev, "replaced_by": null, "updated_at": rfc3339(own.changed), "ai": ai_json(&own.value.ai),
         "external": own.value.external.name(),
     });
     if let Some(actors) = whole {
-        let by = match own.by {
-            By::Name(id) => actor(actors, id),
-            by => by_ref(by, None),
-        };
+        let by = writer(own.by, actors);
         item["detail"] = json!({
             "body": own.body, "refs": own.refs.iter().map(Shown::to_string).collect::<Vec<_>>(),
             "source": own.source.as_ref().map(Shown::to_string), "created_by": by, "created_at": at,
@@ -173,6 +183,49 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
         ai: own.value.ai.clone(),
         told: given.into(),
         item,
+    }
+}
+
+fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>) -> Open {
+    let (own, value, version) = (&found.own, &found.value, found.obj.part());
+    let mut item = json!({
+        "ref": given, "status": "ok", "title": own.title, "summary": own.summary,
+        "state": found.state.name(), "version": version, "current_version": found.newest,
+        "changed": version != Some(found.newest), "rev": found.rev,
+        "replaced_by": found.replaced_by.map(|own| own.to_string()),
+        "updated_at": rfc3339(found.at), "ai": ai_json(&value.ai),
+        "external": value.external.name(),
+    });
+    if let Some(actors) = whole {
+        let relations = found.relations.iter();
+        let relations =
+            relations.map(|(kind, to)| json!({"kind": kind.name(), "ref": to.to_string()}));
+        let proofs = found.proofs.iter();
+        let proofs = proofs.map(|(role, count)| (role.name().to_owned(), (*count).into()));
+        let text = |own: &Option<String>| own.clone().unwrap_or_default();
+        item["detail"] = json!({
+            "kind": own.sort.name(), "applies_when": text(&own.applies_when),
+            "not_when": text(&own.not_when), "env_note": text(&own.env_note),
+            "exceptions": own.exceptions, "checked_scope": own.checked_scope, "body": own.body,
+            "works": own.works.iter().map(|own| own.name()).collect::<Vec<_>>(),
+            "topics": own.topics, "cues": own.cues, "support": own.support.name(),
+            "impact": own.impact.name(), "marks": [], "relations": relations.collect::<Vec<_>>(),
+            "evidence_counts": Value::Object(proofs.collect()),
+            "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
+        });
+    }
+    Open {
+        ai: value.ai.clone(),
+        told: told.to_string(),
+        item,
+    }
+}
+
+/// 書いた人の参照
+fn writer(by: By, actors: &Actors) -> String {
+    match by {
+        By::Name(id) => actor(actors, id),
+        by => by_ref(by, None),
     }
 }
 
@@ -233,9 +286,10 @@ pub fn links(call: &Call) -> Result<Reply, Refusal> {
     }
     let results = given.iter().zip(&parts).map(|(own, (items, apart))| {
         let items = items.iter().map(|own| {
-            json!({"ref": own.obj.to_string(), "role": own.role.name(), "title": own.title,
-                   "state": "unhandled", "to": own.to.to_string(), "match": own.how.name(),
-                   "other_version": own.other_version, "impact": null, "excerpt_bytes": 0,
+            json!({"ref": own.obj.to_string(), "role": own.role, "title": own.title,
+                   "state": own.state.name(), "to": own.to.to_string(), "match": own.how.name(),
+                   "other_version": own.other_version, "impact": own.impact.map(|own| own.name()),
+                   "excerpt_bytes": own.excerpt,
                    "ai": ai_json(&own.value.ai)})
         });
         let mut apart: Vec<_> = apart.iter().map(|own| (own.obj, &own.value.ai)).collect();

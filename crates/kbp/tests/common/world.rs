@@ -2,16 +2,21 @@
 
 use std::fs;
 
-use kbp_rules::actors::{ActorKind, Claim, Given};
+use kbp_rules::actors::{ActorKind, By, Claim, Given};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{Change, Channel, Operation, Outcome, Request};
+use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{
+    Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Write,
+    add_evidence, create, relate, revise, set_state,
+};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
+use kbp_rules::refs::Ref;
 use kbp_rules::setup::{Checked, First, NewActor, add};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
 use kbp_rules::written::New;
-use kbp_store::{CosmosFile, DataRoot, Reading, Seen, Settings, Space, Store};
+use kbp_store::{ChangeError, CosmosFile, DataRoot, Now, Reading, Seen, Settings, Space, Store};
 use serde_json::json;
 
 use super::Place;
@@ -110,6 +115,114 @@ pub fn knowledge(place: &Place, by: &str) -> String {
     };
     change(place, by, Change::Create([(obj, new)].into()));
     obj.to_string()
+}
+
+/// 採用の代わりに、部品の返した変更を、一つの操作で当てる
+pub fn adopt(place: &Place, make: impl FnOnce(&Now, &Request) -> Result<Vec<Change>, ChangeError>) {
+    let request = request(Operation::Capture, Some(ADMIN));
+    let done = store(place).change(&request, &json!({}), |now| {
+        Ok::<_, ChangeError>(Outcome {
+            changes: make(now, &request)?,
+            ..Outcome::default()
+        })
+    });
+    done.unwrap();
+}
+
+fn talk() -> Option<Conversation> {
+    Some(Conversation::NoFile)
+}
+
+fn parsed(all: &[&str]) -> Vec<Ref> {
+    all.iter().map(|own| Ref::parse(own).unwrap()).collect()
+}
+
+/// どの文章にも `mark` が入る中身
+pub fn draft(mark: &str) -> Draft {
+    let text = |own: &str| format!("{mark}{own}");
+    Draft {
+        sort: Some(Sort::Finding),
+        title: text("の題"),
+        summary: text("の要点"),
+        applies_when: text("の場面"),
+        exceptions: vec![text("の例外")],
+        checked_scope: text("の範囲"),
+        body: text("の本文"),
+        topics: vec![text("の対象")],
+        cues: vec![text("の語")],
+        support: Some(Support::Hypothesis),
+        impact: Some(Impact::High),
+        ..Draft::default()
+    }
+}
+
+/// 案を書いた人は、例のエージェント
+pub fn write(draft: &Draft, own: Ai, basis: &[&str]) -> Write {
+    Write {
+        draft: draft.clone(),
+        basis: parsed(basis),
+        also: Vec::new(),
+        own: Scope {
+            ai: own,
+            external: External::None,
+        },
+        author: By::Wmh(Ulid::parse(AGENT.strip_prefix("wmh:actor/").unwrap()).unwrap()),
+    }
+}
+
+/// 知識を作るか、`last` の次の版を作り、版まで付いた参照を返す
+pub fn knows(place: &Place, last: Option<&str>, own: &Write) -> String {
+    let mut made = String::new();
+    adopt(place, |now, asked| {
+        let (obj, all) = match last.map(|own| Obj::parse(own).unwrap()) {
+            None => create(&mut fresh, asked, own, talk())?,
+            Some(last) => {
+                let next = now.knowledge(last.id())?.unwrap().next;
+                let at = (last.id(), next, last.part().unwrap());
+                revise(&mut fresh, asked, at, own, talk())?
+            }
+        };
+        made = obj.to_string();
+        Ok(all)
+    });
+    made
+}
+
+/// 根拠を足す：参照、役割、抜粋、補足
+pub fn prove(place: &Place, of: &str, all: &[(&str, Proof, &str, Option<&str>)]) {
+    let of = Obj::parse(of).unwrap();
+    let new = all.iter().map(|(to, role, excerpt, note)| NewEvidence {
+        to: Ref::parse(to).unwrap(),
+        role: *role,
+        depth: Depth::Checked,
+        excerpt: (!excerpt.is_empty()).then(|| Excerpt {
+            body: (*excerpt).into(),
+            copied: true,
+        }),
+        note: note.map(String::from),
+    });
+    let new: Vec<_> = new.collect();
+    adopt(place, |now, asked| {
+        let now = now.knowledge(of.id())?;
+        Ok(add_evidence(
+            &mut fresh,
+            asked,
+            of,
+            now.as_ref(),
+            &new,
+            talk(),
+        )?)
+    });
+}
+
+/// `old` を、`new` に置き換える
+pub fn supersede(place: &Place, new: &str, old: &str) {
+    let [new, old] = [new, old].map(|own| Obj::parse(own).unwrap());
+    adopt(place, |_, _| {
+        let mut all = relate(&mut fresh, new, None, &[(Relation::Supersedes, old)])?;
+        all.extend(set_state(old.id(), State::Superseded, Some(new.id()))?);
+        Ok(all)
+    });
 }
 
 /// codex に送れなくする

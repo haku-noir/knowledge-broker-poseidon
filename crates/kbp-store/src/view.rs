@@ -2,22 +2,24 @@
 //!
 //! 一つの時点の内容を読み、**読む相手で絞ってから返す**（KBP-11）。返すものは、必ず [`View::pass`] を通る。
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use kbp_rules::actors::By;
-use kbp_rules::change::Stricter;
+use kbp_rules::change::{State, Stricter};
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
-use crate::change::{broken, cited, id, read_by, words};
+use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
-use crate::{Reply, Store, StoreError, material, scopes};
+use crate::{Reply, Store, StoreError, knowledge, material, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -59,6 +61,8 @@ pub struct Entry {
     pub source: Option<Shown>,
     pub by: By,
     pub at: Time,
+    /// 更新番号が最後に上がった日時
+    pub changed: Time,
     pub rev: u32,
 }
 
@@ -87,12 +91,39 @@ pub struct Page {
     pub withheld: usize,
 }
 
-/// 引いた参照を使っている投入と、使い方の一つ
+/// 知識の、一つの版と、版によらない今の状態
+pub struct Known {
+    pub obj: Obj,
+    pub newest: u32,
+    pub value: Scope,
+    pub own: Knowledge,
+    pub state: State,
+    pub rev: u32,
+    /// 置き換え先の、今の版
+    pub replaced_by: Option<Obj>,
+    /// 更新番号が最後に上がった日時
+    pub at: Time,
+    /// 初めて作った人と日時
+    pub by: By,
+    pub created: Time,
+    pub relations: Vec<(Relation, Obj)>,
+    /// 取り消していない根拠の、役割ごとの件数。指す先を送れないものは入れない
+    pub proofs: BTreeMap<Proof, usize>,
+}
+
+/// 引いた参照を使っている投入か知識と、使い方の一つ
 pub struct Linked {
     pub obj: Obj,
+    /// 結んでいる側の値。根拠なら、指す先の値も合わせる
     pub value: Scope,
     pub title: String,
-    pub role: Role,
+    pub state: State,
+    /// 投入では `None`
+    pub impact: Option<Impact>,
+    /// 根拠の役割か、[`Role`] の名前
+    pub role: &'static str,
+    /// 抜粋の大きさ。ないか、抜粋だけを送れなければ0
+    pub excerpt: usize,
     pub to: Shown,
     pub how: Match,
     pub other_version: bool,
@@ -123,17 +154,92 @@ impl View<'_> {
     ) -> Result<Found<T>, StoreError> {
         match scopes::value(self.tx, obj)? {
             None => Ok(Found::Missing),
-            Some(own) if !own.ai.readable_by(self.reader) => Ok(Found::Withheld),
+            Some(own) if !self.readable(&own) => Ok(Found::Withheld),
             Some(own) => load(own).map(Found::Shown),
         }
+    }
+
+    fn readable(&self, own: &Scope) -> bool {
+        own.ai.readable_by(self.reader)
+    }
+
+    /// 根拠の指す先の値。送れないか、値が分からなければ `None`。人には、分からなくても返す
+    fn evidence(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
+        let own = knowledge::pointed(self.tx, to)?;
+        Ok(match own {
+            None if *self.reader == Reader::Human => Some(Scope::OPEN),
+            own => own.filter(|own| self.readable(own)),
+        })
+    }
+
+    /// 版のある対象。`version` を省けば、今の版
+    fn version<T>(
+        &self,
+        kind: Kind,
+        id: Ulid,
+        version: Option<u32>,
+        newest: Option<u32>,
+        load: impl FnOnce(Obj, u32, Scope) -> Result<T, StoreError>,
+    ) -> Result<Found<T>, StoreError> {
+        let Some(newest) = newest else {
+            return Ok(Found::Missing);
+        };
+        let obj = Obj::new(kind, id, version.or(Some(newest))).ok_or_else(broken)?;
+        let found = self.pass(obj, |value| load(obj, newest, value))?;
+        let last = last_number(self.tx, Counter::Version(kind, id))?;
+        Ok(match found {
+            Found::Missing if version.is_some_and(|own| own <= last) => Found::Lost(newest),
+            found => found,
+        })
+    }
+
+    pub fn knowledge(&self, id: Ulid, version: Option<u32>) -> Result<Found<Known>, StoreError> {
+        let newest = knowledge::newest(self.tx, id)?;
+        self.version(
+            Kind::Knowledge,
+            id,
+            version,
+            newest,
+            |obj, newest, value| {
+                let own = knowledge::load(self.tx, obj)?;
+                let own = own.try_map(|_, id| words(self.tx, id))?;
+                let whole = knowledge::whole(self.tx, id)?;
+                let to = whole.replaced_by.map(|to| -> Result<Obj, StoreError> {
+                    let newest = knowledge::newest(self.tx, to)?.ok_or_else(broken)?;
+                    knowledge::object(to, newest)
+                });
+                let (by, created) = knowledge::first(self.tx, id)?;
+                let mut proofs = BTreeMap::new();
+                for (_, to, role) in knowledge::evidence(self.tx, id)? {
+                    if self.evidence(&to)?.is_some() {
+                        *proofs.entry(role).or_default() += 1;
+                    }
+                }
+                let relations = knowledge::relations(self.tx, id)?.into_iter();
+                Ok(Known {
+                    obj,
+                    newest,
+                    value,
+                    own,
+                    state: whole.state,
+                    rev: whole.rev,
+                    replaced_by: to.transpose()?,
+                    at: Time(whole.at),
+                    by,
+                    created: Time(created),
+                    relations: relations.map(|(_, kind, to)| (kind, to)).collect(),
+                    proofs,
+                })
+            },
+        )
     }
 
     pub fn entry(&self, own: Ulid) -> Result<Found<Entry>, StoreError> {
         let obj = Obj::entry(own);
         self.pass(obj, |value| {
-            let sql =
-                "SELECT body, rev, by_kind, by_id, at FROM entries JOIN operations USING (op_id)
-                       WHERE id = ?1";
+            let sql = "SELECT body, rev, made.by_kind, made.by_id, made.at, last.at FROM entries
+                 JOIN operations AS made USING (op_id)
+                 JOIN operations AS last ON last.op_id = changed WHERE id = ?1";
             let read = |row: &Row| {
                 let by = read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?;
                 Ok(Entry {
@@ -143,6 +249,7 @@ impl View<'_> {
                     source: self.refs(obj, Role::Source)?.pop(),
                     by,
                     at: Time(unsigned(row, 4)?),
+                    changed: Time(unsigned(row, 5)?),
                     rev: row.get(1)?,
                 })
             };
@@ -154,25 +261,15 @@ impl View<'_> {
 
     /// 資料。`version` を省けば、今の版
     pub fn source(&self, id: Ulid, version: Option<u32>) -> Result<Found<Sourced>, StoreError> {
-        let Some(newest) = material::newest(self.tx, id)? else {
-            return Ok(Found::Missing);
-        };
-        let obj = material::object(id, version.unwrap_or(newest))?;
-        let found = self.pass(obj, |value| {
-            let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
-            let at = material::written_at(self.tx, material::object(id, newest)?)?;
+        let newest = material::newest(self.tx, id)?;
+        self.version(Kind::Source, id, version, newest, |obj, newest, value| {
             Ok(Sourced {
                 obj,
                 newest,
-                at,
+                at: material::written_at(self.tx, material::object(id, newest)?)?,
                 value,
-                own,
+                own: material::load(self.tx, obj)?.ok_or_else(broken)?,
             })
-        })?;
-        let last = last_number(self.tx, Counter::Version(obj.kind(), id))?;
-        Ok(match found {
-            Found::Missing if version.is_some_and(|own| own <= last) => Found::Lost(newest),
-            found => found,
         })
     }
 
@@ -238,19 +335,18 @@ impl View<'_> {
         let Some((target, id, version)) = own.object() else {
             return Ok(Shown(own));
         };
-        let readable = |own: &Scope| own.ai.readable_by(self.reader);
         let sent = match Kind::from_name(target.name()).filter(|own| own.is_own()) {
             _ if *self.reader == Reader::Human => true,
             Some(kind) => {
                 // 版のない種類では、書かれた版を見ない。版のある種類で、版が分からなければ、対象が決まらない
                 let obj = Obj::new(kind, id, None).or_else(|| Obj::new(kind, id, version));
                 let value = obj.map(|obj| scopes::value(self.tx, obj)).transpose()?;
-                value.flatten().is_some_and(|own| readable(&own))
+                value.flatten().is_some_and(|own| self.readable(&own))
             }
             None => {
                 let whole = format!("{}/{id}", target.name());
                 let known = scopes::values_of(self.tx, &whole)?;
-                known.iter().all(|(_, own)| readable(own))
+                known.iter().all(|(_, own)| self.readable(own))
             }
         };
         Ok(Shown(if sent { own } else { own.without_words() }))
@@ -266,20 +362,33 @@ impl View<'_> {
         Ok(())
     }
 
-    /// `asked` を、本文の元か発端にしている投入と、送れずに省いた件数。同じ版のものを先に並べる
+    /// `asked` を、本文の元、発端、根拠にしている投入と知識の今の版と、送れずに省いた件数。結び方ごとに
+    /// 1件とし、同じ版のものを先に並べる。取り消した根拠は返さない
     pub fn linked(
         &self,
         asked: &Ref,
         same_version: bool,
     ) -> Result<(Vec<Linked>, usize), StoreError> {
-        let sql = "SELECT obj, role, ref FROM refs WHERE target = ?1 AND role <> 'cited'
-                   ORDER BY obj, role, n";
+        let sql = "SELECT obj, role, ref, NULL AS excerpt, 0 AS proof, n FROM refs
+                   WHERE target = ?1 AND role <> 'cited'
+                   UNION ALL
+                   SELECT 'kbp:knowledge/' || knowledge || '@' ||
+                          (SELECT max(version) FROM knowledge_versions AS own
+                           WHERE own.id = knowledge),
+                          role, ref, excerpt, 1, id
+                   FROM evidence WHERE target = ?1 AND cancelled IS NULL
+                   ORDER BY 1, 2, 6";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([asked.target()])?;
         let (mut all, mut withheld) = (Vec::new(), 0);
         while let Some(row) = rows.next()? {
-            let [obj, role, to] = [0, 1, 2].map(|at| row.get::<_, String>(at));
-            let (obj, to) = (Obj::parse(&obj?).ok_or_else(broken)?, self.reference(&to?)?);
+            let [obj, role, column] = [0, 1, 2].map(|at| row.get::<_, String>(at));
+            let (obj, role, column) = (Obj::parse(&obj?).ok_or_else(broken)?, role?, column?);
+            let known = obj.kind() == Kind::Knowledge;
+            if known && obj.part() != knowledge::newest(self.tx, obj.id())? {
+                continue;
+            }
+            let to = self.reference(&column)?;
             // 文字を除いた後のもので比べる。元のもので比べると、合い方から見出しを言い当てられる
             let Some((how, other_version)) = asked.finds(&to.0) else {
                 continue;
@@ -287,24 +396,57 @@ impl View<'_> {
             if same_version && other_version {
                 continue;
             }
-            let role = Role::from_name(&role?).ok_or_else(broken)?;
+            // 知識は読めて、根拠だけを送れないこともある
+            let pointed = match row.get(4)? {
+                true => self.evidence(&cited(self.tx, &column)?.map(|own| own.body))?,
+                false => Some(Scope::OPEN),
+            };
+            let proof = Proof::from_name(&role).map(Proof::name);
+            let role = proof.or(Role::from_name(&role).map(Role::name));
+            let role = role.ok_or_else(broken)?;
+            let excerpt = id_or_none(row, 3)?;
             let own = self.pass(obj, |value| {
-                let sql = "SELECT body FROM entries WHERE id = ?1";
-                let mut found = self.tx.prepare_cached(sql)?;
-                let body = found.query_row([obj.id().to_string()], |row| Ok(id(row, 0)))??;
-                Ok(Linked {
+                let Some(pointed) = pointed else {
+                    return Ok(None);
+                };
+                let (title, state, impact) = match known {
+                    true => {
+                        let own = knowledge::load(self.tx, obj)?;
+                        let state = knowledge::whole(self.tx, obj.id())?.state;
+                        (words(self.tx, own.title)?, state, Some(own.impact))
+                    }
+                    false => {
+                        let sql = "SELECT body FROM entries WHERE id = ?1";
+                        let mut found = self.tx.prepare_cached(sql)?;
+                        let key = [obj.id().to_string()];
+                        let body = found.query_row(key, |row| Ok(id(row, 0)))??;
+                        (title(&words(self.tx, body)?), State::Unhandled, None)
+                    }
+                };
+                let excerpt = excerpt.and_then(|id| Some((Obj::new(Kind::Text, id, None)?, id)));
+                let excerpt = match excerpt {
+                    None => 0,
+                    Some((obj, id)) => match self.pass(obj, |_| Ok(words(self.tx, id)?.len()))? {
+                        Found::Shown(size) => size,
+                        _ => 0,
+                    },
+                };
+                Ok(Some(Linked {
                     obj,
-                    value,
-                    title: title(&words(self.tx, body)?),
+                    value: value.combine(&pointed),
+                    title,
+                    state,
+                    impact,
                     role,
+                    excerpt,
                     to,
                     how,
                     other_version,
-                })
+                }))
             })?;
             match own {
-                Found::Shown(own) => all.push(own),
-                Found::Withheld => withheld += 1,
+                Found::Shown(Some(own)) => all.push(own),
+                Found::Shown(None) | Found::Withheld => withheld += 1,
                 Found::Missing | Found::Lost(_) => return Err(broken()),
             }
         }

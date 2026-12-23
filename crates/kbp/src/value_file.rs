@@ -73,7 +73,8 @@ impl ValueFile {
         warnings: &mut Vec<Value>,
     ) -> bool {
         let mut once = BTreeSet::new();
-        let shown: Vec<_> = shown.filter(|(own, _)| once.insert(*own)).collect();
+        // 同じ対象でも、根拠の指す先によって値が違うことがある
+        let shown: Vec<_> = shown.filter(|own| once.insert(*own)).collect();
         if !self.used || shown.is_empty() {
             return true;
         }
