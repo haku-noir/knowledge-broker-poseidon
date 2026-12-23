@@ -17,7 +17,7 @@ use serde_json::json;
 use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
 use super::*;
 use crate::scopes::{ledger, value};
-use crate::{ChangeError, Done, Position};
+use crate::{ChangeError, Done, Position, Reading};
 
 /// すべて可で、`names` だけが不可の値
 fn deny(names: &[&str]) -> Scope {
@@ -66,15 +66,26 @@ fn create(store: &Store, new: impl IntoIterator<Item = (Obj, New)>) -> Result<Do
     )
 }
 
-fn values(events: Vec<Event<Obj>>) -> Vec<Change> {
-    let reason = None;
-    vec![Change::Values { events, reason }]
+fn tighten(to: impl IntoIterator<Item = (Obj, Scope)>) -> Vec<Change> {
+    let (to, reason) = (to.into_iter().collect(), None);
+    vec![Change::Tighten { to, reason }]
 }
 
+/// 尋ねる前に、読んだ回数を控える
+fn note(store: &Store, obj: Obj) -> Option<u64> {
+    store.reads(&[obj]).unwrap()[&obj]
+}
+
+fn reading(obj: Obj, reads: Option<u64>, value: Scope) -> Reading {
+    Reading { obj, reads, value }
+}
+
+/// 間にほかの読み取りが入らない読み直し
 fn reread(store: &Store, at: u64, obj: Obj, now: Scope) -> Vec<Obj> {
-    store
-        .reread(fresh(), Time(at), vec![(obj, now)], false)
-        .unwrap()
+    let read = [reading(obj, note(store, obj), now)];
+    let done = store.reread(fresh(), Time(at), &read, false).unwrap();
+    assert_eq!(done.again, []);
+    done.changed
 }
 
 fn view<T>(store: &Store, read: impl FnOnce(&rusqlite::Transaction) -> T) -> T {
@@ -153,8 +164,8 @@ fn kbp_10_a_denial_passes_an_already_denied_item() {
     assert_eq!((events[0].event.obj, events[0].by), (p, None));
 }
 
-/// 値が同じ読み直しは、確かめた日時だけを新しくする。前に確かめたのより古い読み取りは、厳しくなる
-/// 向きだけを取り込む。つないだ領域では、自動処理の担当が操作した人になる
+/// 値が同じ読み直しは、読んだ回数と、確かめた日時だけを新しくする。つないだ領域では、自動処理の
+/// 担当が操作した人になる
 #[test]
 fn kbp_9_a_reread_that_changes_nothing_is_not_an_operation() {
     let dir = TempDir::new("reread");
@@ -164,7 +175,7 @@ fn kbp_9_a_reread_that_changes_nothing_is_not_an_operation() {
     let checked = || {
         rows(
             &store,
-            "SELECT checked_at || '' FROM scopes WHERE key GLOB 'wmh:*'",
+            "SELECT reads || ' ' || checked_at FROM scopes WHERE key GLOB 'wmh:*'",
         )
     };
     let others = || {
@@ -174,44 +185,17 @@ fn kbp_9_a_reread_that_changes_nothing_is_not_an_operation() {
     };
     let before = others();
     assert_eq!(reread(&store, 20, r, deny(&[])), []);
-    assert_eq!((checked(), others()), (vec!["20".into()], before));
+    assert_eq!((checked(), others()), (vec!["2 20".into()], before));
 
     applied(first_link(&store, id(OP), owner()));
     let from = store.position().unwrap();
     assert_eq!(reread(&store, 30, r, deny(&["claude"])), [p]);
     let events = store.changes(from, &[EventKind::Visibility], std::num::NonZeroU32::MIN);
     assert_eq!(events.unwrap().items[0].by, Some(By::Wmh(id(AUTOMATION))));
-    // 待たされた古い読み取りの「可」では、緩まない。新しく読んだ「可」では、相手の記録だけが緩む
-    assert_eq!(
-        reread(&store, 25, r, deny(&["codex"])),
-        [obj(Kind::Knowledge, 1), p]
-    );
-    assert_eq!(now(&store, r), Some(deny(&["claude", "codex"])));
-    assert_eq!(checked(), ["30"]);
-    for (at, value) in [(40, deny(&["claude", "codex"])), (50, deny(&[]))] {
-        assert_eq!(reread(&store, at, r, value), []);
-    }
+    // 相手が緩んでも、元にしたものは緩まない
+    assert_eq!(reread(&store, 40, r, deny(&[])), []);
     assert_eq!(now(&store, r), Some(deny(&[])));
-    assert_eq!(now(&store, p), Some(deny(&["claude", "codex"])));
-}
-
-/// KBP-9。古い「可」が遅れて届いても、相手の値の記録は緩まない。だから、次の本当の「可」に気づける
-#[test]
-fn kbp_9_a_late_reading_does_not_hide_the_next_change() {
-    let dir = TempDir::new("late");
-    let store = patient(&made(&dir, "root"));
-    let r = obj(Kind::WmhReport, 1);
-    reread(&store, 1, r, deny(&[]));
-    for (at, read, expected) in [
-        (20, deny(&["claude"]), deny(&["claude"])),
-        (10, deny(&[]), deny(&["claude"])),
-        // 古い読み取りの、知らなかった不可は取り込む
-        (15, deny(&["codex"]), deny(&["claude", "codex"])),
-        (40, deny(&[]), deny(&[])),
-    ] {
-        reread(&store, at, r, read);
-        assert_eq!(now(&store, r), Some(expected), "{at}");
-    }
+    assert_eq!(now(&store, p), Some(deny(&["claude"])));
 }
 
 /// KBP-8。値を知らない資料と、知らないTurnを含む範囲は、元にできない。断れば何も残らない
@@ -334,16 +318,7 @@ impl World {
 #[test]
 fn kbp_10_the_database_follows_the_whole_ledger() {
     let dir = TempDir::new("whole");
-    let round = |round: u32| {
-        let root = made(&dir, &round.to_string());
-        let mut seed = 0x9e37_79b9_u32.wrapping_mul(round + 1);
-        follow(&root, &mut |sides| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed % sides
-        });
-    };
+    let round = |round: u32| follow(&made(&dir, &round.to_string()), &mut dice(round));
     std::thread::scope(|scope| {
         for at in 0..4 {
             scope.spawn(move || round(at));
@@ -351,25 +326,37 @@ fn kbp_10_the_database_follows_the_whole_ledger() {
     });
 }
 
+/// 種ごとに決まった、無作為の数
+fn dice(round: u32) -> impl FnMut(u32) -> u32 {
+    let mut seed = 0x9e37_79b9_u32.wrapping_mul(round + 1);
+    move |sides| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % sides
+    }
+}
+
+fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
+    let names = ["claude", "codex", "agy"].into_iter();
+    let except = names
+        .filter(|_| roll(4) == 0)
+        .map(|own| Provider::new(own).unwrap());
+    let except: Vec<_> = except.collect();
+    let (all, other) = match roll(6) {
+        0 => (Permit::Deny, Permit::Allow),
+        _ => (Permit::Allow, Permit::Deny),
+    };
+    Scope {
+        ai: Ai::new(all, except.into_iter().map(|own| (own, other))),
+        external: External::ALL[roll(8).min(2) as usize],
+    }
+}
+
 fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
     let store = patient(root);
     let mut world = World::default();
     let mut counts = [0; 3];
-    fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
-        let names = ["claude", "codex", "agy"].into_iter();
-        let except = names
-            .filter(|_| roll(4) == 0)
-            .map(|own| Provider::new(own).unwrap());
-        let except: Vec<_> = except.collect();
-        let (all, other) = match roll(6) {
-            0 => (Permit::Deny, Permit::Allow),
-            _ => (Permit::Allow, Permit::Deny),
-        };
-        Scope {
-            ai: Ai::new(all, except.into_iter().map(|own| (own, other))),
-            external: External::ALL[roll(8).min(2) as usize],
-        }
-    }
     let thread = Ulid::from_bits(5);
     let mut peers = [Kind::WmhReport, Kind::WmhDoc, Kind::Message, Kind::Document]
         .map(|kind| obj(kind, 5))
@@ -380,15 +367,16 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
         let from: Position = store.position().unwrap();
         let own: Vec<Obj> = world.items.keys().copied().collect();
         let mut changed = BTreeSet::new();
-        match roll(10) {
+        match roll(12) {
             // 初めに、相手の記録をすべて読む
             _ if world.records.is_empty() => {
-                let read: Vec<_> = peers.iter().map(|obj| (*obj, scope(roll))).collect();
-                world.records = read
+                let read = peers.iter().map(|obj| reading(*obj, None, scope(roll)));
+                let read: Vec<_> = read.collect();
+                let values = read
                     .iter()
-                    .map(|(obj, own)| (*obj, (own.clone(), own.clone())))
-                    .collect();
-                store.reread(fresh(), at, read, false).unwrap();
+                    .map(|own| (own.obj, (own.value.clone(), own.value.clone())));
+                world.records = values.collect();
+                store.reread(fresh(), at, &read, false).unwrap();
             }
             0..4 => {
                 let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Entry, Kind::Example];
@@ -459,29 +447,33 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                 let some = if peer { &peers } else { &own };
                 let picked =
                     (0..1 + roll(3)).map(|_| (some[roll(some.len() as u32) as usize], scope(roll)));
-                let picked: Vec<_> = picked.collect();
-                // 時々、前に確かめたのより古い読み取りにする
-                let late = peer && kind < 7 && roll(3) == 0;
-                let at = if late { Time(50) } else { at };
-                let mut last = world.records.clone();
-                let events: Vec<_> = picked
+                let picked: BTreeMap<_, _> = picked.collect();
+                let mut read: Vec<_> = picked
                     .iter()
-                    .cloned()
-                    .map(|(obj, own)| match (peer, kind) {
-                        (false, _) => Event::Tighten(obj, own),
-                        (true, 7) => Event::Resync(obj, own),
-                        (true, _) if late => {
-                            let (theirs, _) = last.get_mut(&obj).unwrap();
-                            *theirs = theirs.combine(&own);
-                            Event::Reread(obj, theirs.clone())
-                        }
-                        (true, _) => Event::Reread(obj, own),
-                    })
+                    .filter(|_| peer)
+                    .map(|(obj, own)| reading(*obj, note(&store, *obj), own.clone()))
                     .collect();
-                let update = world.ledger().apply(events.clone()).unwrap();
-                match peer {
-                    true => drop(store.reread(fresh(), at, picked, kind == 7).unwrap()),
-                    false => drop(applied(change(&store, fresh(), values(events)))),
+                // 時々、一つは、間に別の読み取りが入った後に届いたものにする
+                let late = peer && roll(3) == 0;
+                if late {
+                    read[0].reads = read[0].reads.filter(|own| *own > 1).map(|own| own - 1);
+                }
+                let taken = picked.iter().skip(usize::from(late));
+                let events = taken.map(|(obj, own)| match (peer, kind) {
+                    (false, _) => Event::Tighten(*obj, own.clone()),
+                    (true, 7) => Event::Resync(*obj, own.clone()),
+                    (true, _) => Event::Reread(*obj, own.clone()),
+                });
+                let update = world.ledger().apply(events).unwrap();
+                if peer {
+                    let done = store.reread(fresh(), at, &read, kind == 7).unwrap();
+                    let again: Vec<_> = read.iter().take(usize::from(late)).collect();
+                    assert_eq!(
+                        done.again,
+                        again.iter().map(|own| own.obj).collect::<Vec<_>>()
+                    );
+                } else {
+                    applied(change(&store, fresh(), tighten(picked)));
                 }
                 counts[1 + usize::from(!peer)] += usize::from(!update.items.is_empty());
                 for (obj, own) in update.records {
@@ -524,11 +516,7 @@ pub fn child(store: &Store, task: &str) {
             for at in 1..=RACES {
                 let [record, own] = race(at);
                 reread(store, 50, record, deny(&["claude"]));
-                applied(change(
-                    store,
-                    fresh(),
-                    values(vec![Event::Tighten(own, deny(&["codex"]))]),
-                ));
+                applied(change(store, fresh(), tighten([(own, deny(&["codex"]))])));
             }
         }
         "derive" => {
@@ -549,14 +537,11 @@ fn stopped(store: &Store, task: &str) -> Result<(), ChangeError> {
     let [r, k] = [Kind::WmhReport, Kind::Knowledge].map(|kind| obj(kind, 1));
     let done = match task {
         "stop-reread" => {
-            let read = vec![(r, deny(&["claude", "codex"]))];
-            return store.reread(id(OP), Time(20), read, false).map(drop);
+            // もう取り込んであれば、回数が進んでいるので、やり直しても何も変えない
+            let read = [reading(r, Some(1), deny(&["claude", "codex"]))];
+            return store.reread(id(OP), Time(20), &read, false).map(drop);
         }
-        "stop-tighten" => change(
-            store,
-            id(OP),
-            values(vec![Event::Tighten(k, deny(&["agy"]))]),
-        ),
+        "stop-tighten" => change(store, id(OP), tighten([(k, deny(&["agy"]))])),
         _ => {
             let group = [
                 (obj(Kind::Entry, 2), new(deny(&[]), &[r, k])),
@@ -670,6 +655,17 @@ fn kbp_2_the_basis_cannot_be_changed_later() {
         "DELETE FROM scopes".into(),
         format!("UPDATE scopes SET their_ai = NULL WHERE key = '{r}'"),
         format!("UPDATE scopes SET checked_at = 1 WHERE key = '{k}'"),
+        // 読んだ回数を進めずに、相手の値は書き換えられない
+        format!("UPDATE scopes SET their_external = 'none' WHERE key = '{r}'"),
+        format!("UPDATE scopes SET reads = reads + 2 WHERE key = '{r}'"),
+        format!("UPDATE scopes SET reads = reads WHERE key = '{r}'"),
+        // 公開範囲の変化は、一つの操作と対象に1件だけ
+        format!(
+            "INSERT INTO events(kind, obj, op_id) SELECT kind, obj, op_id FROM events WHERE obj = '{p}'"
+        ),
+        format!(
+            "INSERT OR REPLACE INTO events(kind, obj, op_id) SELECT kind, obj, op_id FROM events WHERE obj = '{p}'"
+        ),
     ] {
         let refused = conn
             .execute(&sql, [])
@@ -690,7 +686,8 @@ fn kbp_2_the_basis_cannot_be_changed_later() {
     ] {
         let sql = "UPDATE scopes SET ai = ?1 WHERE key = ?2";
         conn.execute(sql, [wrong, &p.to_string()]).unwrap();
-        let read = store.reread(fresh(), Time(30), vec![(r, deny(&[]))], false);
+        let read = [reading(r, note(&store, r), deny(&[]))];
+        let read = store.reread(fresh(), Time(30), &read, false);
         assert!(read.as_ref().is_err_and(internal), "{read:?}");
         let written = create(&store, [(obj(Kind::Entry, 7), new(deny(&[]), &[p]))]);
         assert!(written.as_ref().is_err_and(internal), "{written:?}");

@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{Actors, By, Caller};
-use kbp_rules::change::{EventKind, Operation, Outcome, Request};
+use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::setup::First;
-use kbp_rules::visibility::{self, Ledger, Scope};
+use kbp_rules::visibility::{Ledger, Scope};
 use kbp_rules::written::{New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -23,7 +23,7 @@ use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::schema::schema;
-use crate::scopes::{self, Values};
+use crate::scopes::{self, Reading, Reread, Values};
 use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
@@ -152,30 +152,39 @@ impl Store {
         })
     }
 
-    /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。値が変わったKBPのものを返す。
+    /// 相手の記録を、これまでに読んだ回数。相手に尋ねる前に控え、[`Reading`] に入れて返す。
+    /// まだ読んだことがなければ `None`
+    pub fn reads(&self, all: &[Obj]) -> Result<BTreeMap<Obj, Option<u64>>, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let read = |obj: &Obj| Ok((*obj, scopes::reads(tx, *obj)?));
+            all.iter().map(read).collect()
+        })
+    }
+
+    /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。
+    ///
+    /// 尋ねる前に控えた回数から進んでいた対象は、間に別の読み取りが入ったので、何も変えずに
+    /// [`Reread::again`] で返す。回数を控える所から、尋ね直す。時刻は、順番を決めるのに使わない。
     ///
     /// 人やエージェントの操作ではないので、操作した人は、自動処理の担当か、「いない」になる。
-    /// 値が一つも変わらなければ、確かめた日時だけを新しくし、操作としては残さない。`at` は、
-    /// 相手に尋ねる前の時刻。`resync` は、相手が控えから戻ったとき
+    /// 値が一つも変わらなければ、回数と、確かめた日時だけを新しくし、操作としては残さない。
+    ///
+    /// `resync` は、相手が控えから戻ったとき。値を尋ねた後に、相手の世代をもう一度見て決める
     pub fn reread(
         &self,
         op: Ulid,
         at: Time,
-        read: Vec<(Obj, Scope)>,
+        read: &[Reading],
         resync: bool,
-    ) -> Result<Vec<Obj>, ChangeError> {
-        let events = read.into_iter().map(|(obj, value)| match resync {
-            true => visibility::Event::Resync(obj, value),
-            false => visibility::Event::Reread(obj, value),
-        });
-        let (events, at): (Vec<_>, _) = (events.collect(), millis(at)?);
+    ) -> Result<Reread, ChangeError> {
+        let at = millis(at)?;
         self.locked(|tx| {
             let mut values = Values::new(tx, op.to_string(), at);
-            values.apply(&events, None)?;
+            let again = values.reread(read, resync)?;
             if values.changed() {
                 let entry = Entry {
                     op,
-                    operation: Operation::Reread,
+                    operation: "reread",
                     key: None,
                     by: read_actors(tx)?.automation.map(By::Wmh),
                     channel: None,
@@ -185,7 +194,8 @@ impl Store {
                 let (items, settings) = (Vec::new(), None);
                 entry.write(tx, &Reply { items, settings })?;
             }
-            Ok(values.record()?)
+            let changed = values.record()?;
+            Ok(Reread { changed, again })
         })
     }
 

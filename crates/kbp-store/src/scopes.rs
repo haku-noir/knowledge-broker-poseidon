@@ -6,7 +6,8 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use kbp_rules::objects::Obj;
+use kbp_rules::ids::Ulid;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{New, Written, written};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -15,39 +16,52 @@ use crate::change::{broken, internal, write};
 use crate::value::{ai_text, read_ai, scope_text};
 use crate::{ChangeError, StoreError};
 
-/// `scopes` の行。`theirs` は、相手から最後に読んだ値と、確かめた日時
+/// 相手の記録を一つ読んだもの
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub obj: Obj,
+    /// 尋ねる前に控えた、読んだ回数
+    pub reads: Option<u64>,
+    pub value: Scope,
+}
+
+/// 読み直しの結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reread {
+    /// 値が変わった、KBPのもの
+    pub changed: Vec<Obj>,
+    /// 間に別の読み取りが入ったので、尋ね直す対象
+    pub again: Vec<Obj>,
+}
+
+/// `scopes` の行
 #[derive(Clone, PartialEq)]
 struct Saved {
     value: Scope,
-    theirs: Option<(Scope, i64)>,
+    /// 相手の記録だけが持つ
+    peer: Option<Peer>,
+}
+
+/// 相手から最後に読んだ値、読んだ回数、確かめた日時（示すためだけに持つ）
+#[derive(Clone, PartialEq)]
+struct Peer {
+    theirs: Scope,
+    reads: i64,
+    at: i64,
 }
 
 impl Saved {
     fn own(value: Scope) -> Self {
-        let theirs = None;
-        Self { value, theirs }
+        Self { value, peer: None }
     }
 
-    fn peer(theirs: Scope, ours: Scope) -> Self {
-        Self {
-            value: ours,
-            // 日時は、書く前に決める
-            theirs: Some((theirs, 0)),
-        }
-    }
-
-    /// KBPが使う値と、相手の値。確かめた日時は含まない
+    /// KBPが使う値と、相手の値。変わったかは、これで決める
     fn scopes(&self) -> (&Scope, Option<&Scope>) {
-        (&self.value, self.theirs.as_ref().map(|(own, _)| own))
-    }
-
-    /// 元にしたものへ伝わるのは、この値の変化
-    fn spreads(&self) -> &Scope {
-        self.scopes().1.unwrap_or(&self.value)
+        (&self.value, self.peer.as_ref().map(|own| &own.theirs))
     }
 }
 
-const COLUMNS: &str = "key, ai, external, their_ai, their_external, checked_at";
+const COLUMNS: &str = "key, ai, external, their_ai, their_external, reads, checked_at";
 
 /// 行を読む。同じ文字の値は多いので、一度だけ解釈する
 #[derive(Default)]
@@ -69,10 +83,16 @@ impl Reader {
     }
 
     fn saved(&mut self, row: &Row) -> Result<(Obj, Saved), StoreError> {
-        let own = Saved {
-            value: self.scope(row, 1)?.ok_or_else(broken)?,
-            theirs: self.scope(row, 3)?.zip(row.get(5)?),
+        let peer = match self.scope(row, 3)? {
+            None => None,
+            Some(theirs) => Some(Peer {
+                theirs,
+                reads: row.get(5)?,
+                at: row.get(6)?,
+            }),
         };
+        let value = self.scope(row, 1)?.ok_or_else(broken)?;
+        let own = Saved { value, peer };
         Ok((obj(row, 0)?, own))
     }
 }
@@ -86,14 +106,33 @@ fn obj(row: &Row, at: usize) -> Result<Obj, StoreError> {
     own.ok_or_else(broken)
 }
 
-/// KBPが使う値。知らなければ `None`
-pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreError> {
+fn row(conn: &Connection, obj: Obj) -> Result<Option<Saved>, StoreError> {
     let sql = format!("SELECT {COLUMNS} FROM scopes WHERE key = ?1");
     let found = conn
         .prepare_cached(&sql)?
         .query_row([obj.to_string()], |row| Ok(Reader::default().saved(row)))
         .optional()?;
-    Ok(found.transpose()?.map(|(_, own)| own.value))
+    Ok(found.transpose()?.map(|(_, own)| own))
+}
+
+/// KBPが使う値。知らなければ `None`
+pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreError> {
+    Ok(row(conn, obj)?.map(|own| own.value))
+}
+
+/// 相手の記録を、これまでに読んだ回数
+pub(crate) fn reads(conn: &Connection, obj: Obj) -> Result<Option<u64>, StoreError> {
+    must_be_peer(obj)?;
+    let peer = row(conn, obj)?.and_then(|own| own.peer);
+    peer.map(|own| own.reads.try_into().map_err(|_| broken()))
+        .transpose()
+}
+
+fn must_be_peer(obj: Obj) -> Result<(), StoreError> {
+    match obj.kind().is_own() || obj.kind() == Kind::Actor {
+        true => Err(internal("相手の記録ではない対象")),
+        false => Ok(()),
+    }
 }
 
 /// 新しく書くものの値
@@ -144,8 +183,8 @@ fn reached(
 
     let mut builder = LedgerBuilder::default();
     for (obj, own) in &all {
-        match &own.theirs {
-            Some((theirs, _)) => builder.insert_record(*obj, theirs.clone(), &own.value),
+        match &own.peer {
+            Some(peer) => builder.insert_record(*obj, peer.theirs.clone(), &own.value),
             None => {
                 let sources = sources.remove(obj).unwrap_or_default();
                 builder.insert_item(*obj, own.value.clone(), sources)
@@ -167,22 +206,16 @@ pub(crate) fn ledger(conn: &Connection, roots: &[Obj]) -> Result<Ledger<Obj>, St
     Ok(reached(conn, roots.iter().copied())?.1)
 }
 
-/// 変わったものの、操作の前の値、今の値、きっかけ
-struct Touched {
-    before: Saved,
-    after: Saved,
-    cause: &'static str,
-    root: Option<Obj>,
-    reason: Option<String>,
-}
-
 /// 一つの操作の中の、値の変更
 pub(crate) struct Values<'a> {
     tx: &'a Transaction<'a>,
     op: String,
     at: i64,
     made: BTreeSet<Obj>,
-    touched: BTreeMap<Obj, Touched>,
+    /// 直接変えた対象と、そのきっかけと理由。ほかの変わったものは、ここから伝わったもの
+    causes: BTreeMap<Obj, (&'static str, Option<String>)>,
+    /// 変わったものの、操作の前と今
+    touched: BTreeMap<Obj, (Saved, Saved)>,
 }
 
 impl<'a> Values<'a> {
@@ -192,11 +225,12 @@ impl<'a> Values<'a> {
             op,
             at,
             made: BTreeSet::new(),
+            causes: BTreeMap::new(),
             touched: BTreeMap::new(),
         }
     }
 
-    /// 確かめた日時のほかに、変わったものがあるか
+    /// 読んだ回数と、確かめた日時のほかに、変わったものがあるか
     pub(crate) fn changed(&self) -> bool {
         !self.made.is_empty() || !self.touched.is_empty()
     }
@@ -214,94 +248,100 @@ impl<'a> Values<'a> {
         Ok(())
     }
 
-    /// きっかけを当て、元にしたすべてへ伝えて、変わったものを書く。
-    ///
-    /// 前に確かめたのより古い読み取りは、最後に読んだ値と合わせてから当て、厳しくなる向きだけを
-    /// 取り込む。待たされた読み取りや、戻された時計で、新しく知った不可が消えないようにする。
-    /// `Resync` に替えると、相手の値の記録が古い「可」に戻り、次の本当の「可」に気づけない
-    pub(crate) fn apply(
+    /// KBPのものを厳しくし、元にしたすべてへ伝える
+    pub(crate) fn tighten(
         &mut self,
-        events: &[Event<Obj>],
-        reason: Option<String>,
+        to: &BTreeMap<Obj, Scope>,
+        reason: Option<Ulid>,
     ) -> Result<(), StoreError> {
-        let mut causes = BTreeMap::new();
-        for event in events {
-            let (obj, cause) = match event {
-                Event::Reread(obj, _) => (*obj, "reread"),
-                Event::Resync(obj, _) => (*obj, "resync"),
-                Event::Tighten(obj, _) => (*obj, "tighten"),
-            };
-            causes.insert(obj, cause);
+        let (all, ledger) = reached(self.tx, to.keys().copied())?;
+        let events = to.iter().map(|(obj, to)| Event::Tighten(*obj, to.clone()));
+        let update = ledger.apply(events);
+        let update = update.map_err(|_| internal("KBPのものではない対象"))?;
+        for obj in to.keys() {
+            let reason = reason.map(|id| id.to_string());
+            self.causes.insert(*obj, ("tighten", reason));
         }
-        let (mut all, ledger) = reached(self.tx, causes.keys().copied())?;
-        let mut last: BTreeMap<Obj, (Scope, i64)> = causes
-            .keys()
-            .filter_map(|obj| Some((*obj, all.get(obj)?.theirs.clone()?)))
-            .collect();
-        let events = events.iter().map(|event| match event {
-            Event::Reread(obj, now) => match last.get_mut(obj) {
-                Some((theirs, at)) if *at > self.at => {
-                    *theirs = theirs.combine(now);
-                    Event::Reread(*obj, theirs.clone())
-                }
-                _ => event.clone(),
-            },
-            other => other.clone(),
-        });
-        let update = ledger
-            .apply(events)
-            .map_err(|_| internal("値を変えられない対象"))?;
-
-        // 値が同じでも、読み直した記録の、確かめた日時は新しくする
-        let peers = causes.keys().filter(|obj| !obj.kind().is_own());
-        let mut after: BTreeMap<Obj, Saved> = peers
-            .filter_map(|obj| Some((*obj, all.get(obj)?.clone())))
-            .collect();
-        let records = update.records.into_iter();
-        after.extend(records.map(|(obj, own)| {
-            let (theirs, ours) = (own.theirs().clone(), own.ours().clone());
-            (obj, Saved::peer(theirs, ours))
-        }));
         let items = update.items.into_iter();
-        after.extend(items.map(|(obj, value)| (obj, Saved::own(value))));
+        self.save(
+            all,
+            items.map(|(obj, own)| (obj, Saved::own(own))).collect(),
+        )
+    }
 
-        // 新しい不可を伝えたもの。一つに決まるときだけ、ほかのもののきっかけとして残す
-        let mut tightened = causes.keys().filter(|obj| {
-            let pair = (all.get(obj), after.get(obj));
-            matches!(pair, (Some(before), Some(after))
-                if before.spreads().combine(after.spreads()) != *before.spreads())
-        });
-        let root = tightened.next().filter(|_| tightened.next().is_none());
-        self.update(&after)?;
-        for (obj, mut after) in after {
-            if let Some((_, at)) = &mut after.theirs {
-                *at = last.get(&obj).map_or(self.at, |own| self.at.max(own.1));
+    /// 読んだ値を取り込み、元にしたすべてへ伝える。尋ね直す対象を返す
+    pub(crate) fn reread(
+        &mut self,
+        read: &[Reading],
+        resync: bool,
+    ) -> Result<Vec<Obj>, StoreError> {
+        let mut once = BTreeSet::new();
+        for own in read {
+            must_be_peer(own.obj)?;
+            if !once.insert(own.obj) {
+                return Err(internal("一つの読み直しに、同じ対象が二度ある"));
             }
+        }
+        let (all, ledger) = reached(self.tx, once)?;
+        let reads = |obj| all.get(&obj)?.peer.as_ref().map(|own| own.reads);
+        let (fresh, late): (Vec<_>, Vec<_>) = read.iter().partition(|own| {
+            let known = own.reads.map(|reads| i64::try_from(reads).ok());
+            known == reads(own.obj).map(Some)
+        });
+        let update = ledger.apply(fresh.iter().map(|own| match resync {
+            true => Event::Resync(own.obj, own.value.clone()),
+            false => Event::Reread(own.obj, own.value.clone()),
+        }));
+        let mut update = update.map_err(|_| broken())?;
+
+        let mut after = BTreeMap::new();
+        for obj in fresh.iter().map(|own| own.obj) {
+            let before = all.get(&obj);
+            // 値が同じでも、回数は進める
+            let (theirs, value) = match (update.records.remove(&obj), before.map(Saved::scopes)) {
+                (Some(now), _) => (now.theirs().clone(), now.ours().clone()),
+                (None, Some((ours, Some(theirs)))) => (theirs.clone(), ours.clone()),
+                (None, _) => return Err(broken()),
+            };
+            let (reads, at) = (reads(obj).unwrap_or(0) + 1, self.at);
+            let peer = Some(Peer { theirs, reads, at });
+            let own = Saved { value, peer };
+            if before.is_some_and(|before| before.scopes() != own.scopes()) {
+                let cause = if resync { "resync" } else { "reread" };
+                self.causes.insert(obj, (cause, None));
+            }
+            after.insert(obj, own);
+        }
+        let items = update.items.into_iter();
+        after.extend(items.map(|(obj, own)| (obj, Saved::own(own))));
+        self.save(all, after)?;
+        Ok(late.into_iter().map(|own| own.obj).collect())
+    }
+
+    fn save(
+        &mut self,
+        mut all: BTreeMap<Obj, Saved>,
+        after: BTreeMap<Obj, Saved>,
+    ) -> Result<(), StoreError> {
+        self.update(&after)?;
+        for (obj, after) in after {
             let Some(before) = all.remove(&obj) else {
                 self.insert(obj, &after)?;
                 continue;
             };
-            if let Some((theirs, at)) = &after.theirs {
-                let sql = "UPDATE scopes SET their_ai = ?2, their_external = ?3, checked_at = ?4
+            if let Some(Peer { theirs, reads, at }) = &after.peer {
+                let sql = "UPDATE scopes SET their_ai = ?2, their_external = ?3, reads = ?4,
+                                             checked_at = ?5
                            WHERE key = ?1";
                 let (ai, external) = (ai_text(&theirs.ai), theirs.external.name());
-                write(self.tx, sql, (obj.to_string(), ai, external, at))?;
+                write(self.tx, sql, (obj.to_string(), ai, external, reads, at))?;
             }
             if before.scopes() == after.scopes() {
                 continue;
             }
-            let cause = causes.get(&obj).copied();
             match self.touched.entry(obj) {
-                Entry::Occupied(mut own) => own.get_mut().after = after,
-                Entry::Vacant(own) => {
-                    own.insert(Touched {
-                        before,
-                        after,
-                        cause: cause.unwrap_or("derived"),
-                        root: root.copied().filter(|_| cause.is_none()),
-                        reason: reason.clone().filter(|_| cause.is_some()),
-                    });
-                }
+                Entry::Occupied(mut own) => own.get_mut().1 = after,
+                Entry::Vacant(own) => drop(own.insert((before, after))),
             }
         }
         Ok(())
@@ -309,18 +349,20 @@ impl<'a> Values<'a> {
 
     fn insert(&mut self, obj: Obj, own: &Saved) -> Result<(), StoreError> {
         self.made.insert(obj);
-        let (theirs, at) = own.theirs.as_ref().map(|(own, at)| (own, at)).unzip();
+        let peer = own.peer.as_ref();
         write(
             self.tx,
-            "INSERT INTO scopes(key, ai, external, their_ai, their_external, checked_at, op_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO scopes(key, ai, external, their_ai, their_external, reads, checked_at,
+                                op_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 obj.to_string(),
                 ai_text(&own.value.ai),
                 own.value.external.name(),
-                theirs.map(|own| ai_text(&own.ai)),
-                theirs.map(|own| own.external.name()),
-                at,
+                peer.map(|own| ai_text(&own.theirs.ai)),
+                peer.map(|own| own.theirs.external.name()),
+                peer.map(|own| own.reads),
+                peer.map(|own| own.at),
                 self.op,
             ],
         )
@@ -344,21 +386,28 @@ impl<'a> Values<'a> {
     }
 
     /// 変わったものごとに、前と後の値と、KBPのものなら変化の記録を残す。変わったKBPのものを返す。
-    /// 一つの操作で何度変わっても1件にし、この操作で作ったものには残さない
+    /// 一つの操作で何度変わっても1件にし、この操作で作ったものには残さない。
+    ///
+    /// 伝わって変わったものには、直接変えた対象が一つだけなら、それをきっかけとして残す。
+    /// 二つ以上なら、どれから伝わったかを決めずに空にする
     pub(crate) fn record(self) -> Result<Vec<Obj>, StoreError> {
         let (mut own, mut same) = (Vec::new(), BTreeMap::<_, Vec<Obj>>::new());
-        for (obj, touched) in &self.touched {
-            let (before, after) = (touched.before.scopes(), touched.after.scopes());
+        let root = self.causes.keys().next().filter(|_| self.causes.len() == 1);
+        let derived = ("derived", None);
+        for (obj, (before, after)) in &self.touched {
+            let (before, after) = (before.scopes(), after.scopes());
             if self.made.contains(obj) || before == after {
                 continue;
             }
-            let row = (before, after, touched.cause, touched.root, &touched.reason);
+            let direct = self.causes.get(obj);
+            let root = root.filter(|_| direct.is_none());
+            let row = (before, after, direct.unwrap_or(&derived), root);
             same.entry(row).or_default().push(*obj);
             if obj.kind().is_own() {
                 own.push(*obj);
             }
         }
-        for ((before, after, cause, root, reason), all) in same {
+        for ((before, after, (cause, reason), root), all) in same {
             #[cfg(test)]
             crate::stop::part();
             self.tx.execute(

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
-use kbp_rules::change::{Change, Channel, Item, Operation, Outcome, Request, Source, State};
+use kbp_rules::change::{Change, Channel, EventKind, Item, Outcome, Request, Source, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
@@ -137,7 +137,7 @@ pub(crate) fn seen(conn: &Connection, op: Ulid, key: &Key) -> Result<Option<Repl
 /// `operations` の行
 pub(crate) struct Entry<'a> {
     pub(crate) op: Ulid,
-    pub(crate) operation: Operation,
+    pub(crate) operation: &'static str,
     /// 相手の記録の読み直しなら、送り直しがないので `None`
     pub(crate) key: Option<&'a Key>,
     pub(crate) by: Option<By>,
@@ -148,13 +148,7 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     pub(crate) fn write(&self, tx: &Transaction, reply: &Reply) -> Result<(), StoreError> {
-        let nobody = || {
-            digest(json!([
-                self.operation.name(),
-                null_by(self.by),
-                null_by(None)
-            ]))
-        };
+        let nobody = || digest(json!([self.operation, null_by(self.by), null_by(None)]));
         write(
             tx,
             "INSERT INTO operations(op_id, name, who, input, reply, by_kind, by_id, channel,
@@ -162,7 +156,7 @@ impl Entry<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 self.op.to_string(),
-                self.operation.name(),
+                self.operation,
                 self.key.map_or_else(nobody, |key| key.who),
                 self.key.map(|key| key.input),
                 reply_text(reply),
@@ -195,7 +189,7 @@ pub(crate) fn apply(
     };
     let entry = Entry {
         op: request.op,
-        operation: request.operation,
+        operation: request.operation.name(),
         key: Some(key),
         by: Some(by),
         channel: Some(request.channel),
@@ -212,9 +206,7 @@ pub(crate) fn apply(
                 values.create(new)?;
                 Ok(())
             }
-            Change::Values { events, reason } => {
-                values.apply(events, reason.map(|id| id.to_string()))
-            }
+            Change::Tighten { to, reason } => values.tighten(to, *reason),
             Change::Text(own) => write(
                 tx,
                 "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -245,6 +237,9 @@ pub(crate) fn apply(
             ),
             Change::Automation(id) => {
                 write(tx, "UPDATE meta SET automation = ?1", [id.to_string()])
+            }
+            Change::Event(own) if own.kind == EventKind::Visibility => {
+                Err(internal("公開範囲の変化は、値を書く所だけが残す"))
             }
             Change::Event(own) => write(
                 tx,

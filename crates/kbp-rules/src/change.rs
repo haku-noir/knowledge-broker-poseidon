@@ -9,7 +9,7 @@ use crate::ids::{Time, Ulid};
 use crate::names::names;
 use crate::objects::{Obj, number};
 use crate::reason::Reason;
-use crate::visibility::{self, Ai};
+use crate::visibility::{Ai, Scope};
 use crate::written::New;
 
 names! {
@@ -19,8 +19,6 @@ names! {
         ActorAdd = "actor add",
         ActorLink = "actor link",
         Capture = "capture",
-        /// 相手の記録の読み直し。人やエージェントの操作ではない
-        Reread = "reread",
     }
     /// 経路
     Channel {
@@ -33,7 +31,7 @@ names! {
         ActorAdded = "actor_added",
         /// 担当を結んだ。同じく、外へは返さない
         ActorLinked = "actor_linked",
-        /// KBPのものの公開範囲が変わった
+        /// KBPのものの公開範囲が変わった。値を書く所だけが残す。[`Change::Event`] では渡せない
         Visibility = "visibility",
     }
     /// 文章が、対象のどの項目か
@@ -155,9 +153,10 @@ pub enum Change {
     Automation(Ulid),
     /// KBPのものに、値と元を付ける。値の計算は、保存の側が、元の今の値で行う
     Create(BTreeMap<Obj, New>),
-    /// 値を変え、元にしたすべてへ伝える。伝える範囲は、保存の側が決める。`reason` は、文章のID
-    Values {
-        events: Vec<visibility::Event<Obj>>,
+    /// KBPのものを厳しくし、元にしたすべてへ伝える。渡した値を、今の値に合わせる。伝える範囲は、
+    /// 保存の側が決める。`reason` は、文章のID。相手の記録の読み直しは、ここには混ぜられない
+    Tighten {
+        to: BTreeMap<Obj, Scope>,
         reason: Option<Ulid>,
     },
     Event(Event),

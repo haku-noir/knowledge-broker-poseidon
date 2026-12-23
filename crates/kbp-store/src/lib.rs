@@ -30,6 +30,7 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
+pub use scopes::{Reading, Reread};
 pub use store::{Now, Store};
 pub use value::GivenAi;
 
