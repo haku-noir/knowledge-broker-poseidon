@@ -1,0 +1,314 @@
+//! 操作する人と読む相手の確かめ（`docs/detail.md` の11章）と、担当の一覧。
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+
+use crate::change::{Change, Operation, Outcome, Request, Source};
+use crate::ids::Ulid;
+use crate::reason::Reason;
+use crate::visibility::Reader;
+
+/// 名前だけの担当の名前。1行120字までで、前後に空白がなく、制御文字がない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name(String);
+
+impl Name {
+    pub fn new(text: &str) -> Result<Self, Reason> {
+        // U+2028 と U+2029 は、制御文字ではないが、行を分ける
+        let unusable = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        let fits = (1..=120).contains(&text.chars().count())
+            && text.trim() == text
+            && !text.contains(unusable);
+        match fits {
+            true => Ok(Self(text.into())),
+            false => Err(Reason::BadActor),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 名乗り。`wmh:actor/<ID>`、`name:<名前>`、`acz:thread/<ID>`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Wmh(Ulid),
+    Name(Name),
+    Thread(Ulid),
+}
+
+impl Claim {
+    pub fn parse(text: &str) -> Result<Self, Reason> {
+        let id = |id| Ulid::parse(id).ok_or(Reason::BadActor);
+        if let Some(name) = text.strip_prefix("name:") {
+            Name::new(name).map(Self::Name)
+        } else if let Some(own) = text.strip_prefix("wmh:actor/") {
+            id(own).map(Self::Wmh)
+        } else if let Some(own) = text.strip_prefix("acz:thread/") {
+            id(own).map(Self::Thread)
+        } else {
+            Err(Reason::BadActor)
+        }
+    }
+}
+
+/// 渡された値。環境変数と引数を、別々に渡す
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    pub actor_env: Option<Claim>,
+    pub actor_arg: Option<Claim>,
+    pub reader_env: Option<Reader>,
+    pub reader_arg: Option<Reader>,
+}
+
+/// 環境変数と引数の食い違いがないと確かめた、名乗りと読む相手
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    claim: Option<Claim>,
+    by_env: bool,
+    pub reader: Reader,
+}
+
+impl Given {
+    /// DBを見ずに確かめる。再送に最初の返事を返すより、先に行う（KBP-35）
+    pub fn named(&self) -> Result<Named, Reason> {
+        if let (Some(env), Some(arg)) = (&self.actor_env, &self.actor_arg)
+            && env != arg
+        {
+            return Err(Reason::OtherActor);
+        }
+        if let (Some(env), Some(arg)) = (&self.reader_env, &self.reader_arg)
+            && env != arg
+            && *arg != Reader::AnyAi
+        {
+            return Err(Reason::OtherReader);
+        }
+        let reader = self.reader_arg.as_ref().or(self.reader_env.as_ref());
+        Ok(Named {
+            claim: self.actor_env.as_ref().or(self.actor_arg.as_ref()).cloned(),
+            by_env: self.actor_env.is_some(),
+            reader: reader.unwrap_or(&Reader::AnyAi).clone(),
+        })
+    }
+}
+
+impl Named {
+    /// 人が本人として行う操作とみなせるか。エージェントが動かしたと分かるものは、みなさない
+    pub(crate) fn may_be_person(&self) -> Result<(), Reason> {
+        match self.by_env || matches!(self.reader, Reader::Provider(_)) {
+            true => Err(Reason::NeedsPerson),
+            false => Ok(()),
+        }
+    }
+
+    /// `init` で確かめること。まだ担当がいないので、名乗りは受けない
+    pub fn for_init(&self) -> Result<(), Reason> {
+        self.may_be_person()?;
+        match (&self.claim, &self.reader) {
+            (Some(_), _) => Err(Reason::InitTakesNoActor),
+            (None, Reader::Index) => Err(Reason::ReaderNotAllowed),
+            (None, _) => Ok(()),
+        }
+    }
+}
+
+/// 種別。後から変えられない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorKind {
+    Person,
+    Agent,
+    Automation,
+}
+
+impl ActorKind {
+    pub const ALL: [Self; 3] = [Self::Person, Self::Agent, Self::Automation];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Automation => "automation",
+        }
+    }
+}
+
+/// 操作した人の記録。名前は入れず、名前だけの担当は、KBPが付けたIDで指す
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum By {
+    Wmh(Ulid),
+    Name(Ulid),
+    Thread(Ulid),
+}
+
+/// `actors` の行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Actor {
+    pub id: Ulid,
+    pub kind: ActorKind,
+    pub origin: Origin,
+    /// この担当を足した操作の発端
+    pub source: Option<Source>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Wmh,
+    /// KBPの中だけの名前。`name` は、消去した後は `None`。`linked` は、同じ人のWMHのActor
+    Kbp {
+        text: Ulid,
+        name: Option<Name>,
+        linked: Option<Ulid>,
+    },
+}
+
+/// 確かめた、操作する人と読む相手
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    pub by: By,
+    pub kind: ActorKind,
+    pub named: Named,
+    /// WMHで種別を確かめたが、まだ `actors` にない
+    new: bool,
+    /// 種別を確かめられず、エージェントとして扱っている
+    unsure: bool,
+}
+
+impl Caller {
+    pub(crate) fn person(&self) -> Result<(), Reason> {
+        self.named.may_be_person()?;
+        match self.kind {
+            ActorKind::Person => Ok(()),
+            _ if self.unsure => Err(Reason::KindUnknown),
+            _ => Err(Reason::NeedsPerson),
+        }
+    }
+}
+
+/// 担当の一覧と、WMHを読む自動処理の担当
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Actors {
+    pub all: BTreeMap<Ulid, Actor>,
+    pub automation: Option<Ulid>,
+}
+
+impl Actors {
+    /// WMHにつないだ領域か
+    pub fn connected(&self) -> bool {
+        self.automation.is_some()
+    }
+
+    /// 消去した名前では引けない
+    pub fn named(&self, wanted: &Name) -> Option<&Actor> {
+        self.all.values().find(
+            |own| matches!(&own.origin, Origin::Kbp { name: Some(name), .. } if name == wanted),
+        )
+    }
+
+    /// 名前の側から見た、同じ人のWMHのActor
+    pub(crate) fn linked(&self, name: Ulid) -> Option<Ulid> {
+        match self.all.get(&name)?.origin {
+            Origin::Kbp { linked, .. } => linked,
+            Origin::Wmh => None,
+        }
+    }
+
+    /// 二つの記録が、同じ人のものか（KBP-6）
+    pub fn same_person(&self, a: By, b: By) -> bool {
+        let settled = |by| match by {
+            By::Name(id) => self.linked(id).map_or(by, By::Wmh),
+            other => other,
+        };
+        settled(a) == settled(b)
+    }
+
+    /// 誰の操作かを決める。`checked` は、名乗ったActorの種別を、WMHで確かめたもの
+    pub fn caller(&self, named: Named, checked: Option<ActorKind>) -> Result<Caller, Reason> {
+        let (by, known) = match named.claim.as_ref().ok_or(Reason::MissingActor)? {
+            Claim::Name(name) => {
+                let own = self.named(name).ok_or(Reason::NotFound)?;
+                (By::Name(own.id), Some(own.kind))
+            }
+            Claim::Wmh(id) => (By::Wmh(*id), self.all.get(id).map(|own| own.kind)),
+            Claim::Thread(id) => (By::Thread(*id), Some(ActorKind::Agent)),
+        };
+        let kind = known.or(checked).unwrap_or(ActorKind::Agent);
+        // つないでいない領域のWMHのActorは、種別が分かっても使えない
+        let unsure = known.or(checked).is_none() && self.connected();
+        if named.by_env && kind == ActorKind::Person {
+            return Err(Reason::PersonByEnvironment);
+        }
+        match (&named.reader, kind) {
+            // 環境変数では人を渡せないので、種別が分かっても `human` は使えない
+            (Reader::Human, _) if unsure && !named.by_env => Err(Reason::KindUnknown),
+            (Reader::Index, _) if unsure => Err(Reason::KindUnknown),
+            (Reader::Human, ActorKind::Agent | ActorKind::Automation)
+            | (Reader::Index, ActorKind::Agent | ActorKind::Person) => {
+                Err(Reason::ReaderNotAllowed)
+            }
+            _ => Ok(Caller {
+                by,
+                kind,
+                named,
+                new: known.is_none() && checked.is_some(),
+                unsure,
+            }),
+        }
+    }
+
+    /// 新しい操作を始めてよいかを確かめ、初めて来たWMHのActorを足す。再送の照合の後に行う
+    pub fn begin(&mut self, caller: &Caller, request: &Request) -> Result<Outcome, Reason> {
+        match caller.by {
+            By::Thread(_) if request.operation != Operation::Capture => {
+                return Err(Reason::ThreadOnlyCaptures);
+            }
+            By::Name(_) if self.connected() => return Err(Reason::NameAfterConnect),
+            By::Wmh(_) if !self.connected() => return Err(Reason::NotConnected),
+            _ => {}
+        }
+        let mut outcome = Outcome::default();
+        if let (By::Wmh(id), true) = (caller.by, caller.new) {
+            outcome.add_actor(request, Actor::from_wmh(id, caller.kind, request));
+        }
+        self.apply(&outcome.changes);
+        Ok(outcome)
+    }
+
+    /// 担当の変更を当てる
+    pub fn apply(&mut self, changes: &[Change]) {
+        for change in changes {
+            match change {
+                Change::Actor(own) => {
+                    self.all.insert(own.id, own.clone());
+                }
+                Change::Automation(id) => self.automation = Some(*id),
+                Change::Link { name, to } => {
+                    if let Some(Origin::Kbp { linked, .. }) =
+                        self.all.get_mut(name).map(|own| &mut own.origin)
+                    {
+                        *linked = Some(*to);
+                    }
+                }
+                Change::Text(_) | Change::Event(_) => {}
+            }
+        }
+    }
+}
+
+impl Actor {
+    pub(crate) fn from_wmh(id: Ulid, kind: ActorKind, request: &Request) -> Self {
+        Self {
+            id,
+            kind,
+            origin: Origin::Wmh,
+            source: request.source.clone(),
+        }
+    }
+
+    pub fn by(&self) -> By {
+        match self.origin {
+            Origin::Wmh => By::Wmh(self.id),
+            Origin::Kbp { .. } => By::Name(self.id),
+        }
+    }
+}

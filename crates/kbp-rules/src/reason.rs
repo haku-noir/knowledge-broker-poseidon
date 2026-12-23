@@ -1,0 +1,146 @@
+//! 断る理由。渡された値も文章も持たない（KBP-11）。
+
+/// 断る理由の記号（約束1章）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    InvalidInput,
+    NotFound,
+    NotPermitted,
+    NeedsPerson,
+    Blocked,
+    OpMismatch,
+    Resync,
+    Unavailable,
+}
+
+impl Code {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::NotPermitted => "not_permitted",
+            Self::NeedsPerson => "needs_person",
+            Self::Blocked => "blocked",
+            Self::OpMismatch => "op_mismatch",
+            Self::Resync => "resync",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// 断る理由。記号、決まりの番号、文、足りない項目は、これで決まる
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    MissingActor,
+    MissingAutomation,
+    /// 操作する人の書き方か、名前だけの担当の名前が使えない
+    BadActor,
+    /// 参照の表ができるまで扱えない形の発端
+    SourceNotYet,
+    /// `init` に、操作する人を渡した
+    InitTakesNoActor,
+    OtherActor,
+    OtherReader,
+    ReaderNotAllowed,
+    PersonByEnvironment,
+    NeedsPerson,
+    ThreadOnlyCaptures,
+    NotConnected,
+    NameAfterConnect,
+    FirstLinkNotSelf,
+    AutomationAlreadySet,
+    NotFound,
+    AlreadyAdded,
+    AlreadyLinked,
+    KindDiffers,
+    /// 初めの人が人でないか、自動処理の担当が自動処理でない
+    WrongKind,
+    KindUnknown,
+    OpMismatch,
+    Resync,
+}
+
+impl Reason {
+    fn facts(self) -> (Code, Option<u8>, &'static str) {
+        use Code::*;
+        match self {
+            Self::MissingActor => (InvalidInput, None, "操作する人の指定がない"),
+            Self::MissingAutomation => (InvalidInput, None, "WMHを読む自動処理の担当の指定がない"),
+            Self::BadActor => (
+                InvalidInput,
+                None,
+                "操作する人の書き方が違う。名前は1行120字までで、前後に空白を置けない",
+            ),
+            Self::SourceNotYet => (
+                InvalidInput,
+                None,
+                "この形の発端は、今は扱えない。IDと、Turnの範囲だけの参照を渡す",
+            ),
+            Self::InitTakesNoActor => (InvalidInput, None, "initには、操作する人を渡せない"),
+            Self::OtherActor => (
+                NotPermitted,
+                Some(35),
+                "環境変数で渡された操作する人を、引数では替えられない",
+            ),
+            Self::OtherReader => (
+                NotPermitted,
+                Some(35),
+                "環境変数で渡された読む相手を、引数では替えられない",
+            ),
+            Self::ReaderNotAllowed => (NotPermitted, Some(11), "操作する人には使えない読む相手"),
+            Self::PersonByEnvironment => (InvalidInput, None, "人は、環境変数では渡せない"),
+            Self::NeedsPerson => (NeedsPerson, None, "人が本人として行うときだけできる"),
+            Self::ThreadOnlyCaptures => {
+                (NotPermitted, None, "担当のない会話にできるのは、投入だけ")
+            }
+            Self::NotConnected => (
+                NotPermitted,
+                None,
+                "WMHにつないでいない領域では、WMHのActorを使えない",
+            ),
+            Self::NameAfterConnect => (
+                NotPermitted,
+                None,
+                "WMHにつないだ領域では、名前だけの担当を使えない",
+            ),
+            Self::FirstLinkNotSelf => (
+                NotPermitted,
+                None,
+                "最初に結べるのは、操作する人が自分の名前を、自分のWMHのActorに結ぶときだけ",
+            ),
+            Self::AutomationAlreadySet => {
+                (InvalidInput, None, "自動処理の担当は、もう決まっている")
+            }
+            Self::NotFound => (NotFound, None, "その担当はいない"),
+            Self::AlreadyAdded => (Blocked, None, "同じ担当がもういる"),
+            Self::AlreadyLinked => (Blocked, None, "どちらかが、もう結ばれている"),
+            Self::KindDiffers => (Blocked, None, "人、エージェント、自動処理の種別が違う"),
+            Self::WrongKind => (InvalidInput, None, "担当の種別が、求められたものと違う"),
+            Self::KindUnknown => (Unavailable, None, "担当の種別を、WMHで確かめられない"),
+            Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
+            Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
+        }
+    }
+
+    pub fn code(self) -> Code {
+        self.facts().0
+    }
+
+    /// `docs/detail.md` の12章の番号
+    pub fn rule(self) -> Option<u8> {
+        self.facts().1
+    }
+
+    pub fn message(self) -> &'static str {
+        self.facts().2
+    }
+
+    /// 足りない項目の名前
+    pub fn missing(self) -> Option<&'static str> {
+        match self {
+            Self::MissingActor => Some("as"),
+            Self::MissingAutomation => Some("automation"),
+            _ => None,
+        }
+    }
+}
