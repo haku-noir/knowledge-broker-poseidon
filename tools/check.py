@@ -1,4 +1,4 @@
-"""検査を順に流す。使い方: python -I -B tools/check.py
+"""検査を流す。関係のない手順は、数を限って同時に流す。使い方: python -I -B tools/check.py
 一つでも失敗したら、終了コード1。標準のPythonだけで動く。
 語の一覧や作者のアドレスがない環境（CI）では、--without-words と --without-identity を付ける。"""
 import hashlib
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD_FLAGS = ("--without-words", "--without-identity")
@@ -130,16 +131,73 @@ def packages():
     return json.loads(out)["packages"]
 
 
+def output(args, cwd=ROOT):
+    """命令を流し、終了コードと、標準出力と標準エラーを合わせた文を返す"""
+    done = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    return done.returncode, done.stdout
+
+
 def command(*args):
-    """命令を流し、失敗を誤りにする手順"""
+    """命令を流し、失敗を誤りにする手順。手順は、誤りの一覧と、示す文を返す"""
     def step():
-        code = subprocess.run(args, cwd=ROOT).returncode
-        return [] if code == 0 else ["終了コード %d: %s" % (code, " ".join(args))]
+        code, text = output(args)
+        return ["終了コード %d: %s" % (code, " ".join(args))] if code else [], text
     return step
+
+
+def quiet(find):
+    """誤りの一覧だけを返す関数を、手順にする"""
+    return lambda: (find(), "")
 
 
 def script(path, *args):
     return command(sys.executable, "-I", "-B", "-X", "utf8", path, *args)
+
+
+def built(text):
+    """`cargo --message-format=json` の出力から、試験の実行ファイル（名前、パス、流すフォルダ）と、
+    ふつうの実行ファイル（名前からパス）"""
+    tests, programs = [], {}
+    for line in text.splitlines():
+        own = json.loads(line) if line.startswith("{") else {}
+        if own.get("reason") != "compiler-artifact" or not own["executable"]:
+            continue
+        if not own["profile"]["test"]:
+            programs[own["target"]["name"]] = own["executable"]
+            continue
+        folder = os.path.dirname(own["manifest_path"])
+        name = "%s %s（%s）" % (os.path.basename(folder), own["target"]["name"], own["target"]["kind"][0])
+        tests.append((name, own["executable"], folder))
+    return tests, programs
+
+
+def test_jobs(name, program, folder):
+    """実行ファイルの中の試験を、1件ずつ別のプロセスで流す手順。一つのプロセスの中で並べると、
+    互いに待って遅くなる。一覧を出さないもの（自分で `main` を持つ試験）は、全体で1件とする"""
+    code, text = output([program, "--list"], folder)
+    if code:
+        return [lambda: (["試験の一覧を出せない: " + name], text)]
+    names = [line[:-len(": test")] for line in text.splitlines() if line.endswith(": test")]
+    return [one_test(name, program, folder, own) for own in names] or [whole_test(name, program, folder)]
+
+
+def one_test(name, program, folder, own):
+    def step():
+        code, text = output([program, "--exact", own], folder)
+        # 名前が合わずに0件で終わったものを、通ったとみなさない
+        ran = re.search(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", text, re.M)
+        if code == 0 and ran and int(ran[1]) + int(ran[2]) == 1:
+            return [], ""
+        return ["試験: %s %s" % (name, own)], text
+    return step
+
+
+def whole_test(name, program, folder):
+    def step():
+        code, text = output([program], folder)
+        return (["試験: " + name], text) if code else ([], "")
+    return step
 
 
 def archive_problems():
@@ -148,7 +206,7 @@ def archive_problems():
     with tempfile.TemporaryDirectory() as tmp:
         there = os.path.join(tmp, "archive")
         shutil.copytree(here, there)
-        out = script(os.path.join(there, "make_sample.py"))()
+        out, text = script(os.path.join(there, "make_sample.py"))()
         names = [os.path.relpath(os.path.join(d, f), there)
                  for d, _, files in os.walk(os.path.join(there, "sample")) for f in files]
         for name in names + ["sample-origin.jsonl"]:
@@ -156,7 +214,8 @@ def archive_problems():
             if not os.path.isfile(kept) or read(made) != read(kept):
                 out.append("置いてある見本が、作り直したものと違う: " + name)
     sample = os.path.join(here, "sample")
-    return out + script(os.path.join(here, "check_archive.py"), sample, sample + "-origin.jsonl")()
+    found, more = script(os.path.join(here, "check_archive.py"), sample, sample + "-origin.jsonl")()
+    return out + found, text + more
 
 
 def read(path):
@@ -182,35 +241,60 @@ def changes(before, after):
 
 
 def steps(guard_flags):
-    guard = ("cargo", "run", "--locked", "-q", "-p", "repo-guard", "--")
+    """手順の名前と、その中身。中身は、どれも同時に流してよい。ビルドだけは、先に済ませる"""
+    code, text = output(("cargo", "test", "--locked", "--no-run",
+                         "--message-format=json-render-diagnostics"))
+    tests, programs = built(text)
+    shown = "\n".join(line for line in text.splitlines() if not line.startswith("{"))
+    build = lambda: (["ビルドできない"] if code else [], shown)
+    guard = programs.get("repo-guard", "repo-guard")
+    # 長くかかるものを先に始める
     return [
-        ("書式", command("cargo", "fmt", "--check")),
-        ("clippy", command("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")),
-        ("試験", command("cargo", "test", "--locked")),
-        ("この検査の試験", script("tools/test_check.py")),
-        ("写しの形", archive_problems),
-        ("約束の写し", script("contracts/bundle.py", "verify")),
-        ("ライセンス", lambda: license_problems(packages())),
-        ("判断の規則の部品", lambda: rules_problems(packages())),
-        ("repo-guard tree", command(*guard, "tree", *guard_flags)),
-        ("repo-guard history", command(*guard, "history", *guard_flags)),
+        ("ビルド", [build]),
+        ("repo-guard history", [command(guard, "history", *guard_flags)]),
+        ("clippy", [command("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")]),
+        ("試験", [] if code else [job for own in tests for job in test_jobs(*own)]),
+        ("文書の中の試験", [command("cargo", "test", "--locked", "--doc")]),
+        ("書式", [command("cargo", "fmt", "--check")]),
+        ("この検査の試験", [script("tools/test_check.py")]),
+        ("写しの形", [archive_problems]),
+        ("約束の写し", [script("contracts/bundle.py", "verify")]),
+        ("ライセンス", [quiet(lambda: license_problems(packages()))]),
+        ("判断の規則の部品", [quiet(lambda: rules_problems(packages()))]),
+        ("repo-guard tree", [command(guard, "tree", *guard_flags)]),
     ]
 
 
-def run(all_steps):
-    """手順を順に流し、終了コードを返す。失敗があっても、残りを流す"""
-    failed = []
-    before = snapshot()
-    for name, step in all_steps + [("ファイルを書き換えていないこと", lambda: changes(before, snapshot()))]:
+def workers():
+    """同時に流す数。PCを埋め尽くさないように、CPUの3分の1、多くても6つにする"""
+    return max(2, min(6, (os.cpu_count() or 1) // 3))
+
+
+def attempt(job):
+    try:
+        return job()
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        return [str(error)], ""
+
+
+def run(make_steps, limit):
+    """手順を、`limit` 個まで同時に流す。結果は、手順ごとにまとめて、並びの順に出す。
+    失敗があっても残りを流し、終了コードを返す"""
+    before, failed = snapshot(), []
+
+    def show(name, results):
         print("== " + name, flush=True)
-        try:
-            problems = step()
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
-            problems = [str(error)]
-        for problem in problems:
-            print("NG", problem, flush=True)
-        if problems:
+        for problems, text in results:
+            for line in [text.rstrip()] * bool(text.strip()) + ["NG " + own for own in problems]:
+                print(line, flush=True)
+        if any(problems for problems, _ in results):
             failed.append(name)
+
+    with ThreadPoolExecutor(limit) as pool:
+        waiting = [(name, [pool.submit(attempt, job) for job in jobs]) for name, jobs in make_steps()]
+        for name, jobs in waiting:
+            show("%s（%d件）" % (name, len(jobs)) if len(jobs) > 1 else name, [own.result() for own in jobs])
+    show("ファイルを書き換えていないこと", [attempt(quiet(lambda: changes(before, snapshot())))])
     print("NG: " + "、".join(failed) if failed else "OK", flush=True)
     return 1 if failed else 0
 
@@ -220,4 +304,4 @@ if __name__ == "__main__":
     unknown = [a for a in sys.argv[1:] if a not in GUARD_FLAGS]
     if unknown:
         sys.exit("使い方: python -I -B tools/check.py [--without-words] [--without-identity]")
-    sys.exit(run(steps(sys.argv[1:])))
+    sys.exit(run(lambda: steps(sys.argv[1:]), workers()))

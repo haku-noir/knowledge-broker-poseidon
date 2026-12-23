@@ -30,7 +30,7 @@ cargo run --manifest-path tools/repo-guard/Cargo.toml -- install --words <語の
 python -I -B tools/check.py
 ```
 
-書式、clippy、試験、写しの形、約束の写し、部品のライセンス、判断の規則の部品、`repo-guard tree` と `history` を順に流し、一つでも失敗すれば終了コード1です。語の一覧や作者のアドレスがない環境（CI）では、`--without-words` と `--without-identity` を付けます。
+書式、clippy、試験、写しの形、約束の写し、部品のライセンス、判断の規則の部品、`repo-guard tree` と `history` を、数を限って同時に流し、一つでも失敗すれば終了コード1です。試験は、1件ずつ別のプロセスで流します。語の一覧や作者のアドレスがない環境（CI）では、`--without-words` と `--without-identity` を付けます。
 
 ## フォルダ
 

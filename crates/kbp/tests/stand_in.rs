@@ -27,6 +27,10 @@ fn main() -> ExitCode {
     if program.file_stem().unwrap() == "wmh" {
         return stand_in(program.parent().unwrap());
     }
+    // 一覧はないので、全体で1件として流される（`tools/check.py`）
+    if std::env::args().any(|own| own == "--list") {
+        return ExitCode::SUCCESS;
+    }
     let tests: [fn(); 6] = [
         init_matches_the_example,
         a_wmh_actor_is_added_only_when_the_kind_is_known,

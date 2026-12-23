@@ -1,8 +1,13 @@
 """tools/check.py の試験。使い方: python -I -B tools/test_check.py"""
+import contextlib
+import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -87,6 +92,69 @@ class Files(unittest.TestCase):
         before = {"a": "1", "b": "2"}
         self.assertEqual(check.changes(before, dict(before)), [])
         self.assertEqual(len(check.changes(before, {"a": "9", "c": "3"})), 3)
+
+
+class Running(unittest.TestCase):
+    def run_steps(self, make, limit=3):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = check.run(make, limit)
+        return code, out.getvalue().splitlines()
+
+    def test_results_are_shown_in_order_whatever_ends_first(self):
+        first = threading.Event()
+
+        def slow():
+            self.assertTrue(first.wait(10))
+            return [], "遅い"
+
+        def quick():
+            first.set()
+            return [], "速い"
+
+        code, lines = self.run_steps(lambda: [("一", [slow]), ("二", [quick, quick])])
+        self.assertEqual((code, lines[:5]), (0, ["== 一", "遅い", "== 二（2件）", "速い", "速い"]))
+        self.assertEqual(lines[-1], "OK")
+
+    def test_one_failure_fails_the_whole_and_the_rest_still_runs(self):
+        def broken():
+            raise OSError("起動できない")
+
+        code, lines = self.run_steps(lambda: [("一", [broken]), ("二", [lambda: (["誤り"], "")]),
+                                              ("三", [lambda: ([], "済み")])])
+        self.assertEqual(code, 1)
+        for line in ["NG 起動できない", "NG 誤り", "済み"]:
+            self.assertIn(line, lines)
+        self.assertEqual(lines[-1], "NG: 一、二")
+
+    def test_only_so_many_run_at_once(self):
+        lock, now, most = threading.Lock(), [0], [0]
+
+        def job():
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+            time.sleep(0.01)
+            with lock:
+                now[0] -= 1
+            return [], ""
+
+        self.assertEqual(self.run_steps(lambda: [("一", [job] * 20)], 3)[0], 0)
+        self.assertEqual(most[0], 3)
+        self.assertTrue(2 <= check.workers() <= 6)
+
+    def test_a_test_that_did_not_run_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, passed in [("1 passed; 0 failed; 0 ignored;", True), ("0 passed; 0 failed; 1 ignored;", True),
+                                 ("0 passed; 0 failed; 0 ignored;", False), ("", False)]:
+                path = os.path.join(tmp, "one.py")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("print('test result: ok. %s')" % text)
+                # 実行ファイルの代わりに、Python に書いた文を流させる
+                with mock.patch.object(check, "output", side_effect=lambda args, cwd, real=check.output:
+                                       real([sys.executable, "-I", path], cwd)):
+                    problems, _ = check.one_test("架空", "program", tmp, "名前")()
+                self.assertEqual(problems == [], passed, text)
 
 
 if __name__ == "__main__":
