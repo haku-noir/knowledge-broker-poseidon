@@ -93,7 +93,10 @@ fn loosen(own: &mut Value) {
     }
     for (key, own) in own.as_object_mut().into_iter().flatten() {
         match (&**key, &mut *own) {
-            ("id" | "at" | "place" | "position" | "previous_place", Value::String(text)) => {
+            (
+                "id" | "at" | "place" | "position" | "previous_place" | "updated_at" | "created_at",
+                Value::String(text),
+            ) => {
                 *text = form(text);
             }
             ("objects" | "visibility" | "redacted", Value::Number(_)) => *own = 0.into(),

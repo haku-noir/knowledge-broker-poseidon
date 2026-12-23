@@ -136,6 +136,16 @@ impl Ref {
         matches!(self, Self::Unknown(text) if old(text))
     }
 
+    /// WMHかACZのものか。知らない種類も含む
+    pub fn is_foreign(&self) -> bool {
+        let whose = match self {
+            Self::Object { kind, .. } => kind.name(),
+            Self::Unknown(text) => text,
+            Self::Git { .. } => "",
+        };
+        whose.starts_with("wmh:") || whose.starts_with("acz:")
+    }
+
     pub fn is_git(&self) -> bool {
         match self {
             Self::Git { .. } => true,
@@ -219,6 +229,15 @@ impl Ref {
             (Some(at), Some(to)) => at.meets(to)?,
         };
         Some((how, differs))
+    }
+
+    /// 版、箇所、Gitのパスを除いた部分。DBの `refs` の `target` と同じ。形の分からないものでは空
+    pub fn target(&self) -> String {
+        match self {
+            Self::Object { kind, id, .. } => format!("{}/{id}", kind.name()),
+            Self::Git { repo, .. } => format!("git:{}", repo.0),
+            Self::Unknown(_) => String::new(),
+        }
     }
 
     /// 対象、版、箇所

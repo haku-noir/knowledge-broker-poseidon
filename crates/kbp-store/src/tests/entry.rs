@@ -4,12 +4,12 @@ use kbp_rules::change::{Operation, Outcome, Request};
 use kbp_rules::entry::{Capture, capture};
 use kbp_rules::ids::Ulid;
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::{Conversation, External, Scope};
+use kbp_rules::visibility::{Conversation, External, Reader, Scope};
 use serde_json::json;
 
 use super::change::{OP, applied, dump, fresh, id, owner, request, source};
 use super::*;
-use crate::{ChangeError, Done};
+use crate::{ChangeError, Done, Found};
 
 /// 発端と `refs` に、パス、見出し、形の分からない参照のある投入。文字には、どれも `目印` が入る
 pub fn put(store: &Store, op: Ulid, body: &str) -> Result<Done, ChangeError> {
@@ -118,4 +118,27 @@ fn kbp_2_words_are_only_in_texts_and_entries_never_change() {
         assert!(conn.execute(edit, []).is_err(), "{edit}");
     }
     assert!(dump(&store) == before);
+}
+
+/// 文字を消した投入も開ける。全体を消した参照も、参照の形で返る
+#[test]
+fn an_entry_with_erased_words_can_be_read() {
+    let dir = TempDir::new("capture-erased");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let entry = applied(put(&store, fresh(), "目印。")).items[0].obj;
+    let erase = "UPDATE texts SET body = '［消去］', erasures = 1 WHERE body LIKE '%目印%'";
+    raw(&root).execute(erase, []).unwrap();
+    let read = store.view(&Reader::AnyAi, |view| view.entry(entry.id()));
+    let Ok(Found::Shown(own)) = read else {
+        panic!("開けない");
+    };
+    let refs: Vec<String> = own.refs.iter().map(Ref::to_string).collect();
+    let git = "git:1111aaaa@2222bbbb:［消去］#［消去］";
+    let task = "wmh:task/01QAP4EMF01XGQQACED87M4S8Q";
+    assert_eq!(refs, ["erased:［消去］", git, task]);
+    assert_eq!(
+        (&*own.body, own.source.unwrap().to_string()),
+        ("［消去］", "erased:［消去］".into())
+    );
 }

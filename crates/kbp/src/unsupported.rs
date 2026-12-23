@@ -3,12 +3,9 @@
 use crate::refusal::Refusal;
 
 const OPERATIONS: &[&str] = &[
-    "resolve",
-    "show",
     "search",
     "match",
     "open",
-    "links",
     "kinds",
     "inbox",
     "proposal show",

@@ -558,6 +558,17 @@ impl Conversation {
         let first = lines.next().ok_or(Rejected::EmptyConversation)?;
         Ok(Self::Lines(first, lines.collect()))
     }
+
+    /// その値のものを読むと、会話の今の値より厳しくなるか。渡されていなければ、分からないので偽
+    pub fn would_tighten(&self, ai: &Ai) -> bool {
+        match self {
+            Self::NoFile => false,
+            Self::Lines(first, rest) => {
+                let now = rest.iter().fold(first.clone(), |sum, own| sum.combine(own));
+                now.combine(ai) != now
+            }
+        }
+    }
 }
 
 /// 書いたものの値：自分の値、元にした資料、会話の値のすべての行を合わせる。

@@ -59,7 +59,7 @@ fn knowledge(number: u128, version: u32) -> Obj {
 
 /// 消す操作は、まだない。記録に書いてから、文章の一部を消して確定する。その部分がなければ偽
 fn redact(store: &Store, text: Ulid, part: &str) -> bool {
-    let (_lock, mut conn) = store.hold().unwrap();
+    let (_lock, mut conn) = store.hold(false).unwrap();
     let mut after = After::ready(&mut conn, store, fresh(), Time(NOW), false).unwrap();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate);
     let tx = tx.unwrap();

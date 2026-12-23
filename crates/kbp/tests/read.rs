@@ -1,0 +1,465 @@
+//! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。
+//!
+//! 知識、変更案、資料、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
+//! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`：取り込み元
+//! - `resolve.lost-version`：知識。`resolve.old-refs`：旧い参照の対応表
+//! - `links.ok`、`links.other-version`、`links.restricted`、`links.codex`、`links.commit`：知識と変更案
+//! - `show.value-file-failed`：知識
+//!
+//! `resolve.ok`、`links.range`、`links.thread` は、投入と、ほかの製品の分だけを残して流す。
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
+use common::world::{self, ADMIN, AGENT, AUTOMATION};
+use common::{Caller, Place};
+use serde_json::{Value, json};
+
+const THREAD: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A";
+const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
+const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
+/// 例の投入
+const E1: &str = "kbp:entry/01QAP87FN0Q6P07CZBS9Y0ENJE";
+const AI_FILE: (&str, &str) = ("KBP_AI", "@run/thread-K/ai.jsonl");
+
+fn place() -> Place {
+    let place = Place::new();
+    world::connected(&place);
+    world::read_from_peer(&place, TURN, None);
+    place
+}
+
+fn agent<'a>(place: &'a Place, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", reader)])
+}
+
+fn capture(own: &Caller, input: Value) -> String {
+    let made = own.ok("capture", &[], Some(&input.to_string()));
+    made["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+/// 例から、投入の要らないものを除く。`keep` は、残す参照の始まり
+fn only(name: &str, keep: &[&str]) -> Value {
+    let mut own = example(name);
+    let kept = |own: &Value| {
+        keep.iter()
+            .any(|head| own.as_str().unwrap().starts_with(head))
+    };
+    own["argv"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|own| !own.as_str().unwrap().contains(":") || kept(own) || own == ADMIN);
+    let data = &mut own["stdout"]["data"];
+    if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
+        items.retain(|own| kept(&own["ref"]));
+    }
+    let results = data.get_mut("results").and_then(Value::as_array_mut);
+    for result in results.into_iter().flatten() {
+        result["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|own| kept(&own["ref"]));
+        result["restricted"] = json!([]);
+    }
+    own["stdout"]["more"]["withheld"] = json!(0);
+    if let Some(lines) = own["ai_file"]["after"].as_array_mut() {
+        lines.retain(|own| own["ref"].is_null() || kept(&own["ref"]));
+    }
+    own
+}
+
+#[test]
+fn reading_matches_the_examples() {
+    let place = place();
+    let mut shown = example("show.entry");
+    let body = shown["stdout"]["data"]["items"][0]["detail"]["body"].clone();
+    let writer = agent(&place, "ai:claude").set("KBP_SOURCE", TURN);
+    let entry = capture(
+        &writer,
+        json!({"body": body, "refs": [TURN], "basis": [TURN]}),
+    );
+    let entry = [(E1, &*entry)];
+    // 発端は、次の約束の束で形に入る
+    shown["stdout"]["data"]["items"][0]["detail"]["source"] = json!(TURN);
+    let own = place.with(&[]);
+    same_with_file(&own, &replaced(&shown, &entry));
+    let missing = "kbp:knowledge/01QAP32P703NMFZYR0R9TQ9C5T";
+    same_with_file(
+        &own,
+        &replaced(&only("resolve.ok", &["kbp:entry", "wmh:", missing]), &entry),
+    );
+    same_with_file(
+        &own,
+        &replaced(&only("links.range", &["kbp:entry", "acz:"]), &entry),
+    );
+    same(
+        &own,
+        &replaced(&only("links.thread", &["kbp:entry", "acz:"]), &entry),
+    );
+}
+
+/// 開けないものは、件ごとに分かる。1件の失敗で、全体は断らない
+#[test]
+fn each_reference_gets_its_own_answer() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let entry = capture(&own, json!({"body": "気づき"}));
+    let place_in = format!("{entry}#line=1");
+    let expected = [
+        (&*entry, "ok"),
+        (&place_in, "ok"),
+        (&entry, "ok"),
+        ("kbp:entry/01QAP30VM0NM418HTA2QJPQM4A", "not_found"),
+        (THREAD, "foreign"),
+        ("wmh:new/1", "foreign"),
+        ("git:1111aaaa@2222bbbb:a.md", "unavailable"),
+        ("git:名前@2222bbbb", "unavailable"),
+        ("wp:goal/g-1", "unavailable"),
+        ("x-0123456789abcdef", "unavailable"),
+        ("kbp:source/01QAP30VM0NM418HTA2QJPQM4A@1", "not_found"),
+        ("new:kind/1", "not_found"),
+        ("kbp:entry/x", "not_found"),
+    ];
+    let refs = expected.map(|(own, _)| own);
+    for op in ["resolve", "show"] {
+        let got = own.ok(op, &refs, None);
+        let items = got["data"]["items"].as_array().unwrap().iter();
+        let items: Vec<_> = items
+            .map(|own| {
+                (
+                    own["ref"].as_str().unwrap(),
+                    own["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(items, expected);
+        for item in got["data"]["items"].as_array().unwrap() {
+            assert_eq!(item["status"] == "unavailable", item["note"].is_string());
+            assert_eq!(
+                item["status"] == "ok" && op == "show",
+                item["detail"].is_object()
+            );
+        }
+        own.ok(op, &["wp:a"; 50], None);
+        own.refused(op, &["wp:a"; 51], None, "invalid_input");
+        own.refused(op, &[], None, "invalid_input");
+        let error = own.refused(op, &["wp:a", "目印"], None, "invalid_input");
+        assert!(!error.to_string().contains("目印"));
+    }
+}
+
+fn lines(own: &Caller) -> Vec<(Value, Value)> {
+    let all = ai_file(own).into_iter();
+    all.skip(1)
+        .map(|own| (own["ref"].clone(), own["ai"].clone()))
+        .collect()
+}
+
+/// KBP-28、KBP-36。返したものの値だけを、返す前に書き足す。一覧で会話を厳しくするものは、分けて書かない
+#[test]
+fn kbp_36_lists_never_tighten_the_conversation() {
+    let place = place();
+    let plain = agent(&place, "ai:claude").set("KBP_SOURCE", TURN);
+    let open = json!({"all": "allow", "except": {}});
+    let codex = json!({"all": "allow", "except": {"codex": "deny"}});
+    let one = capture(&plain, json!({"body": "広い"}));
+    let two = capture(&plain, json!({"body": "狭い", "ai": codex}));
+    let own = plain.clone().set(AI_FILE.0, AI_FILE.1);
+    let start = |ai: &Value| write_ai_file(&own, &[json!({"ai": ai})]);
+    let listed = |got: &Value| {
+        let own = &got["data"]["results"][0];
+        [&own["items"], &own["restricted"]].map(|own| {
+            own.as_array()
+                .unwrap()
+                .iter()
+                .map(|own| own["ref"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let (both, none) = (vec![one.clone(), two.clone()], Vec::<String>::new());
+
+    start(&open);
+    assert_eq!(
+        listed(&own.ok("links", &[TURN], None)),
+        [vec![one.clone()], vec![two.clone()]]
+    );
+    assert_eq!(lines(&own), [(json!(one), open.clone())]);
+    let codexs = agent(&place, "ai:codex").set(AI_FILE.0, AI_FILE.1);
+    let got = codexs.ok("links", &[TURN], None);
+    assert_eq!(
+        (listed(&got), &got["more"]["withheld"]),
+        ([vec![one.clone()], none.clone()], &json!(1))
+    );
+    start(&open);
+    assert_eq!(
+        listed(&own.ok("links", &[TURN, "--show-restricted"], None)),
+        [both.clone(), none.clone()]
+    );
+    assert_eq!(
+        lines(&own),
+        [(json!(one), open.clone()), (json!(two), codex.clone())]
+    );
+    // もう同じ制限のある会話では、分けない
+    start(&codex);
+    assert_eq!(
+        listed(&own.ok("links", &[TURN], None)),
+        [both.clone(), none.clone()]
+    );
+    // 指定がなければ分けず、挙げるように知らせる
+    let got = plain.ok("links", &[TURN], None);
+    assert_eq!(
+        (listed(&got), &got["warnings"][0]["ref"]),
+        ([both.clone(), none.clone()], &json!(two))
+    );
+    assert_eq!(got["warnings"][0]["code"], "cite_source");
+
+    // 書き足せなければ、制限のあるものは返さない
+    let file = place.dir.join("run/thread-K/ai.jsonl");
+    let failed = |ruin: &dyn Fn()| {
+        start(&open);
+        ruin();
+        let before = fs::read(&file).ok();
+        let got = own.ok("show", &[&one, &two], None);
+        let state = [0, 1].map(|at| got["data"]["items"][at]["status"].clone());
+        assert_eq!(state, [json!("ok"), json!("unavailable")]);
+        assert_eq!(got["warnings"][0]["code"], "value_file_failed");
+        assert!(!got.to_string().contains("狭い"));
+        for args in [vec![TURN], vec![TURN, "--show-restricted"]] {
+            let got = own.ok("links", &args, None);
+            assert_eq!(listed(&got), [vec![one.clone()], vec![two.clone()]]);
+            assert_eq!(got["warnings"][0]["code"], "value_file_failed");
+        }
+        assert_eq!(fs::read(&file).ok(), before);
+    };
+    let read_only = |on| {
+        let mut own = fs::metadata(&file).unwrap().permissions();
+        own.set_readonly(on);
+        fs::set_permissions(&file, own).unwrap();
+    };
+    failed(&|| fs::write(&file, "{\"ai\":").unwrap());
+    failed(&|| fs::remove_file(&file).unwrap());
+    failed(&|| read_only(true));
+    read_only(false);
+    // 最後の行に改行がなくても、次の行とつながらない
+    fs::write(&file, json!({"ai": open}).to_string()).unwrap();
+    own.ok("show", &[&two], None);
+    assert_eq!(lines(&own), [(json!(two), codex)]);
+    // 人が読むときは、書かない
+    let person = place.with(&[AI_FILE]);
+    let before = fs::read(&file).unwrap();
+    person.ok("show", &["--as", ADMIN, "--for", "human", &two], None);
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+/// KBP-28。複数のプロセスが同じファイルに同時に足しても、行が欠けない
+#[test]
+fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
+    let place = place();
+    let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
+    write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    let entries: Vec<String> = (0..12)
+        .map(|at| capture(&own, json!({"body": format!("気づき{at}")})))
+        .collect();
+    let refs: Vec<&str> = entries.iter().map(|own| &**own).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    assert_eq!(own.ok("show", &refs, None)["warnings"], json!([]));
+                }
+            });
+        }
+    });
+    let mut counts = BTreeMap::new();
+    for (own, _) in lines(&own) {
+        *counts.entry(own.as_str().unwrap().to_owned()).or_insert(0) += 1;
+    }
+    assert_eq!(counts, entries.into_iter().map(|own| (own, 36)).collect());
+}
+
+/// KBP-11。値の違う投入を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも出ない
+#[test]
+fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
+    let place = place();
+    let mut seed = 20_301_u64;
+    let mut roll = move |most: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % most
+    };
+    let providers = ["claude", "codex", "agy"];
+    let writer = agent(&place, "ai:claude");
+    let mut entries = Vec::new();
+    for at in 0..30 {
+        // 三つと、後から増えたものに、それぞれ送れるか
+        let allowed = [0; 4].map(|_| roll(3) > 0);
+        let name = |own: bool| if own { "allow" } else { "deny" };
+        let except: BTreeMap<_, _> = providers.into_iter().zip(allowed.map(name)).collect();
+        let mark = format!("目印{at:02}");
+        let mut input = json!({
+            "body": format!("{mark}の題。{mark}の本文"), "ai": {"all": name(allowed[3]), "except": except},
+            "refs": [format!("new:{mark}"), format!("git:1111aaaa@2222bbbb:{mark}.md")],
+        });
+        if roll(2) == 0 {
+            input["basis"] = json!([TURN]);
+        }
+        let entry = capture(
+            &writer
+                .clone()
+                .set("KBP_SOURCE", &format!("{THREAD}#{mark}")),
+            input,
+        );
+        entries.push((entry, mark, allowed));
+    }
+    let refs: Vec<&str> = entries.iter().map(|(own, ..)| &**own).collect();
+    let conversations = [
+        json!({"all": "allow"}),
+        json!({"all": "allow", "except": {"codex": "deny"}}),
+        json!({"all": "deny", "except": {"claude": "allow"}}),
+    ];
+    let (mut hidden, mut seen) = (0, 0);
+    for _ in 0..60 {
+        let reader = ["ai:claude", "ai:codex", "ai:agy", "ai:new", "ai", "index"][roll(6)];
+        let may = |allowed: &[bool; 4]| match reader {
+            "ai" => allowed.iter().all(|own| *own),
+            "index" => allowed.iter().any(|own| *own),
+            own => {
+                allowed[providers
+                    .iter()
+                    .position(|name| own.ends_with(name))
+                    .unwrap_or(3)]
+            }
+        };
+        let mut own = agent(&place, reader);
+        if reader == "index" {
+            own = own.set("KBP_ACTOR", AUTOMATION);
+        }
+        write_ai_file(&own, &[json!({"ai": conversations[roll(3)]})]);
+        if roll(4) > 0 {
+            own = own.set(AI_FILE.0, AI_FILE.1);
+        }
+        let op = ["show", "resolve", "links"][roll(3)];
+        let mut args = vec![op];
+        match op {
+            "links" => args.extend([THREAD, TURN, "new:目印"]),
+            _ => args.extend(&refs),
+        }
+        if op == "links" && roll(2) == 0 {
+            args.push("--show-restricted");
+        }
+        if roll(2) == 0 {
+            args.push("--json");
+        }
+        let out = own.run(&args, None);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let told = out.stdout + &out.stderr;
+        for (entry, mark, allowed) in &entries {
+            match may(allowed) {
+                true if op != "links" => {
+                    assert!(told.contains(mark), "{reader} {args:?} {entry}");
+                    seen += 1;
+                }
+                true => {}
+                false => {
+                    assert!(!told.contains(mark), "{reader} {args:?} {told}");
+                    // 逆引きでは、参照も出さない
+                    assert!(op != "links" || !told.contains(entry), "{reader} {told}");
+                    hidden += 1;
+                }
+            }
+        }
+    }
+    assert!(hidden > 300 && seen > 300, "{hidden} {seen}");
+}
+
+/// DBと控えのフォルダの、すべてのファイルの中身。共有メモリと、空のWALは除く
+fn files(place: &Place) -> BTreeMap<String, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    let folder = place.db().parent().unwrap().to_owned();
+    for folder in [folder.clone(), folder.join("backups")] {
+        for own in fs::read_dir(folder).unwrap() {
+            let path = own.unwrap().path();
+            let name = path.to_string_lossy().into_owned();
+            if path.is_dir() || name.ends_with("-shm") {
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap_or_default();
+            if !(bytes.is_empty() && name.ends_with("-wal")) {
+                all.insert(name, bytes);
+            }
+        }
+    }
+    all
+}
+
+/// 読む操作と `--dry-run` は、DB、控え、控えの後の記録、会話の値のファイルを、1バイトも変えない
+#[test]
+fn reading_and_trying_change_nothing() {
+    let place = place();
+    let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
+    let entry = capture(&agent(&place, "ai:claude"), json!({"body": "気づき"}));
+    write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    let before = (files(&place), ai_file(&own));
+
+    let person = place.with(&[]);
+    let to = place.path("elsewhere");
+    fs::create_dir(&to).unwrap();
+    let dry = |own: &Caller, op: &str, args: &[&str]| {
+        own.ok(op, &[args, &["--op", OP, "--dry-run"]].concat(), None)
+    };
+    let key = format!("{}{}", "sk-ant-", "a1B2".repeat(6));
+    let tried = dry(&own, "capture", &["--body", "試し", "--basis", &entry]);
+    let error = own.refused("capture", &["--body", &key, "--dry-run"], None, "blocked");
+    assert_eq!(error["rule"], "KBP-30");
+    let made = dry(&person, "backup create", &["--as", ADMIN]);
+    let copied = dry(&person, "backup create", &["--as", ADMIN, "--to", &to]);
+    own.refused(
+        "backup create",
+        &["--to", &to, "--dry-run"],
+        None,
+        "needs_person",
+    );
+    person.refused(
+        "backup create",
+        &["--as", ADMIN, "--to", &place.path("none"), "--dry-run"],
+        None,
+        "invalid_input",
+    );
+    assert_eq!((files(&place), ai_file(&own)), before);
+    assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+
+    person.ok("resolve", &["--as", ADMIN, "--for", "human", &entry], None);
+    own.ok("links", &[&entry], None);
+    assert_eq!(files(&place), before.0);
+
+    // 試した操作IDは、使ったことにならない。試したのと同じ形の返事になる
+    let real = own.ok(
+        "capture",
+        &["--body", "試し", "--basis", &entry, "--op", OP],
+        None,
+    );
+    let part = |own: &Value| {
+        (
+            own["data"]["items"][0]["ai"].clone(),
+            own["data"]["items"][0]["state"].clone(),
+        )
+    };
+    assert_eq!(part(&real), part(&tried));
+    let again = dry(&own, "capture", &["--body", "試し", "--basis", &entry]);
+    assert_eq!(again["data"], real["data"]);
+    let backup = person.ok("backup create", &["--as", ADMIN], None);
+    let keys = |own: &Value| {
+        own["data"]["backup"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!((keys(&backup), keys(&backup)), (keys(&made), keys(&copied)));
+    assert_eq!(made["data"]["backup"]["objects"], 1);
+}

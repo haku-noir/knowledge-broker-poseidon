@@ -44,6 +44,7 @@ fn request(operation: Operation, given: Given) -> Request {
         source: None,
         at: Time(1),
         secret_checked: false,
+        dry_run: false,
     }
 }
 

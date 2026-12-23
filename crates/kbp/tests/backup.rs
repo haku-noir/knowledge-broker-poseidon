@@ -183,12 +183,9 @@ fn backups_show_who_made_them_even_without_the_database() {
     place
         .with(&[("KBP_ACTOR", "name:係")])
         .ok("backup create", &[], None);
-    own.refused(
-        "backup create",
-        &["--as", &me, "--dry-run"],
-        None,
-        "unsupported",
-    );
+    // 試すだけなら、下の一覧は増えない
+    let dry = own.ok("backup create", &["--as", &me, "--dry-run"], None);
+    assert_eq!(dry["data"]["backup"]["by"], me);
     own.refused(
         "backup create",
         &["--as", &me, "--to", "相対"],

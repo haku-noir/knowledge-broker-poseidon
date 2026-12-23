@@ -83,6 +83,8 @@ pub struct Request {
     pub at: Time,
     /// 秘密らしい文字列を、秘密ではないと確かめたか
     pub secret_checked: bool,
+    /// 決めて当て、返事を作るだけで、確定しない
+    pub dry_run: bool,
 }
 
 /// `texts` の行

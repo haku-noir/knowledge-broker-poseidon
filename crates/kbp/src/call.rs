@@ -62,8 +62,8 @@ impl Call {
     pub fn run(&self) -> Result<Reply, Refusal> {
         let done = match self.args.operation.run {
             Run::Version => return Ok(ops::version()),
-            Run::Change(_) if self.args.dry_run() => {
-                let message = "この操作の --dry-run は、この版では扱えない";
+            Run::Change(_) if self.args.dry_run() && self.args.operation.name == "init" => {
+                let message = "init の --dry-run は、この版では扱えない";
                 return Err(Refusal::new("unsupported", message));
             }
             Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
@@ -137,6 +137,7 @@ impl Call {
             source: self.source(&mut NewIds::new(at)?)?,
             at,
             secret_checked: self.args.has(SECRET_CHECKED),
+            dry_run: self.args.dry_run(),
         })
     }
 

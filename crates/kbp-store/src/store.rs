@@ -154,7 +154,9 @@ impl Store {
     /// 最初の返事を返す（KBP-5）。
     ///
     /// `input` は、入力の内容。発端、経路、会話の値、秘密ではないと確かめた印、WMHで確かめた
-    /// 種別は、送り直すときに変わり得るので入れない
+    /// 種別は、送り直すときに変わり得るので入れない。
+    ///
+    /// `dry_run` なら、同じように決めて当て、返事を作るが、確定しない
     pub fn change<E: Into<ChangeError>>(
         &self,
         request: &Request,
@@ -162,7 +164,7 @@ impl Store {
         decide: impl FnOnce(&Now) -> Result<Outcome, E>,
     ) -> Result<Done, ChangeError> {
         let named = request.given.named()?;
-        let (done, warnings) = self.locked(request.op, request.at, |tx| {
+        let work = |tx: &Transaction| {
             let mut actors = read_actors(tx)?;
             let caller = actors.caller(named, request.checked)?;
             let (by, key) = (
@@ -182,7 +184,11 @@ impl Store {
             crate::stop::at("change:decided");
             let (reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
             Ok((Done::Applied(reply), tightened))
-        })?;
+        };
+        let (done, warnings) = match request.dry_run {
+            true => (self.tried(work)?, Vec::new()),
+            false => self.locked(request.op, request.at, work)?,
+        };
         Ok(match done {
             Done::Applied(reply) => Done::Applied(Reply { warnings, ..reply }),
             Done::Replayed(reply) => Done::Replayed(Reply { warnings, ..reply }),
@@ -238,8 +244,8 @@ impl Store {
         })
     }
 
-    /// 鍵を取って、書く接続を開く
-    pub(crate) fn hold(&self) -> Result<(Lock, Connection), StoreError> {
+    /// 鍵を取って、書く接続を開く。`dry_run` なら、閉じるときも、DBのファイルを変えない
+    pub(crate) fn hold(&self, dry_run: bool) -> Result<(Lock, Connection), StoreError> {
         if !exists(&self.folder)? {
             return Err(StoreError::Missing);
         }
@@ -247,7 +253,21 @@ impl Store {
         let lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
         #[cfg(test)]
         crate::stop::at("change:locked");
-        Ok((lock, self.open_to_write(deadline)?))
+        let conn = self.open_to_write(deadline)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, dry_run)?;
+        Ok((lock, conn))
+    }
+
+    /// `work` を行い、確定せずに取り消す。控えも、控えの後の記録も、作らない
+    fn tried<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
+    ) -> Result<T, ChangeError> {
+        let (_lock, mut conn) = self.hold(true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (done, _) = work(&tx)?;
+        tx.rollback()?;
+        Ok(done)
     }
 
     /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
@@ -260,7 +280,7 @@ impl Store {
         at: Time,
         work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
     ) -> Result<(T, Vec<Warning>), ChangeError> {
-        let (_lock, mut conn) = self.hold()?;
+        let (_lock, mut conn) = self.hold(false)?;
         let due = self.backup_due(at);
         let mut after = After::ready(&mut conn, self, op, at, due)?;
         if due && self.back_up_today(op, at, after.note()).is_err() {

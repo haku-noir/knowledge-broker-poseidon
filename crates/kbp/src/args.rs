@@ -163,7 +163,10 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
             .iter()
             .map(|name| switch(name).long(long(name))),
     );
-    let own = own.args(operation.target.map(|name| Arg::new(name).required(true)));
+    let own = own.args(operation.target.map(|name| {
+        let most = if operation.many { usize::MAX } else { 1 };
+        Arg::new(name).required(true).num_args(1..=most)
+    }));
     match operation.run {
         Run::Change(_) | Run::Restore(_) => own.args([DRY_RUN, SECRET_CHECKED].map(switch)),
         _ => own,

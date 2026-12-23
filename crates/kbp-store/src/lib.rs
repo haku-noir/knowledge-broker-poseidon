@@ -1,7 +1,7 @@
 //! 原本のDBを作る所と開く所、場所と設定、一つの変更をまとめて保存する所、控えと、
 //! 控えの後の記録、控えから戻す所、変化を読む所（docs/detail.md 2章・3章・9章）。
 //!
-//! 環境変数は読まない。場所は、呼ぶ側が値で渡す。
+//! 読む相手に送れるものだけを読む所もある（8章）。環境変数は読まない。場所は、呼ぶ側が値で渡す。
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +17,7 @@ mod schema;
 mod scopes;
 mod store;
 mod value;
+mod view;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -39,6 +40,7 @@ pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};
 pub use value::GivenAi;
+pub use view::{Entry, Found, Linked, View};
 
 /// DBの形の版
 pub const SCHEMA_VERSION: u32 = 1;

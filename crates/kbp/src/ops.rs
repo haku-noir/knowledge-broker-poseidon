@@ -2,8 +2,11 @@
 
 mod backup;
 mod capture;
+mod read;
 
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
+use kbp_rules::change::Change;
+use kbp_rules::reason::Reason;
 use kbp_rules::setup::{self, First, Link, NewActor};
 use kbp_store::{CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root};
 use serde_json::{Value, json};
@@ -34,6 +37,8 @@ pub struct Operation {
     pub flags: &'static [&'static str],
     /// 指定の名前を付けずに渡す、対象の呼び名
     pub target: Option<&'static str>,
+    /// 対象を、並べて渡せるか
+    pub many: bool,
 }
 
 /// 何も渡せない操作
@@ -44,6 +49,7 @@ const PLAIN: Operation = Operation {
     lists: &[],
     flags: &[],
     target: None,
+    many: false,
 };
 
 pub const OPERATIONS: &[Operation] = &[
@@ -79,6 +85,28 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(capture::capture),
         texts: &["body", "ai", "external"],
         lists: &["refs", "basis"],
+        ..PLAIN
+    },
+    Operation {
+        name: "resolve",
+        run: Run::Read(read::resolve),
+        target: Some(read::REFS),
+        many: true,
+        ..PLAIN
+    },
+    Operation {
+        name: "show",
+        run: Run::Read(read::show),
+        target: Some(read::REFS),
+        many: true,
+        ..PLAIN
+    },
+    Operation {
+        name: "links",
+        run: Run::Read(read::links),
+        flags: &["same_version", "show_restricted"],
+        target: Some(read::REFS),
+        many: true,
         ..PLAIN
     },
     Operation {
@@ -132,7 +160,7 @@ fn init(call: &Call) -> Result<Reply, Refusal> {
             automation: call.checked(automation, &nobody),
         },
         (None, Some(_), None) => {
-            return Err(kbp_rules::reason::Reason::MissingAutomation.into());
+            return Err(Reason::MissingAutomation.into());
         }
         (None, None, automation) => {
             let field = automation.map_or("admin_name", |_| "admin");
@@ -197,10 +225,13 @@ fn actor_add(call: &Call) -> Result<Reply, Refusal> {
     };
     let request = call.request(Some(&actors))?;
     let mut ids = NewIds::new(request.at)?;
+    let mut made = Vec::new();
     let done = store.change(&request, &input, |now| {
-        setup::add(&mut || ids.next(), &request, &now.actors, &now.caller, &new)
+        let own = setup::add(&mut || ids.next(), &request, &now.actors, &now.caller, &new)?;
+        made.clone_from(&own.changes);
+        Ok::<_, Reason>(own)
     })?;
-    changed(&store, done)
+    changed(&store, done, &made)
 }
 
 fn actor_link(call: &Call) -> Result<Reply, Refusal> {
@@ -222,13 +253,14 @@ fn actor_link(call: &Call) -> Result<Reply, Refusal> {
     let done = store.change(&request, &input, |now| {
         setup::link(&request, &now.actors, &now.caller, &link)
     })?;
-    changed(&store, done)
+    changed(&store, done, &[])
 }
 
-/// 担当の変更の返事。担当には、版も更新番号もない
-fn changed(store: &Store, done: Done) -> Result<Reply, Refusal> {
+/// 担当の変更の返事。担当には、版も更新番号もない。`made` は、確定しなくても名前を示せるように渡す
+fn changed(store: &Store, done: Done, made: &[Change]) -> Result<Reply, Refusal> {
     let (Done::Applied(own) | Done::Replayed(own)) = done;
-    let actors = store.actors()?;
+    let mut actors = store.actors()?;
+    actors.apply(made);
     let items = own.items.iter().map(|own| {
         json!({"ref": actor(&actors, own.obj.id()), "state": "active", "version": null,
                "rev": null, "made": own.made})

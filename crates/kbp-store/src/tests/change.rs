@@ -75,6 +75,7 @@ pub fn request(operation: Operation, by: Option<Claim>) -> Request {
         source: Some(source("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5")),
         at: Time(1_797_000_000_000),
         secret_checked: false,
+        dry_run: false,
     }
 }
 

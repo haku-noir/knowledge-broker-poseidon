@@ -81,7 +81,9 @@ fn every_other_operation_of_the_contract_is_unsupported() {
     let ops = contract("kbp-io/ops.json");
     for own in ops["ops"].as_array().unwrap() {
         let op = own["op"].as_str().unwrap();
-        if ["version", "init", "capture"].contains(&op) || op.starts_with("backup ") {
+        if ["version", "init", "capture", "resolve", "show", "links"].contains(&op)
+            || op.starts_with("backup ")
+        {
             continue;
         }
         let error = place
@@ -366,12 +368,8 @@ fn actors_are_added_by_a_person_and_listed() {
     let error = own.refused("actor add", &add, None, "invalid_input");
     assert_eq!(error["missing"][0]["field"], "as");
     let add = [&["--as", &*me][..], &add].concat();
-    own.refused(
-        "actor add",
-        &[&add[..], &["--dry-run"]].concat(),
-        None,
-        "unsupported",
-    );
+    let dry = own.ok("actor add", &[&add[..], &["--dry-run"]].concat(), None);
+    assert_eq!(dry["data"]["items"][0]["ref"], "name:係");
     own.ok("actor add", &add, None);
     // KBP-40
     let error = own.refused("actor add", &add, None, "blocked");

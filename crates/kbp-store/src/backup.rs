@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use kbp_rules::actors::{By, Name};
+use kbp_rules::actors::{Actors, By, Caller, Name, Origin};
 use kbp_rules::backup::{Local, Made, Maker, expired, maker};
 use kbp_rules::change::Request;
 use kbp_rules::ids::{Time, Ulid};
@@ -15,7 +15,7 @@ use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::after::{After, Read};
+use crate::after::{After, Read, known};
 use crate::change::{
     Key, apply, broken, by_kind, id, id_or_none, millis, read_actors, read_by, seen, write,
 };
@@ -203,7 +203,7 @@ impl Store {
     /// 控えの場所に作るときは、原本に操作を残さず、再送は、控えの中の操作IDで見分ける
     pub fn back_up(&self, request: &Request, to: Option<&Path>) -> Result<BackedUp, ChangeError> {
         let named = request.given.named()?;
-        let (_lock, mut conn) = self.hold()?;
+        let (_lock, mut conn) = self.hold(request.dry_run)?;
         let mut actors = read_actors(&conn)?;
         let caller = actors.caller(named, request.checked)?;
         let maker = maker(&caller, to.is_some())?;
@@ -233,15 +233,17 @@ impl Store {
         }
         // 始めてよいかは、写さないときも確かめる
         let begun = actors.begin(&caller, request)?;
+        if request.dry_run {
+            let backup = self.planned(request, &actors, &caller, maker, &conn, to)?;
+            let warnings = Vec::new();
+            return Ok(BackedUp { backup, warnings });
+        }
         let mut after = After::ready(&mut conn, self, request.op, request.at, true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op = request.op.to_string();
         let names = match (to, place) {
             (Some(to), Some(place)) => {
-                // 途中で止まった写しが残した名前も、使わない
-                let sql = "SELECT 1 FROM copies WHERE place = ?1 AND name = ?2";
-                let taken = |name: &str| Ok(tx.prepare(sql)?.exists([&place, name])?);
-                let name = free_name(to, (self.local)(request.at), taken)?;
+                let name = self.copy_name(&tx, to, request.at)?;
                 apply(&tx, request, &key, caller.by, begun, None)?;
                 let sql = "INSERT INTO copies(op_id, kind, place, name, at, generation, who)
                            SELECT ?1, 'backup', ?2, ?3, ?4, generation, ?5 FROM meta";
@@ -276,6 +278,54 @@ impl Store {
         after.told(&conn)?;
         let warnings = after.warnings;
         Ok(BackedUp { backup, warnings })
+    }
+
+    /// 写す先での名前。途中で止まった写しが残した名前も、使わない
+    fn copy_name(&self, conn: &Connection, to: &Path, at: Time) -> Result<String, StoreError> {
+        let sql = "SELECT 1 FROM copies WHERE place = ?1 AND name = ?2";
+        let taken = |name: &str| Ok(conn.prepare(sql)?.exists((to.to_str(), name))?);
+        free_name(to, (self.local)(at), taken)
+    }
+
+    /// `--dry-run` で返す、できるはずの控え。どこにも書かない
+    fn planned(
+        &self,
+        request: &Request,
+        actors: &Actors,
+        caller: &Caller,
+        maker: Maker,
+        conn: &Connection,
+        to: Option<&Path>,
+    ) -> Result<Backup, StoreError> {
+        let (op, at, known) = (request.op, request.at, known(conn)?);
+        let local = (self.local)(at);
+        let (folder, name) = match to {
+            Some(to) => (to, self.copy_name(conn, to, at)?),
+            None => (
+                &*self.backups,
+                free_name(&self.backups, local, |_| Ok(false))?,
+            ),
+        };
+        let own = actors.all.get(&caller.by.id()).map(|own| &own.origin);
+        let by_name = match own {
+            Some(Origin::Kbp { name, .. }) => name.clone(),
+            _ => None,
+        };
+        Ok(Backup {
+            id: backup_id(at, op),
+            op,
+            at,
+            local,
+            by: Some(caller.by),
+            by_name,
+            maker,
+            path: Names::outside(folder, &name).path,
+            schema: SCHEMA_VERSION,
+            position: position(conn)?,
+            objects: count(conn)?,
+            note: known.note,
+            limit: known.limit,
+        })
     }
 
     /// 写す操作の送り直し。書き終えていて、控えも記録も、このDBのその操作のものとしてそろっていれば、
