@@ -327,8 +327,9 @@ impl Truth {
                 late: false,
             });
         }
+        // 補えないものがあれば、今のDBにある記録も、すべて可から始める
         let kept = |obj: &Obj, own: &Levels| {
-            let known = before.as_ref().is_some_and(|own| own.0.contains_key(obj));
+            let known = known && before.as_ref().is_some_and(|own| own.0.contains_key(obj));
             (*obj, if known { *own } else { OPEN })
         };
         let theirs = after.keys().filter(|obj| !obj.kind().is_own());
@@ -834,7 +835,19 @@ fn history(dir: &TempDir, round: u32) -> [usize; 8] {
                 let read = [reading_in(peer, note(&store, peer), value.clone(), [1, 1])];
                 assert_eq!(store.reread(fresh(), Time(NOW), &read).unwrap().again, []);
                 let last = truth.theirs.insert(peer, levels(&value)).unwrap_or(OPEN);
-                happen(peer, denied(&last, &levels(&value)), true);
+                let more = denied(&last, &levels(&value));
+                happen(peer, more, true);
+                // 控えから戻ってきたものも含めて、元にしたすべてに伝わる
+                let sql = format!(
+                    "WITH RECURSIVE r(key) AS (SELECT '{peer}' UNION
+                         SELECT item FROM basis JOIN r ON source = key)
+                     {VALUES} JOIN r USING (key)"
+                );
+                for (obj, mut own) in values_of(&rows(&store, &sql)) {
+                    let was = own;
+                    min(&mut own, &more);
+                    assert_eq!(own, was, "{why}: {obj} に伝わっていない");
+                }
             }
             6..9 if !own.is_empty() => {
                 let (obj, to) = (pick(roll, &own), scope(roll));
@@ -912,8 +925,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 8] {
                     set_writable(root, true);
                     writable = true;
                     // 書けなかった分は、読めれば今のDBにあり、読めなければ失われる
-                    if dump_or_none(&store).is_some() {
-                        truth.past.iter_mut().for_each(|own| own.sure |= own.late);
+                    let readable = dump_or_none(&store).is_some();
+                    for own in &mut truth.past {
+                        own.sure |= own.late && readable;
+                        own.late = false;
                     }
                 }
                 let points = [

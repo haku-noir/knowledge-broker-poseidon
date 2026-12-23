@@ -161,6 +161,12 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     }
 
     let sure = unknown.is_empty() && unknown_texts.is_empty();
+    if !sure {
+        // 今のDBの値を引き継ぐと、次の読み直しが「変わっていない」と見え、補えなかったものへ、
+        // 相手の今の不可が伝わらない
+        let theirs = values.values_mut().filter_map(|own| own.theirs.as_mut());
+        theirs.for_each(|own| *own = Scope::OPEN);
+    }
     let floor = match current {
         Some(current) if sure => Some(current.number.max(backup.number)),
         _ if sure => Some(given.limit),

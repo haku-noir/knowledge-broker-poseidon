@@ -119,6 +119,19 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
     given.current = Some(contents(deny(&["agy"]), &items, 7));
     let own = plan(&given).unwrap();
     assert_eq!((own.unknown.len(), own.floor, own.carried), (0, 7, true));
+    assert_eq!(own.values[&report()].theirs, Some(deny(&["agy"])));
+
+    // 補えないものが一つでもあれば、今のDBにある相手の記録も、すべて可から始める。引き継ぐと、
+    // 次の読み直しが「変わっていない」と見え、控えから戻ってきたものへ伝わらない
+    given.current = Some(contents(deny(&["agy"]), &items[..2], 7));
+    given.limit = 0;
+    let own = plan(&given).unwrap();
+    assert_eq!(own.unknown, [proposal()]);
+    let expected = Value {
+        ours: deny(&["agy"]),
+        theirs: Some(Scope::OPEN),
+    };
+    assert_eq!(own.values[&report()], expected);
 }
 
 /// 文章は、今のDBにあれば今の内容、なければ記録で消す。別々に消していれば、全体を消す
