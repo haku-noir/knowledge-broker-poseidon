@@ -12,9 +12,10 @@ use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{New, Written, written};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::after::Tightened;
 use crate::change::{broken, id_or_none, internal, write};
 use crate::value::{ai_text, read_ai, scope_text};
-use crate::{ChangeError, StoreError};
+use crate::{ChangeError, StoreError, Warning};
 
 /// 相手の `changes` の世代。値を尋ねる前と、尋ねた後に見たもの
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct Reread {
     pub changed: Vec<Obj>,
     /// 間に別の読み取りが入ったので、尋ね直す対象
     pub again: Vec<Obj>,
+    pub warnings: Vec<Warning>,
 }
 
 /// `scopes` の行
@@ -227,6 +229,8 @@ pub(crate) struct Values<'a> {
     causes: BTreeMap<Obj, (&'static str, Option<String>)>,
     /// 変わったものの、操作の前と今
     touched: BTreeMap<Obj, (Saved, Saved)>,
+    /// 直接変えた対象ごとの、先へ伝えた分。使う値が変わらなくても、伝えたものは入る
+    tightened: Tightened,
 }
 
 impl<'a> Values<'a> {
@@ -238,6 +242,7 @@ impl<'a> Values<'a> {
             made: BTreeSet::new(),
             causes: BTreeMap::new(),
             touched: BTreeMap::new(),
+            tightened: Tightened::new(),
         }
     }
 
@@ -277,6 +282,7 @@ impl<'a> Values<'a> {
                 self.causes.insert(*obj, ("tighten", reason));
             }
         }
+        self.spread(update.spread);
         let items = update.items.into_iter();
         self.save(
             all,
@@ -314,6 +320,7 @@ impl<'a> Values<'a> {
             false => Event::Reread(own.obj, own.value.clone()),
         }));
         let mut update = update.map_err(|_| broken())?;
+        self.spread(std::mem::take(&mut update.spread));
 
         let mut after = BTreeMap::new();
         for read in fresh {
@@ -343,6 +350,13 @@ impl<'a> Values<'a> {
         after.extend(items.map(|(obj, own)| (obj, Saved::own(own))));
         self.save(all, after)?;
         Ok(late.into_iter().map(|own| own.obj).collect())
+    }
+
+    fn spread(&mut self, more: Tightened) {
+        for (obj, own) in more {
+            let sum = self.tightened.entry(obj).or_insert(Scope::OPEN);
+            *sum = sum.combine(&own);
+        }
     }
 
     fn save(
@@ -420,12 +434,13 @@ impl<'a> Values<'a> {
         Ok(())
     }
 
-    /// 変わったものごとに、前と後の値と、KBPのものなら変化の記録を残す。変わったKBPのものを返す。
+    /// 変わったものごとに、前と後の値と、KBPのものなら変化の記録を残す。変わったKBPのものと、
+    /// 先へ伝えた分を返す。
     /// 一つの操作で何度変わっても1件にし、この操作で作ったものには残さない。
     ///
     /// 伝わって変わったものには、直接変えた対象が一つだけなら、それをきっかけとして残す。
     /// 二つ以上なら、どれから伝わったかを決めずに空にする
-    pub(crate) fn record(self) -> Result<Vec<Obj>, StoreError> {
+    pub(crate) fn record(self) -> Result<(Vec<Obj>, Tightened), StoreError> {
         let (mut own, mut same) = (Vec::new(), BTreeMap::<_, Vec<Obj>>::new());
         let root = self.causes.keys().next().filter(|_| self.causes.len() == 1);
         let derived = ("derived", None);
@@ -463,7 +478,7 @@ impl<'a> Values<'a> {
             )?;
         }
         if own.is_empty() {
-            return Ok(own);
+            return Ok((own, self.tightened));
         }
         #[cfg(test)]
         crate::stop::part();
@@ -479,6 +494,6 @@ impl<'a> Values<'a> {
         if written != own.len() {
             return Err(internal("変化の記録の数が、変わったものと違う"));
         }
-        Ok(own)
+        Ok((own, self.tightened))
     }
 }

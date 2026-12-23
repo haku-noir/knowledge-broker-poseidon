@@ -17,14 +17,16 @@ use kbp_rules::written::{New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::change::{Entry, Key, apply, millis, read_actors, seen};
+use crate::after::{After, Entry, Tightened};
+use crate::change::{self, Key, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reread, Values};
-use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError};
+use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -32,6 +34,8 @@ pub(crate) const APPLICATION_ID: i32 = 0x4b42_5064;
 
 /// DBのファイルの名前
 const DB: &str = "kbp.sqlite3";
+/// 控えと、控えの後の記録を置くフォルダの名前
+const BACKUPS: &str = "backups";
 /// 作っている途中のDBの名前の、世代の前の部分
 const UNFINISHED: &str = "kbp.sqlite3.init-";
 
@@ -109,7 +113,7 @@ impl Store {
         let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
         self.remove_unfinished()?;
         self.create(&generation.to_string(), deadline, |tx| {
-            apply(tx, request, &key, by, outcome, Some(settings))
+            apply(tx, request, &key, by, outcome, Some(settings)).map(|(reply, _)| reply)
         })
         .map(Done::Applied)
         .inspect_err(|_| {
@@ -131,7 +135,7 @@ impl Store {
         decide: impl FnOnce(&Now) -> Result<Outcome, E>,
     ) -> Result<Done, ChangeError> {
         let named = request.given.named()?;
-        self.locked(|tx| {
+        let (done, warnings) = self.locked(request.op, request.at, |tx| {
             let mut actors = read_actors(tx)?;
             let caller = actors.caller(named, request.checked)?;
             let (by, key) = (
@@ -139,7 +143,7 @@ impl Store {
                 Key::new(request, &caller.named, Some(caller.by), input),
             );
             if let Some(reply) = seen(tx, request.op, &key)? {
-                return Ok(Done::Replayed(reply));
+                return Ok((Done::Replayed(reply), Tightened::new()));
             }
             let mut outcome = actors.begin(&caller, request)?;
             let now = Now { actors, caller, tx };
@@ -148,7 +152,12 @@ impl Store {
             outcome.items.extend(decided.items);
             #[cfg(test)]
             crate::stop::at("change:decided");
-            apply(tx, request, &key, by, outcome, None).map(Done::Applied)
+            let (reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
+            Ok((Done::Applied(reply), tightened))
+        })?;
+        Ok(match done {
+            Done::Applied(reply) => Done::Applied(Reply { warnings, ..reply }),
+            Done::Replayed(reply) => Done::Replayed(Reply { warnings, ..reply }),
         })
     }
 
@@ -172,33 +181,49 @@ impl Store {
     /// 相手が控えから戻ったかは、対象ごとに、覚えている世代と [`Reading::seen`] から決める。
     /// 戻っていれば、厳しくなる向きだけを取り込む
     pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
-        let at = millis(at)?;
-        self.locked(|tx| {
-            let mut values = Values::new(tx, op.to_string(), at);
+        let millis = millis(at)?;
+        let ((changed, again), warnings) = self.locked(op, at, |tx| {
+            let mut values = Values::new(tx, op.to_string(), millis);
             let again = values.reread(read)?;
             if values.changed() {
-                let entry = Entry {
+                let entry = change::Entry {
                     op,
                     operation: "reread",
                     key: None,
                     by: read_actors(tx)?.automation.map(By::Wmh),
                     channel: None,
                     source: None,
-                    at,
+                    at: millis,
                 };
-                let (items, settings) = (Vec::new(), None);
-                entry.write(tx, &Reply { items, settings })?;
+                let (items, settings, warnings) = (Vec::new(), None, Vec::new());
+                entry.write(
+                    tx,
+                    &Reply {
+                        items,
+                        settings,
+                        warnings,
+                    },
+                )?;
             }
-            let changed = values.record()?;
-            Ok(Reread { changed, again })
+            let (changed, tightened) = values.record()?;
+            Ok(((changed, again), tightened))
+        })?;
+        Ok(Reread {
+            changed,
+            again,
+            warnings,
         })
     }
 
-    /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、何も残さない
+    /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
+    ///
+    /// `work` が厳しくした分と、使ってよい番号の上限は、確定の前に、控えの後の記録へ書く
     fn locked<T>(
         &self,
-        work: impl FnOnce(&Transaction) -> Result<T, ChangeError>,
-    ) -> Result<T, ChangeError> {
+        op: Ulid,
+        at: Time,
+        work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
+    ) -> Result<(T, Vec<Warning>), ChangeError> {
         if !exists(&self.folder)? {
             return Err(StoreError::Missing.into());
         }
@@ -210,13 +235,18 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(test)]
         crate::stop::at("change:begun");
-        let done = work(&tx)?;
+        let backups = self.folder.join(BACKUPS);
+        let fresh = || derived_id(at, "after", op);
+        let mut after = After::ready(&tx, &backups, self.space.name(), at, false, fresh)?;
+        let (done, tightened) = work(&tx)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
+        after.settle(Some(Entry { op, tightened }))?;
+        let warnings = after.warnings;
         tx.commit()?;
         #[cfg(test)]
         crate::stop::at("change:committed");
-        Ok(done)
+        Ok((done, warnings))
     }
 
     /// 担当の一覧。WMHで種別を確かめる要があるかも、これで分かる
@@ -370,6 +400,15 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// 操作から決まるID。送り直しても、同じ時刻なら同じになる
+fn derived_id(at: Time, what: &str, op: Ulid) -> Ulid {
+    let hash = Sha256::digest(format!("{what} {op}"));
+    let low = hash[..10]
+        .iter()
+        .fold(0, |sum, b| sum << 8 | u128::from(*b));
+    Ulid::from_bits(u128::from(at.0 & 0xffff_ffff_ffff) << 80 | low)
 }
 
 fn unavailable(why: &str) -> StoreError {

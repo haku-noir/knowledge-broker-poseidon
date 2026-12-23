@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::after::{Tightened, use_number};
 use crate::scopes::{self, Values};
 use crate::value::{ai_text, read_ai};
 use crate::{CosmosFile, StoreError};
@@ -22,6 +23,17 @@ pub struct Reply {
     pub items: Vec<Item>,
     /// `init` が、`cosmos.toml` にしたこと
     pub settings: Option<CosmosFile>,
+    /// 今回、知らせること。残さないので、再送では、その時のものになる
+    pub warnings: Vec<Warning>,
+}
+
+/// 変更はできたが、知らせること
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Warning {
+    /// 控えの後の記録を書けなかった（`backup_note_failed`）。厳しくしたことは、次の操作で足す
+    NoteFailed,
+    /// 控えの後の記録が失われていたので、新しく始めた。DBが壊れると、前の控えには当て直せない
+    NoteRestarted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +186,23 @@ pub(crate) fn millis(at: Time) -> Result<i64, StoreError> {
     i64::try_from(at.0).map_err(|_| internal("大きすぎる時刻"))
 }
 
-/// 記録、変更、返事のすべてを書く。一つでも書けなければ、呼んだ側が全部を取り消す
+/// 版か更新番号のうち、最も大きいもの。値だけがあって返事に出ないものも、番号は使っている
+fn largest_number(outcome: &Outcome) -> u32 {
+    let made = outcome.changes.iter().filter_map(|own| match own {
+        Change::Create(new) => Some(new.keys()),
+        _ => None,
+    });
+    let items = outcome.items.iter();
+    let versions = made.flatten().chain(items.clone().map(|own| &own.obj));
+    let versions = versions.filter(|obj| obj.kind().is_own());
+    let versions = versions.filter_map(Obj::part);
+    versions
+        .chain(items.filter_map(|own| own.rev))
+        .max()
+        .unwrap_or(0)
+}
+
+/// 記録、変更、返事のすべてを書き、控えの後の記録に書くことを返す。一つでも書けなければ、呼んだ側が全部を取り消す
 pub(crate) fn apply(
     tx: &Transaction,
     request: &Request,
@@ -182,10 +210,12 @@ pub(crate) fn apply(
     by: By,
     outcome: Outcome,
     settings: Option<CosmosFile>,
-) -> Result<Reply, ChangeError> {
+) -> Result<(Reply, Tightened), ChangeError> {
+    use_number(tx, largest_number(&outcome))?;
     let reply = Reply {
         items: outcome.items,
         settings,
+        warnings: Vec::new(),
     };
     let entry = Entry {
         op: request.op,
@@ -253,14 +283,14 @@ pub(crate) fn apply(
             ),
         }?;
     }
-    values.record()?;
+    let (_, tightened) = values.record()?;
     for item in &reply.items {
         let saved = scopes::value(tx, item.obj)?.map(|own| own.ai);
         if item.ai.is_some() && item.ai != saved {
             return Err(internal("返事の値が、保存した値と違う").into());
         }
     }
-    Ok(reply)
+    Ok((reply, tightened))
 }
 
 /// 1行を書く。書けた行が1行でなければ、続けない
@@ -386,6 +416,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
     Some(Reply {
         items: items.collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
+        warnings: Vec::new(),
     })
 }
 

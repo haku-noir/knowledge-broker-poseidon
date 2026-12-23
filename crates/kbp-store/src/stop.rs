@@ -12,7 +12,7 @@ thread_local! {
 }
 
 /// 止められる所のすべて。試験は、この一覧を順に試す
-pub const POINTS: [&str; 15] = [
+pub const POINTS: [&str; 20] = [
     "claim:written",
     "claim:placed",
     "init:locked",
@@ -28,6 +28,11 @@ pub const POINTS: [&str; 15] = [
     "change:decided",
     "change:applied",
     "change:committed",
+    "note:ready",
+    "note:aside",
+    "note:placed",
+    "note:written",
+    "note:synced",
 ];
 /// 止める所の名前を渡す環境変数
 pub const STOP_AT: &str = "KBP_STORE_TEST_STOP_AT";

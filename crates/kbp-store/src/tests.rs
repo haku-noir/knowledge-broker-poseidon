@@ -18,6 +18,7 @@ use crate::{
 };
 use crate::{claim_data_root, data_root};
 
+mod after;
 mod change;
 mod scopes;
 use change::init;
@@ -134,6 +135,7 @@ fn child_process() {
             let claimed = claim_data_root(&places(root, Path::new(&value)));
             println!("result={claimed:?}");
         }
+        "after" => after::child(root),
         "scopes" => scopes::child(&patient(root), &value),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
@@ -375,13 +377,17 @@ fn concurrent_init_creates_the_database_once() {
     assert_eq!(generation(&patient(&root)).as_deref(), Ok(GENERATION));
 }
 
-/// フォルダにあるもの全部の、名前と中身。共有メモリと、空のWALは、読むだけでもできてよいので除く
+/// フォルダの中も含めた、あるもの全部の、名前と中身。共有メモリと、空のWALは、読むだけでもできてよいので除く
 fn contents(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut all: Vec<_> = fs::read_dir(folder(root))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+    let list = |folder: &Path| fs::read_dir(folder).unwrap().map(|own| own.unwrap().path());
+    let (folders, mut files): (Vec<_>, Vec<_>) =
+        list(&folder(root)).partition(|path| path.is_dir());
+    files.extend(folders.iter().flat_map(|own| list(own)));
+    let mut all: Vec<_> = files
+        .into_iter()
         .map(|path| {
-            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let name = path.strip_prefix(folder(root)).unwrap();
+            let name = name.to_str().unwrap().replace('\\', "/");
             (name, fs::read(path).unwrap())
         })
         .filter(|(name, bytes)| {

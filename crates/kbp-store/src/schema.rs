@@ -14,6 +14,15 @@ const KEPT: [(&str, &str); 7] = [
     ("scope_changes", "(op_id, key)"),
 ];
 
+/// 版か更新番号を持つ列と、その番号。`meta` の `number` より大きい番号の行は、書けない。
+/// 番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）
+const NUMBERED: [(&str, &str, &str); 1] = [(
+    "scopes",
+    "key",
+    "CASE WHEN NEW.key GLOB 'kbp:*@*'
+          THEN CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER) ELSE 0 END",
+)];
+
 const TABLES: &str = "
 CREATE TABLE meta(
   one            INTEGER PRIMARY KEY CHECK (one = 1),
@@ -21,7 +30,18 @@ CREATE TABLE meta(
   schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
   generation     TEXT NOT NULL
                  CHECK (length(generation) = 26 AND generation NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),
-  automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED
+  automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  -- KBPのものに使った最も大きい番号と、控えの後の記録で、ディスクに届いたと確かめた所まで
+  number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 4294967295),
+  note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 4294967295),
+  note_id        TEXT CHECK (length(note_id) = 26),
+  note_n         INTEGER NOT NULL DEFAULT 0 CHECK (note_n >= 0)
+) STRICT;
+
+-- 控えの後の記録に、まだ書けていないもの
+CREATE TABLE unwritten(
+  op_id     TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  tightened TEXT NOT NULL CHECK (json_valid(tightened))
 ) STRICT;
 
 CREATE TABLE operations(
@@ -164,6 +184,8 @@ WHEN OLD.linked_to IS NOT NULL OR OLD.home <> 'kbp'
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.linked_to AND home = 'wmh' AND kind = OLD.kind)
 BEGIN SELECT RAISE(ABORT, '結べない担当'); END;
+CREATE TRIGGER meta_number BEFORE UPDATE OF number ON meta WHEN NEW.number < OLD.number
+BEGIN SELECT RAISE(ABORT, '使った番号は、小さくならない'); END;
 CREATE TRIGGER meta_automation BEFORE UPDATE OF automation ON meta
 WHEN OLD.automation IS NOT NULL
   OR NOT EXISTS (SELECT 1 FROM actors
@@ -189,6 +211,16 @@ pub(crate) fn schema() -> String {
              WHEN EXISTS (SELECT 1 FROM {table} WHERE {key} = {new})
              BEGIN SELECT RAISE(ABORT, '使った番号'); END;\n"
         );
+    }
+    for (table, column, number) in NUMBERED {
+        for event in ["INSERT".into(), format!("UPDATE OF {column}")] {
+            let when = event.split(' ').next().unwrap_or_default();
+            sql += &format!(
+                "CREATE TRIGGER {table}_number_{when} BEFORE {event} ON {table}
+                 WHEN {number} > (SELECT number FROM meta)
+                 BEGIN SELECT RAISE(ABORT, '使ったことになっていない番号'); END;\n"
+            );
+        }
     }
     sql
 }

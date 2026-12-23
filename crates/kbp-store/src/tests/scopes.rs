@@ -20,7 +20,7 @@ use crate::scopes::{ledger, value};
 use crate::{ChangeError, Done, Position, Reading, Seen};
 
 /// すべて可で、`names` だけが不可の値
-fn deny(names: &[&str]) -> Scope {
+pub fn deny(names: &[&str]) -> Scope {
     let except = names
         .iter()
         .map(|own| (Provider::new(own).unwrap(), Permit::Deny));
@@ -30,7 +30,7 @@ fn deny(names: &[&str]) -> Scope {
     }
 }
 
-fn obj(kind: Kind, number: u128) -> Obj {
+pub fn obj(kind: Kind, number: u128) -> Obj {
     let id = Ulid::from_bits(number);
     let part = Some(1);
     Obj::new(kind, id, None)
@@ -38,7 +38,7 @@ fn obj(kind: Kind, number: u128) -> Obj {
         .unwrap()
 }
 
-fn new(own: Scope, basis: &[Obj]) -> New {
+pub fn new(own: Scope, basis: &[Obj]) -> New {
     New {
         own,
         conversation: Conversation::NoFile,
@@ -47,7 +47,7 @@ fn new(own: Scope, basis: &[Obj]) -> New {
 }
 
 /// 値の変更だけの操作。いつも同じ人が、同じ時刻に行う
-fn change(store: &Store, op: Ulid, changes: Vec<Change>) -> Result<Done, ChangeError> {
+pub fn change(store: &Store, op: Ulid, changes: Vec<Change>) -> Result<Done, ChangeError> {
     let own = Request {
         op,
         ..request(Operation::Capture, Some(owner()))
@@ -66,7 +66,7 @@ fn create(store: &Store, new: impl IntoIterator<Item = (Obj, New)>) -> Result<Do
     )
 }
 
-fn tighten(to: impl IntoIterator<Item = (Obj, Scope)>) -> Vec<Change> {
+pub fn tighten(to: impl IntoIterator<Item = (Obj, Scope)>) -> Vec<Change> {
     let (to, reason) = (to.into_iter().collect(), None);
     vec![Change::Tighten { to, reason }]
 }
@@ -102,7 +102,7 @@ fn reading_in(obj: Obj, reads: Option<u64>, value: Scope, seen: [u128; 2]) -> Re
 }
 
 /// 間にほかの読み取りが入らない読み直し
-fn reread(store: &Store, at: u64, obj: Obj, now: Scope) -> Vec<Obj> {
+pub fn reread(store: &Store, at: u64, obj: Obj, now: Scope) -> Vec<Obj> {
     let read = [reading(obj, note(store, obj), now)];
     let done = store.reread(fresh(), Time(at), &read).unwrap();
     assert_eq!(done.again, []);
@@ -115,11 +115,11 @@ fn view<T>(store: &Store, read: impl FnOnce(&rusqlite::Transaction) -> T) -> T {
     store.read_until(deadline, read).unwrap()
 }
 
-fn now(store: &Store, obj: Obj) -> Option<Scope> {
+pub fn now(store: &Store, obj: Obj) -> Option<Scope> {
     view(store, |tx| value(tx, obj).unwrap())
 }
 
-fn rows(store: &Store, sql: &str) -> Vec<String> {
+pub fn rows(store: &Store, sql: &str) -> Vec<String> {
     view(store, |tx| {
         let mut all = tx.prepare(sql).unwrap();
         let rows = all.query_map([], |row| row.get(0)).unwrap();
@@ -128,7 +128,7 @@ fn rows(store: &Store, sql: &str) -> Vec<String> {
 }
 
 /// 人が緩めた形。緩める操作は、まだない
-fn loosen(root: &Path, obj: Obj, to: &Scope) {
+pub fn loosen(root: &Path, obj: Obj, to: &Scope) {
     let sql = "UPDATE scopes SET ai = ?2, external = ?3 WHERE key = ?1";
     let ai = crate::value::ai_text(&to.ai);
     let row = (obj.to_string(), ai, to.external.name());
@@ -357,7 +357,7 @@ impl Truth {
 }
 
 /// 値を、別々に緩み得る所に分けたもの。大きいほど緩い
-fn levels(own: &Scope) -> [u8; 5] {
+pub fn levels(own: &Scope) -> [u8; 5] {
     let of = |name| own.ai.of(&Provider::new(name).unwrap()) as u8;
     let (external, all) = (own.external as u8, own.ai.all() as u8);
     [external, all, of("claude"), of("codex"), of("agy")]
@@ -874,6 +874,7 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
     for step in 0..100 {
         let at = Time(100 + step);
         let from: Position = store.position().unwrap();
+        let before = super::after::Snapshot::take(&store, root);
         let own: Vec<Obj> = world.items.keys().copied().collect();
         let mut changed = BTreeSet::new();
         match roll(12) {
@@ -1022,6 +1023,7 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
             .collect();
         let saved = view(&store, |tx| ledger(tx, &all).unwrap());
         assert!(saved == world.ledger(), "{step}");
+        before.assert_explained(&store, root);
         let events = store.changes(from, &EventKind::ALL, std::num::NonZeroU32::MAX);
         let mut events: Vec<Obj> = events
             .unwrap()
@@ -1091,7 +1093,9 @@ fn kbp_4_spreading_stopped_midway_leaves_all_or_nothing() {
         let root = dir.join(name);
         fs::create_dir_all(folder(&root)).unwrap();
         for (name, bytes) in contents(&base) {
-            fs::write(folder(&root).join(name), bytes).unwrap();
+            let to = folder(&root).join(name);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::write(to, bytes).unwrap();
         }
         root
     };

@@ -167,6 +167,15 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// すべて可。ほかの値に合わせても、何も変えない
+    pub const OPEN: Self = Self {
+        ai: Ai {
+            all: Permit::Allow,
+            opposite: BTreeSet::new(),
+        },
+        external: External::Public,
+    };
+
     /// 合わせる：プロバイダごとにも、`external` でも、最も厳しい値にする
     #[must_use]
     pub fn combine(&self, other: &Self) -> Self {
@@ -216,6 +225,10 @@ impl Tightening {
             _ => Permit::Allow,
         });
         Self(Scope { ai, external })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == Scope::OPEN
     }
 }
 
@@ -295,6 +308,9 @@ pub struct Update<K> {
     pub records: BTreeMap<K, Mirror>,
     /// 変わったKBPの中のものと、新しい値
     pub items: BTreeMap<K, Scope>,
+    /// きっかけになった対象と、そこから先へ伝えた、新しく不可になった分。ほかは可の値で、
+    /// 何も伝えなかった対象は入らない。控えの後の記録に書き、戻すときに、同じ分を伝え直す
+    pub spread: BTreeMap<K, Scope>,
     /// 変わった後の台帳。続けて当てるときは、こちらを使う
     pub after: Ledger<K>,
 }
@@ -398,8 +414,13 @@ impl<K: Ord + Clone> Ledger<K> {
     /// 断るときは、どのきっかけも当てない。一度に読んだものは、まとめて渡す。
     pub fn apply(&self, events: impl IntoIterator<Item = Event<K>>) -> Result<Update<K>, Rejected> {
         let mut after = self.clone();
+        let mut spread: BTreeMap<K, Scope> = BTreeMap::new();
         for event in events {
-            after.step(event)?;
+            let (root, change) = after.step(event)?;
+            if !change.is_empty() {
+                let own = spread.entry(root).or_insert(Scope::OPEN);
+                *own = own.tighten(&change);
+            }
         }
         let records = after.records.iter();
         let records = records.filter(|(key, record)| self.records.get(key) != Some(record));
@@ -410,11 +431,13 @@ impl<K: Ord + Clone> Ledger<K> {
         Ok(Update {
             records,
             items,
+            spread,
             after,
         })
     }
 
-    fn step(&mut self, event: Event<K>) -> Result<(), Rejected> {
+    /// 一つを当てて伝え、きっかけになった対象と、伝えた分を返す
+    fn step(&mut self, event: Event<K>) -> Result<(K, Tightening), Rejected> {
         let (root, change) = match event {
             Event::Tighten(key, to) => {
                 let (value, _) = self.items.get(&key).ok_or(Rejected::WrongTarget)?;
@@ -431,7 +454,7 @@ impl<K: Ord + Clone> Ledger<K> {
             }
         };
         self.spread(&root, &change);
-        Ok(())
+        Ok((root, change))
     }
 
     /// 相手の記録。覚えていなければ、すべて可から始める。すぐに読んだ値になり、その不可がすべて伝わる
@@ -439,12 +462,8 @@ impl<K: Ord + Clone> Ledger<K> {
         if self.items.contains_key(key) {
             return Err(Rejected::WrongTarget);
         }
-        let open = Scope {
-            ai: Ai::new(Permit::Allow, []),
-            external: External::Public,
-        };
         let record = self.records.entry(key.clone());
-        Ok(record.or_insert_with(|| Mirror::new(open.clone(), &open)))
+        Ok(record.or_insert_with(|| Mirror::new(Scope::OPEN, &Scope::OPEN)))
     }
 
     /// 伝える：`root` の変化を、`root` と、直接か間接に元にしたすべてへ、そのまま当てる

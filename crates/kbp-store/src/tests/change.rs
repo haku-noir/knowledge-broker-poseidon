@@ -147,7 +147,7 @@ fn refused(reason: Reason) -> Changed {
     Err(ChangeError::Refused(reason.into()))
 }
 
-/// すべての表の、すべての行
+/// すべての表の、すべての行。控えの後の記録をどこまで書いたかは、止めた所で変わるので除く
 pub fn dump(store: &Store) -> Vec<String> {
     let read = |conn: &rusqlite::Transaction| -> Result<_, StoreError> {
         let mut all = Vec::new();
@@ -160,8 +160,13 @@ pub fn dump(store: &Store) -> Vec<String> {
             "scopes",
             "basis",
             "scope_changes",
+            "unwritten",
         ] {
-            let mut rows = conn.prepare(&format!("SELECT * FROM {table}"))?;
+            let columns = match table {
+                "meta" => "space, schema_version, generation, automation, number, note_limit",
+                _ => "*",
+            };
+            let mut rows = conn.prepare(&format!("SELECT {columns} FROM {table}"))?;
             let count = rows.column_count();
             let rows = rows.query_map([], |row| {
                 let cells = (0..count).map(|at| row.get::<_, Cell>(at));
@@ -442,7 +447,12 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
         .collect();
     for settings in [None, Some(CosmosFile::Created), Some(CosmosFile::Same)] {
         let items = items.clone();
-        let reply = Reply { items, settings };
+        let warnings = Vec::new();
+        let reply = Reply {
+            items,
+            settings,
+            warnings,
+        };
         assert_eq!(read_reply(&reply_text(&reply)), Some(reply));
     }
 }

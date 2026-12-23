@@ -38,7 +38,7 @@ python -I -B tools/check.py
 |---|---|
 | `docs/` | 設計の文書 |
 | `crates/kbp-rules/` | 判断の規則。入出力なし |
-| `crates/kbp-store/` | 保存の土台。場所と設定、変更の鍵、原本のDB、変更をまとめて保存する所、公開範囲の値、変化を読む所 |
+| `crates/kbp-store/` | 保存の土台。場所と設定、変更の鍵、原本のDB、変更をまとめて保存する所、控えの後の記録、公開範囲の値、変化を読む所 |
 | `contracts/` | 製品どうしの約束、入出力の形、例、試験データの写し |
 | `archive/` | 廃止した製品の記録の写し：形の部品、検査、架空の見本 |
 | `tools/check.py` | 確認を順に流す。試験は `tools/test_check.py` |

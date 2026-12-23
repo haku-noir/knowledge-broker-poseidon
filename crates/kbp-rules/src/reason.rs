@@ -62,6 +62,8 @@ reasons! {
     SourceUnknown,
     OpMismatch,
     Resync,
+    /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
+    NumbersRunOut,
 }
 
 impl Reason {
@@ -128,6 +130,11 @@ impl Reason {
             ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
+            Self::NumbersRunOut => (
+                Unavailable,
+                Some(33),
+                "控えの場所の記録を書けないまま、使ってよい番号の上限に届いた。書けるようにしてから送り直す",
+            ),
         }
     }
 
