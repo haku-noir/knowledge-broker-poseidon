@@ -12,6 +12,7 @@ use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
+use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
 use kbp_rules::written::{New, Written};
@@ -20,13 +21,13 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::after::{After, Entry, Tightened};
+use crate::after::{self, After, Entry, Tightened};
 use crate::change::{self, Key, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::schema::schema;
-use crate::scopes::{self, Reading, Reread, Values};
+use crate::scopes::{self, Reading, Reads, Reread, Values};
 use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
@@ -56,6 +57,13 @@ impl Now<'_> {
         scopes::values(self.tx, new)
     }
 
+    /// 対象に次に付ける、版か更新番号。`last` は、その対象の行にある最も大きい番号。
+    ///
+    /// 控えから戻した後は、失われた番号より後から始まる。新しく作る対象はIDが新しいので、1から始めてよい
+    pub fn next_number(&self, last: u32) -> Result<u32, StoreError> {
+        after::next_number(self.tx, last)
+    }
+
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
     pub fn ledger(&self, roots: &[Obj]) -> Result<Ledger<Obj>, StoreError> {
         scopes::ledger(self.tx, roots)
@@ -67,7 +75,7 @@ impl Now<'_> {
 pub struct Store {
     pub(crate) space: Space,
     pub(crate) folder: PathBuf,
-    db: PathBuf,
+    pub(crate) db: PathBuf,
     pub(crate) backups: PathBuf,
     wait: Duration,
     pub(crate) keep_days: u32,
@@ -116,7 +124,15 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("init:locked");
         match self.read_until(deadline, |tx| seen(tx, request.op, &key)) {
-            Err(ChangeError::Store(StoreError::Missing)) => {}
+            // 戻す途中で止まったのに、空のDBを作ってしまうのを防ぐ
+            Err(ChangeError::Store(StoreError::Missing)) => match fs::read_dir(&self.backups) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                left => {
+                    if left?.next().is_some() {
+                        return Err(Reason::BackupsLeft.into());
+                    }
+                }
+            },
             Err(error) => return Err(error),
             Ok(None) => return Err(StoreError::AlreadyExists.into()),
             Ok(Some(reply)) => return Ok(Done::Replayed(reply)),
@@ -172,18 +188,21 @@ impl Store {
         })
     }
 
-    /// 相手の記録を、これまでに読んだ回数。相手に尋ねる前に控え、[`Reading`] に入れて返す。
-    /// まだ読んだことがなければ `None`
-    pub fn reads(&self, all: &[Obj]) -> Result<BTreeMap<Obj, Option<u64>>, StoreError> {
+    /// 相手の記録を、これまでに読んだ回数。相手に尋ねる前に控え、[`Reading`] に入れて返す
+    pub fn reads(&self, all: &[Obj]) -> Result<BTreeMap<Obj, Reads>, StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let read = |obj: &Obj| Ok((*obj, scopes::reads(tx, *obj)?));
+            let generation = position(tx)?.generation;
+            let read = |obj: &Obj| {
+                let count = scopes::reads(tx, *obj)?;
+                Ok((*obj, Reads { generation, count }))
+            };
             all.iter().map(read).collect()
         })
     }
 
     /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。
     ///
-    /// 尋ねる前に控えた回数から進んでいた対象は、間に別の読み取りが入ったので、何も変えずに
+    /// 尋ねる前に控えた回数から進んでいた対象は、間に別の読み取りが入ったか、控えから戻したので、何も変えずに
     /// [`Reread::again`] で返す。回数を控える所から、尋ね直す。時刻は、順番を決めるのに使わない。
     ///
     /// 人やエージェントの操作ではないので、操作した人は、自動処理の担当か、「いない」になる。
@@ -313,7 +332,7 @@ impl Store {
     }
 
     /// 書く接続を開く。鍵を持って呼ぶ。形を確かめ終わるまでは、読むときと同じく何も変えない
-    fn open_to_write(&self, deadline: Instant) -> Result<Connection, StoreError> {
+    pub(crate) fn open_to_write(&self, deadline: Instant) -> Result<Connection, StoreError> {
         self.check_files()?;
         let conn = connect(&self.db, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         let keep_wal = |on| conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, on);
@@ -325,7 +344,7 @@ impl Store {
     }
 
     /// 開く前に、ファイルだけを見て確かめる
-    fn check_files(&self) -> Result<(), StoreError> {
+    pub(crate) fn check_files(&self) -> Result<(), StoreError> {
         let beside = |end| exists(&self.folder.join(format!("{DB}{end}")));
         // 本体より先に見る。後に見ると、間にほかのプロセスがDBを作って開いたときに、残り物と見誤る
         let (journal, wal) = (beside("-journal")?, beside("-wal")?);
@@ -333,13 +352,13 @@ impl Store {
         if header.is_empty() {
             // 本体が空のまま開くと、SQLiteは、残っているWALを消す
             return Err(if journal || wal {
-                unavailable("DBの本体がなく、書き込み途中のファイルだけが残っている")
+                damaged("DBの本体がなく、書き込み途中のファイルだけが残っている")
             } else {
                 StoreError::Missing
             });
         }
         if journal {
-            return Err(unavailable("書き込みの途中で止まったままになっている"));
+            return Err(damaged("書き込みの途中で止まったままになっている"));
         }
         check_header(&header)
     }
@@ -454,6 +473,11 @@ pub(crate) fn unavailable(why: &str) -> StoreError {
     StoreError::Unavailable(why.into())
 }
 
+/// 中身の誤り。控えから戻すときは、これだけを「今のDBが読めない」とみなす
+pub(crate) fn damaged(why: &str) -> StoreError {
+    StoreError::Damaged(why.into())
+}
+
 pub(crate) fn exists(path: &Path) -> Result<bool, StoreError> {
     Ok(fs::exists(path)?)
 }
@@ -462,7 +486,10 @@ pub(crate) fn exists(path: &Path) -> Result<bool, StoreError> {
 pub(crate) fn read_header(path: &Path) -> Result<Vec<u8>, StoreError> {
     let mut header = Vec::new();
     match File::open(path) {
-        Ok(file) => file.take(100).read_to_end(&mut header)?,
+        Ok(file) => {
+            let read = file.take(100).read_to_end(&mut header);
+            read.map_err(|_| damaged("先頭を読み取れない"))?
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => 0,
         Err(error) => return Err(error.into()),
     };
@@ -479,7 +506,7 @@ pub(crate) fn check_mark(header: &[u8]) -> Result<(), StoreError> {
         || !header.starts_with(b"SQLite format 3\0")
         || number(68) != Some(APPLICATION_ID)
     {
-        return Err(unavailable("KBPのDBではない"));
+        return Err(damaged("KBPのDBではない"));
     }
     check_version(number(60).unwrap_or_default().into())
 }
@@ -489,7 +516,7 @@ fn check_header(header: &[u8]) -> Result<(), StoreError> {
     check_mark(header)?;
     match header[18..20] == [2, 2] {
         true => Ok(()),
-        false => Err(unavailable("DBがWALを使っていない")),
+        false => Err(damaged("DBがWALを使っていない")),
     }
 }
 
@@ -498,7 +525,7 @@ fn check_version(found: i64) -> Result<(), StoreError> {
     match found.cmp(&known.into()) {
         std::cmp::Ordering::Equal => Ok(()),
         std::cmp::Ordering::Greater => Err(StoreError::NewerSchema { found, known }),
-        std::cmp::Ordering::Less => Err(unavailable("DBの形の版が正しくない")),
+        std::cmp::Ordering::Less => Err(damaged("DBの形の版が正しくない")),
     }
 }
 
@@ -506,7 +533,7 @@ fn check_version(found: i64) -> Result<(), StoreError> {
 pub(crate) fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreError> {
     let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
     if pragma("application_id")? != i64::from(APPLICATION_ID) {
-        return Err(unavailable("KBPのDBではない"));
+        return Err(damaged("KBPのDBではない"));
     }
     check_version(pragma("user_version")?)?;
     let rows = conn
@@ -517,7 +544,7 @@ pub(crate) fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreEr
         })
         .map_err(|error| match error.into() {
             // 表か列がない、値の型が違う
-            StoreError::Internal(_) => unavailable("DBの表の形が違う"),
+            StoreError::Internal(_) => damaged("DBの表の形が違う"),
             other => other,
         })?;
     match rows.as_slice() {
@@ -526,10 +553,10 @@ pub(crate) fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreEr
         {
             match found == space.name() {
                 true => Ok(()),
-                false => Err(unavailable("DBの領域の名前が、置かれている場所と違う")),
+                false => Err(damaged("DBの領域の名前が、置かれている場所と違う")),
             }
         }
-        _ => Err(unavailable("DBの世代か形の版が正しくない")),
+        _ => Err(damaged("DBの世代か形の版が正しくない")),
     }
 }
 

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::after::{Tightened, use_number};
 use crate::scopes::{self, Values};
+use crate::store::damaged;
 use crate::value::{ai_text, read_ai};
 use crate::{CosmosFile, StoreError};
 
@@ -37,6 +38,9 @@ pub enum Warning {
     NoteRestarted,
     /// その日の最初の変更の前の控えを作れなかった。次の変更で、また試す
     BackupFailed,
+    /// 今のDBが読めないまま、控えから戻した。前に、厳しくしたことを記録に書けないままになっていた分
+    /// （[`Self::NoteFailed`]）があれば、それは戻っていない
+    RestoredUnread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +140,18 @@ fn digest(mut content: Value) -> [u8; 32] {
 
 /// 同じ操作IDの記録があれば、最初の返事を返す。内容が違えば断る
 pub(crate) fn seen(conn: &Connection, op: Ulid, key: &Key) -> Result<Option<Reply>, ChangeError> {
+    let text = seen_text(conn, op, key)?;
+    Ok(text
+        .map(|text| read_reply(&text).ok_or_else(broken))
+        .transpose()?)
+}
+
+/// 残しておいた形のままの返事
+pub(crate) fn seen_text(
+    conn: &Connection,
+    op: Ulid,
+    key: &Key,
+) -> Result<Option<String>, ChangeError> {
     let sql = "SELECT who, input, reply FROM operations WHERE op_id = ?1";
     let found: Option<([u8; 32], Option<[u8; 32]>, String)> = conn
         .query_row(sql, [op.to_string()], |r| {
@@ -147,7 +163,7 @@ pub(crate) fn seen(conn: &Connection, op: Ulid, key: &Key) -> Result<Option<Repl
         None => Ok(None),
         // 消去で入力の照合値を消した操作は、内容を比べられない。何も書かないので、最初の返事を返す
         Some((who, input, reply)) if who == key.who && input.is_none_or(|own| own == key.input) => {
-            Ok(Some(read_reply(&reply).ok_or_else(broken)?))
+            Ok(Some(reply))
         }
         Some(_) => Err(Reason::OpMismatch.into()),
     }
@@ -167,6 +183,10 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     pub(crate) fn write(&self, tx: &Transaction, reply: &Reply) -> Result<(), StoreError> {
+        self.write_text(tx, &reply_text(reply))
+    }
+
+    pub(crate) fn write_text(&self, tx: &Transaction, reply: &str) -> Result<(), StoreError> {
         let nobody = || digest(json!([self.operation, null_by(self.by), null_by(None)]));
         write(
             tx,
@@ -178,7 +198,7 @@ impl Entry<'_> {
                 self.operation,
                 self.key.map_or_else(nobody, |key| key.who),
                 self.key.map(|key| key.input),
-                reply_text(reply),
+                reply,
                 self.by.map(by_kind),
                 self.by.map(|by| by.id().to_string()),
                 self.channel.map(Channel::name),
@@ -433,5 +453,5 @@ pub(crate) fn internal(why: &str) -> StoreError {
 
 /// 保存の値が、決まった形でない
 pub(crate) fn broken() -> StoreError {
-    internal("保存の値の形が違う")
+    damaged("保存の値の形が違う")
 }

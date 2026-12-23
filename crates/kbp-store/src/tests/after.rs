@@ -21,7 +21,7 @@ use crate::{ChangeError, Reply, Warning};
 const RESTARTED: [Warning; 1] = [Warning::NoteRestarted];
 const FAILED: [Warning; 1] = [Warning::NoteFailed];
 
-fn file(root: &Path) -> PathBuf {
+pub fn file(root: &Path) -> PathBuf {
     folder(root).join("backups").join("after.jsonl")
 }
 
@@ -114,9 +114,9 @@ impl Snapshot {
     }
 }
 
-const VALUES: &str = "SELECT key || ' ' || external || ' ' || ai FROM scopes";
+pub const VALUES: &str = "SELECT key || ' ' || external || ' ' || ai FROM scopes";
 
-fn values_of(all: &[String]) -> BTreeMap<Obj, [u8; 5]> {
+pub fn values_of(all: &[String]) -> BTreeMap<Obj, [u8; 5]> {
     let read = |own: &String| {
         let own: Vec<_> = own.splitn(3, ' ').collect();
         let external = External::from_name(own[1]).unwrap();
@@ -300,7 +300,7 @@ fn a_torn_last_line_is_dropped_and_not_joined() {
     assert_eq!((reply.warnings, lines(&root).len()), (vec![], 3));
 }
 
-fn set_writable(root: &Path, on: bool) {
+pub fn set_writable(root: &Path, on: bool) {
     let mut own = fs::metadata(file(root)).unwrap().permissions();
     own.set_readonly(!on);
     fs::set_permissions(file(root), own).unwrap();

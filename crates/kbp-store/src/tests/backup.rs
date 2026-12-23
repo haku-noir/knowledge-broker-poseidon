@@ -10,7 +10,7 @@ use kbp_rules::visibility::Reader;
 
 use super::after::read;
 use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
-use super::scopes::{change_at, deny, new, obj, rows, tighten};
+use super::scopes::{change_at, deny, new, note, obj, rows, tighten};
 use super::*;
 use crate::after::Read;
 use crate::{BackedUp, Backup, ChangeError, Position, Problem, Reply, Warning};
@@ -81,7 +81,7 @@ fn the_first_change_of_a_day_is_backed_up_before() {
     use_on(&store, 2);
     let first = [crate::Reading {
         obj: obj(Kind::Document, 1),
-        reads: None,
+        reads: note(&store, obj(Kind::Document, 1)),
         seen: None,
         value: deny(&[]),
     }];

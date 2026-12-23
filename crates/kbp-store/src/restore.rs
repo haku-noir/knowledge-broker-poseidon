@@ -1,0 +1,620 @@
+//! 控えから戻す（docs/detail.md 9章）。何をどこから直すかは、`kbp-rules` の `restore` が決める。
+//!
+//! 控えの写しを直し終えてから、今のDBへ一度に書き戻す。今のDBが読めなければ、そのファイルを
+//! `backups/` へ移し、写しをDBの名前に変える。どこで止まっても、同じ操作を送り直せば続けられる。
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use kbp_rules::actors::{Actors, By, Named};
+use kbp_rules::change::{EventKind, Request};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::Obj;
+use kbp_rules::reason::{Reason, Reject};
+use kbp_rules::restore::{Contents, Fix, Given, Later, Plan, Text, plan, restorer};
+use rusqlite::backup::{Backup as Copying, StepResult};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::after::{After, Kept, Known, Tightened, known, unwritten, use_number};
+use crate::backup::{UNFINISHED, damage, date, problems};
+use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, seen_text, write};
+use crate::changes::position;
+use crate::config::sync_folder;
+use crate::lock::Lock;
+use crate::scopes::{Saved, Values, whole};
+use crate::store::{
+    BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
+    set_journal_mode, unavailable,
+};
+use crate::{Backup, ChangeError, Position, StoreError, Warning};
+
+/// 一度に書き戻すページの数。すべて書き終えるまで、読む側には前の内容が見える
+const PAGES: i32 = 64;
+/// 消した後の文章
+const ERASED: &str = "［消去］";
+
+/// どの控えから戻すか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which<'a> {
+    /// 控えの場所にあるもの
+    Id(Ulid),
+    /// ほかの場所へ写した控えのファイル。絶対パスで渡す
+    File(&'a Path),
+}
+
+/// 戻す前に示すこと
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub backup: Backup,
+    /// 今のDBを読めるか。読めなければ、失われるものは分からない
+    pub readable: bool,
+    /// 失われる、KBPのもの
+    pub lost: Vec<Obj>,
+    /// 失われる設定：控えにないか、控えではまだ結んでいない担当と、自動処理の担当
+    pub lost_actors: Vec<Obj>,
+    /// 控えの値から、厳しくするもの
+    pub tightened: Vec<Obj>,
+    /// 控えの内容から、消した所を直す文章
+    pub redacted: Vec<Ulid>,
+    /// 当て直せない対象と文章。控えの後に厳しくしたことと消したことが、あっても元に戻る（KBP-34）
+    pub unknown: Vec<Obj>,
+    pub unknown_texts: Vec<Ulid>,
+    pub carried: bool,
+}
+
+/// 戻した結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    pub backup: Origin,
+    /// 戻した後の位置
+    pub position: Position,
+    /// 番号を、前のDBから正確に引き継いだか。偽なら、飛ばした
+    pub carried: bool,
+    /// 控えの値から、厳しくしたKBPのものと、消した所を直した文章の数
+    pub tightened: u64,
+    pub redacted: u64,
+    /// 戻す前の内容の控えか、読めなかったDBのファイルを移したフォルダ。DBがなかったなら `None`
+    pub previous: Option<PathBuf>,
+    /// 残さないので、再送では空になる
+    pub warnings: Vec<Warning>,
+}
+
+/// 戻した控え
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub id: Ulid,
+    pub at: Time,
+    pub by: Option<By>,
+    pub path: PathBuf,
+    pub schema: u32,
+    pub position: Position,
+    pub objects: u64,
+}
+
+/// 控えか、今のDBの、ある時点の内容
+struct Side {
+    contents: Contents,
+    rows: BTreeMap<Obj, Saved>,
+    actors: Actors,
+    known: Known,
+    unwritten: Tightened,
+}
+
+impl Side {
+    fn read(conn: &Connection) -> Result<Self, StoreError> {
+        let (rows, ledger) = whole(conn)?;
+        let known = known(conn)?;
+        let mut texts = BTreeMap::new();
+        let mut found = conn.prepare("SELECT id, erasures, body FROM texts")?;
+        let mut all = found.query([])?;
+        while let Some(row) = all.next()? {
+            let body = row.get_ref(2)?.as_str().map_err(|_| broken())?;
+            let own = Text {
+                erasures: row.get(1)?,
+                body: Sha256::digest(body).into(),
+            };
+            texts.insert(crate::change::id(row, 0)?, own);
+        }
+        Ok(Self {
+            contents: Contents {
+                ledger,
+                texts,
+                number: known.number,
+            },
+            rows,
+            actors: read_actors(conn)?,
+            unwritten: unwritten(conn)?.unwrap_or_default(),
+            known,
+        })
+    }
+}
+
+/// 判断と、戻すのに要るもの
+struct Weighed {
+    /// 控えの接続。ある一つの時点の内容が見え続ける
+    conn: Connection,
+    backup: Backup,
+    held: Side,
+    current: Option<Side>,
+    kept: Kept,
+    by: By,
+    plan: Plan,
+}
+
+impl Store {
+    /// 戻すと何が失われ、何を当て直せないかを調べる。鍵を取らず、何も変えない
+    pub fn preview_restore(&self, request: &Request, which: Which) -> Result<Preview, ChangeError> {
+        let current = self.current(self.deadline())?;
+        let own = self.weigh(request, request.given.named()?, which, current)?;
+        let mut lost_actors = Vec::new();
+        if let Some(now) = &own.current {
+            let held = &own.held.actors;
+            let changed = now.actors.all.values();
+            let changed = changed.filter(|own| held.all.get(&own.id) != Some(own));
+            lost_actors.extend(changed.map(|own| Obj::actor(own.id)));
+            let automation = now.actors.automation.filter(|_| held.automation.is_none());
+            lost_actors.extend(automation.map(Obj::actor));
+            lost_actors.sort();
+            lost_actors.dedup();
+        }
+        let ledger = &own.held.contents.ledger;
+        let values = own.plan.values.iter();
+        let tightened = values.filter(|(obj, to)| ledger.value(obj) != Some(&to.ours));
+        Ok(Preview {
+            readable: own.current.is_some(),
+            lost_actors,
+            tightened: tightened.map(|(obj, _)| *obj).collect(),
+            redacted: own.plan.texts.keys().copied().collect(),
+            backup: own.backup,
+            lost: own.plan.lost,
+            unknown: own.plan.unknown,
+            unknown_texts: own.plan.unknown_texts,
+            carried: own.plan.carried,
+        })
+    }
+
+    /// 控えから戻す。人が本人として行う。`generation` は、新しい世代で、送り直しでも毎回新しく作る。
+    ///
+    /// 当て直せないものがあれば、`accept_loss` がない限り、何も変えずに断る（KBP-34）
+    pub fn restore(
+        &self,
+        request: &Request,
+        generation: Ulid,
+        which: Which,
+        accept_loss: bool,
+    ) -> Result<Restored, ChangeError> {
+        let named = request.given.named()?;
+        let (id, file) = match which {
+            Which::Id(id) => (Some(id.to_string()), None),
+            Which::File(path) => (None, Some(path.to_str().ok_or(Reason::BackupNotFound)?)),
+        };
+        let input = json!({"backup": id, "place": file, "accept_loss": accept_loss});
+        fs::create_dir_all(&self.folder)?;
+        let deadline = self.deadline();
+        let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
+        let current = self.current(deadline)?;
+        if let Some(own) = self.replayed(request, &named, &input, current.is_some())? {
+            // 書き戻した後で止まっていれば、作りかけが残っている
+            remove_unfinished(&self.backups, UNFINISHED)?;
+            return Ok(own);
+        }
+        let own = self.weigh(request, named.clone(), which, current)?;
+        let Plan {
+            unknown,
+            unknown_texts,
+            ..
+        } = &own.plan;
+        if !accept_loss && !(unknown.is_empty() && unknown_texts.is_empty()) {
+            let (reason, refs) = (Reason::CannotReapply, unknown.clone());
+            return Err(Reject { reason, refs }.into());
+        }
+        let key = Key::new(request, &named, Some(own.by), &input);
+        let new = self.backups.join(format!("{UNFINISHED}{generation}"));
+        let done = self.carry_out(request, generation, &key, &own, &new, deadline);
+        // 残っても控えには見えず、次の控えのときに消える
+        let _ = remove_database(&new);
+        let done = done?;
+        // もう戻したので、確かめられないだけの失敗を `busy` とは返さない
+        match self.position() {
+            Ok(found) if found.generation == generation => Ok(done),
+            _ => Err(unavailable("戻したDBを確かめられない。もう戻せているかもしれない").into()),
+        }
+    }
+
+    /// 今の内容を残し、`new` に直した写しを作り、DBの名前へ移す
+    fn carry_out(
+        &self,
+        request: &Request,
+        generation: Ulid,
+        key: &Key,
+        own: &Weighed,
+        new: &Path,
+        deadline: Instant,
+    ) -> Result<Restored, ChangeError> {
+        let (op, at) = (request.op, request.at);
+        let (mut live, mut after, previous) = match &own.current {
+            Some(_) => {
+                let mut conn = self.open_to_write(deadline)?;
+                let after = After::ready(&mut conn, self, op, at, true)?;
+                if after.warnings.contains(&Warning::NoteFailed) {
+                    return Err(Reason::RestoreNotNoted.into());
+                }
+                let made = self.back_up_before(request, generation, own.by, after.note())?;
+                #[cfg(test)]
+                crate::stop::at("restore:kept");
+                (Some(conn), Some(after), Some(made.path))
+            }
+            None => {
+                fs::create_dir_all(&self.backups)?;
+                remove_unfinished(&self.backups, UNFINISHED)?;
+                (None, None, self.aside(at)?)
+            }
+        };
+
+        File::create_new(new)?;
+        let mut conn = connect(new, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
+        // 落ちたら捨てるファイルなので、復旧用のジャーナルは要らない
+        set_journal_mode(&conn, "memory")?;
+        copy(&own.conn, &mut conn, "restore:copying")?;
+        configure(&conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
+        let clear = "DELETE FROM backup; DELETE FROM unwritten; UPDATE meta SET note_lost = 0;";
+        tx.execute_batch(clear)?;
+        use_number(&tx, own.plan.floor)?;
+        let sql = "UPDATE meta SET generation = ?1, floor = max(floor, ?2)";
+        write(&tx, sql, (generation.to_string(), own.plan.floor))?;
+        let [tightened, redacted] = self.fix(&tx, op, at, own, live.as_ref())?;
+
+        let after = match &mut after {
+            Some(after) => after,
+            None => after.insert(After::resume(&tx, self, op, at, own.kept.read.clone())?),
+        };
+        // 控えに残っていた、前に書けなかった分も、ここで書く
+        let noted = Later {
+            tightened: own.held.unwritten.clone(),
+            alone: own.plan.alone.clone(),
+            ..Later::default()
+        };
+        if !after.append(&tx, Some(op), noted, own.plan.floor)? {
+            return Err(Reason::RestoreNotNoted.into());
+        }
+        #[cfg(test)]
+        crate::stop::at("restore:noted");
+        let mut done = Restored {
+            backup: Origin::of(&own.backup),
+            position: position(&tx)?,
+            carried: own.plan.carried,
+            tightened,
+            redacted,
+            previous,
+            warnings: Vec::new(),
+        };
+        let entry = Entry {
+            op,
+            operation: request.operation.name(),
+            key: Some(key),
+            by: Some(own.by),
+            channel: Some(request.channel),
+            source: request.source.as_ref(),
+            at: millis(at)?,
+        };
+        entry.write_text(&tx, &done.text())?;
+        tx.commit()?;
+        if !problems(&conn, &own.backup)?.is_empty() {
+            return Err(unavailable("控えを直した写しが壊れている").into());
+        }
+        done.warnings = std::mem::take(&mut after.warnings);
+        match &mut live {
+            Some(live) => {
+                #[cfg(test)]
+                crate::stop::at("restore:ready");
+                copy(&conn, live, "restore:writing")?;
+                #[cfg(test)]
+                crate::stop::at("restore:written");
+            }
+            None => {
+                set_journal_mode(&conn, "wal")?;
+                conn.close().map_err(|(_, error)| error)?;
+                File::options().write(true).open(new)?.sync_all()?;
+                #[cfg(test)]
+                crate::stop::at("restore:ready");
+                self.replace(new, done.previous.as_deref())?;
+                done.warnings.push(Warning::RestoredUnread);
+            }
+        }
+        Ok(done)
+    }
+
+    /// 写しの中の値と文章を、決めたとおりに直し、変化に残す。`live` は、今のDB。
+    /// 控えの値から厳しくなったKBPのものと、直した文章の数を返す
+    fn fix(
+        &self,
+        tx: &Transaction,
+        op: Ulid,
+        at: Time,
+        own: &Weighed,
+        live: Option<&Connection>,
+    ) -> Result<[u64; 2], StoreError> {
+        let mut values = Values::new(tx, op.to_string(), millis(at)?);
+        let current = own.current.as_ref().map(|own| &own.rows);
+        values.restore(own.held.rows.clone(), current, &own.plan.values)?;
+        let (changed, _) = values.record()?;
+
+        let mut erased = 0;
+        for (id, fix) in &own.plan.texts {
+            let id = id.to_string();
+            let read = |conn: &Connection| {
+                let sql = "SELECT body, erasures FROM texts WHERE id = ?1";
+                conn.query_row(sql, [&id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+            };
+            let held = read(tx)?;
+            let now = live.and_then(|live| read(live).optional().transpose());
+            let (body, erasures) = match (fix, now.transpose()?) {
+                (Fix::Current, now) => now.ok_or_else(broken)?,
+                // どちらで消した回数よりも、多くする
+                (Fix::Erase, now) => (ERASED.into(), held.1.max(now.map_or(0, |own| own.1)) + 1),
+            };
+            if body == held.0 {
+                continue;
+            }
+            erased += 1;
+            let sql = "UPDATE texts SET body = ?2, erasures = ?3 WHERE id = ?1";
+            write(tx, sql, (&id, body, erasures))?;
+            // その文章を書いた操作の、入力の照合値も消す
+            let sql = "UPDATE operations SET input = NULL
+                       WHERE op_id = (SELECT op_id FROM texts WHERE id = ?1)";
+            write(tx, sql, [&id])?;
+            let sql = "INSERT INTO events(kind, obj, source, op_id)
+                       SELECT ?2, obj, source, ?3 FROM texts JOIN operations USING (op_id)
+                       WHERE id = ?1";
+            write(tx, sql, (&id, EventKind::Redacted.name(), op.to_string()))?;
+        }
+        Ok([changed.len() as u64, erased])
+    }
+
+    /// 読めなかったDBのファイルを `aside` へ移し、`new` をDBの名前に変える。
+    ///
+    /// 本体を先に移す。WALを先に移すと、途中で止まったときに、残った古い本体が、読める今のDBに見える
+    fn replace(&self, new: &Path, aside: Option<&Path>) -> Result<(), StoreError> {
+        if let Some(aside) = aside {
+            fs::create_dir(aside)?;
+            for end in [""].into_iter().chain(BESIDE) {
+                let from = beside(&self.db, end);
+                let name = from.file_name().ok_or_else(broken)?;
+                match fs::rename(&from, aside.join(name)) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => {
+                        // 本体を動かせなければ、フォルダは空のまま。消せなくても、元の失敗を伝える
+                        let _ = fs::remove_dir(aside);
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
+                #[cfg(test)]
+                if end.is_empty() {
+                    crate::stop::at("restore:aside");
+                }
+            }
+            sync_folder(aside)?;
+            sync_folder(&self.folder)?;
+        }
+        #[cfg(test)]
+        crate::stop::at("restore:cleared");
+        // 鍵を取らない操作が、間にファイルを置いたかもしれない
+        if self.check_files() != Err(StoreError::Missing) {
+            return Err(unavailable("戻している間に、DBのファイルが置かれた"));
+        }
+        fs::rename(new, &self.db)?;
+        sync_folder(&self.folder)?;
+        #[cfg(test)]
+        crate::stop::at("restore:placed");
+        Ok(())
+    }
+
+    /// 読めなかったDBのファイルを移す、まだないフォルダ。移すものがなければ `None`
+    fn aside(&self, at: Time) -> Result<Option<PathBuf>, StoreError> {
+        let mut any = false;
+        for end in [""].into_iter().chain(BESIDE) {
+            any |= exists(&beside(&self.db, end))?;
+        }
+        if !any {
+            return Ok(None);
+        }
+        let local = (self.local)(at);
+        let (hour, minute) = local.clock();
+        let first = format!("broken-{}-{hour:02}{minute:02}", date(local));
+        let mut to = self.backups.join(&first);
+        for again in 2.. {
+            if !exists(&to)? {
+                break;
+            }
+            to = self.backups.join(format!("{first}-{again}"));
+        }
+        Ok(Some(to))
+    }
+
+    /// 今のDBの内容。ないか、壊れていれば `None`。ほかの理由（形が新しい、OSが開かせない、メモリが
+    /// 足りないなど）で読めないなら、誤りとして返す。読めるDBを、壊れたものとして移さないため
+    fn current(&self, deadline: Instant) -> Result<Option<Side>, StoreError> {
+        let read = self.read_until(deadline, |tx| match damage(tx)?.is_empty() {
+            true => Side::read(tx),
+            false => Err(damaged("SQLiteの検査で、壊れていると分かった")),
+        });
+        match read {
+            Ok(own) => Ok(Some(own)),
+            Err(StoreError::Missing | StoreError::Damaged(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 控えを開いて確かめ、何をどこから直すかを決める。何も変えない
+    fn weigh(
+        &self,
+        request: &Request,
+        named: Named,
+        which: Which,
+        current: Option<Side>,
+    ) -> Result<Weighed, ChangeError> {
+        let all = self.backups_in(&self.backups)?;
+        let path = match which {
+            Which::Id(id) => all.iter().find(|own| own.id == id).map(|own| &*own.path),
+            Which::File(path) => Some(path).filter(|path| path.is_absolute() && path.is_file()),
+        };
+        let path = path.ok_or(Reason::BackupNotFound)?;
+        let (conn, backup) = self.open_backup(path).map_err(not_whole)?;
+        if !problems(&conn, &backup).map_err(not_whole)?.is_empty() {
+            return Err(Reason::BackupBroken.into());
+        }
+        let held = Side::read(&conn).map_err(not_whole)?;
+        let actors = current.as_ref().map(|own| &own.actors);
+        let by = restorer(actors, &held.actors, named, request)?;
+
+        let note = current.as_ref().map(|own| own.known.note.as_ref());
+        let kept = Kept::find(self, note, &all)?;
+        let mut later = backup.note.as_ref().and_then(|note| kept.later(note));
+        if let (Some(later), Some(own)) = (&mut later, &current) {
+            later.add(&own.unwritten, &Tightened::new(), []);
+        }
+        let limits = all.iter().map(|own| own.limit);
+        let limits = limits.chain(current.as_ref().map(|own| own.known.limit));
+        let given = Given {
+            backup: held.contents.clone(),
+            current: current.as_ref().map(|own| own.contents.clone()),
+            later,
+            limit: limits.fold(backup.limit.max(kept.limit), u32::max),
+            made: backup.at,
+            now: request.at,
+        };
+        Ok(Weighed {
+            plan: plan(&given)?,
+            conn,
+            backup,
+            held,
+            current,
+            kept,
+            by,
+        })
+    }
+
+    /// 同じ操作の、最初の返事。別の控えに戻すと、今のDBからは消えるので、控えの場所の控えも見る
+    fn replayed(
+        &self,
+        request: &Request,
+        named: &Named,
+        input: &Value,
+        readable: bool,
+    ) -> Result<Option<Restored>, ChangeError> {
+        let find = |conn: &Connection| -> Result<Option<Restored>, ChangeError> {
+            let actors = read_actors(conn)?;
+            let Ok(caller) = actors.caller(named.clone(), request.checked) else {
+                return Ok(None);
+            };
+            let key = Key::new(request, named, Some(caller.by), input);
+            let text = seen_text(conn, request.op, &key)?;
+            let read = |text: String| Restored::read(&text).ok_or_else(broken);
+            Ok(text.map(read).transpose()?)
+        };
+        if readable && let Some(own) = self.read_until(self.deadline(), |tx| find(tx))? {
+            return Ok(Some(own));
+        }
+        for own in self.backups_in(&self.backups)? {
+            let found = self.open_backup(&own.path).map_err(ChangeError::from);
+            match found.and_then(|(conn, _)| find(&conn)) {
+                Ok(None) => {}
+                // 壊れた控えが一つあっても、ほかの控えからは戻せるようにする
+                Err(ChangeError::Store(_)) => {}
+                found => return found,
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// 控えの中身の誤りは、控えが壊れているとして断る
+fn not_whole(error: StoreError) -> ChangeError {
+    match error {
+        StoreError::Damaged(_) => Reason::BackupBroken.into(),
+        other => other.into(),
+    }
+}
+
+/// `from` の内容の全部を、一つの取引で `to` に写す。確定するまで、`to` を読む側には前の内容が見える
+///
+/// `_point` は、写している途中で止める試験のためのもの
+fn copy(from: &Connection, to: &mut Connection, _point: &str) -> Result<(), StoreError> {
+    let copying = Copying::new(from, to)?;
+    loop {
+        match copying.step(PAGES)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {
+                #[cfg(test)]
+                crate::stop::at(_point);
+            }
+            _ => return Err(StoreError::Busy),
+        }
+    }
+}
+
+impl Origin {
+    fn of(own: &Backup) -> Self {
+        Self {
+            id: own.id,
+            at: own.at,
+            by: own.by,
+            path: own.path.clone(),
+            schema: own.schema,
+            position: own.position,
+            objects: own.objects,
+        }
+    }
+}
+
+impl Restored {
+    /// `operations` に残す形。ほかの操作の返事としても読める
+    fn text(&self) -> String {
+        let own = &self.backup;
+        let by = own.by.map(|by| (by_kind(by), by.id().to_string()));
+        let origin = json!({"id": own.id.to_string(), "at": own.at.0, "by": by, "path": own.path,
+            "schema": own.schema, "position": own.position.to_string(), "objects": own.objects});
+        let restored = json!({"backup": origin, "position": self.position.to_string(),
+            "carried": self.carried, "tightened": self.tightened, "redacted": self.redacted,
+            "previous": self.previous});
+        json!({"items": [], "settings": null, "restored": restored}).to_string()
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let all: Value = serde_json::from_str(text).ok()?;
+        let (all, own) = (&all["restored"], &all["restored"]["backup"]);
+        let by = match own["by"].is_null() {
+            true => None,
+            false => Some(read_by(
+                own["by"][0].as_str()?,
+                Ulid::parse(own["by"][1].as_str()?)?,
+            )?),
+        };
+        Some(Self {
+            backup: Origin {
+                id: Ulid::parse(own["id"].as_str()?)?,
+                at: Time(own["at"].as_u64()?),
+                by,
+                path: own["path"].as_str()?.into(),
+                schema: own["schema"].as_u64()?.try_into().ok()?,
+                position: Position::parse(own["position"].as_str()?)?,
+                objects: own["objects"].as_u64()?,
+            },
+            position: Position::parse(all["position"].as_str()?)?,
+            carried: all["carried"].as_bool()?,
+            tightened: all["tightened"].as_u64()?,
+            redacted: all["redacted"].as_u64()?,
+            previous: all["previous"].as_str().map(PathBuf::from),
+            warnings: Vec::new(),
+        })
+    }
+}

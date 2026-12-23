@@ -23,6 +23,7 @@ use crate::{claim_data_root, data_root};
 mod after;
 mod backup;
 mod change;
+mod restore;
 mod scopes;
 use change::init;
 
@@ -141,6 +142,7 @@ fn child_process() {
         }
         "after" => after::child(root, &value),
         "backup" => backup::child(&patient(root), root, &value),
+        "restore" => restore::child(&patient(root), root, &value),
         "scopes" => scopes::child(&patient(root), &value),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
@@ -384,10 +386,13 @@ fn concurrent_init_creates_the_database_once() {
 
 /// フォルダの中も含めた、あるもの全部の、名前と中身。共有メモリと、空のWALは、読むだけでもできてよいので除く
 fn contents(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let list = |folder: &Path| fs::read_dir(folder).unwrap().map(|own| own.unwrap().path());
-    let (folders, mut files): (Vec<_>, Vec<_>) =
-        list(&folder(root)).partition(|path| path.is_dir());
-    files.extend(folders.iter().flat_map(|own| list(own)));
+    let (mut files, mut waiting) = (Vec::new(), vec![folder(root)]);
+    while let Some(own) = waiting.pop() {
+        let all = fs::read_dir(own).unwrap().map(|own| own.unwrap().path());
+        let (folders, more): (Vec<_>, Vec<_>) = all.partition(|path| path.is_dir());
+        files.extend(more);
+        waiting.extend(folders);
+    }
     let mut all: Vec<_> = files
         .into_iter()
         .map(|path| {
@@ -440,7 +445,7 @@ fn assert_left_alone(root: &Path, name: &str, expected: impl Fn(&StoreError) -> 
 }
 
 fn unavailable(error: &StoreError) -> bool {
-    matches!(error, StoreError::Unavailable(_))
+    matches!(error, StoreError::Unavailable(_) | StoreError::Damaged(_))
 }
 
 fn newer(error: &StoreError) -> bool {

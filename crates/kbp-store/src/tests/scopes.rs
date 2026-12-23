@@ -17,7 +17,7 @@ use serde_json::json;
 use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
 use super::*;
 use crate::scopes::{ledger, value};
-use crate::{ChangeError, Done, Position, Reading, Seen};
+use crate::{ChangeError, Done, Position, Reading, Reads, Seen};
 
 /// すべて可で、`names` だけが不可の値
 pub fn deny(names: &[&str]) -> Scope {
@@ -82,7 +82,7 @@ pub fn tighten(to: impl IntoIterator<Item = (Obj, Scope)>) -> Vec<Change> {
 }
 
 /// 尋ねる前に、読んだ回数を控える
-fn note(store: &Store, obj: Obj) -> Option<u64> {
+pub fn note(store: &Store, obj: Obj) -> Reads {
     store.reads(&[obj]).unwrap()[&obj]
 }
 
@@ -92,12 +92,12 @@ fn generation(number: u128) -> Ulid {
 }
 
 /// 相手が、控えから戻っていないときの読み取り
-fn reading(obj: Obj, reads: Option<u64>, value: Scope) -> Reading {
+fn reading(obj: Obj, reads: Reads, value: Scope) -> Reading {
     reading_in(obj, reads, value, [1, 1])
 }
 
 /// `seen` は、尋ねる前と後に見た世代。世代のない種類では使わない
-pub fn reading_in(obj: Obj, reads: Option<u64>, value: Scope, seen: [u128; 2]) -> Reading {
+pub fn reading_in(obj: Obj, reads: Reads, value: Scope, seen: [u128; 2]) -> Reading {
     let [before, after] = seen.map(generation);
     let seen = obj
         .kind()
@@ -248,10 +248,11 @@ fn kbp_9_a_late_answer_changes_nothing_and_is_asked_again() {
     };
     // まだ読んだことのない記録も、同じ。先に保存した方だけが取り込まれる
     for obj in records {
-        assert_eq!(note(&store, obj), None);
-        assert!(keep(obj, None, &open, 1));
-        assert!(!keep(obj, None, &closed, 1));
-        assert_eq!(note(&store, obj), Some(1));
+        let unread = note(&store, obj);
+        assert_eq!(unread.count, None);
+        assert!(keep(obj, unread, &open, 1));
+        assert!(!keep(obj, unread, &closed, 1));
+        assert_eq!(note(&store, obj).count, Some(1));
     }
     let [a, b, c] = records;
 
@@ -283,7 +284,9 @@ fn kbp_9_a_late_answer_changes_nothing_and_is_asked_again() {
     let own = obj(Kind::Entry, 1);
     applied(create(&store, [(own, new(open.clone(), &[]))]));
     let twice = reading(a, note(&store, a), open.clone());
-    let doc = reading(obj(Kind::Document, 1), None, open.clone());
+    let doc = obj(Kind::Document, 1);
+    let unread = note(&store, doc);
+    let doc = reading(doc, unread, open.clone());
     let swapped = [
         Reading {
             seen: None,
@@ -296,7 +299,7 @@ fn kbp_9_a_late_answer_changes_nothing_and_is_asked_again() {
     ];
     for (wrong, why) in [
         (vec![twice.clone(), twice], "同じ対象が二度"),
-        (vec![reading(own, None, open)], "相手の記録ではない"),
+        (vec![reading(own, unread, open)], "相手の記録ではない"),
         (swapped[..1].to_vec(), "世代の有無"),
         (swapped[1..].to_vec(), "世代の有無"),
     ] {
@@ -407,9 +410,9 @@ impl Simple {
 enum Reader {
     Idle,
     /// 回数を控えて、相手の世代を見た
-    Noted(Vec<(usize, Option<u64>)>, u128),
+    Noted(Vec<(usize, Reads)>, u128),
     /// 相手が答えた。まだ保存していない。最後は、答えた時の履歴の番号
-    Asked(Vec<(usize, Option<u64>)>, u128, usize),
+    Asked(Vec<(usize, Reads)>, u128, usize),
 }
 
 /// KBP-9、10。複数の読み手が、尋ねる、待つ、保存する、尋ね直すを、無作為の順で行い、その間に、
@@ -890,7 +893,9 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
         match roll(12) {
             // 初めに、相手の記録をすべて読む
             _ if world.records.is_empty() => {
-                let read = peers.iter().map(|obj| reading(*obj, None, scope(roll)));
+                let read = peers
+                    .iter()
+                    .map(|obj| reading(*obj, note(&store, *obj), scope(roll)));
                 let read: Vec<_> = read.collect();
                 let values = read
                     .iter()
@@ -983,7 +988,8 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                 // 時々、一つは、間に別の読み取りが入った後に届いたものにする
                 let late = peer && roll(3) == 0;
                 if late {
-                    read[0].reads = read[0].reads.filter(|own| *own > 1).map(|own| own - 1);
+                    let count = &mut read[0].reads.count;
+                    *count = count.filter(|own| *own > 1).map(|own| own - 1);
                 }
                 let taken = picked.iter().skip(usize::from(late));
                 let events = taken.map(|(obj, own)| {
@@ -1077,7 +1083,13 @@ fn stopped(store: &Store, task: &str) -> Result<(), ChangeError> {
     let done = match task {
         "stop-reread" => {
             // もう取り込んであれば、回数が進んでいるので、やり直しても何も変えない
-            let read = [reading(r, Some(1), deny(&["claude", "codex"]))];
+            // もう一度行えば、遅れて届いた答えになる
+            let count = Some(1);
+            let reads = Reads {
+                count,
+                ..note(store, r)
+            };
+            let read = [reading(r, reads, deny(&["claude", "codex"]))];
             return store.reread(id(OP), Time(20), &read).map(drop);
         }
         "stop-tighten" => change(store, id(OP), tighten([(k, deny(&["agy"]))])),
@@ -1217,6 +1229,7 @@ fn kbp_2_the_basis_cannot_be_changed_later() {
     assert!(alone.as_ref().is_err_and(internal), "{alone:?}");
     assert!(dump(&store) == before);
 
+    let damaged = |own: &ChangeError| matches!(own, ChangeError::Store(StoreError::Damaged(_)));
     for wrong in [
         r#"{"all":"allow"}"#,
         r#"{"all":"deny","all":"allow","except":{}}"#,
@@ -1227,9 +1240,9 @@ fn kbp_2_the_basis_cannot_be_changed_later() {
         conn.execute(sql, [wrong, &p.to_string()]).unwrap();
         let read = [reading(r, note(&store, r), deny(&[]))];
         let read = store.reread(fresh(), Time(30), &read);
-        assert!(read.as_ref().is_err_and(internal), "{read:?}");
+        assert!(read.as_ref().is_err_and(damaged), "{read:?}");
         let written = create(&store, [(obj(Kind::Entry, 7), new(deny(&[]), &[p]))]);
-        assert!(written.as_ref().is_err_and(internal), "{written:?}");
+        assert!(written.as_ref().is_err_and(damaged), "{written:?}");
     }
 }
 

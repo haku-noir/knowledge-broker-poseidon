@@ -8,7 +8,7 @@
 //! 番号が同じでも、別に進んだ写しに替わったことが分かる。
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,12 +16,14 @@ use std::path::{Path, PathBuf};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
+use kbp_rules::restore::Later;
 use kbp_rules::visibility::{External, Scope};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::change::{broken, id, id_or_none, write};
+use crate::backup::Backup;
+use crate::change::{broken, id, id_or_none, internal, write};
 use crate::changes::unsigned;
 use crate::config::sync_folder;
 use crate::store::{Store, hashed_id};
@@ -108,8 +110,10 @@ pub(crate) struct Line {
     /// ここまでの番号を使ってよい
     pub(crate) limit: u32,
     pub(crate) tightened: Tightened,
+    /// 控えから戻したことで不可になった分。その対象だけに効き、先へは伝えない
+    pub(crate) alone: Tightened,
     /// 消した文章
-    pub(crate) redacted: Vec<Ulid>,
+    pub(crate) redacted: BTreeSet<Ulid>,
 }
 
 impl Line {
@@ -120,8 +124,10 @@ impl Line {
         if let Some(op) = self.op {
             text += &format!(r#","op":"{op}""#);
         }
-        if !self.tightened.is_empty() {
-            text += &format!(r#","tighten":{}"#, tightened_text(&self.tightened));
+        for (name, own) in [("tighten", &self.tightened), ("alone", &self.alone)] {
+            if !own.is_empty() {
+                text += &format!(r#","{name}":{}"#, tightened_text(own));
+            }
         }
         if !self.redacted.is_empty() {
             let all: Vec<_> = self.redacted.iter().map(Ulid::to_string).collect();
@@ -133,11 +139,15 @@ impl Line {
     fn read(line: &[u8]) -> Option<Self> {
         let own: Value = serde_json::from_slice(line).ok()?;
         let redacted = match &own["redact"] {
-            Value::Null => Some(Vec::new()),
+            Value::Null => Some(BTreeSet::new()),
             all => {
                 let all = all.as_array()?.iter();
                 all.map(|id| Ulid::parse(id.as_str()?)).collect()
             }
+        };
+        let read = |name| match &own[name] {
+            Value::Null => Some(Tightened::new()),
+            all => read_tightened(all),
         };
         Some(Self {
             n: own["n"].as_u64()?,
@@ -148,10 +158,8 @@ impl Line {
             },
             at: own["at"].as_u64()?,
             limit: own["limit"].as_u64()?.try_into().ok()?,
-            tightened: match &own["tighten"] {
-                Value::Null => Tightened::new(),
-                all => read_tightened(all)?,
-            },
+            tightened: read("tighten")?,
+            alone: read("alone")?,
             redacted: redacted?,
         })
     }
@@ -178,7 +186,7 @@ fn read_tightened(all: &Value) -> Option<Tightened> {
 }
 
 /// 読めた記録
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Read {
     pub(crate) head: Head,
     /// 最後の行と、その照合値
@@ -260,11 +268,72 @@ impl Read {
     }
 
     /// すべての行と、それぞれの照合値
-    #[cfg(test)]
     pub(crate) fn lines(&self) -> Vec<(Line, String)> {
         let lines = self.whole.split_inclusive(|b| *b == b'\n').skip(1);
-        let lines = lines.map(|line| (Line::read(line).unwrap(), digest(line)));
+        let lines = lines.filter_map(|line| Some((Line::read(line)?, digest(line))));
         lines.collect()
+    }
+}
+
+/// 控えから戻すときに見る、控えの場所の記録
+pub(crate) struct Kept {
+    /// 使い続けている記録。続きを足せて、控えの後の行を当てられる
+    pub(crate) read: Option<Read>,
+    lines: Vec<(Line, String)>,
+    /// 残っている記録の上限。使い続けているものでなくても、番号を飛ばすときに使う
+    pub(crate) limit: u32,
+}
+
+impl Kept {
+    /// `current` は、今のDBが覚えている行。今のDBが読めなければ、外側が `None`
+    pub(crate) fn find(
+        store: &Store,
+        current: Option<Option<&Note>>,
+        backups: &[Backup],
+    ) -> io::Result<Self> {
+        let mut own = Self {
+            read: None,
+            lines: Vec::new(),
+            limit: 0,
+        };
+        let Some(read) = Read::open(&store.backups.join(AFTER), None, true)? else {
+            return Ok(own);
+        };
+        (own.lines, own.limit) = (read.lines(), read.last.limit);
+        let head = &read.head;
+        let same = match current {
+            Some(note) => note.is_some_and(|note| own.holds(head.id, note)),
+            // 場所が違えば、写した後のことが入っていない
+            None => head.copied_at.is_none() && head.place == place(&store.backups)?,
+        };
+        // どれかの控えが指す行がなければ、途中で切れたか、古いものに替わっている
+        let mut notes = backups.iter().filter_map(|own| own.note.as_ref());
+        let whole = notes.all(|note| note.id != head.id || own.holds(head.id, note));
+        if same && whole && head.space == store.space.name() {
+            own.read = Some(read);
+        }
+        Ok(own)
+    }
+
+    fn holds(&self, id: Ulid, note: &Note) -> bool {
+        let at = note
+            .n
+            .checked_sub(1)
+            .and_then(|at| usize::try_from(at).ok());
+        let line = at.and_then(|at| self.lines.get(at));
+        id == note.id && line.is_some_and(|(_, chain)| *chain == note.chain)
+    }
+
+    /// `note` の後の行のすべて。その行が、使い続けている記録になければ `None`
+    pub(crate) fn later(&self, note: &Note) -> Option<Later> {
+        let read = self.read.as_ref()?;
+        self.holds(read.head.id, note).then(|| {
+            let mut all = Later::default();
+            for (line, _) in self.lines.iter().filter(|(line, _)| line.n > note.n) {
+                all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
+            }
+            all
+        })
     }
 }
 
@@ -275,11 +344,11 @@ fn digest(text: &[u8]) -> String {
 }
 
 /// DBが覚えていること。どれも、ディスクに届いたと確かめた後の値
-struct Known {
+pub(crate) struct Known {
     /// KBPのものに使った、最も大きい番号
-    number: u32,
-    limit: u32,
-    note: Option<Note>,
+    pub(crate) number: u32,
+    pub(crate) limit: u32,
+    pub(crate) note: Option<Note>,
     generation: Ulid,
     /// 記録を始めた回数
     starts: i64,
@@ -287,7 +356,7 @@ struct Known {
     lost: bool,
 }
 
-fn known(conn: &Connection) -> Result<Known, StoreError> {
+pub(crate) fn known(conn: &Connection) -> Result<Known, StoreError> {
     let sql = "SELECT number, note_limit, note_id, note_n, note_chain, generation, note_starts,
                       note_lost FROM meta";
     conn.query_row(sql, [], |row: &Row| {
@@ -317,6 +386,13 @@ fn known(conn: &Connection) -> Result<Known, StoreError> {
 pub(crate) fn use_number(tx: &Transaction, number: u32) -> Result<(), StoreError> {
     tx.execute("UPDATE meta SET number = ?1 WHERE number < ?1", [number])?;
     Ok(())
+}
+
+/// 対象に次に付ける番号
+pub(crate) fn next_number(conn: &Connection, last: u32) -> Result<u32, StoreError> {
+    let floor: u32 = conn.query_row("SELECT floor FROM meta", [], |row| row.get(0))?;
+    let next = last.max(floor).checked_add(1);
+    next.ok_or_else(|| internal("番号が尽きた"))
 }
 
 /// 残りが半分を切ったら、先へ伸ばす
@@ -387,7 +463,7 @@ impl After {
             own.warnings.push(Warning::NoteRestarted);
         }
         if let Some(late) = late
-            && own.append(&tx, None, late, 0)?
+            && own.append(&tx, None, tightening(late), 0)?
         {
             tx.execute("DELETE FROM unwritten", [])?;
             changed = true;
@@ -396,6 +472,35 @@ impl After {
             tx.commit()?;
             #[cfg(test)]
             crate::stop::at("note:started");
+        }
+        Ok(own)
+    }
+
+    /// 今のDBが読めないまま控えから戻すとき。使い続けている記録がなければ、新しく始める。
+    /// `tx` は、直している写しのもの
+    pub(crate) fn resume(
+        tx: &Transaction,
+        store: &Store,
+        op: Ulid,
+        at: Time,
+        kept: Option<Read>,
+    ) -> Result<Self, StoreError> {
+        let known = Known {
+            note: None,
+            ..known(tx)?
+        };
+        let mut own = Self {
+            path: store.backups.join(AFTER),
+            at,
+            read: kept,
+            lost: false,
+            replaced: false,
+            number: known.number,
+            warnings: Vec::new(),
+        };
+        if own.read.is_none() {
+            own.read = Some(own.open(&known, store.space.name(), true, op)?.0);
+            own.warnings.push(Warning::NoteRestarted);
         }
         Ok(own)
     }
@@ -445,7 +550,8 @@ impl After {
             at: self.at.0,
             limit: known.limit.max(known.number.saturating_add(AHEAD)),
             tightened: Tightened::new(),
-            redacted: Vec::new(),
+            alone: Tightened::new(),
+            redacted: BTreeSet::new(),
         };
         self.replaced = fs::exists(&self.path)?;
         if self.replaced {
@@ -532,7 +638,7 @@ impl After {
         }
         let (op, tightened) = own
             .as_ref()
-            .map(|own| (own.op, own.tightened.clone()))
+            .map(|own| (own.op, tightening(own.tightened.clone())))
             .unzip();
         if self.append(tx, op, tightened.unwrap_or_default(), now.number)? {
             return Ok(());
@@ -557,11 +663,11 @@ impl After {
     }
 
     /// 1行を足し、ディスクに届いたら、DBにも覚えさせる。書けなければ、知らせて偽を返す
-    fn append(
+    pub(crate) fn append(
         &mut self,
         tx: &Transaction,
         op: Option<Ulid>,
-        tightened: Tightened,
+        own: Later,
         number: u32,
     ) -> Result<bool, StoreError> {
         let limit = known(tx)?.limit;
@@ -572,8 +678,9 @@ impl After {
                 op,
                 at: self.at.0,
                 limit: extended(number, limit.max(read.last.limit)),
-                tightened,
-                redacted: Vec::new(),
+                tightened: own.tightened,
+                alone: own.alone,
+                redacted: own.redacted,
             };
             let text = line.text();
             let written = add_line(&self.path, read.whole.len(), &text).is_ok();
@@ -603,8 +710,16 @@ impl After {
     }
 }
 
+/// 元にしたすべてへ伝える分だけ
+fn tightening(tightened: Tightened) -> Later {
+    Later {
+        tightened,
+        ..Later::default()
+    }
+}
+
 /// 前の操作で書けなかった分。一つにまとめる
-fn unwritten(tx: &Transaction) -> Result<Option<Tightened>, StoreError> {
+pub(crate) fn unwritten(tx: &Connection) -> Result<Option<Tightened>, StoreError> {
     let mut found = tx.prepare("SELECT tightened FROM unwritten")?;
     let mut rows = found.query([])?;
     let mut all: Option<Tightened> = None;

@@ -34,6 +34,8 @@ CREATE TABLE meta(
   automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- KBPのものに使った最も大きい番号と、控えの後の記録で、ディスクに届いたと確かめた所まで
   number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 4294967295),
+  -- ここまでの番号は、どの対象でも、もう使ったものとする。控えから戻したときに決める
+  floor          INTEGER NOT NULL DEFAULT 0 CHECK (floor BETWEEN 0 AND number),
   note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 4294967295),
   note_id        TEXT CHECK (length(note_id) = 26),
   note_n         INTEGER CHECK (note_n >= 1),
@@ -168,7 +170,8 @@ CREATE TABLE scope_changes(
   after        TEXT NOT NULL,
   their_before TEXT,
   their_after  TEXT,
-  cause        TEXT NOT NULL CHECK (cause IN ('reread', 'resync', 'tighten', 'derived')),
+  cause        TEXT NOT NULL CHECK (cause IN
+               ('reread', 'resync', 'tighten', 'derived', 'restore')),
   root         TEXT REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   reason       TEXT REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (op_id, key)
@@ -206,7 +209,7 @@ BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER texts_fixed BEFORE UPDATE OF id, obj, field, op_id ON texts
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER texts_erased BEFORE UPDATE OF body, erasures ON texts
-WHEN NEW.erasures <> OLD.erasures + 1 OR instr(NEW.body, '［消去］') = 0 OR NEW.body = OLD.body
+WHEN NEW.erasures <= OLD.erasures OR instr(NEW.body, '［消去］') = 0 OR NEW.body = OLD.body
 BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER actors_fixed BEFORE UPDATE OF id, home, kind, name_text, op_id ON actors
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
@@ -223,8 +226,14 @@ WHEN OLD.linked_to IS NOT NULL OR OLD.home <> 'kbp'
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.linked_to AND home = 'wmh' AND kind = OLD.kind)
 BEGIN SELECT RAISE(ABORT, '結べない担当'); END;
-CREATE TRIGGER meta_number BEFORE UPDATE OF number, note_limit ON meta
-WHEN NEW.number < OLD.number OR NEW.note_limit < OLD.note_limit
+CREATE TRIGGER scopes_floor BEFORE INSERT ON scopes
+WHEN instr(NEW.key, '@') > 0
+  AND CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER) <= (SELECT floor FROM meta)
+  AND EXISTS (SELECT 1 FROM scopes WHERE key > substr(NEW.key, 1, instr(NEW.key, '@'))
+                                     AND key < substr(NEW.key, 1, instr(NEW.key, '@') - 1) || 'A')
+BEGIN SELECT RAISE(ABORT, '控えから戻す前に、使ったかもしれない番号'); END;
+CREATE TRIGGER meta_number BEFORE UPDATE OF number, floor, note_limit ON meta
+WHEN NEW.number < OLD.number OR NEW.floor < OLD.floor OR NEW.note_limit < OLD.note_limit
 BEGIN SELECT RAISE(ABORT, '使った番号と上限は、小さくならない'); END;
 CREATE TRIGGER meta_automation BEFORE UPDATE OF automation ON meta
 WHEN OLD.automation IS NOT NULL

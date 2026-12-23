@@ -28,7 +28,7 @@ use crate::store::{
 use crate::{ChangeError, Note, Position, SCHEMA_VERSION, StoreError, Warning};
 
 /// 作っている途中の控えの名前の、IDの前の部分。控えには見えない名前にする
-const UNFINISHED: &str = "kbp-backup.new-";
+pub(crate) const UNFINISHED: &str = "kbp-backup.new-";
 
 /// 控え一つ
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct Backup {
     /// 控えの後の記録の、そのときの最後の行。この行がある記録の、後の行を、戻すときに当てる。
     /// 記録を使えないときに作ったものなら `None`
     pub note: Option<Note>,
+    /// そのときの、使ってよい番号の上限
+    pub limit: u32,
 }
 
 /// 控えの壊れ方
@@ -71,6 +73,7 @@ pub struct BackedUp {
 
 /// これから作る控え
 struct Making {
+    id: Ulid,
     op: Ulid,
     at: Time,
     by: Option<By>,
@@ -216,6 +219,7 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("backup:noted");
         let backup = self.make(&Making {
+            id: backup_id(request.at, request.op),
             op: request.op,
             at: request.at,
             by: Some(caller.by),
@@ -310,6 +314,7 @@ impl Store {
         note: Option<Note>,
     ) -> Result<(), StoreError> {
         let backup = self.make(&Making {
+            id: backup_id(at, op),
             op,
             at,
             by: None,
@@ -320,6 +325,27 @@ impl Store {
         })?;
         self.remove_expired(&backup);
         Ok(())
+    }
+
+    /// 控えから戻す前の、今の内容の控え。送り直すと、間に変わったかもしれないので、もう一つ作る。
+    /// 戻す控えを消さないように、古いものを消すのは、次の控えに任せる
+    pub(crate) fn back_up_before(
+        &self,
+        request: &Request,
+        generation: Ulid,
+        by: By,
+        note: Option<Note>,
+    ) -> Result<Backup, StoreError> {
+        self.make(&Making {
+            id: hashed_id(request.at, &format!("before {generation}")),
+            op: request.op,
+            at: request.at,
+            by: Some(by),
+            maker: Maker::Person,
+            note,
+            names: self.names(request.at, request.op)?,
+            record: None,
+        })
     }
 
     /// 別の名前で最後まで作り、確かめてから、控えの名前に変える。鍵を持って呼ぶ。
@@ -359,7 +385,7 @@ impl Store {
         configure(&conn)?;
         let note = own.note.as_ref();
         let row = params![
-            backup_id(own.at, own.op).to_string(),
+            own.id.to_string(),
             own.op.to_string(),
             millis(own.at)?,
             (self.local)(own.at).0,
@@ -435,12 +461,20 @@ impl Store {
         path: &Path,
         more: impl FnOnce(&Connection, &Backup) -> Result<T, StoreError>,
     ) -> Result<(Backup, T), StoreError> {
+        let (conn, own) = self.open_backup(path)?;
+        let found = more(&conn, &own)?;
+        Ok((own, found))
+    }
+
+    /// 控えを開いて、情報を読む。返した接続では、一つの時点の内容が見え続ける
+    pub(crate) fn open_backup(&self, path: &Path) -> Result<(Connection, Backup), StoreError> {
         check_mark(&read_header(path)?)?;
         let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline())?;
+        conn.execute_batch("BEGIN")?;
         check_form(&conn, &self.space)?;
         let position = position(&conn)?;
         let sql = "SELECT id, op_id, at, local, maker, by_kind, by_id, objects, note_id, note_n,
-                          note_chain FROM backup";
+                          note_chain, (SELECT note_limit FROM meta) FROM backup";
         let own = conn.query_row(sql, [], |row| {
             let read = || -> Result<Backup, StoreError> {
                 let by = match row.get::<_, Option<String>>(5)? {
@@ -467,12 +501,12 @@ impl Store {
                     position,
                     objects: unsigned(row, 7)?,
                     note,
+                    limit: row.get(11)?,
                 })
             };
             Ok(read())
         })??;
-        let found = more(&conn, &own)?;
-        Ok((own, found))
+        Ok((conn, own))
     }
 }
 
@@ -480,7 +514,7 @@ fn backup_id(at: Time, op: Ulid) -> Ulid {
     hashed_id(at, &format!("backup {op}"))
 }
 
-fn date(local: Local) -> String {
+pub(crate) fn date(local: Local) -> String {
     let (year, month, day) = local.date();
     format!("{year:04}{month:02}{day:02}")
 }
@@ -514,16 +548,24 @@ fn count(conn: &Connection) -> Result<u64, StoreError> {
     conn.query_row(sql, [], |row| Ok(unsigned(row, 0)))?
 }
 
-fn problems(conn: &Connection, own: &Backup) -> Result<Vec<Problem>, StoreError> {
+/// 控えに限らない、DBの壊れ方
+pub(crate) fn damage(conn: &Connection) -> Result<Vec<Problem>, StoreError> {
     let whole = conn.query_row("PRAGMA integrity_check(1)", [], |row| {
         row.get::<_, String>(0)
     });
-    if whole.as_deref() != Ok("ok") {
-        return Ok(vec![Problem::Damaged]);
+    match whole.map_err(StoreError::from) {
+        Ok(found) if found == "ok" => {}
+        Ok(_) | Err(StoreError::Damaged(_)) => return Ok(vec![Problem::Damaged]),
+        Err(error) => return Err(error),
     }
-    let mut found = Vec::new();
-    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        found.push(Problem::Links);
+    let links = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
+    Ok(links.then_some(Problem::Links).into_iter().collect())
+}
+
+pub(crate) fn problems(conn: &Connection, own: &Backup) -> Result<Vec<Problem>, StoreError> {
+    let mut found = damage(conn)?;
+    if found == [Problem::Damaged] {
+        return Ok(found);
     }
     if count(conn)? != own.objects {
         found.push(Problem::Count);

@@ -71,7 +71,7 @@ pub fn request(operation: Operation, by: Option<Claim>) -> Request {
     }
 }
 
-fn init_with(store: &Store, generation: &str, op: Ulid) -> Changed {
+pub fn init_with(store: &Store, generation: &str, op: Ulid) -> Changed {
     let request = Request {
         op,
         ..request(Operation::Init, None)

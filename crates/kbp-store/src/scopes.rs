@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::restore::Value;
 use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{New, Written, written};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::after::Tightened;
 use crate::change::{broken, id_or_none, internal, write};
+use crate::changes::position;
 use crate::value::{ai_text, read_ai, scope_text};
 use crate::{ChangeError, StoreError, Warning};
 
@@ -24,12 +26,20 @@ pub struct Seen {
     pub after: Ulid,
 }
 
+/// 相手の記録を読んだ回数。KBPのDBの世代と組にし、控えから戻す前に尋ねた答えを見分ける
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reads {
+    pub(crate) generation: Ulid,
+    /// まだ読んだことがなければ `None`
+    pub(crate) count: Option<u64>,
+}
+
 /// 相手の記録を一つ読んだもの
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
     pub obj: Obj,
     /// 尋ねる前に控えた、読んだ回数
-    pub reads: Option<u64>,
+    pub reads: Reads,
     /// 世代のない種類（Gitとフォルダの文書）では `None`
     pub seen: Option<Seen>,
     pub value: Scope,
@@ -47,7 +57,7 @@ pub struct Reread {
 
 /// `scopes` の行
 #[derive(Clone, PartialEq)]
-struct Saved {
+pub(crate) struct Saved {
     value: Scope,
     /// 相手の記録だけが持つ
     peer: Option<Peer>,
@@ -173,22 +183,37 @@ fn reached(
     const REACHED: &str = "WITH RECURSIVE reached(key) AS (
         SELECT value FROM json_each(?1)
         UNION SELECT item FROM basis JOIN reached ON source = key)";
-    let roots = keys(roots);
+    load(
+        conn,
+        &format!("{REACHED} SELECT {COLUMNS} FROM reached JOIN scopes USING (key)"),
+        &format!("{REACHED} SELECT item, source FROM reached JOIN basis ON source = key"),
+        &[&keys(roots)],
+    )
+}
 
+/// すべての行と、つながり
+pub(crate) fn whole(conn: &Connection) -> Result<(BTreeMap<Obj, Saved>, Ledger<Obj>), StoreError> {
+    let rows = format!("SELECT {COLUMNS} FROM scopes");
+    load(conn, &rows, "SELECT item, source FROM basis", &[])
+}
+
+/// 行と、つながりを、台帳にする
+fn load(
+    conn: &Connection,
+    rows: &str,
+    links: &str,
+    given: &[&dyn ToSql],
+) -> Result<(BTreeMap<Obj, Saved>, Ledger<Obj>), StoreError> {
     let (mut all, mut reader) = (BTreeMap::new(), Reader::default());
-    let mut found = conn.prepare(&format!(
-        "{REACHED} SELECT {COLUMNS} FROM reached JOIN scopes USING (key)"
-    ))?;
-    let mut rows = found.query([&roots])?;
+    let mut found = conn.prepare(rows)?;
+    let mut rows = found.query(given)?;
     while let Some(row) = rows.next()? {
         let (obj, own) = reader.saved(row)?;
         all.insert(obj, own);
     }
     let mut sources: BTreeMap<Obj, Vec<Obj>> = BTreeMap::new();
-    let mut found = conn.prepare(&format!(
-        "{REACHED} SELECT item, source FROM reached JOIN basis ON source = key"
-    ))?;
-    let mut rows = found.query([&roots])?;
+    let mut found = conn.prepare(links)?;
+    let mut rows = found.query(given)?;
     while let Some(row) = rows.next()? {
         let (item, source) = (obj(row, 0)?, obj(row, 1)?);
         sources.entry(item).or_default().push(source);
@@ -311,9 +336,10 @@ impl<'a> Values<'a> {
                 (Some(known), Some(seen)) => seen.before != known || seen.after != known,
                 _ => false,
             };
+        let generation = position(self.tx)?.generation;
         let (fresh, late): (Vec<_>, Vec<_>) = read.iter().partition(|own| {
-            let known = own.reads.map(|reads| i64::try_from(reads).ok());
-            known == reads(own.obj).map(Some)
+            let count = own.reads.count.map(|reads| i64::try_from(reads).ok());
+            own.reads.generation == generation && count == reads(own.obj).map(Some)
         });
         let update = ledger.apply(fresh.iter().map(|own| match restored(own) {
             true => Event::Resync(own.obj, own.value.clone()),
@@ -350,6 +376,40 @@ impl<'a> Values<'a> {
         after.extend(items.map(|(obj, own)| (obj, Saved::own(own))));
         self.save(all, after)?;
         Ok(late.into_iter().map(|own| own.obj).collect())
+    }
+
+    /// 控えの値 `all` を、決めた値にする。`current` は、今のDBの値。値が変わったものには、戻したことを
+    /// きっかけとして残す。
+    ///
+    /// 相手の記録には、どの相手とも合わない世代を入れる。次の読み直しは、相手が控えから戻ったときと
+    /// 同じ扱いになり、厳しくなる向きだけを取り込む
+    pub(crate) fn restore(
+        &mut self,
+        all: BTreeMap<Obj, Saved>,
+        current: Option<&BTreeMap<Obj, Saved>>,
+        to: &BTreeMap<Obj, Value>,
+    ) -> Result<(), StoreError> {
+        let mut after = BTreeMap::new();
+        for (obj, before) in &all {
+            let to = to.get(obj).ok_or_else(broken)?;
+            let mut own = Saved::own(to.ours.clone());
+            if let (Some(peer), Some(theirs)) = (&before.peer, &to.theirs) {
+                let now = current.and_then(|all| all.get(obj)?.peer.as_ref());
+                own.peer = Some(Peer {
+                    theirs: theirs.clone(),
+                    generation: peer.generation.map(|_| Ulid::from_bits(0)),
+                    reads: peer.reads + 1,
+                    at: now.unwrap_or(peer).at,
+                });
+            }
+            if before.scopes() != own.scopes() {
+                self.causes.insert(*obj, ("restore", None));
+            }
+            if own != *before {
+                after.insert(*obj, own);
+            }
+        }
+        self.save(all, after)
     }
 
     fn spread(&mut self, more: Tightened) {

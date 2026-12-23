@@ -13,6 +13,8 @@ pub enum StoreError {
     NewerSchema { found: i64, known: u32 },
     /// DBかフォルダを開けない、読み書きできない（`unavailable`）
     Unavailable(String),
+    /// DBの中身が、壊れているか、KBPのこの領域のものではない（`unavailable`）。控えから戻せる
+    Damaged(String),
     /// 起こらないはずの失敗（`internal`）
     Internal(String),
 }
@@ -27,7 +29,7 @@ impl fmt::Display for StoreError {
                 f,
                 "DBの形は第{found}版で、このKBPは第{known}版までしか扱えない"
             ),
-            Self::Unavailable(why) => write!(f, "DBを開けない（{why}）"),
+            Self::Unavailable(why) | Self::Damaged(why) => write!(f, "DBを開けない（{why}）"),
             Self::Internal(why) => write!(f, "保存の中で失敗した（{why}）"),
         }
     }
@@ -51,11 +53,11 @@ impl From<rusqlite::Error> for StoreError {
         };
         match error.sqlite_error_code() {
             Some(Code::DatabaseBusy | Code::DatabaseLocked) => Self::Busy,
+            Some(Code::NotADatabase | Code::DatabaseCorrupt | Code::SystemIoFailure) => {
+                Self::Damaged(why)
+            }
             Some(
                 Code::CannotOpen
-                | Code::NotADatabase
-                | Code::DatabaseCorrupt
-                | Code::SystemIoFailure
                 | Code::PermissionDenied
                 | Code::ReadOnly
                 | Code::DiskFull

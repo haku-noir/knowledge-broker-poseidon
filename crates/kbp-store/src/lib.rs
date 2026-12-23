@@ -1,5 +1,5 @@
 //! 原本のDBを作る所と開く所、場所と設定、一つの変更をまとめて保存する所、控えと、
-//! 控えの後の記録、変化を読む所（docs/detail.md 2章・3章・9章）。
+//! 控えの後の記録、控えから戻す所、変化を読む所（docs/detail.md 2章・3章・9章）。
 //!
 //! 環境変数は読まない。場所は、呼ぶ側が値で渡す。
 
@@ -12,6 +12,7 @@ mod changes;
 mod config;
 mod error;
 mod lock;
+mod restore;
 mod schema;
 mod scopes;
 mod store;
@@ -34,7 +35,8 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
-pub use scopes::{Reading, Reread, Seen};
+pub use restore::{Preview, Restored, Which};
+pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};
 pub use value::GivenAi;
 
