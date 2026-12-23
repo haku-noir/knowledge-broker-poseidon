@@ -13,6 +13,7 @@ mod refusal;
 mod reply;
 mod stamp;
 mod unsupported;
+mod value_file;
 
 use std::ffi::OsString;
 use std::io::Write;

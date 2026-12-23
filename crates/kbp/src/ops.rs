@@ -1,6 +1,7 @@
 //! 扱える操作の一覧。操作を足すときは、[`OPERATIONS`] に1件を足す。
 
 mod backup;
+mod capture;
 
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
 use kbp_rules::setup::{self, First, Link, NewActor};
@@ -27,75 +28,82 @@ pub struct Operation {
     pub run: Run,
     /// `--input` でなく、引数でも渡せる項目。値は文字
     pub texts: &'static [&'static str],
+    /// 同じく、重ねて渡せる項目。値は文字の並び
+    pub lists: &'static [&'static str],
     /// 同じく、値は真。付けなければ、渡さなかったものとする
     pub flags: &'static [&'static str],
     /// 指定の名前を付けずに渡す、対象の呼び名
     pub target: Option<&'static str>,
 }
 
+/// 何も渡せない操作
+const PLAIN: Operation = Operation {
+    name: "",
+    run: Run::Version,
+    texts: &[],
+    lists: &[],
+    flags: &[],
+    target: None,
+};
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         name: "version",
-        run: Run::Version,
-        texts: &[],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "init",
         run: Run::Change(init),
         texts: &["admin", "automation", "admin_name"],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "actor add",
         run: Run::Change(actor_add),
         texts: &["name", "kind", "actor"],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "actor link",
         run: Run::Change(actor_link),
         texts: &["name", "actor", "automation"],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "actor list",
         run: Run::Read(actor_list),
-        texts: &[],
-        flags: &[],
-        target: None,
+        ..PLAIN
+    },
+    Operation {
+        name: "capture",
+        run: Run::Change(capture::capture),
+        texts: &["body", "ai", "external"],
+        lists: &["refs", "basis"],
+        ..PLAIN
     },
     Operation {
         name: "backup create",
         run: Run::Change(backup::create),
         texts: &["to"],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "backup list",
         run: Run::Read(backup::list),
-        texts: &[],
-        flags: &[],
-        target: None,
+        ..PLAIN
     },
     Operation {
         name: "backup verify",
         run: Run::Read(backup::verify),
-        texts: &[],
-        flags: &[],
         target: Some(backup::ID),
+        ..PLAIN
     },
     Operation {
         name: "backup restore",
         run: Run::Restore(backup::restore),
         texts: &["backup", "place"],
         flags: &["accept_loss"],
-        target: None,
+        ..PLAIN
     },
 ];
 

@@ -16,7 +16,6 @@ const OPERATIONS: &[&str] = &[
     "proposal return",
     "proposal reject",
     "source check",
-    "capture",
     "visibility",
     "review",
     "redact",

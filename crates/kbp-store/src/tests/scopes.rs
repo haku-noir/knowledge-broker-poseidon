@@ -62,10 +62,11 @@ pub fn change_at(
         at,
         ..request(Operation::Capture, Some(owner()))
     };
-    let items = Vec::new();
-    store.change(&own, &json!({}), |_| {
-        Ok::<_, Reason>(Outcome { changes, items })
-    })
+    let outcome = Outcome {
+        changes,
+        ..Outcome::default()
+    };
+    store.change(&own, &json!({}), |_| Ok::<_, Reason>(outcome))
 }
 
 fn create(store: &Store, new: impl IntoIterator<Item = (Obj, New)>) -> Result<Done, ChangeError> {
@@ -747,6 +748,7 @@ fn kbp_8_an_unknown_source_is_refused() {
         let reject = Reject {
             reason: Reason::SourceUnknown,
             refs: vec![unknown],
+            place: None,
         };
         assert_eq!(refused, Err(ChangeError::Refused(reject)));
         assert!(dump(&store) == before);

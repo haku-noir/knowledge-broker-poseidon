@@ -18,6 +18,7 @@ const READ: [&str; 3] = ["data", "as", "for"];
 const CHANGE: [&str; 7] = ["data", "as", "for", "channel", "source", "op", "input"];
 /// 値を取らない、変更の操作の指定
 const DRY_RUN: &str = "dry-run";
+pub const SECRET_CHECKED: &str = "secret-checked";
 
 /// 解釈した引数
 pub struct Args {
@@ -62,6 +63,12 @@ impl Args {
     pub fn value(&self, name: &str) -> Option<&str> {
         let found = self.own.try_get_one::<String>(name).ok().flatten();
         found.map(String::as_str)
+    }
+
+    /// 重ねて渡せる指定か、名前を付けずに渡す対象の、値の並び
+    pub fn values(&self, name: &str) -> Vec<String> {
+        let found = self.own.try_get_many::<String>(name).ok().flatten();
+        found.into_iter().flatten().cloned().collect()
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -145,6 +152,11 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
     };
     let options = options.iter().chain(operation.texts);
     let own = own.args(options.map(|name| Arg::new(*name).long(long(name))));
+    let lists = operation.lists.iter();
+    let own = own.args(lists.map(|name| {
+        let own = Arg::new(*name).long(long(name));
+        own.action(ArgAction::Append)
+    }));
     let own = own.args(
         operation
             .flags
@@ -153,7 +165,7 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
     );
     let own = own.args(operation.target.map(|name| Arg::new(name).required(true)));
     match operation.run {
-        Run::Change(_) | Run::Restore(_) => own.arg(switch(DRY_RUN)),
+        Run::Change(_) | Run::Restore(_) => own.args([DRY_RUN, SECRET_CHECKED].map(switch)),
         _ => own,
     }
 }
@@ -167,8 +179,12 @@ fn long(name: &str) -> String {
 fn bad_usage(error: clap::Error) -> Refusal {
     let fields = OPERATIONS
         .iter()
-        .flat_map(|own| own.texts.iter().chain(own.flags));
-    let all = GLOBAL.iter().chain(&CHANGE).chain([&DRY_RUN]).chain(fields);
+        .flat_map(|own| own.texts.iter().chain(own.flags).chain(own.lists));
+    let all = GLOBAL
+        .iter()
+        .chain(&CHANGE)
+        .chain([&DRY_RUN, &SECRET_CHECKED])
+        .chain(fields);
     let mut all = all.map(|name| format!("--{}", long(name)));
     let known = match error.get(ContextKind::InvalidArg) {
         Some(ContextValue::String(arg)) => {

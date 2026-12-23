@@ -7,7 +7,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kbp_rules::ids::Ulid;
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::Obj;
 use kbp_rules::restore::Value;
 use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{New, Written, written};
@@ -156,7 +156,7 @@ pub(crate) fn reads(conn: &Connection, obj: Obj) -> Result<Option<u64>, StoreErr
 }
 
 fn must_be_peer(obj: Obj) -> Result<(), StoreError> {
-    match obj.kind().is_own() || obj.kind() == Kind::Actor {
+    match obj.kind().is_own() || !obj.kind().has_value() {
         true => Err(internal("相手の記録ではない対象")),
         false => Ok(()),
     }

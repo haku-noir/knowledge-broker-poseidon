@@ -4,10 +4,13 @@ use std::fmt;
 use std::path::PathBuf;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
-use kbp_rules::change::{Change, Channel, EventKind, Item, Outcome, Request, Source, State};
+use kbp_rules::change::{
+    Change, Channel, EventKind, Field, Item, NewText, Outcome, Request, Source, State, Stricter,
+};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
+use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
@@ -16,13 +19,15 @@ use sha2::{Digest, Sha256};
 use crate::after::{Tightened, use_number};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
-use crate::value::{ai_text, read_ai};
+use crate::value::{ai_text, read_ai, read_scope, scope_text};
 use crate::{CosmosFile, StoreError};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reply {
     pub items: Vec<Item>,
+    /// 書き手が決めた値より、厳しくしたこと
+    pub stricter: Vec<Stricter>,
     /// `init` が、`cosmos.toml` にしたこと
     pub settings: Option<CosmosFile>,
     /// 今回、知らせること。残さないので、再送では、その時のものになる
@@ -202,11 +207,37 @@ impl Entry<'_> {
                 self.by.map(by_kind),
                 self.by.map(|by| by.id().to_string()),
                 self.channel.map(Channel::name),
-                self.source.map(Source::as_str),
+                self.source.map(Source::column),
                 self.at
             ],
-        )
+        )?;
+        // 発端の中の文字は、操作を持ち主にする
+        for Worded { id, body } in self.source.into_iter().flat_map(Source::words) {
+            let (obj, field) = (Obj::operation(self.op), Field::Reference);
+            let own = NewText {
+                id,
+                obj,
+                field,
+                body,
+            };
+            write_words(tx, &own, self.op)?;
+        }
+        Ok(())
     }
+}
+
+fn write_words(tx: &Transaction, own: &NewText, op: Ulid) -> Result<(), StoreError> {
+    write(
+        tx,
+        "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            own.id.to_string(),
+            own.obj.to_string(),
+            own.field.name(),
+            own.body,
+            op.to_string()
+        ],
+    )
 }
 
 pub(crate) fn millis(at: Time) -> Result<i64, StoreError> {
@@ -241,6 +272,7 @@ pub(crate) fn apply(
     use_number(tx, largest_number(&outcome))?;
     let reply = Reply {
         items: outcome.items,
+        stricter: outcome.stricter,
         settings,
         warnings: Vec::new(),
     };
@@ -255,7 +287,6 @@ pub(crate) fn apply(
     };
     entry.write(tx, &reply)?;
     let op = request.op.to_string();
-    let source = |own: &Option<Source>| own.as_ref().map(|own| own.as_str().to_owned());
     let mut values = Values::new(tx, op.clone(), entry.at);
     for change in &outcome.changes {
         match change {
@@ -264,17 +295,21 @@ pub(crate) fn apply(
                 Ok(())
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),
-            Change::Text(own) => write(
+            Change::Text(own) => write_words(tx, own, request.op),
+            Change::Entry { id, body } => write(
                 tx,
-                "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    own.id.to_string(),
-                    own.obj.to_string(),
-                    own.field.name(),
-                    own.body,
-                    op
-                ],
+                "INSERT INTO entries(id, body, op_id) VALUES (?1, ?2, ?3)",
+                (id.to_string(), body.to_string(), &op),
             ),
+            Change::Refs { obj, role, all } => {
+                for (own, at) in all.iter().zip(1_u32..) {
+                    let sql =
+                        "INSERT INTO refs(obj, role, n, ref, op_id) VALUES (?1, ?2, ?3, ?4, ?5)";
+                    let row = (obj.to_string(), role.name(), at, own.column(), &op);
+                    write(tx, sql, row)?;
+                }
+                Ok(())
+            }
             Change::Actor(own) => {
                 let (home, text) = match &own.origin {
                     Origin::Wmh => ("wmh", None),
@@ -304,7 +339,7 @@ pub(crate) fn apply(
                 params![
                     own.kind.name(),
                     own.obj.to_string(),
-                    source(&own.source),
+                    own.source.as_ref().map(Source::column),
                     op
                 ],
             ),
@@ -363,7 +398,7 @@ pub(crate) fn read_actors(conn: &Connection) -> Result<Actors, StoreError> {
             id: id(row, 0)?,
             kind: ActorKind::from_name(&kind).ok_or_else(broken)?,
             origin,
-            source: source(row, 4)?,
+            source: source(conn, row, 4)?,
         };
         actors.all.insert(own.id, own);
     }
@@ -380,10 +415,35 @@ pub(crate) fn id(row: &Row, at: usize) -> Result<Ulid, StoreError> {
     id_or_none(row, at)?.ok_or_else(broken)
 }
 
-pub(crate) fn source(row: &Row, at: usize) -> Result<Option<Source>, StoreError> {
+pub(crate) fn source(
+    conn: &Connection,
+    row: &Row,
+    at: usize,
+) -> Result<Option<Source>, StoreError> {
     let text: Option<String> = row.get(at)?;
-    let read = |text: String| Source::parse(&text).map_err(|_| broken());
-    text.map(read).transpose()
+    text.map(|text| cited(conn, &text)).transpose()
+}
+
+/// 列の形の参照に、`texts` の文字を入れる
+pub(crate) fn cited(conn: &Connection, column: &str) -> Result<Ref<Worded>, StoreError> {
+    let own = Ref::from_column(column).ok_or_else(broken)?;
+    let whole = matches!(own, Ref::Unknown(_));
+    own.try_map(|id| {
+        let mut body = words(conn, id)?;
+        // 全体を消した参照は、参照の形をしていない
+        if whole && Ref::parse(&body).is_none() {
+            body.insert_str(0, "erased:");
+        }
+        Ok(Worded { id, body })
+    })
+}
+
+/// 文章の今の中身
+pub(crate) fn words(conn: &Connection, id: Ulid) -> Result<String, StoreError> {
+    let sql = "SELECT body FROM texts WHERE id = ?1";
+    let mut found = conn.prepare_cached(sql)?;
+    let body = found.query_row([id.to_string()], |row| row.get(0));
+    body.optional()?.ok_or_else(broken)
 }
 
 pub(crate) fn by_kind(by: By) -> &'static str {
@@ -414,7 +474,11 @@ pub(crate) fn reply_text(reply: &Reply) -> String {
                "made": own.made, "ai": own.ai.as_ref().map(ai_text)})
     });
     let items: Vec<_> = items.collect();
-    json!({"items": items, "settings": reply.settings.map(settings_name)}).to_string()
+    let stricter = reply.stricter.iter();
+    let stricter = stricter.map(|own| json!([own.basis, scope_text(&own.denied)]));
+    json!({"items": items, "settings": reply.settings.map(settings_name),
+           "stricter": stricter.collect::<Vec<_>>()})
+    .to_string()
 }
 
 pub(crate) fn read_reply(text: &str) -> Option<Reply> {
@@ -439,9 +503,17 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         let mut all = [CosmosFile::Created, CosmosFile::Same].into_iter();
         all.find(|file| Some(settings_name(*file)) == own.as_str())
     };
+    let stricter = |own: &Value| {
+        Some(Stricter {
+            basis: optional(&own[0], |own| own.as_u64()?.try_into().ok())?,
+            denied: read_scope(own[1].as_str()?)?,
+        })
+    };
     let items = value["items"].as_array()?.iter().map(item);
+    let all = value["stricter"].as_array().into_iter().flatten();
     Some(Reply {
         items: items.collect::<Option<_>>()?,
+        stricter: all.map(stricter).collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
         warnings: Vec::new(),
     })

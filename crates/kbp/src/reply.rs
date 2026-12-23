@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use kbp_rules::actors::{Actors, By, Name, Origin};
 use kbp_rules::ids::Ulid;
+use kbp_rules::visibility::{Ai, Permit};
 use kbp_store::Warning;
 use serde_json::{Value, json};
 
@@ -120,6 +121,23 @@ pub fn by_ref(by: By, name: Option<&Name>) -> String {
 
 pub fn wmh_actor(id: Ulid) -> String {
     format!("wmh:actor/{id}")
+}
+
+pub fn ai_json(ai: &Ai) -> Value {
+    let except = ai.except();
+    let except = except.map(|(name, own)| (name.as_str().to_owned(), own.name().into()));
+    json!({"all": ai.all().name(), "except": Value::Object(except.collect())})
+}
+
+/// 送れない相手を、文の続きの形で書く
+pub fn cannot(ai: &Ai) -> String {
+    let names: Vec<&str> = ai.except().map(|(name, _)| name.as_str()).collect();
+    let names = names.join("、");
+    match (ai.all(), &*names) {
+        (Permit::Allow, _) => format!("{names} に送れない"),
+        (Permit::Deny, "") => "どのAIにも送れない".into(),
+        (Permit::Deny, _) => format!("{names} のほかには送れない"),
+    }
 }
 
 /// 保存の側の知らせを、約束の形にする

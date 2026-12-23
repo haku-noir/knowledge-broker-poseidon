@@ -4,8 +4,11 @@ use std::fmt;
 
 use kbp_rules::actors::Claim;
 use kbp_rules::ids::Ulid;
+use kbp_rules::refs::Ref;
+use kbp_rules::visibility::Ai;
+use kbp_store::GivenAi;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::refusal::Refusal;
 
@@ -68,6 +71,39 @@ impl<'de> Visitor<'de> for StrictVisitor {
         }
         Ok(all.into())
     }
+}
+
+/// 同じ鍵が二度なく、JSONとして読める値
+pub fn json(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().map(|Strict(own)| own)
+}
+
+/// AIに送ってよいかの値
+pub fn ai(own: &Value) -> Option<Ai> {
+    GivenAi::deserialize(own).ok().map(|own| own.0)
+}
+
+/// `allow,codex=deny` の形で渡された値を、`--input` と同じ形にする
+pub fn ai_argument(text: &str) -> Option<Value> {
+    let mut parts = text.split(',');
+    let (all, mut except) = (parts.next()?, Map::new());
+    for part in parts {
+        let (name, own) = part.split_once('=')?;
+        if except.insert(name.into(), own.into()).is_some() {
+            return None;
+        }
+    }
+    let own = json!({"all": all, "except": except});
+    ai(&own).map(|_| own)
+}
+
+/// 参照の並び。`name` は、断る文に出す、渡した所の名前
+pub fn refs(name: &str, all: &[String]) -> Result<Vec<Ref>, Refusal> {
+    let read = |(own, at): (&String, usize)| {
+        let bad = || Refusal::invalid(format!("参照の書き方が違う（{name} の{at}番目）"));
+        Ref::parse(own).ok_or_else(bad)
+    };
+    all.iter().zip(1..).map(read).collect()
 }
 
 /// 操作の項目。読んだものから取り除き、残ったものを知らない項目として断る

@@ -10,6 +10,8 @@ names! {
     Kind {
         /// 担当。値を持たない
         Actor = "actor",
+        /// 操作。値を持たない。発端の中の文字の持ち主になる
+        Operation = "operation",
         Knowledge = "kbp:knowledge",
         Proposal = "kbp:proposal",
         Entry = "kbp:entry",
@@ -49,6 +51,11 @@ impl Kind {
         self.name().starts_with("kbp:")
     }
 
+    /// 公開範囲の値を持つか
+    pub fn has_value(self) -> bool {
+        !matches!(self, Self::Actor | Self::Operation)
+    }
+
     /// 相手の製品の記録で、控えから戻ると世代が変わるか。Gitとフォルダの文書には、世代がない
     pub fn has_generation(self) -> bool {
         self.name().starts_with("wmh:") || self.name().starts_with("acz:")
@@ -71,11 +78,21 @@ impl Obj {
     }
 
     pub fn actor(id: Ulid) -> Self {
-        Self {
-            kind: Kind::Actor,
-            id,
-            part: None,
-        }
+        Self::whole(Kind::Actor, id)
+    }
+
+    pub fn operation(id: Ulid) -> Self {
+        Self::whole(Kind::Operation, id)
+    }
+
+    pub fn entry(id: Ulid) -> Self {
+        Self::whole(Kind::Entry, id)
+    }
+
+    /// 版かTurnごとに分かれない種類のもの
+    fn whole(kind: Kind, id: Ulid) -> Self {
+        let part = None;
+        Self { kind, id, part }
     }
 
     pub fn kind(&self) -> Kind {

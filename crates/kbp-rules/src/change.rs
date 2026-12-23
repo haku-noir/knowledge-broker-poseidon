@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::actors::{Actor, ActorKind, Given};
 use crate::ids::{Time, Ulid};
 use crate::names::names;
-use crate::objects::{Obj, number};
-use crate::reason::Reason;
+use crate::objects::Obj;
+use crate::refs::{Ref, Role, Worded};
 use crate::visibility::{Ai, Scope};
 use crate::written::New;
 
@@ -44,6 +44,9 @@ names! {
         Name = "name",
         /// 公開範囲を変えた理由
         Reason = "reason",
+        Body = "body",
+        /// 参照の中の、パス、見出し、形の分からない参照
+        Reference = "reference",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -64,55 +67,8 @@ names! {
     }
 }
 
-/// 操作の発端。文章の入らない形だけを受ける：3製品の対象のIDと、会話ならTurnの範囲
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Source(String);
-
-const KINDS: [&str; 15] = [
-    "acz:thread",
-    "acz:message",
-    "wmh:project",
-    "wmh:goal",
-    "wmh:question",
-    "wmh:task",
-    "wmh:run",
-    "wmh:report",
-    "wmh:artifact",
-    "wmh:doc",
-    "wmh:actor",
-    "kbp:entry",
-    "kbp:source",
-    "kbp:knowledge",
-    "kbp:proposal",
-];
-
-impl Source {
-    pub fn parse(text: &str) -> Result<Self, Reason> {
-        let (whole, turns) = match text.split_once("#turn=") {
-            Some((whole, turns)) => (whole, Some(turns)),
-            None => (text, None),
-        };
-        let range = |turns: &str| {
-            let (from, to) = turns.split_once('-').unwrap_or((turns, turns));
-            number(from)
-                .zip(number(to))
-                .is_some_and(|(from, to)| from <= to)
-        };
-        let fits = whole.split_once('/').is_some_and(|(kind, id)| {
-            KINDS.contains(&kind)
-                && Ulid::parse(id).is_some()
-                && turns.is_none_or(|turns| kind == "acz:thread" && range(turns))
-        });
-        match fits {
-            true => Ok(Self(text.into())),
-            false => Err(Reason::SourceNotYet),
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+/// 操作の発端
+pub type Source = Ref<Worded>;
 
 /// 変更の頼み
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +81,8 @@ pub struct Request {
     pub channel: Channel,
     pub source: Option<Source>,
     pub at: Time,
+    /// 秘密らしい文字列を、秘密ではないと確かめたか
+    pub secret_checked: bool,
 }
 
 /// `texts` の行
@@ -164,6 +122,17 @@ pub enum Change {
         reason: Option<Ulid>,
     },
     Event(Event),
+    /// 投入の行。`body` は、文章のID
+    Entry {
+        id: Ulid,
+        body: Ulid,
+    },
+    /// 対象が使った参照。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
+    Refs {
+        obj: Obj,
+        role: Role,
+        all: Vec<Ref<Worded>>,
+    },
 }
 
 /// 返事に出す、変わった対象（約束の `data.items`）。担当では、状態、更新番号、値はない
@@ -178,11 +147,21 @@ pub struct Item {
     pub ai: Option<Ai>,
 }
 
+/// 書き手が決めた値より、厳しくしたこと
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stricter {
+    /// `basis` の何番目に合わせたか。0から数える。会話の値に合わせたなら `None`
+    pub basis: Option<usize>,
+    /// 新しく不可になった分だけが不可で、ほかは可の値
+    pub denied: Scope,
+}
+
 /// 操作の結果。`changes` は、並びの順に当てる
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub changes: Vec<Change>,
     pub items: Vec<Item>,
+    pub stricter: Vec<Stricter>,
 }
 
 impl Outcome {

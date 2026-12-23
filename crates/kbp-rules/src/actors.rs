@@ -6,7 +6,8 @@ use alloc::string::String;
 use crate::change::{Change, Operation, Outcome, Request, Source};
 use crate::ids::Ulid;
 use crate::names::names;
-use crate::reason::Reason;
+use crate::reason::{Place, Reason, Reject};
+use crate::secrets;
 use crate::visibility::Reader;
 
 /// 名前だけの担当の名前。1行120字までで、前後に空白がなく、制御文字がない
@@ -268,15 +269,16 @@ impl Actors {
     }
 
     /// 新しい操作を始めてよいかを確かめ、初めて来たWMHのActorを足す。再送の照合の後に行う
-    pub fn begin(&mut self, caller: &Caller, request: &Request) -> Result<Outcome, Reason> {
+    pub fn begin(&mut self, caller: &Caller, request: &Request) -> Result<Outcome, Reject> {
         match caller.by {
             By::Thread(_) if request.operation != Operation::Capture => {
-                return Err(Reason::ThreadOnlyCaptures);
+                return Err(Reason::ThreadOnlyCaptures.into());
             }
-            By::Name(_) if self.connected() => return Err(Reason::NameAfterConnect),
-            By::Wmh(_) if !self.connected() => return Err(Reason::NotConnected),
+            By::Name(_) if self.connected() => return Err(Reason::NameAfterConnect.into()),
+            By::Wmh(_) if !self.connected() => return Err(Reason::NotConnected.into()),
             _ => {}
         }
+        check_source(request)?;
         let mut outcome = Outcome::default();
         if let (By::Wmh(id), true) = (caller.by, caller.new) {
             outcome.add_actor(request, Actor::from_wmh(id, caller.kind, request));
@@ -303,6 +305,14 @@ impl Actors {
                 _ => {}
             }
         }
+    }
+}
+
+/// 発端の中に、秘密らしい文字列がないか（KBP-30）
+pub(crate) fn check_source(request: &Request) -> Result<(), Reject> {
+    match request.source.as_ref().filter(|_| !request.secret_checked) {
+        Some(own) => secrets::reference(&own.clone().map(|own| own.body), Place::Source),
+        None => Ok(()),
     }
 }
 

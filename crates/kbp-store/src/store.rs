@@ -177,6 +177,7 @@ impl Store {
             let decided = decide(&now).map_err(Into::into)?;
             outcome.changes.extend(decided.changes);
             outcome.items.extend(decided.items);
+            outcome.stricter.extend(decided.stricter);
             #[cfg(test)]
             crate::stop::at("change:decided");
             let (reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
@@ -225,15 +226,7 @@ impl Store {
                     source: None,
                     at: millis,
                 };
-                let (items, settings, warnings) = (Vec::new(), None, Vec::new());
-                entry.write(
-                    tx,
-                    &Reply {
-                        items,
-                        settings,
-                        warnings,
-                    },
-                )?;
+                entry.write(tx, &Reply::default())?;
             }
             let (changed, tightened) = values.record()?;
             Ok(((changed, again), tightened))

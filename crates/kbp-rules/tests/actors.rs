@@ -1,7 +1,7 @@
 //! 操作する人と読む相手の確かめと、担当を足す・結ぶ規則（`docs/detail.md` の11章）。
 
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Claim, Given, Name};
-use kbp_rules::change::{Channel, Operation, Outcome, Request, Source};
+use kbp_rules::change::{Channel, Operation, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Code, Reason};
@@ -43,6 +43,7 @@ fn request(operation: Operation, given: Given) -> Request {
         channel: Channel::Cli,
         source: None,
         at: Time(1),
+        secret_checked: false,
     }
 }
 
@@ -86,7 +87,7 @@ impl World {
     ) -> Result<Outcome, Reason> {
         let mut after = self.0.clone();
         let caller = after.caller(request.given.named()?, request.checked)?;
-        after.begin(&caller, request)?;
+        after.begin(&caller, request).map_err(|own| own.reason)?;
         let outcome = decide(&after, &caller)?;
         after.apply(&outcome.changes);
         self.0 = after;
@@ -235,7 +236,7 @@ fn kbp_7_only_a_person_sets_up_actors() {
     ] {
         let first = First::Name(name("人"));
         let refused = init(&mut || id(9), &request(Operation::Init, given), &first);
-        assert_eq!(refused, Err(expected));
+        assert_eq!(refused, Err(expected.into()));
     }
 }
 
@@ -483,6 +484,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
     let blocked = Reason::ALL.iter().filter(|own| own.code() == Code::Blocked);
     let blocked: Vec<_> = blocked.map(|own| (*own, own.rule())).collect();
     let expected = [
+        (Reason::SecretFound, 30),
         (Reason::AlreadyAdded, 40),
         (Reason::AlreadyLinked, 40),
         (Reason::KindDiffers, 40),
@@ -510,7 +512,7 @@ fn kbp_34_only_a_person_known_to_the_backup_restores() {
     let run = |given: &Given, now: Option<&World>| {
         let request = request(Operation::BackupRestore, given.clone());
         let named = given.named()?;
-        restorer(now.map(|own| &own.0), &backup.0, named, &request)
+        restorer(now.map(|own| &own.0), &backup.0, named, &request).map_err(|own| own.reason)
     };
     let person = Ok(By::Name(backup.by_name("人").id()));
     for now in [Some(&current), None] {
@@ -673,7 +675,9 @@ fn permitted(
 fn a_space_can_start_connected() {
     let start = |admin, automation| {
         let request = request(Operation::Init, Given::default());
-        init(&mut || id(9), &request, &First::Wmh { admin, automation }).map(|(by, _)| by)
+        init(&mut || id(9), &request, &First::Wmh { admin, automation })
+            .map(|(by, _)| by)
+            .map_err(|own| own.reason)
     };
     let (person, reader) = (checked(1, Person), checked(2, Automation));
     assert_eq!(start(person, reader), Ok(By::Wmh(id(1))));
@@ -730,37 +734,6 @@ fn only_the_decided_forms_are_read() {
         &format!("{long}あ"),
     ] {
         assert_eq!(Name::new(wrong), Err(Reason::BadActor), "{wrong:?}");
-    }
-
-    let thread = format!("acz:thread/{ulid}");
-    for good in ["", "#turn=3", "#turn=3-5", "#turn=3-3"].map(|end| format!("{thread}{end}")) {
-        assert_eq!(Source::parse(&good).unwrap().as_str(), good);
-    }
-    assert!(Source::parse(&format!("wmh:report/{ulid}")).is_ok());
-    for wrong in [
-        "#turn=",
-        "#turn=0",
-        "#turn=05",
-        "#turn=+3",
-        "#turn=5-3",
-        "#turn=3-",
-        "#turn=3#sec=x",
-        "#sec=見出し",
-        "@2",
-    ] {
-        assert_eq!(
-            Source::parse(&format!("{thread}{wrong}")),
-            Err(Reason::SourceNotYet),
-            "{wrong}"
-        );
-    }
-    for wrong in [
-        "git:9f1c2d3@1111aaaa:docs/架空.md",
-        "wmh:report/x",
-        &format!("wmh:report/{ulid}#turn=3"),
-        &format!("wmh:other/{ulid}"),
-    ] {
-        assert_eq!(Source::parse(wrong), Err(Reason::SourceNotYet), "{wrong}");
     }
 }
 

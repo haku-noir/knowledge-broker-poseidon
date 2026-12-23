@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use kbp_rules::visibility::{Ai, Permit, Provider, Scope};
+use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 
 /// 外から受け取る値。同じ項目が二度あるもの、知らない項目、`allow` と `deny` のほかの値は断る
@@ -121,4 +121,14 @@ pub(crate) fn read_ai(text: &str) -> Option<Ai> {
 pub(crate) fn scope_text(own: &Scope) -> String {
     let (ai, external) = (ai_text(&own.ai), own.external.name());
     format!(r#"{{"ai":{ai},"external":"{external}"}}"#)
+}
+
+/// `scope_text` が書いた、一組の値
+pub(crate) fn read_scope(text: &str) -> Option<Scope> {
+    let own: serde_json::Value = serde_json::from_str(text).ok()?;
+    let own = Scope {
+        ai: read_ai(&own["ai"].to_string())?,
+        external: External::from_name(own["external"].as_str()?)?,
+    };
+    (scope_text(&own) == text).then_some(own)
 }

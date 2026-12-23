@@ -239,8 +239,11 @@ impl Store {
             ..
         } = &own.plan;
         if !accept_loss && !(unknown.is_empty() && unknown_texts.is_empty()) {
-            let (reason, refs) = (Reason::CannotReapply, unknown.clone());
-            return Err(Reject { reason, refs }.into());
+            return Err(Reject {
+                refs: unknown.clone(),
+                ..Reason::CannotReapply.into()
+            }
+            .into());
         }
         let key = Key::new(request, &named, Some(own.by), &input);
         let new = self.backups.join(format!("{UNFINISHED}{generation}"));

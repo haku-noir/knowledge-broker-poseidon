@@ -1,6 +1,7 @@
 //! 断る理由。渡された値も文章も持たない（KBP-11）。
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::names::names;
 use crate::objects::Obj;
@@ -37,8 +38,15 @@ reasons! {
     MissingAutomation,
     /// 操作する人の書き方か、名前だけの担当の名前が使えない
     BadActor,
-    /// 参照の表ができるまで扱えない形の発端
-    SourceNotYet,
+    BadSource,
+    MissingBody,
+    /// 本文か、参照の件数が、上限を超える
+    TooLarge,
+    /// 指す中身が後から変わるか、形の分からない参照を、本文の元にした
+    BadBasis,
+    SecretFound,
+    /// 会話の値のファイルを読めない
+    ConversationUnreadable,
     /// `init` に、操作する人を渡した
     InitTakesNoActor,
     OtherActor,
@@ -99,11 +107,24 @@ impl Reason {
                 None,
                 "操作する人の書き方が違う。名前は1行120字までで、前後に空白を置けない",
             ),
-            Self::SourceNotYet => (
+            Self::BadSource => (InvalidInput, None, "発端の書き方が違う"),
+            Self::MissingBody => (InvalidInput, None, "本文がない"),
+            Self::TooLarge => (
                 InvalidInput,
                 None,
-                "この形の発端は、今は扱えない。IDと、Turnの範囲だけの参照を渡す",
+                "大きすぎる。本文は32KBまで、refs と basis は50件ずつまで",
             ),
+            Self::BadBasis => (
+                InvalidInput,
+                None,
+                "本文の元に使えない参照がある。版、会話のTurn、Gitのコミットまで書く",
+            ),
+            Self::SecretFound => (
+                Blocked,
+                Some(30),
+                "鍵の形をした文字列がある。消すか、秘密ではないと確かめてください",
+            ),
+            Self::ConversationUnreadable => (Unavailable, Some(29), "会話の値のファイルを読めない"),
             Self::InitTakesNoActor => (InvalidInput, None, "initには、操作する人を渡せない"),
             Self::OtherActor => (
                 NotPermitted,
@@ -229,8 +250,29 @@ impl Reason {
     pub fn missing(self) -> Option<&'static str> {
         match self {
             Self::MissingActor => Some("as"),
+            Self::MissingBody => Some("body"),
             Self::MissingAutomation => Some("automation"),
             _ => None,
+        }
+    }
+}
+
+/// 渡されたものの中の場所。何番目か、何行目かは、1から数える
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Body(usize),
+    Refs(usize),
+    Basis(usize),
+    Source,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Body(line) => write!(f, "body の{line}行目"),
+            Self::Refs(at) => write!(f, "refs の{at}番目"),
+            Self::Basis(at) => write!(f, "basis の{at}番目"),
+            Self::Source => f.write_str("発端"),
         }
     }
 }
@@ -241,6 +283,7 @@ pub struct Reject {
     pub reason: Reason,
     /// 断る原因になった対象
     pub refs: Vec<Obj>,
+    pub place: Option<Place>,
 }
 
 impl From<Reason> for Reject {
@@ -248,6 +291,7 @@ impl From<Reason> for Reject {
         Self {
             reason,
             refs: Vec::new(),
+            place: None,
         }
     }
 }

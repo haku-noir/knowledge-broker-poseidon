@@ -12,7 +12,7 @@ pub struct Refusal {
     pub rule: Option<u8>,
     /// 足りない項目の名前と、説明
     pub missing: Vec<(&'static str, &'static str)>,
-    pub next: Vec<&'static str>,
+    pub next: Vec<String>,
     /// 断る原因になった対象。読む相手が人のときだけ、返事に出す
     pub refs: Vec<String>,
     /// 領域が決まる前に断ったか。返事の `space` を `null` にする
@@ -47,6 +47,7 @@ impl Refusal {
     /// 必ず要る項目がない
     pub fn lacking(field: &'static str, message: &str) -> Self {
         let hint = match field {
+            "body" => "投入する本文",
             "admin_name" => "自分の名前。WMHにつなぐなら、admin と automation",
             "admin" => "WMHの管理者",
             "kind" => "person、agent、automation のどれか",
@@ -87,8 +88,8 @@ impl From<Reason> for Refusal {
             None => Self::new(reason.code().name(), reason.message()),
         };
         let next = match reason {
-            Reason::CannotReapply => vec!["backup restore --accept-loss"],
-            Reason::BackupsLeft => vec!["backup restore"],
+            Reason::CannotReapply => vec!["backup restore --accept-loss".into()],
+            Reason::BackupsLeft => vec!["backup restore".into()],
             _ => Vec::new(),
         };
         Self {
@@ -101,16 +102,23 @@ impl From<Reason> for Refusal {
 
 impl From<Reject> for Refusal {
     fn from(reject: Reject) -> Self {
+        let own = Self::from(reject.reason);
+        let message = match (reject.reason, reject.place) {
+            (_, None) => own.message,
+            (Reason::SecretFound, Some(place)) => format!("{place}に、{}", own.message),
+            (_, Some(place)) => format!("{}（{place}）", own.message),
+        };
         Self {
             refs: reject.refs.iter().filter_map(reference).collect(),
-            ..reject.reason.into()
+            message,
+            ..own
         }
     }
 }
 
 /// 約束の形で書ける対象の参照。文章と、取り込んだ文書は、件数だけで示す
 pub fn reference(own: &Obj) -> Option<String> {
-    let shown = !matches!(own.kind(), Kind::Actor | Kind::Text | Kind::Document);
+    let shown = own.kind().has_value() && !matches!(own.kind(), Kind::Text | Kind::Document);
     shown.then(|| own.to_string())
 }
 
@@ -120,7 +128,7 @@ impl From<StoreError> for Refusal {
         match error {
             StoreError::Busy => Self::new("busy", message),
             StoreError::Missing => Self {
-                next: vec!["init"],
+                next: vec!["init".into()],
                 ..Self::new("unavailable", message)
             },
             StoreError::AlreadyExists => Self::new("blocked", message),
@@ -158,7 +166,7 @@ impl From<ConfigError> for Refusal {
     fn from(error: ConfigError) -> Self {
         match error {
             ConfigError::OtherPlace(root) => Self {
-                next: vec!["init"],
+                next: vec!["init".into()],
                 ..Self::new(
                     "blocked",
                     format!(

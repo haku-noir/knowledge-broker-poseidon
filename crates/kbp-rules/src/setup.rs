@@ -1,10 +1,10 @@
 //! 最初の人、担当を足す、担当を結ぶ。どれも、人が本人として行う。
 
-use crate::actors::{Actor, ActorKind, Actors, By, Caller, Name, Origin};
+use crate::actors::{Actor, ActorKind, Actors, By, Caller, Name, Origin, check_source};
 use crate::change::{Change, Event, EventKind, Field, NewText, Outcome, Request};
 use crate::ids::Ulid;
 use crate::objects::Obj;
-use crate::reason::Reason;
+use crate::reason::{Reason, Reject};
 
 /// WMHのActorと、WMHで確かめた種別。確かめられなければ `None`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +41,9 @@ pub fn init(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
     first: &First,
-) -> Result<(By, Outcome), Reason> {
+) -> Result<(By, Outcome), Reject> {
     request.given.named()?.for_init()?;
+    check_source(request)?;
     let mut outcome = Outcome::default();
     let by = match first {
         First::Name(name) => add_name(&mut outcome, ids, request, name, ActorKind::Person),
@@ -51,7 +52,7 @@ pub fn init(
             admin.must_be(ActorKind::Person, &nobody)?;
             automation.must_be(ActorKind::Automation, &nobody)?;
             if admin.id == automation.id {
-                return Err(Reason::WrongKind);
+                return Err(Reason::WrongKind.into());
             }
             let own = Actor::from_wmh(admin.id, ActorKind::Person, request);
             outcome.add_actor(request, own);

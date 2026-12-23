@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 8] = [
+const KEPT: [(&str, &str); 10] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -13,16 +13,21 @@ const KEPT: [(&str, &str); 8] = [
     ("basis", "(item, source)"),
     ("scope_changes", "(op_id, key)"),
     ("copies", "op_id"),
+    ("entries", "id"),
+    ("refs", "(obj, role, n)"),
 ];
 
 /// 版か更新番号を持つ列と、その番号。`meta` の `number` より大きい番号の行は、書けない。
 /// 番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）
-const NUMBERED: [(&str, &str, &str); 1] = [(
-    "scopes",
-    "key",
-    "CASE WHEN NEW.key GLOB 'kbp:*@*'
+const NUMBERED: [(&str, &str, &str); 2] = [
+    (
+        "scopes",
+        "key",
+        "CASE WHEN NEW.key GLOB 'kbp:*@*'
           THEN CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER) ELSE 0 END",
-)];
+    ),
+    ("entries", "rev", "NEW.rev"),
+];
 
 const TABLES: &str = "
 CREATE TABLE meta(
@@ -97,7 +102,8 @@ CREATE TABLE operations(
   by_kind TEXT CHECK (by_kind IN ('wmh', 'name', 'thread')),
   by_id   TEXT CHECK (length(by_id) = 26),
   channel TEXT CHECK (channel IN ('cli', 'screen')),
-  source  TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=-]*'),
+  -- 参照。文字のある所には、文章のIDを入れる
+  source  TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
   at      INTEGER NOT NULL CHECK (at >= 0),
   by_name TEXT AS (CASE by_kind WHEN 'name' THEN by_id END)
           REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
@@ -106,7 +112,8 @@ CREATE TABLE operations(
 
 CREATE TABLE texts(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
-  obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*'),
+  obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*'
+                                OR (obj = 'operation/' || op_id AND field = 'reference')),
   field    TEXT NOT NULL CHECK ((field = 'name') = (obj GLOB 'actor/*')),
   body     TEXT NOT NULL,
   erasures INTEGER NOT NULL DEFAULT 0 CHECK (erasures >= 0),
@@ -115,7 +122,8 @@ CREATE TABLE texts(
            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   own      TEXT AS (CASE WHEN obj GLOB 'kbp:*' THEN obj END)
            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
-  UNIQUE (id, actor)
+  UNIQUE (id, actor),
+  UNIQUE (id, own)
 ) STRICT;
 
 CREATE TABLE actors(
@@ -132,8 +140,9 @@ CREATE TABLE actors(
 CREATE TABLE events(
   seq    INTEGER PRIMARY KEY CHECK (seq >= 1),
   kind   TEXT NOT NULL,
-  obj    TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*'),
-  source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=-]*'),
+  obj    TEXT NOT NULL
+         CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'operation/*'),
+  source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
          REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
@@ -156,7 +165,7 @@ CREATE TABLE scopes(
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
-  CHECK (key NOT GLOB 'actor/*'),
+  CHECK (key NOT GLOB 'actor/*' AND key NOT GLOB 'operation/*'),
   CHECK ((side = 'peer') = (their_ai IS NOT NULL)),
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
   CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
@@ -172,6 +181,29 @@ CREATE TABLE basis(
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (source, item)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE entries(
+  id    TEXT PRIMARY KEY CHECK (length(id) = 26),
+  body  TEXT NOT NULL UNIQUE,
+  rev   INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  own   TEXT AS ('kbp:entry/' || id) REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- 対象が使った参照を、書かれた順に。`target` は、版と箇所とGitのパスを除いた部分で、逆引きに使う
+CREATE TABLE refs(
+  obj    TEXT NOT NULL REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  role   TEXT NOT NULL CHECK (role IN ('basis', 'source', 'cited')),
+  n      INTEGER NOT NULL CHECK (n >= 1),
+  ref    TEXT NOT NULL CHECK (ref NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
+  op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  target TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
+                       WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
+                       ELSE '' END),
+  PRIMARY KEY (obj, role, n)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX refs_target ON refs(target);
 
 CREATE TABLE scope_changes(
   op_id        TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -191,6 +223,10 @@ CREATE TRIGGER basis_late BEFORE INSERT ON basis
 WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.item AND op_id <> NEW.op_id)
 BEGIN SELECT RAISE(ABORT, '元は、作るときにだけ決められる'); END;
 CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
+BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+CREATE TRIGGER entries_fixed BEFORE UPDATE OF id, body, op_id ON entries
+BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER refs_fixed BEFORE UPDATE ON refs
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
 WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name, NEW.at, NEW.generation, NEW.who)

@@ -8,11 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kbp_rules::actors::{ActorKind, By, Claim, Given, Name};
 use kbp_rules::change::{
-    Change, Channel, EventKind, Item, Operation, Outcome, Request, Source, State,
+    Change, Channel, EventKind, Item, Operation, Outcome, Request, Source, State, Stricter,
 };
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
+use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, link};
 use kbp_rules::visibility::{Ai, Permit, Provider, Reader};
 use rusqlite::types::Value as Cell;
@@ -56,6 +57,11 @@ fn at_wmh() -> Claim {
     Claim::Wmh(id(OWNER_AT_WMH))
 }
 
+pub fn source(text: &str) -> Source {
+    let worded = |body| Worded { id: fresh(), body };
+    Ref::parse(text).unwrap().map(worded)
+}
+
 pub fn request(operation: Operation, by: Option<Claim>) -> Request {
     Request {
         op: fresh(),
@@ -66,8 +72,9 @@ pub fn request(operation: Operation, by: Option<Claim>) -> Request {
         },
         checked: None,
         channel: Channel::Cli,
-        source: Some(Source::parse("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5").unwrap()),
+        source: Some(source("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5")),
         at: Time(1_797_000_000_000),
+        secret_checked: false,
     }
 }
 
@@ -163,6 +170,8 @@ pub fn dump(store: &Store) -> Vec<String> {
             "scope_changes",
             "unwritten",
             "copies",
+            "entries",
+            "refs",
         ] {
             let columns = match table {
                 "meta" => "space, schema_version, generation, automation, number",
@@ -450,8 +459,14 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
     for settings in [None, Some(CosmosFile::Created), Some(CosmosFile::Same)] {
         let items = items.clone();
         let warnings = Vec::new();
+        let denied = super::scopes::deny(&["codex"]);
+        let stricter = [None, Some(3)].map(|basis| Stricter {
+            basis,
+            denied: denied.clone(),
+        });
         let reply = Reply {
             items,
+            stricter: stricter.into(),
             settings,
             warnings,
         };

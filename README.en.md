@@ -4,13 +4,14 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, and make, check and restore backups; it does not handle knowledge yet.**
+**Under development. For now it can only create a space, register actors, capture notes, and make, check and restore backups; it does not handle knowledge yet.**
 
 ```sh
 kbp version
 kbp init --admin-name "<your name>"
 kbp actor add --as "name:<your name>" --name "<actor name>" --kind agent
 kbp actor list
+kbp capture --as "name:<your name>" --body "<note>" --basis <entry it is based on>
 kbp backup create --as "name:<your name>"
 kbp backup list
 kbp backup verify <backup id>

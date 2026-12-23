@@ -10,7 +10,7 @@ use crate::actors::{Actor, ActorKind, Actors, By, Named, Origin};
 use crate::change::Request;
 use crate::ids::{Time, Ulid};
 use crate::objects::Obj;
-use crate::reason::Reason;
+use crate::reason::{Reason, Reject};
 use crate::visibility::{Ledger, Scope};
 
 /// 続けて使ってきた記録がないときに、1日あたりに飛ばす番号
@@ -210,7 +210,7 @@ pub fn restorer(
     backup: &Actors,
     named: Named,
     request: &Request,
-) -> Result<By, Reason> {
+) -> Result<By, Reject> {
     let mut actors = current.unwrap_or(backup).clone();
     let caller = actors.caller(named, request.checked)?;
     caller.person().map_err(|reason| match reason {
@@ -227,5 +227,6 @@ pub fn restorer(
     };
     let same = name.and_then(|name| backup.named(name));
     let same = same.filter(|own| own.kind == ActorKind::Person);
-    same.map(Actor::by).ok_or(Reason::RestorerNotInBackup)
+    same.map(Actor::by)
+        .ok_or(Reason::RestorerNotInBackup.into())
 }

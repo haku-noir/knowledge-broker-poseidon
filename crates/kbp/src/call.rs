@@ -6,13 +6,15 @@ use std::io::Read;
 use kbp_rules::actors::{ActorKind, Actors, Claim, Given};
 use kbp_rules::change::{self, Channel, Request, Source};
 use kbp_rules::ids::Ulid;
+use kbp_rules::reason::Reason;
+use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
 use kbp_store::{Space, Store, data_root, settings};
 
 use crate::KindOf;
-use crate::args::Args;
-use crate::input::Fields;
+use crate::args::{Args, SECRET_CHECKED};
+use crate::input::{Fields, ai_argument};
 use crate::ops::{self, Operation, Run};
 use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
@@ -66,9 +68,14 @@ impl Call {
             }
             Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
         };
-        done.map_err(|own| match own.refs.is_empty() || self.for_human() {
-            true => own,
-            false => own.without_refs(),
+        done.map_err(|mut own| {
+            if own.rule == Some(30) {
+                own.next = vec![format!("{} --secret-checked", self.args.operation.name)];
+            }
+            match own.refs.is_empty() || self.for_human() {
+                true => own,
+                false => own.without_refs(),
+            }
         })
     }
 
@@ -93,7 +100,7 @@ impl Call {
     }
 
     /// 発端。`@<ファイル>` なら、操作のたびにファイルを読む
-    fn source(&self) -> Result<Option<Source>, Refusal> {
+    fn source(&self, ids: &mut NewIds) -> Result<Option<Source>, Refusal> {
         let given = match self.args.value("source") {
             Some(own) => Some(own.to_owned()),
             None => variable("KBP_SOURCE")?,
@@ -104,14 +111,19 @@ impl Call {
             Some(path) => std::fs::read_to_string(path)
                 .map_err(|_| Refusal::new("unavailable", "発端のファイルを読めない"))?,
         };
-        Ok(Some(Source::parse(own.trim())?))
+        let own = Ref::parse(own.trim()).ok_or(Reason::BadSource)?;
+        let worded = |body| Worded {
+            id: ids.next(),
+            body,
+        };
+        Ok(Some(own.map(worded)))
     }
 
     /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため。今のDBが
     /// 読めなければ `None`
     pub fn request(&self, actors: Option<&Actors>) -> Result<Request, Refusal> {
         let internal = || Refusal::new("internal", "変更の操作ではない");
-        let given = self.given()?;
+        let (given, at) = (self.given()?, now());
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
             operation: change::Operation::from_name(self.args.operation.name)
@@ -122,8 +134,9 @@ impl Call {
                 .args
                 .read("channel", Channel::from_name)?
                 .unwrap_or(Channel::Cli),
-            source: self.source()?,
-            at: now(),
+            source: self.source(&mut NewIds::new(at)?)?,
+            at,
+            secret_checked: self.args.has(SECRET_CHECKED),
         })
     }
 
@@ -159,9 +172,24 @@ impl Call {
             None => Fields::default(),
             Some(from) => Fields::parse(read_input(from)?.trim_start_matches('\u{feff}'))?,
         };
-        let Operation { texts, flags, .. } = self.args.operation;
+        let Operation {
+            texts,
+            lists,
+            flags,
+            ..
+        } = self.args.operation;
         for name in *texts {
-            if let Some(own) = self.args.value(name) {
+            let own = match *name {
+                "ai" => self.args.read(name, ai_argument)?,
+                _ => self.args.value(name).map(Into::into),
+            };
+            if let Some(own) = own {
+                fields.put(name, own)?;
+            }
+        }
+        for name in *lists {
+            let own = self.args.values(name);
+            if !own.is_empty() {
                 fields.put(name, own.into())?;
             }
         }

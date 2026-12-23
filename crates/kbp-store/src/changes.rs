@@ -97,7 +97,7 @@ pub(crate) fn changes(
         let mut rows = all.query((from, kinds.to_string(), limit.get()))?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
-            items.push(recorded(row)?);
+            items.push(recorded(conn, row)?);
         }
         let total = conn.query_row(
             &format!("SELECT count(*) {chosen}"),
@@ -123,7 +123,7 @@ pub(crate) fn unsigned(row: &Row, at: usize) -> Result<u64, StoreError> {
     value.try_into().map_err(|_| broken())
 }
 
-fn recorded(row: &Row) -> Result<Recorded, StoreError> {
+fn recorded(conn: &Connection, row: &Row) -> Result<Recorded, StoreError> {
     let (kind, obj): (String, String) = (row.get(1)?, row.get(2)?);
     let by: Option<String> = row.get(4)?;
     let by = by.map(|by| read_by(&by, id(row, 5)?).ok_or_else(broken));
@@ -132,7 +132,7 @@ fn recorded(row: &Row) -> Result<Recorded, StoreError> {
         event: Event {
             kind: EventKind::from_name(&kind).ok_or_else(broken)?,
             obj: Obj::parse(&obj).ok_or_else(broken)?,
-            source: source(row, 3)?,
+            source: source(conn, row, 3)?,
         },
         by: by.transpose()?,
         op: id(row, 6)?,

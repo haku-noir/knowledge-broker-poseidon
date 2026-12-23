@@ -1,5 +1,7 @@
 //! 約束の例を、そのまま呼んで比べる。
 
+use std::fs;
+
 use regex::Regex;
 use serde_json::Value;
 
@@ -19,6 +21,33 @@ pub fn replaced(example: &Value, pairs: &[(&str, &str)]) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// 会話の値のファイル
+const AI_FILE: &str = "run/thread-K/ai.jsonl";
+
+/// 会話の値のファイルを、例の `when`（`before` か `after`）の行にする
+pub fn write_ai_file(own: &Caller, lines: &[Value]) {
+    let path = own.place.dir.join(AI_FILE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines = lines.iter().map(|own| format!("{own}\n"));
+    fs::write(path, lines.collect::<String>()).unwrap();
+}
+
+pub fn ai_file(own: &Caller) -> Vec<Value> {
+    let text = fs::read_to_string(own.place.dir.join(AI_FILE)).unwrap();
+    text.lines()
+        .map(|own| serde_json::from_str(own).unwrap())
+        .collect()
+}
+
+/// 会話の値のファイルを、例の呼ぶ前の行にしてから、例のとおりに呼ぶ。呼んだ後の行も比べる
+pub fn same_with_file(own: &Caller, example: &Value) -> Value {
+    let lines = |when: &str| example["ai_file"][when].as_array().unwrap();
+    write_ai_file(own, lines("before"));
+    let got = same(own, example);
+    assert_eq!(&ai_file(own), lines("after"), "{}", example["name"]);
+    got
+}
+
 /// 例のとおりに呼び、決まらない値のほかを比べて、返事を返す。形、終了コード、標準エラーは、いつも確かめる
 pub fn same(own: &Caller, example: &Value) -> Value {
     let mut own = own.clone();
@@ -30,7 +59,15 @@ pub fn same(own: &Caller, example: &Value) -> Value {
     let input = Some(&example["input"]).filter(|own| !own.is_null());
     let input = input.map(Value::to_string);
     let got = own.reply(example["op"].as_str().unwrap(), &argv, input.as_deref());
-    let (even, wanted) = (even(got.clone()), even(example["stdout"].clone()));
+    let (mut even, mut wanted) = (even(got.clone()), even(example["stdout"].clone()));
+    if example["op"] == "capture" {
+        // 投入のIDは、呼ぶたびに新しい
+        for own in [&mut even, &mut wanted] {
+            if let Some(Value::String(own)) = own.pointer_mut("/data/items/0/ref") {
+                *own = form(own);
+            }
+        }
+    }
     assert_eq!(even, wanted, "{}", example["name"]);
     got
 }

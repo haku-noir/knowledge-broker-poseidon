@@ -81,7 +81,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
     let ops = contract("kbp-io/ops.json");
     for own in ops["ops"].as_array().unwrap() {
         let op = own["op"].as_str().unwrap();
-        if op == "version" || op == "init" || op.starts_with("backup ") {
+        if ["version", "init", "capture"].contains(&op) || op.starts_with("backup ") {
             continue;
         }
         let error = place

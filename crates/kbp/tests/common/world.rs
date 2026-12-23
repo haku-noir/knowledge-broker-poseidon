@@ -11,7 +11,7 @@ use kbp_rules::reason::Reason;
 use kbp_rules::setup::{Checked, First, NewActor, add};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
 use kbp_rules::written::New;
-use kbp_store::{CosmosFile, DataRoot, Settings, Space, Store};
+use kbp_store::{CosmosFile, DataRoot, Reading, Seen, Settings, Space, Store};
 use serde_json::json;
 
 use super::Place;
@@ -58,6 +58,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
         channel: Channel::Cli,
         source: None,
         at: now(),
+        secret_checked: false,
     }
 }
 
@@ -118,6 +119,26 @@ pub fn deny_codex(place: &Place, by: &str, own: &str) {
     };
     let to = [(Obj::parse(own).unwrap(), to)].into();
     change(place, by, Change::Tighten { to, reason: None });
+}
+
+/// 相手の記録の値を、読んだものとして覚える。`denied` には送れない
+pub fn read_from_peer(place: &Place, obj: &str, denied: Option<&str>) {
+    let (store, obj) = (store(place), Obj::parse(obj).unwrap());
+    let denied = denied.map(|own| (Provider::new(own).unwrap(), Permit::Deny));
+    let seen = Ulid::from_bits(1);
+    let read = Reading {
+        obj,
+        reads: store.reads(&[obj]).unwrap()[&obj],
+        seen: Some(Seen {
+            before: seen,
+            after: seen,
+        }),
+        value: Scope {
+            ai: Ai::new(Permit::Allow, denied),
+            external: External::None,
+        },
+    };
+    store.reread(fresh(), now(), &[read]).unwrap();
 }
 
 /// 今のDBを読めなくする

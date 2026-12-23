@@ -409,8 +409,10 @@ fn kbp_33_every_number_is_within_the_noted_limit() {
         ai: None,
     };
     let rev = store.change(&own, &json!({}), |_| {
-        let (changes, items) = (Vec::new(), vec![item]);
-        Ok::<_, Reason>(Outcome { changes, items })
+        Ok::<_, Reason>(Outcome {
+            items: vec![item],
+            ..Outcome::default()
+        })
     });
     applied(rev);
     assert_eq!(number(&store), [20_000, 21_000]);

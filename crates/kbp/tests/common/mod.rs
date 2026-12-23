@@ -123,7 +123,7 @@ impl Drop for Place {
 
 #[derive(Clone)]
 pub struct Caller<'a> {
-    place: &'a Place,
+    pub place: &'a Place,
     pub program: PathBuf,
     env: Vec<(String, String)>,
 }

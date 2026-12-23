@@ -23,6 +23,7 @@ use crate::{claim_data_root, data_root};
 mod after;
 mod backup;
 mod change;
+mod entry;
 mod restore;
 mod scopes;
 use change::init;
@@ -144,6 +145,10 @@ fn child_process() {
         "backup" => backup::child(&patient(root), root, &value),
         "restore" => restore::child(&patient(root), root, &value),
         "scopes" => scopes::child(&patient(root), &value),
+        "capture" => println!(
+            "result={:?}",
+            entry::put(&patient(root), change::id(change::OP), "架空の気づき")
+        ),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
     }
