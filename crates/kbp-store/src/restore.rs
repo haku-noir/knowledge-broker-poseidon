@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kbp_rules::actors::{Actors, By, Named};
+use kbp_rules::actors::{self, Actors, By, Name, Named};
 use kbp_rules::change::{EventKind, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
@@ -88,12 +88,14 @@ pub struct Restored {
     pub warnings: Vec<Warning>,
 }
 
-/// 戻した控え
+/// 返事に出す、控え一つ
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     pub id: Ulid,
     pub at: Time,
     pub by: Option<By>,
+    /// 名前だけの担当が作ったものなら、その名前。消去してあれば `None`
+    pub by_name: Option<Name>,
     pub path: PathBuf,
     pub schema: u32,
     pub position: Position,
@@ -322,7 +324,7 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("restore:noted");
         let mut done = Restored {
-            backup: Origin::of(&own.backup),
+            backup: (&own.backup).into(),
             position: position(&tx)?,
             carried: own.plan.carried,
             tightened,
@@ -580,7 +582,7 @@ impl Store {
             };
             let key = Key::new(request, named, Some(caller.by), input);
             let text = seen_text(conn, request.op, &key)?;
-            let read = |text: String| Restored::read(&text).ok_or_else(broken);
+            let read = |text: String| Restored::read(&text, &actors).ok_or_else(broken);
             Ok(text.map(read).transpose()?)
         };
         if readable && let Some(own) = self.read_until(self.deadline(), |tx| find(tx))? {
@@ -642,12 +644,13 @@ fn copy(from: &Connection, to: &mut Connection, _point: &str) -> Result<(), Stor
     }
 }
 
-impl Origin {
-    fn of(own: &Backup) -> Self {
+impl From<&Backup> for Origin {
+    fn from(own: &Backup) -> Self {
         Self {
             id: own.id,
             at: own.at,
             by: own.by,
+            by_name: own.by_name.clone(),
             path: own.path.clone(),
             schema: own.schema,
             position: own.position,
@@ -670,7 +673,8 @@ impl Restored {
         json!({"items": [], "settings": null, "restored": restored}).to_string()
     }
 
-    fn read(text: &str) -> Option<Self> {
+    /// 名前は残していないので、`actors` から引く
+    fn read(text: &str, actors: &Actors) -> Option<Self> {
         let all: Value = serde_json::from_str(text).ok()?;
         let (all, own) = (&all["restored"], &all["restored"]["backup"]);
         let by = match own["by"].is_null() {
@@ -680,11 +684,17 @@ impl Restored {
                 Ulid::parse(own["by"][1].as_str()?)?,
             )?),
         };
+        let maker = by.and_then(|by| actors.all.get(&by.id()));
+        let by_name = maker.and_then(|own| match &own.origin {
+            actors::Origin::Kbp { name, .. } => name.clone(),
+            actors::Origin::Wmh => None,
+        });
         Some(Self {
             backup: Origin {
                 id: Ulid::parse(own["id"].as_str()?)?,
                 at: Time(own["at"].as_u64()?),
                 by,
+                by_name,
                 path: own["path"].as_str()?.into(),
                 schema: own["schema"].as_u64()?.try_into().ok()?,
                 position: Position::parse(own["position"].as_str()?)?,

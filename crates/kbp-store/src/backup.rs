@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use kbp_rules::actors::By;
+use kbp_rules::actors::{By, Name};
 use kbp_rules::backup::{Local, Made, Maker, expired, maker};
 use kbp_rules::change::Request;
 use kbp_rules::ids::{Time, Ulid};
@@ -40,6 +40,8 @@ pub struct Backup {
     pub local: Local,
     /// 自動で作ったものなら `None`
     pub by: Option<By>,
+    /// 名前だけの担当が作ったものなら、控えの中の名前。消去してあれば `None`
+    pub by_name: Option<Name>,
     pub maker: Maker,
     pub path: PathBuf,
     pub schema: u32,
@@ -162,6 +164,11 @@ fn free_name(
 }
 
 impl Store {
+    /// 控えの場所
+    pub fn backups_folder(&self) -> &Path {
+        &self.backups
+    }
+
     /// 控えの一覧。古い順。鍵は取らない。開けないファイルと、KBPの控えではないファイルは出さない
     pub fn backups(&self) -> Result<Vec<Backup>, StoreError> {
         match exists(&self.folder)? {
@@ -508,7 +515,10 @@ impl Store {
         check_form(&conn, &self.space)?;
         let position = position(&conn)?;
         let sql = "SELECT id, op_id, at, local, maker, by_kind, by_id, objects, note_id, note_n,
-                          note_chain, (SELECT note_limit FROM meta) FROM backup";
+                          note_chain, (SELECT note_limit FROM meta),
+                          (SELECT body FROM texts JOIN actors ON texts.id = name_text
+                           WHERE actors.id = by_id AND by_kind = 'name' AND erasures = 0)
+                   FROM backup";
         let own = conn.query_row(sql, [], |row| {
             let read = || -> Result<Backup, StoreError> {
                 let by = match row.get::<_, Option<String>>(5)? {
@@ -523,12 +533,16 @@ impl Store {
                         chain: row.get(10)?,
                     }),
                 };
+                let name: Option<String> = row.get(12)?;
                 Ok(Backup {
                     id: id(row, 0)?,
                     op: id(row, 1)?,
                     at: Time(unsigned(row, 2)?),
                     local: Local(row.get(3)?),
                     by,
+                    by_name: name
+                        .map(|own| Name::new(&own).map_err(|_| broken()))
+                        .transpose()?,
                     maker: Maker::from_name(&row.get::<_, String>(4)?).ok_or_else(broken)?,
                     path: path.to_owned(),
                     schema: SCHEMA_VERSION,

@@ -64,8 +64,12 @@ impl Args {
         found.map(String::as_str)
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        matches!(self.own.try_get_one::<bool>(name), Ok(Some(true)))
+    }
+
     pub fn dry_run(&self) -> bool {
-        matches!(self.own.try_get_one::<bool>(DRY_RUN), Ok(Some(true)))
+        self.has(DRY_RUN)
     }
 
     /// 指定の値を読む。形が違えば断る
@@ -137,12 +141,19 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
     let options: &[&'static str] = match operation.run {
         Run::Version => return own,
         Run::Read(_) => &READ,
-        Run::Change(_) => &CHANGE,
+        Run::Change(_) | Run::Restore(_) => &CHANGE,
     };
     let options = options.iter().chain(operation.texts);
     let own = own.args(options.map(|name| Arg::new(*name).long(long(name))));
+    let own = own.args(
+        operation
+            .flags
+            .iter()
+            .map(|name| switch(name).long(long(name))),
+    );
+    let own = own.args(operation.target.map(|name| Arg::new(name).required(true)));
     match operation.run {
-        Run::Change(_) => own.arg(switch(DRY_RUN)),
+        Run::Change(_) | Run::Restore(_) => own.arg(switch(DRY_RUN)),
         _ => own,
     }
 }
@@ -154,7 +165,9 @@ fn long(name: &str) -> String {
 
 /// clap が返す指定の名前は、渡された値のことがある。知っている名前だけを文に出す（KBP-11）
 fn bad_usage(error: clap::Error) -> Refusal {
-    let fields = OPERATIONS.iter().flat_map(|own| own.texts);
+    let fields = OPERATIONS
+        .iter()
+        .flat_map(|own| own.texts.iter().chain(own.flags));
     let all = GLOBAL.iter().chain(&CHANGE).chain([&DRY_RUN]).chain(fields);
     let mut all = all.map(|name| format!("--{}", long(name)));
     let known = match error.get(ContextKind::InvalidArg) {

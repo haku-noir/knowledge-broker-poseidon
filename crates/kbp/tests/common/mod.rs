@@ -4,6 +4,7 @@
 
 pub mod example;
 pub mod shape;
+pub mod world;
 
 use std::fs;
 use std::io::Write;
@@ -21,7 +22,8 @@ pub const PLACES: [&str; 5] = [
     "XDG_DATA_HOME",
     "XDG_CONFIG_HOME",
 ];
-const OURS: [&str; 7] = [
+const OURS: [&str; 8] = [
+    "TZ",
     "KBP_ACTOR",
     "KBP_FOR",
     "KBP_AI",
@@ -181,7 +183,9 @@ impl Caller<'_> {
     pub fn reply(&self, op: &str, args: &[&str], input: Option<&str>) -> Value {
         let out = self.run(args, input.map(str::as_bytes));
         let own = out.json();
-        shape::check(op, &own, out.code);
+        // 試すだけの返事は、約束の形にない。外側だけを確かめる
+        let dry = args.contains(&"--dry-run");
+        shape::check(if dry { "--dry-run" } else { op }, &own, out.code);
         let told = match own["op"].as_str() {
             Some(op) => format!("op: {op}\n"),
             None => String::new(),

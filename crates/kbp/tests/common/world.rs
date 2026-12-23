@@ -1,0 +1,128 @@
+//! まだコマンドでは作れない状態を、保存の側で直に作る。
+
+use std::fs;
+
+use kbp_rules::actors::{ActorKind, Claim, Given};
+use kbp_rules::backup::Local;
+use kbp_rules::change::{Change, Channel, Operation, Outcome, Request};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
+use kbp_rules::setup::{Checked, First, NewActor, add};
+use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
+use kbp_rules::written::New;
+use kbp_store::{CosmosFile, DataRoot, Settings, Space, Store};
+use serde_json::json;
+
+use super::Place;
+
+/// 約束の例の利用者、自動処理の担当、エージェント
+pub const ADMIN: &str = "wmh:actor/01QAP30VM0M9AH7HZ0YVNAG2HK";
+pub const AUTOMATION: &str = "wmh:actor/01QAP386009DMAPE27ZVD7TV32";
+pub const AGENT: &str = "wmh:actor/01QAP36BD0GTZ9MNBP5MRPMC16";
+
+/// 呼ぶたびに違うID
+fn fresh() -> Ulid {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ulid::from_bits(u128::from(now().0) << 80 | u128::from(next))
+}
+
+fn now() -> Time {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    Time(now.unwrap().as_millis() as u64)
+}
+
+fn store(place: &Place) -> Store {
+    let root = DataRoot::new(place.root_of("LOCALAPPDATA")).unwrap();
+    let utc = |at: Time| Local((at.0 / 60_000) as i64);
+    Store::new(
+        &root,
+        &Space::new("main").unwrap(),
+        &Settings::default(),
+        utc,
+    )
+}
+
+fn request(operation: Operation, by: Option<&str>) -> Request {
+    let actor_arg = by.map(|own| Claim::parse(own).unwrap());
+    let given = Given {
+        actor_arg,
+        ..Given::default()
+    };
+    Request {
+        op: fresh(),
+        operation,
+        given,
+        checked: None,
+        channel: Channel::Cli,
+        source: None,
+        at: now(),
+    }
+}
+
+fn checked(actor: &str, kind: ActorKind) -> Checked {
+    Checked {
+        id: Ulid::parse(actor.strip_prefix("wmh:actor/").unwrap()).unwrap(),
+        kind: Some(kind),
+    }
+}
+
+/// WMHにつないだ領域。エージェントを足す前に、自動の控えが一つできる
+pub fn connected(place: &Place) {
+    let store = store(place);
+    let first = First::Wmh {
+        admin: checked(ADMIN, ActorKind::Person),
+        automation: checked(AUTOMATION, ActorKind::Automation),
+    };
+    let init = request(Operation::Init, None);
+    let made = CosmosFile::Same;
+    store
+        .init(fresh(), &mut fresh, &init, &json!({}), &first, made)
+        .unwrap();
+    let request = request(Operation::ActorAdd, Some(ADMIN));
+    let agent = NewActor::Wmh(checked(AGENT, ActorKind::Agent));
+    let add = |now: &kbp_store::Now| add(&mut fresh, &request, &now.actors, &now.caller, &agent);
+    store.change(&request, &json!({}), add).unwrap();
+}
+
+fn change(place: &Place, by: &str, change: Change) {
+    let request = request(Operation::Capture, Some(by));
+    let changes = vec![change];
+    let outcome = Outcome {
+        changes,
+        ..Outcome::default()
+    };
+    let done = store(place).change(&request, &json!({}), |_| Ok::<_, Reason>(outcome));
+    done.unwrap();
+}
+
+/// 知識の第1版を置き、参照を返す
+pub fn knowledge(place: &Place, by: &str) -> String {
+    let obj = Obj::new(Kind::Knowledge, fresh(), Some(1)).unwrap();
+    let new = New {
+        own: Scope::OPEN,
+        conversation: Conversation::NoFile,
+        basis: Vec::new(),
+    };
+    change(place, by, Change::Create([(obj, new)].into()));
+    obj.to_string()
+}
+
+/// codex に送れなくする
+pub fn deny_codex(place: &Place, by: &str, own: &str) {
+    let codex = (Provider::new("codex").unwrap(), Permit::Deny);
+    let to = Scope {
+        ai: Ai::new(Permit::Allow, [codex]),
+        external: External::Public,
+    };
+    let to = [(Obj::parse(own).unwrap(), to)].into();
+    change(place, by, Change::Tighten { to, reason: None });
+}
+
+/// 今のDBを読めなくする
+pub fn ruin(place: &Place) {
+    let mut bytes = fs::read(place.db()).unwrap();
+    bytes[..100].fill(7);
+    fs::write(place.db(), bytes).unwrap();
+}

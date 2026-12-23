@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::Read;
 
 use kbp_rules::actors::{ActorKind, Actors, Claim, Given};
-use kbp_rules::change::{Channel, Operation, Request, Source};
+use kbp_rules::change::{self, Channel, Request, Source};
 use kbp_rules::ids::Ulid;
 use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
@@ -13,7 +13,7 @@ use kbp_store::{Space, Store, data_root, settings};
 use crate::KindOf;
 use crate::args::Args;
 use crate::input::Fields;
-use crate::ops::{self, Run};
+use crate::ops::{self, Operation, Run};
 use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE};
@@ -44,7 +44,7 @@ impl Call {
         }
         let op = match args.operation.run {
             Run::Version | Run::Read(_) => None,
-            Run::Change(_) => Some(match args.read("op", Ulid::parse)? {
+            Run::Change(_) | Run::Restore(_) => Some(match args.read("op", Ulid::parse)? {
                 Some(own) => own,
                 None => NewIds::new(now())?.next(),
             }),
@@ -58,14 +58,24 @@ impl Call {
     }
 
     pub fn run(&self) -> Result<Reply, Refusal> {
-        match self.args.operation.run {
-            Run::Version => Ok(ops::version()),
-            Run::Change(_) if self.args.dry_run() => Err(Refusal::new(
-                "unsupported",
-                "この操作の --dry-run は、この版では扱えない",
-            )),
-            Run::Read(run) | Run::Change(run) => run(self),
-        }
+        let done = match self.args.operation.run {
+            Run::Version => return Ok(ops::version()),
+            Run::Change(_) if self.args.dry_run() => {
+                let message = "この操作の --dry-run は、この版では扱えない";
+                return Err(Refusal::new("unsupported", message));
+            }
+            Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
+        };
+        done.map_err(|own| match own.refs.is_empty() || self.for_human() {
+            true => own,
+            false => own.without_refs(),
+        })
+    }
+
+    /// 読む相手が人か。送れない対象の参照を出してよいのは、このときだけ（KBP-11）
+    pub fn for_human(&self) -> bool {
+        let named = self.given().and_then(|own| Ok(own.named()?));
+        named.is_ok_and(|own| own.reader == Reader::Human)
     }
 
     /// 環境変数と引数を分けて渡す。替えたかは、規則が確かめる（KBP-35）
@@ -97,13 +107,15 @@ impl Call {
         Ok(Some(Source::parse(own.trim())?))
     }
 
-    /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため
-    pub fn request(&self, actors: &Actors) -> Result<Request, Refusal> {
+    /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため。今のDBが
+    /// 読めなければ `None`
+    pub fn request(&self, actors: Option<&Actors>) -> Result<Request, Refusal> {
         let internal = || Refusal::new("internal", "変更の操作ではない");
         let given = self.given()?;
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
-            operation: Operation::from_name(self.args.operation.name).ok_or_else(internal)?,
+            operation: change::Operation::from_name(self.args.operation.name)
+                .ok_or_else(internal)?,
             checked: self.claimed_kind(&given, actors),
             given,
             channel: self
@@ -116,9 +128,13 @@ impl Call {
     }
 
     /// 名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
-    fn claimed_kind(&self, given: &Given, actors: &Actors) -> Option<ActorKind> {
-        match given.actor_env.as_ref().or(given.actor_arg.as_ref()) {
-            Some(Claim::Wmh(id)) if actors.connected() => self.checked(*id, actors).kind,
+    fn claimed_kind(&self, given: &Given, actors: Option<&Actors>) -> Option<ActorKind> {
+        match (
+            given.actor_env.as_ref().or(given.actor_arg.as_ref()),
+            actors,
+        ) {
+            (Some(Claim::Wmh(id)), None) => (self.kind_of)(*id),
+            (Some(Claim::Wmh(id)), Some(own)) if own.connected() => self.checked(*id, own).kind,
             _ => None,
         }
     }
@@ -133,7 +149,7 @@ impl Call {
     /// 読むだけの操作の、読む相手を確かめる
     pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
         let given = self.given()?;
-        let kind = self.claimed_kind(&given, actors);
+        let kind = self.claimed_kind(&given, Some(actors));
         Ok(actors.reader(given.named()?, kind)?)
     }
 
@@ -143,10 +159,14 @@ impl Call {
             None => Fields::default(),
             Some(from) => Fields::parse(read_input(from)?.trim_start_matches('\u{feff}'))?,
         };
-        for name in self.args.operation.texts {
+        let Operation { texts, flags, .. } = self.args.operation;
+        for name in *texts {
             if let Some(own) = self.args.value(name) {
                 fields.put(name, own.into())?;
             }
+        }
+        for name in flags.iter().filter(|name| self.args.has(name)) {
+            fields.put(name, true.into())?;
         }
         Ok(fields)
     }

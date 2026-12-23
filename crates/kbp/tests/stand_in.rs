@@ -8,6 +8,7 @@ mod common;
 use std::process::ExitCode;
 
 use common::example::{example, replaced, same};
+use common::world::{ADMIN, AGENT, AUTOMATION};
 use common::{Caller, OWNER, Place};
 use kbp_rules::actors::ActorKind;
 use kbp_rules::ids::Ulid;
@@ -16,9 +17,6 @@ use serde_json::{Value, json};
 /// これがあれば、代役を渡した `kbp` として動く
 const AS_KBP: &str = "KBP_TEST_STAND_IN";
 
-const ADMIN: &str = "wmh:actor/01QAP30VM0M9AH7HZ0YVNAG2HK";
-const AUTOMATION: &str = "wmh:actor/01QAP386009DMAPE27ZVD7TV32";
-const AGENT: &str = "wmh:actor/01QAP36BD0GTZ9MNBP5MRPMC16";
 /// 代役も知らない
 const UNKNOWN: &str = "wmh:actor/01QAP34GT0EBFWZC64E2P2AQ6Y";
 const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";

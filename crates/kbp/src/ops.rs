@@ -1,5 +1,7 @@
 //! 扱える操作の一覧。操作を足すときは、[`OPERATIONS`] に1件を足す。
 
+mod backup;
+
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
 use kbp_rules::setup::{self, First, Link, NewActor};
 use kbp_store::{CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root};
@@ -16,6 +18,8 @@ pub enum Run {
     Version,
     Read(fn(&Call) -> Result<Reply, Refusal>),
     Change(fn(&Call) -> Result<Reply, Refusal>),
+    /// `--dry-run` も自分で扱う変更
+    Restore(fn(&Call) -> Result<Reply, Refusal>),
 }
 
 pub struct Operation {
@@ -23,6 +27,10 @@ pub struct Operation {
     pub run: Run,
     /// `--input` でなく、引数でも渡せる項目。値は文字
     pub texts: &'static [&'static str],
+    /// 同じく、値は真。付けなければ、渡さなかったものとする
+    pub flags: &'static [&'static str],
+    /// 指定の名前を付けずに渡す、対象の呼び名
+    pub target: Option<&'static str>,
 }
 
 pub const OPERATIONS: &[Operation] = &[
@@ -30,26 +38,64 @@ pub const OPERATIONS: &[Operation] = &[
         name: "version",
         run: Run::Version,
         texts: &[],
+        flags: &[],
+        target: None,
     },
     Operation {
         name: "init",
         run: Run::Change(init),
         texts: &["admin", "automation", "admin_name"],
+        flags: &[],
+        target: None,
     },
     Operation {
         name: "actor add",
         run: Run::Change(actor_add),
         texts: &["name", "kind", "actor"],
+        flags: &[],
+        target: None,
     },
     Operation {
         name: "actor link",
         run: Run::Change(actor_link),
         texts: &["name", "actor", "automation"],
+        flags: &[],
+        target: None,
     },
     Operation {
         name: "actor list",
         run: Run::Read(actor_list),
         texts: &[],
+        flags: &[],
+        target: None,
+    },
+    Operation {
+        name: "backup create",
+        run: Run::Change(backup::create),
+        texts: &["to"],
+        flags: &[],
+        target: None,
+    },
+    Operation {
+        name: "backup list",
+        run: Run::Read(backup::list),
+        texts: &[],
+        flags: &[],
+        target: None,
+    },
+    Operation {
+        name: "backup verify",
+        run: Run::Read(backup::verify),
+        texts: &[],
+        flags: &[],
+        target: Some(backup::ID),
+    },
+    Operation {
+        name: "backup restore",
+        run: Run::Restore(backup::restore),
+        texts: &["backup", "place"],
+        flags: &["accept_loss"],
+        target: None,
     },
 ];
 
@@ -90,7 +136,7 @@ fn init(call: &Call) -> Result<Reply, Refusal> {
             ));
         }
     };
-    let request = call.request(&nobody)?;
+    let request = call.request(Some(&nobody))?;
     request.given.named()?.for_init()?;
     agree(call.args.value("data"))?;
     let (store, mut ids) = (call.store()?, NewIds::new(request.at)?);
@@ -141,7 +187,7 @@ fn actor_add(call: &Call) -> Result<Reply, Refusal> {
             ));
         }
     };
-    let request = call.request(&actors)?;
+    let request = call.request(Some(&actors))?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now| {
         setup::add(&mut || ids.next(), &request, &now.actors, &now.caller, &new)
@@ -164,7 +210,7 @@ fn actor_link(call: &Call) -> Result<Reply, Refusal> {
         to: call.checked(to, &actors),
         automation: automation.map(|own| call.checked(own, &actors)),
     };
-    let request = call.request(&actors)?;
+    let request = call.request(Some(&actors))?;
     let done = store.change(&request, &input, |now| {
         setup::link(&request, &now.actors, &now.caller, &link)
     })?;

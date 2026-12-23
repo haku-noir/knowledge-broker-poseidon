@@ -26,6 +26,14 @@ fn local_in(zone: &TimeZone, at: Time) -> Local {
     Local(seconds.saturating_add(offset.into()).div_euclid(60))
 }
 
+/// UTCのRFC 3339形式。ミリ秒まで書く
+pub fn rfc3339(at: Time) -> String {
+    let utc = Local(i64::try_from(at.0 / 60_000).unwrap_or(i64::MAX));
+    let ((year, month, day), (hour, minute)) = (utc.date(), utc.clock());
+    let (second, millis) = (at.0 / 1000 % 60, at.0 % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 /// ULIDを、時刻と乱数から作る。一つの操作の中では、作った順に大きくなる
 pub struct NewIds(u128);
 
@@ -64,6 +72,17 @@ mod tests {
             assert_eq!((own.date(), own.clock()), (date, clock), "{at}");
         }
         local(Time(u64::MAX));
+    }
+
+    #[test]
+    fn times_are_written_in_utc() {
+        for (at, text) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (4_107_542_399_999, "2100-02-28T23:59:59.999Z"),
+        ] {
+            assert_eq!(rfc3339(Time(at)), text);
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! 断る理由と、その文。文には、対象の題や中身、渡された値を入れない（KBP-11）。
 
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_store::{ChangeError, ConfigError, StoreError};
 
@@ -12,6 +13,8 @@ pub struct Refusal {
     /// 足りない項目の名前と、説明
     pub missing: Vec<(&'static str, &'static str)>,
     pub next: Vec<&'static str>,
+    /// 断る原因になった対象。読む相手が人のときだけ、返事に出す
+    pub refs: Vec<String>,
     /// 領域が決まる前に断ったか。返事の `space` を `null` にする
     pub before_space: bool,
 }
@@ -24,6 +27,7 @@ impl Refusal {
             rule: None,
             missing: Vec::new(),
             next: Vec::new(),
+            refs: Vec::new(),
             before_space: false,
         }
     }
@@ -48,6 +52,7 @@ impl Refusal {
             "kind" => "person、agent、automation のどれか",
             "actor" => "同じ人の、WMHのActor",
             "name" => "名前。WMHのActorを足すなら、actor",
+            "backup" => "控えの番号。ほかの場所へ写した控えなら、place",
             "as" => "--as か KBP_ACTOR が要る",
             "automation" => "WMHを読む自動処理の担当の、WMHのActor",
             _ => "必ず要る",
@@ -56,6 +61,13 @@ impl Refusal {
             missing: vec![(field, hint)],
             ..Self::invalid(message)
         }
+    }
+
+    /// 対象の参照を、件数に替える
+    pub fn without_refs(mut self) -> Self {
+        let count = std::mem::take(&mut self.refs).len();
+        self.message += &format!("（対象は{count}件）");
+        self
     }
 
     pub fn exit_code(&self) -> u8 {
@@ -74,8 +86,14 @@ impl From<Reason> for Refusal {
             Some(field) => Self::lacking(field, reason.message()),
             None => Self::new(reason.code().name(), reason.message()),
         };
+        let next = match reason {
+            Reason::CannotReapply => vec!["backup restore --accept-loss"],
+            Reason::BackupsLeft => vec!["backup restore"],
+            _ => Vec::new(),
+        };
         Self {
             rule: reason.rule(),
+            next,
             ..own
         }
     }
@@ -83,8 +101,17 @@ impl From<Reason> for Refusal {
 
 impl From<Reject> for Refusal {
     fn from(reject: Reject) -> Self {
-        reject.reason.into()
+        Self {
+            refs: reject.refs.iter().filter_map(reference).collect(),
+            ..reject.reason.into()
+        }
     }
+}
+
+/// 約束の形で書ける対象の参照。文章と、取り込んだ文書は、件数だけで示す
+pub fn reference(own: &Obj) -> Option<String> {
+    let shown = !matches!(own.kind(), Kind::Actor | Kind::Text | Kind::Document);
+    shown.then(|| own.to_string())
 }
 
 impl From<StoreError> for Refusal {
@@ -112,7 +139,16 @@ impl From<ChangeError> for Refusal {
     fn from(error: ChangeError) -> Self {
         match error {
             ChangeError::Refused(reject) => reject.into(),
-            ChangeError::CopyIncomplete(_) => Reason::CopyIncomplete.into(),
+            ChangeError::CopyIncomplete(left) => {
+                let mut own = Self::from(Reason::CopyIncomplete);
+                // KBPが付けた名前だけを示し、渡されたフォルダは出さない
+                let names = left.iter().filter_map(|own| own.file_name()?.to_str());
+                let names: Vec<_> = names.collect();
+                if !names.is_empty() {
+                    own.message += &format!("。残っているもの: {}", names.join("、"));
+                }
+                own
+            }
             ChangeError::Store(error) => error.into(),
         }
     }

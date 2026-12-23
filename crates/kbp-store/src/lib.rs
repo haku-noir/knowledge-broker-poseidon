@@ -35,7 +35,7 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
-pub use restore::{Preview, Restored, Which};
+pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};
 pub use value::GivenAi;

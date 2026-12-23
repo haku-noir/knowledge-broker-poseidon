@@ -22,10 +22,6 @@ const OPERATIONS: &[&str] = &[
     "redact",
     "export",
     "changes",
-    "backup list",
-    "backup verify",
-    "backup create",
-    "backup restore",
 ];
 
 /// まだ扱えない操作か、知らない操作

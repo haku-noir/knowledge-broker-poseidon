@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use kbp_rules::actors::{Actors, Name, Origin};
+use kbp_rules::actors::{Actors, By, Name, Origin};
 use kbp_rules::ids::Ulid;
 use kbp_store::Warning;
 use serde_json::{Value, json};
@@ -18,6 +18,8 @@ pub const SPACE: &str = "main";
 pub struct Reply {
     pub data: Value,
     pub warnings: Vec<Value>,
+    /// 参照を出さなかった対象の件数
+    pub withheld: usize,
     /// 人向けの文を、`data` から作らずに決めるとき
     pub text: Option<String>,
 }
@@ -27,6 +29,7 @@ impl Reply {
         Self {
             data,
             warnings: Vec::new(),
+            withheld: 0,
             text: None,
         }
     }
@@ -35,7 +38,7 @@ impl Reply {
         json!({
             "contract": CONTRACT, "ok": true, "space": SPACE, "op": op.map(|op| op.to_string()),
             "data": self.data, "warnings": self.warnings,
-            "more": {"limited": 0, "withheld": 0, "next": null},
+            "more": {"limited": 0, "withheld": self.withheld, "next": null},
         })
     }
 
@@ -49,6 +52,9 @@ impl Reply {
         for warning in &self.warnings {
             let part = |key: &str| warning[key].as_str().unwrap_or_default();
             let _ = writeln!(out, "知らせ: {}（{}）", part("message"), part("code"));
+        }
+        if self.withheld > 0 {
+            let _ = writeln!(out, "参照を示していない対象の件数: {}", self.withheld);
         }
         if let Some(op) = op {
             let _ = writeln!(out, "操作ID: {op}");
@@ -66,7 +72,7 @@ impl Refusal {
             "error": {
                 "code": self.code, "message": self.message,
                 "rule": self.rule.map(|rule| format!("KBP-{rule}")),
-                "missing": missing.collect::<Vec<_>>(), "next": self.next, "refs": [],
+                "missing": missing.collect::<Vec<_>>(), "next": self.next, "refs": self.refs,
             },
         })
     }
@@ -82,8 +88,13 @@ impl Refusal {
         for (field, message) in &self.missing {
             let _ = write!(out, "\n  足りない項目 {field}: {message}");
         }
-        if !self.next.is_empty() {
-            let _ = write!(out, "\n  次にできること: {}", self.next.join("、"));
+        for (label, all) in [
+            ("次にできること", self.next.join("、")),
+            ("対象", self.refs.join("、")),
+        ] {
+            if !all.is_empty() {
+                let _ = write!(out, "\n  {label}: {all}");
+            }
         }
         plain(&out)
     }
@@ -92,12 +103,18 @@ impl Refusal {
 /// 担当の参照
 pub fn actor(actors: &Actors, id: Ulid) -> String {
     match actors.all.get(&id).map(|own| &own.origin) {
-        // 消去した名前は、消した後の文で示す
-        Some(Origin::Kbp { name, .. }) => {
-            let name = name.as_ref().map_or("［消去］", Name::as_str);
-            format!("name:{name}")
-        }
+        Some(Origin::Kbp { name, .. }) => by_ref(By::Name(id), name.as_ref()),
         _ => wmh_actor(id),
+    }
+}
+
+/// 操作した人の参照。`name` は、名前だけの担当の名前
+pub fn by_ref(by: By, name: Option<&Name>) -> String {
+    match by {
+        By::Wmh(id) => wmh_actor(id),
+        // 消去した名前は、消した後の文で示す
+        By::Name(_) => format!("name:{}", name.map_or("［消去］", Name::as_str)),
+        By::Thread(id) => format!("acz:thread/{id}"),
     }
 }
 
