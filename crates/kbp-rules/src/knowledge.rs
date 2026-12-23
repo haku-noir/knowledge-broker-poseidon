@@ -1,0 +1,605 @@
+//! 知識の版、根拠、関係。採用（KBP-5）が呼ぶ部品で、どれも、当てる変更の並びを返す。
+//!
+//! 判断した人、対象の版が今の版か、関係と置き換えの循環は、呼ぶ側が確かめる。更新番号は、保存の側が、
+//! 操作ごとに1つだけ上げる。版は、書いた後は書き換えない（KBP-2）。
+
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::convert::Infallible;
+
+use crate::actors::By;
+use crate::change::{Change, Field, NewText, Request, State};
+use crate::ids::Ulid;
+use crate::names::names;
+use crate::objects::{Kind, Obj};
+use crate::reason::{Place, Reason, Reject};
+use crate::refs::{Ref, Role, Worded};
+use crate::secrets;
+use crate::visibility::{Ai, Conversation, External, Permit, Scope};
+use crate::written::{Basis, New};
+
+names! {
+    /// 知識の種類
+    Sort {
+        /// 知見：何が成り立つか、何が起きるか
+        Finding = "finding",
+        /// 方法：どんなときに、何をするか
+        Method = "method",
+    }
+    /// 作業の種類
+    Work {
+        Research = "research",
+        Design = "design",
+        Build = "build",
+        Fix = "fix",
+        Improve = "improve",
+        Test = "test",
+        Measure = "measure",
+        Review = "review",
+        Migrate = "migrate",
+        Configure = "configure",
+        Release = "release",
+        Operate = "operate",
+        Write = "write",
+        Produce = "produce",
+    }
+    /// 裏付け
+    Support {
+        Hypothesis = "hypothesis",
+        Confirmed = "confirmed",
+        Refuted = "refuted",
+    }
+    Impact {
+        High = "high",
+        Normal = "normal",
+    }
+    /// 根拠の役割
+    Proof {
+        /// 由来
+        Origin = "origin",
+        Support = "support",
+        Counter = "counter",
+        /// 事例
+        Case = "case",
+        /// 適用結果
+        Applied = "applied",
+    }
+    /// 照合の深さ
+    Depth {
+        Checked = "checked",
+        Secondary = "secondary",
+        Summary = "summary",
+        Unchecked = "unchecked",
+    }
+    /// 知識どうしの関係。「この知識は、相手を…とする」と読む
+    Relation {
+        Premise = "premise",
+        General = "general",
+        Exception = "exception",
+        Conflict = "conflict",
+        Supersedes = "supersedes",
+    }
+}
+
+/// 本文の上限。UTF-8のバイト数
+const BODY: usize = 32 * 1024;
+const WORKS: usize = 5;
+/// 例外、対象の語、場面の語の、それぞれの件数の上限
+const PARTS: usize = 20;
+/// 一度に足す、根拠と関係と、本文の元の、それぞれの件数の上限
+const MOST: usize = 50;
+
+/// 一つの版の中身。`T` は、入出力では文字、DBでは `texts` のID
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Knowledge<T = String> {
+    pub sort: Sort,
+    pub title: T,
+    pub summary: T,
+    /// 場面と環境の条件は、なければ、返すときに空の文字にする
+    pub applies_when: Option<T>,
+    pub not_when: Option<T>,
+    pub env_note: Option<T>,
+    pub exceptions: Vec<T>,
+    /// 確認範囲と欠落
+    pub checked_scope: T,
+    pub body: T,
+    pub works: Vec<Work>,
+    pub topics: Vec<T>,
+    pub cues: Vec<T>,
+    pub support: Support,
+    pub impact: Impact,
+}
+
+impl<T> Knowledge<T> {
+    /// 文章だけを、項目の順に置き換える。文章のある所は、ここにすべてある
+    pub fn try_map<U, E>(
+        self,
+        mut to: impl FnMut(Place, T) -> Result<U, E>,
+    ) -> Result<Knowledge<U>, E> {
+        let mut one = |field, own| to(Place::Item(field), own);
+        let title = one(Field::Title, self.title)?;
+        let summary = one(Field::Summary, self.summary)?;
+        let mut some = |field, own: Option<T>| own.map(|own| one(field, own)).transpose();
+        let applies_when = some(Field::AppliesWhen, self.applies_when)?;
+        let not_when = some(Field::NotWhen, self.not_when)?;
+        let env_note = some(Field::EnvNote, self.env_note)?;
+        let checked_scope = one(Field::CheckedScope, self.checked_scope)?;
+        let body = one(Field::Body, self.body)?;
+        let mut all = |field, own: Vec<T>| -> Result<Vec<U>, E> {
+            let own = own.into_iter().zip(1..);
+            own.map(|(own, at)| to(Place::Part(field, at), own))
+                .collect()
+        };
+        Ok(Knowledge {
+            sort: self.sort,
+            title,
+            summary,
+            applies_when,
+            not_when,
+            env_note,
+            exceptions: all(Field::Exception, self.exceptions)?,
+            checked_scope,
+            body,
+            works: self.works,
+            topics: all(Field::Topic, self.topics)?,
+            cues: all(Field::Cue, self.cues)?,
+            support: self.support,
+            impact: self.impact,
+        })
+    }
+}
+
+/// 書き手が渡した中身。空の文字は、渡さなかったのと同じ
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub sort: Option<Sort>,
+    pub title: String,
+    pub summary: String,
+    pub applies_when: String,
+    pub not_when: String,
+    pub env_note: String,
+    pub exceptions: Vec<String>,
+    pub checked_scope: String,
+    pub body: String,
+    pub works: Vec<Work>,
+    pub topics: Vec<String>,
+    pub cues: Vec<String>,
+    pub support: Option<Support>,
+    pub impact: Option<Impact>,
+}
+
+impl Draft {
+    /// 足りない必須の項目のすべて。場面と作業の種類は、方法でだけ要る
+    pub fn missing(&self) -> Vec<&'static str> {
+        let method = self.sort == Some(Sort::Method);
+        let blank = |own: &str| own.trim().is_empty();
+        let all = [
+            ("kind", self.sort.is_none()),
+            ("title", blank(&self.title)),
+            ("summary", blank(&self.summary)),
+            ("works", method && self.works.is_empty()),
+            ("applies_when", method && blank(&self.applies_when)),
+            ("not_when", method && blank(&self.not_when)),
+            ("checked_scope", blank(&self.checked_scope)),
+            ("body", blank(&self.body)),
+            ("support", self.support.is_none()),
+            ("impact", self.impact.is_none()),
+        ];
+        let all = all.into_iter().filter(|(_, lacking)| *lacking);
+        all.map(|(name, _)| name).collect()
+    }
+
+    /// 中身を確かめる。足りない項目は、全部をまとめて返す
+    pub fn checked(&self, request: &Request) -> Result<Knowledge, Reject> {
+        let (Some(sort), Some(support), Some(impact), []) =
+            (self.sort, self.support, self.impact, &*self.missing())
+        else {
+            return Err(Reject {
+                missing: self.missing(),
+                ..Reason::Lacking.into()
+            });
+        };
+        let works: BTreeSet<_> = self.works.iter().collect();
+        if works.len() != self.works.len() || works.len() > WORKS {
+            return Err(Reason::BadWorks.into());
+        }
+        let parts = [&self.exceptions, &self.topics, &self.cues];
+        if parts.iter().any(|own| own.len() > PARTS) {
+            return Err(Reason::TooManyItems.into());
+        }
+        let some = |own: &String| (!own.trim().is_empty()).then(|| own.clone());
+        let own = Knowledge {
+            sort,
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            applies_when: some(&self.applies_when),
+            not_when: some(&self.not_when),
+            env_note: some(&self.env_note),
+            exceptions: self.exceptions.clone(),
+            checked_scope: self.checked_scope.clone(),
+            body: self.body.clone(),
+            works: self.works.clone(),
+            topics: self.topics.clone(),
+            cues: self.cues.clone(),
+            support,
+            impact,
+        };
+        own.try_map(|place, text| check(request, place, text))
+    }
+}
+
+/// 一つの文章の、長さ、改行、秘密らしい文字列
+fn check(request: &Request, place: Place, text: String) -> Result<String, Reject> {
+    let (Place::Item(field) | Place::Part(field, _)) = place else {
+        return Ok(text);
+    };
+    let (most, one_line) = match field {
+        Field::Title => (120, true),
+        Field::Exception => (500, true),
+        Field::Topic | Field::Cue => (80, true),
+        Field::Body => (usize::MAX, false),
+        Field::CheckedScope => (2000, false),
+        Field::Note | Field::Reason => (1000, false),
+        Field::Excerpt => (600, false),
+        _ => (240, true),
+    };
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if text.trim().is_empty()
+        || text.len() > BODY
+        || text.chars().count() > most
+        || (one_line && text.chars().any(breaks))
+    {
+        return Err(Reject {
+            place: Some(place),
+            ..Reason::BadKnowledge.into()
+        });
+    }
+    if !request.secret_checked {
+        secrets::text(&text, |line| match field {
+            Field::Body => Place::Body(line),
+            _ => place,
+        })?;
+    }
+    Ok(text)
+}
+
+/// 書く版の、中身と元
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Write {
+    pub draft: Draft,
+    /// 本文を書く元にした資料。`links` で返す
+    pub basis: Vec<Ref>,
+    /// 値だけを合わせる資料。置き換える知識や、一緒に挙げた根拠
+    pub also: Vec<Ref>,
+    /// 書き手が決めた値
+    pub own: Scope,
+    /// 案を書いた人。操作した人は、採用した人
+    pub author: By,
+}
+
+/// 第1版を作る
+pub fn create(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    own: &Write,
+    conversation: Option<Conversation>,
+) -> Result<(Obj, Vec<Change>), Reject> {
+    let id = ids();
+    write(ids, request, (id, 1), None, own, conversation)
+}
+
+/// 新しい版を作る。`version` は、次の版の番号。`from` は、中身を写した元の版で、ふつうは今の版、採用を
+/// 取り消すときは戻す先の版。その値を合わせ、つなぐので、挙げ忘れても緩まない（KBP-8）
+pub fn revise(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    (id, version, from): (Ulid, u32, u32),
+    own: &Write,
+    conversation: Option<Conversation>,
+) -> Result<(Obj, Vec<Change>), Reject> {
+    let from = object(id, from)?;
+    write(ids, request, (id, version), Some(from), own, conversation)
+}
+
+fn object(id: Ulid, version: u32) -> Result<Obj, Reject> {
+    Obj::new(Kind::Knowledge, id, Some(version)).ok_or(Reason::NoKnowledge.into())
+}
+
+/// `place` は、`all` の何番目かから、断る文に出す場所を作る
+fn sources(all: &[Ref], place: fn(usize) -> Place) -> Result<Vec<Basis>, Reject> {
+    if all.len() > MOST {
+        return Err(Reason::TooManyItems.into());
+    }
+    let read = |(own, at): (&Ref, usize)| {
+        let of = |reason: Reason| Reject {
+            place: Some(place(at)),
+            ..reason.into()
+        };
+        own.basis().map_err(of)?.ok_or(of(Reason::SourceUnknown))
+    };
+    all.iter().zip(1..).map(read).collect()
+}
+
+fn write(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    (id, version): (Ulid, u32),
+    from: Option<Obj>,
+    own: &Write,
+    conversation: Option<Conversation>,
+) -> Result<(Obj, Vec<Change>), Reject> {
+    let content = own.draft.checked(request)?;
+    let mut basis = sources(&own.basis, Place::Basis)?;
+    if !request.secret_checked {
+        for (own, at) in own.basis.iter().zip(1..) {
+            secrets::reference(own, Place::Basis(at))?;
+        }
+    }
+    // 書き手が挙げたとは限らないので、場所は示さない
+    let place = None;
+    let also = sources(&own.also, Place::Basis);
+    basis.extend(also.map_err(|own| Reject { place, ..own })?);
+    basis.extend(from.map(Basis::one));
+    let new = New {
+        own: own.own.clone(),
+        conversation: conversation.ok_or(Reason::ConversationUnreadable)?,
+        basis,
+    };
+    let obj = object(id, version)?;
+    let mut changes = Vec::new();
+    let Ok(content) = content.try_map(|place, body| {
+        let id = ids();
+        if let Place::Item(field) | Place::Part(field, _) = place {
+            changes.push(text(id, obj, field, body));
+        }
+        Ok::<_, Infallible>(id)
+    });
+    let all: Vec<_> = own.basis.iter().map(|own| worded(ids, own)).collect();
+    let words = all.iter().flat_map(Ref::words);
+    changes.extend(words.map(|own| text(own.id, obj, Field::Reference, own.body)));
+    let role = Role::Basis;
+    let author = own.author;
+    changes.extend([
+        Change::Refs { obj, role, all },
+        Change::Knowledge {
+            obj,
+            own: content,
+            author,
+        },
+        // 値の行があれば、元と参照は、もう足せない
+        Change::Create([(obj, new)].into()),
+    ]);
+    Ok((obj, changes))
+}
+
+fn text(id: Ulid, obj: Obj, field: Field, body: String) -> Change {
+    Change::Text(NewText {
+        id,
+        obj,
+        field,
+        body,
+    })
+}
+
+fn worded(ids: &mut dyn FnMut() -> Ulid, own: &Ref) -> Ref<Worded> {
+    own.clone().map(|body| Worded { id: ids(), body })
+}
+
+/// 足す根拠
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEvidence {
+    pub to: Ref,
+    pub role: Proof,
+    pub depth: Depth,
+    pub excerpt: Option<Excerpt>,
+    pub note: Option<String>,
+}
+
+/// 指す先からの抜粋
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Excerpt {
+    pub body: String,
+    /// KBPが、原本から写したか。書き手が写したものは、会話で読んだものが混ざり得るので、会話の値にも
+    /// 合わせる（KBP-29）
+    pub copied: bool,
+}
+
+/// `evidence` の行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub id: Ulid,
+    pub knowledge: Ulid,
+    pub to: Ref<Worded>,
+    pub role: Proof,
+    pub depth: Depth,
+    pub excerpt: Option<Ulid>,
+    pub note: Option<Ulid>,
+}
+
+/// 知識の今の状態
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Current {
+    /// 今の版
+    pub version: u32,
+    /// 次に付ける版の番号
+    pub next: u32,
+    pub rev: u32,
+    pub state: State,
+    /// 取り消していない根拠の、ID、参照、役割
+    pub evidence: Vec<(Ulid, Ref, Proof)>,
+    /// 外していない関係の、ID、種類、相手
+    pub relations: Vec<(Ulid, Relation, Obj)>,
+}
+
+/// 領域の初期値
+fn first() -> Scope {
+    Scope {
+        ai: Ai::new(Permit::Allow, []),
+        external: External::None,
+    }
+}
+
+/// 別の値を持つ文章。その文章だけを伏せられる
+fn apart(id: Ulid, field: Field, body: String, new: New) -> Option<[Change; 2]> {
+    let obj = Obj::new(Kind::Text, id, None)?;
+    Some([
+        text(id, obj, field, body),
+        Change::Create([(obj, new)].into()),
+    ])
+}
+
+/// 根拠を足す。`of` は、知識の今の版。`now` は、新しく作る知識なら `None`。知識の値は変わらない
+pub fn add_evidence(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    of: Obj,
+    now: Option<&Current>,
+    new: &[NewEvidence],
+    conversation: Option<Conversation>,
+) -> Result<Vec<Change>, Reject> {
+    let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+    let to: Vec<Ref> = new.iter().map(|own| own.to.clone()).collect();
+    let whole = |own: &NewEvidence| matches!(own.to, Ref::Git { path: None, .. });
+    for (own, at) in new.iter().zip(1..) {
+        if whole(own) && (own.depth == Depth::Checked || own.excerpt.is_some()) {
+            return Err(Reject {
+                place: Some(Place::Part(Field::Reference, at)),
+                ..Reason::WholeCommit.into()
+            });
+        }
+    }
+    let to = sources(&to, |at| Place::Part(Field::Reference, at))?;
+    let held = now.into_iter().flat_map(|own| &own.evidence);
+    let mut held: BTreeSet<_> = held.map(|(_, to, role)| (to.to_string(), *role)).collect();
+    let mut changes = Vec::new();
+    for ((own, basis), at) in new.iter().zip(to).zip(1..) {
+        let place = Place::Part(Field::Reference, at);
+        if !held.insert((own.to.to_string(), own.role)) {
+            return Err(Reject {
+                place: Some(place),
+                ..Reason::EvidenceRepeated.into()
+            });
+        }
+        if !request.secret_checked {
+            secrets::reference(&own.to, place)?;
+        }
+        let mut put = |field, body: &String, new| -> Result<Ulid, Reject> {
+            let body = check(request, Place::Part(field, at), body.clone())?;
+            let id = ids();
+            changes.extend(apart(id, field, body, new).into_iter().flatten());
+            Ok(id)
+        };
+        let new = |basis, conversation| New {
+            own: first(),
+            conversation,
+            basis,
+        };
+        let excerpt = own.excerpt.as_ref().map(|own| {
+            let talk = match own.copied {
+                true => Conversation::NoFile,
+                false => conversation.clone(),
+            };
+            put(Field::Excerpt, &own.body, new([basis.clone()].into(), talk))
+        });
+        let excerpt = excerpt.transpose()?;
+        let note = own.note.as_ref();
+        let note = note.map(|own| put(Field::Note, own, new(Vec::new(), conversation.clone())));
+        let note = note.transpose()?;
+        let to = worded(ids, &own.to);
+        let words = to.words().into_iter();
+        changes.extend(words.map(|own| text(own.id, of, Field::Reference, own.body)));
+        changes.push(Change::Evidence(Evidence {
+            id: ids(),
+            knowledge: of.id(),
+            to,
+            role: own.role,
+            depth: own.depth,
+            excerpt,
+            note,
+        }));
+    }
+    Ok(changes)
+}
+
+/// 根拠を取り消す。行は残る
+pub fn cancel_evidence(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    now: &Current,
+    id: Ulid,
+    reason: &str,
+    conversation: Option<Conversation>,
+) -> Result<Vec<Change>, Reject> {
+    if !now.evidence.iter().any(|own| own.0 == id) {
+        return Err(Reason::NoEvidence.into());
+    }
+    let body = check(request, Place::Item(Field::Reason), reason.into())?;
+    let new = New {
+        own: first(),
+        conversation: conversation.ok_or(Reason::ConversationUnreadable)?,
+        basis: Vec::new(),
+    };
+    let reason = ids();
+    let mut changes = Vec::new();
+    changes.extend(
+        apart(reason, Field::Reason, body, new)
+            .into_iter()
+            .flatten(),
+    );
+    changes.push(Change::CancelEvidence { id, reason });
+    Ok(changes)
+}
+
+/// 関係を足す。相手は、版まで決める。`of` と `now` は [`add_evidence`] と同じ
+pub fn relate(
+    ids: &mut dyn FnMut() -> Ulid,
+    of: Obj,
+    now: Option<&Current>,
+    new: &[(Relation, Obj)],
+) -> Result<Vec<Change>, Reject> {
+    if new.len() > MOST {
+        return Err(Reason::TooManyItems.into());
+    }
+    let held = now.into_iter().flat_map(|own| &own.relations);
+    let mut held: BTreeSet<_> = held.map(|(_, kind, to)| (*kind, to.id())).collect();
+    let mut changes = Vec::new();
+    for ((kind, to), at) in new.iter().zip(1..) {
+        let own = to.kind() != Kind::Knowledge || to.id() == of.id();
+        if own || !held.insert((*kind, to.id())) {
+            return Err(Reject {
+                place: Some(Place::Relation(at)),
+                ..Reason::BadRelation.into()
+            });
+        }
+        changes.push(Change::Relate {
+            id: ids(),
+            knowledge: of.id(),
+            kind: *kind,
+            to: *to,
+        });
+    }
+    Ok(changes)
+}
+
+/// 関係を外す。行は残る
+pub fn unrelate(now: &Current, id: Ulid) -> Result<Vec<Change>, Reject> {
+    match now.relations.iter().any(|own| own.0 == id) {
+        true => Ok([Change::Unrelate(id)].into()),
+        false => Err(Reason::NoRelation.into()),
+    }
+}
+
+/// 有効性を変える。`to` は置き換え先で、置き換え済みなら必ず要り、廃止なら省け、現行なら付けられない
+pub fn set_state(id: Ulid, state: State, to: Option<Ulid>) -> Result<Vec<Change>, Reject> {
+    let fits = match state {
+        State::Current => to.is_none(),
+        State::Superseded => to.is_some(),
+        State::Retired => true,
+        _ => false,
+    };
+    match fits && to != Some(id) {
+        true => Ok([Change::Validity { id, state, to }].into()),
+        false => Err(Reason::BadState.into()),
+    }
+}

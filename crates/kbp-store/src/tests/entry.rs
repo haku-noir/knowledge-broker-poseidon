@@ -44,6 +44,26 @@ pub fn put(store: &Store, op: Ulid, body: &str) -> Result<Done, ChangeError> {
     )
 }
 
+/// `basis` を元にした投入
+pub fn put_on(store: &Store, basis: &[Ref]) -> Result<Done, ChangeError> {
+    let own = Request {
+        op: fresh(),
+        ..request(Operation::Capture, Some(owner()))
+    };
+    let given = Capture {
+        body: "気づき".into(),
+        refs: Vec::new(),
+        basis: basis.into(),
+        own: Scope::OPEN,
+    };
+    store.change(&own, &json!({}), |now| {
+        let conversation = Some(Conversation::NoFile);
+        capture(&mut fresh, &own, &given, conversation, |obj| {
+            Ok::<_, ChangeError>(now.value(obj)?)
+        })
+    })
+}
+
 fn rows(store: &Store, table: &str) -> Vec<String> {
     let all = dump(store).into_iter();
     all.filter(|row| row.starts_with(&format!("{table} ")))
@@ -108,7 +128,7 @@ fn kbp_2_words_are_only_in_texts_and_entries_never_change() {
         "UPDATE entries SET id = '01QAP30VM0WSGZ9J9NX2JTGCT9'",
         "UPDATE entries SET rev = 5000",
         "DELETE FROM entries",
-        "INSERT OR REPLACE INTO entries(id, body, op_id) SELECT id, body, op_id FROM entries",
+        "INSERT OR REPLACE INTO entries(id, body, op_id, changed) SELECT id, body, op_id, changed FROM entries",
         "UPDATE refs SET ref = 'x'",
         "DELETE FROM refs",
         "INSERT OR REPLACE INTO refs(obj, role, n, ref, op_id) SELECT obj, role, n, ref, op_id FROM refs",

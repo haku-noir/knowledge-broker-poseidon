@@ -287,11 +287,19 @@ fn backups_show_who_made_them_even_without_the_database() {
     own.refused("backup verify", &[OP], None, "not_found");
     let named = all[0]["place"].as_str().unwrap();
     let path = place.db().with_file_name(named);
-    let mut bytes = fs::read(&path).unwrap();
-    let half = bytes.len() / 8192 * 4096;
-    bytes[half..half + 4096].fill(7);
-    fs::write(&path, bytes).unwrap();
-    let bad = own.ok("backup verify", &[id(&all[0])], None);
+    let whole = fs::read(&path).unwrap();
+    // 表の定義や担当のページが壊れると、控えとして開けない。開けるが、壊れていると分かるページを探す
+    let mut bad = Value::Null;
+    for page in whole.chunks(4096).enumerate().map(|own| own.0).skip(1) {
+        let mut bytes = whole.clone();
+        bytes[page * 4096..][..4096].fill(7);
+        fs::write(&path, bytes).unwrap();
+        bad = own.call("backup verify", &[id(&all[0])], None);
+        if bad["ok"] == true {
+            break;
+        }
+        assert_eq!(bad["error"]["code"], "not_found");
+    }
     assert_eq!(bad["data"]["good"], false);
     assert_ne!(bad["data"]["problems"], json!([]));
 }

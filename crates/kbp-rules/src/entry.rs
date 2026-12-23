@@ -125,7 +125,6 @@ pub fn capture<E: From<Reject>>(
     };
     let mut changes = Vec::from([
         text(&body, obj, Field::Body),
-        Change::Create(new),
         Change::Entry {
             id: obj.id(),
             body: body.id,
@@ -149,6 +148,8 @@ pub fn capture<E: From<Reject>>(
         role: Role::Source,
         all: request.source.iter().cloned().collect(),
     });
+    // 値の行があれば、元と参照は、もう足せない
+    changes.push(Change::Create(new));
     let item = Item {
         obj,
         state: Some(State::Unhandled),

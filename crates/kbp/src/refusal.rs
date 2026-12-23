@@ -49,25 +49,8 @@ impl Refusal {
 
     /// 必ず要る項目がない
     pub fn lacking(field: &'static str, message: &str) -> Self {
-        let hint = match field {
-            "body" => "投入する本文",
-            "class" => "tool、skill、paper、video、audio、image、file のどれか",
-            "title" => "資料の題か、道具の名前",
-            "summary" => "用途か要点",
-            "place" => "資料のある場所か、道具の呼び方",
-            "to" => "書き出すファイルの絶対パス",
-            "admin_name" => "自分の名前。WMHにつなぐなら、admin と automation",
-            "admin" => "WMHの管理者",
-            "kind" => "person、agent、automation のどれか",
-            "actor" => "同じ人の、WMHのActor",
-            "name" => "名前。WMHのActorを足すなら、actor",
-            "backup" => "控えの番号。ほかの場所へ写した控えなら、place",
-            "as" => "--as か KBP_ACTOR が要る",
-            "automation" => "WMHを読む自動処理の担当の、WMHのActor",
-            _ => "必ず要る",
-        };
         Self {
-            missing: vec![(field, hint)],
+            missing: vec![(field, hint(field))],
             ..Self::invalid(message)
         }
     }
@@ -86,6 +69,27 @@ impl Refusal {
             "internal" => 4,
             _ => 1,
         }
+    }
+}
+
+/// 足りない項目の、説明
+fn hint(field: &str) -> &'static str {
+    match field {
+        "body" => "投入する本文",
+        "class" => "tool、skill、paper、video、audio、image、file のどれか",
+        "title" => "資料の題か、道具の名前",
+        "summary" => "用途か要点",
+        "place" => "資料のある場所か、道具の呼び方",
+        "to" => "書き出すファイルの絶対パス",
+        "admin_name" => "自分の名前。WMHにつなぐなら、admin と automation",
+        "admin" => "WMHの管理者",
+        "kind" => "person、agent、automation のどれか",
+        "actor" => "同じ人の、WMHのActor",
+        "name" => "名前。WMHのActorを足すなら、actor",
+        "backup" => "控えの番号。ほかの場所へ写した控えなら、place",
+        "as" => "--as か KBP_ACTOR が要る",
+        "automation" => "WMHを読む自動処理の担当の、WMHのActor",
+        _ => "必ず要る",
     }
 }
 
@@ -118,7 +122,11 @@ impl From<Reject> for Refusal {
             (Reason::SecretFound, Some(place)) => format!("{place}に、{}", own.message),
             (_, Some(place)) => format!("{}（{place}）", own.message),
         };
+        let missing = reject.missing.iter();
+        let mut missing: Vec<_> = missing.map(|name| (*name, hint(name))).collect();
+        missing.extend(own.missing);
         Self {
+            missing,
             refs: reject.refs.iter().filter_map(reference).collect(),
             message,
             ..own
@@ -189,5 +197,24 @@ impl From<ConfigError> for Refusal {
             ConfigError::BadSpace => Self::invalid(error.to_string()),
             other => Self::no_place(other.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 足りない項目は、全部をまとめて返す
+    #[test]
+    fn every_lacking_field_is_listed() {
+        let own = Reject {
+            missing: vec!["title", "body"],
+            ..Reason::Lacking.into()
+        };
+        let own = Refusal::from(own);
+        let names: Vec<_> = own.missing.iter().map(|own| own.0).collect();
+        assert_eq!((own.code, names), ("invalid_input", vec!["title", "body"]));
+        let one = Refusal::from(Reject::from(Reason::MissingBody));
+        assert_eq!(one.missing.len(), 1);
     }
 }

@@ -30,7 +30,7 @@ impl Basis {
         (from <= to).then_some(Self { first, last })
     }
 
-    pub(crate) fn objects(&self) -> impl Iterator<Item = Obj> + '_ {
+    pub fn objects(&self) -> impl Iterator<Item = Obj> + '_ {
         let (from, to) = (self.first.part().unwrap_or(0), self.last.unwrap_or(0));
         (from..=to).filter_map(|part| match self.first.part() {
             Some(_) => Obj::new(self.first.kind(), self.first.id(), Some(part)),
@@ -69,9 +69,8 @@ pub fn written<E: From<Reject>>(
         for source in own.basis.iter().flat_map(Basis::objects) {
             if sources.insert(source) && !new.contains_key(&source) {
                 let unknown = || Reject {
-                    reason: Reason::SourceUnknown,
                     refs: [source].into(),
-                    place: None,
+                    ..Reason::SourceUnknown.into()
                 };
                 values.push(known(source)?.ok_or_else(unknown)?);
             }

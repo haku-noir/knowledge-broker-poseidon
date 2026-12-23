@@ -59,6 +59,22 @@ reasons! {
     MaterialChanged,
     /// 前の版より緩い値で改訂できるのは、人だけ
     LoosenNeedsPerson,
+    /// 知識の必須の項目がない。どれかは [`Reject::missing`]
+    Lacking,
+    /// 知識か根拠の文章が空か、長すぎるか、1行ではない
+    BadKnowledge,
+    BadWorks,
+    TooManyItems,
+    /// コミットの全体を指す参照を、原文と照合した根拠にした
+    WholeCommit,
+    EvidenceRepeated,
+    /// 自分自身への関係か、もうある関係
+    BadRelation,
+    /// 有効性と置き換え先が合わない
+    BadState,
+    NoKnowledge,
+    NoEvidence,
+    NoRelation,
     SecretFound,
     /// 会話の値のファイルを読めない
     ConversationUnreadable,
@@ -163,6 +179,33 @@ impl Reason {
                 Some(7),
                 "前の版より公開範囲を緩められるのは、人が本人として行うときだけ",
             ),
+            Self::Lacking => (InvalidInput, None, "必須の項目がない"),
+            Self::BadKnowledge => (
+                InvalidInput,
+                None,
+                "文章が空か、長さか書き方が合わない。題は120字、要点、場面、環境は240字、例外は500字、語は80字までの1行。本文は32KB、確認範囲は2,000字、補足と理由は1,000字、抜粋は600字まで",
+            ),
+            Self::BadWorks => (InvalidInput, None, "作業の種類は、重ねずに5つまで"),
+            Self::TooManyItems => (
+                InvalidInput,
+                None,
+                "件数が多すぎる。例外と語は20ずつ、根拠、関係、本文の元は、一度に50件ずつまで",
+            ),
+            Self::WholeCommit => (
+                InvalidInput,
+                None,
+                "コミットの全体を指す参照には該当箇所がないので、原文と照合した根拠にも、抜粋にもできない",
+            ),
+            Self::EvidenceRepeated => (InvalidInput, None, "同じ参照と役割の根拠が、もうある"),
+            Self::BadRelation => (
+                InvalidInput,
+                None,
+                "同じ種類と相手の関係がもうあるか、自分自身への関係",
+            ),
+            Self::BadState => (InvalidInput, None, "有効性と置き換え先が合わない"),
+            Self::NoKnowledge => (NotFound, None, "その知識はない"),
+            Self::NoEvidence => (NotFound, None, "その根拠はないか、もう取り消してある"),
+            Self::NoRelation => (NotFound, None, "その関係はないか、もう外してある"),
             Self::SecretFound => (
                 Blocked,
                 Some(30),
@@ -325,8 +368,9 @@ pub enum Place {
     Source,
     /// 資料の項目
     Item(Field),
-    /// 資料の、目次かファイルの項目と、何番目か
+    /// 並びの中の項目と、何番目か
     Part(Field, usize),
+    Relation(usize),
 }
 
 impl fmt::Display for Place {
@@ -339,12 +383,20 @@ impl fmt::Display for Place {
             Self::Item(field) => f.write_str(field.name()),
             Self::Part(field, at) => {
                 let (all, own) = match field {
-                    Field::FileName => ("files", "name"),
-                    Field::TocHeading => ("toc", "heading"),
-                    _ => ("toc", "place"),
+                    Field::FileName => ("files", " name"),
+                    Field::TocHeading => ("toc", " heading"),
+                    Field::TocPlace => ("toc", " place"),
+                    Field::Exception => ("exceptions", ""),
+                    Field::Topic => ("topics", ""),
+                    Field::Cue => ("cues", ""),
+                    Field::Excerpt => ("evidence", " excerpt"),
+                    Field::Note => ("evidence", " note"),
+                    _ => ("evidence", " ref"),
                 };
-                write!(f, "{all} の{at}番目の {own}")
+                let of = if own.is_empty() { "" } else { "の" };
+                write!(f, "{all} の{at}番目{of}{own}")
             }
+            Self::Relation(at) => write!(f, "relations の{at}番目"),
         }
     }
 }
@@ -356,6 +408,8 @@ pub struct Reject {
     /// 断る原因になった対象
     pub refs: Vec<Obj>,
     pub place: Option<Place>,
+    /// 足りない項目の名前のすべて
+    pub missing: Vec<&'static str>,
 }
 
 impl From<Reason> for Reject {
@@ -364,6 +418,7 @@ impl From<Reason> for Reject {
             reason,
             refs: Vec::new(),
             place: None,
+            missing: Vec::new(),
         }
     }
 }

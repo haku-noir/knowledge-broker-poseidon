@@ -746,6 +746,7 @@ fn kbp_8_an_unknown_source_is_refused() {
     ] {
         let refused = create(&store, [(entry, own)]);
         let reject = Reject {
+            missing: vec![],
             reason: Reason::SourceUnknown,
             refs: vec![unknown],
             place: None,
@@ -860,7 +861,7 @@ pub fn dice(round: u32) -> impl FnMut(u32) -> u32 {
     }
 }
 
-pub fn scope(roll: &mut impl FnMut(u32) -> u32) -> Scope {
+pub fn scope(roll: &mut (impl FnMut(u32) -> u32 + ?Sized)) -> Scope {
     let names = ["claude", "codex", "agy"].into_iter();
     let except = names
         .filter(|_| roll(4) == 0)

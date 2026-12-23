@@ -4,8 +4,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::actors::{Actor, ActorKind, Given};
+use crate::actors::{Actor, ActorKind, By, Given};
 use crate::ids::{Time, Ulid};
+use crate::knowledge::{Evidence, Knowledge, Relation};
 use crate::material::Material;
 use crate::names::names;
 use crate::objects::Obj;
@@ -62,6 +63,17 @@ names! {
         TocHeading = "toc_heading",
         TocPlace = "toc_place",
         FileName = "file_name",
+        // 知識。題、要点、本文は、ほかの対象と同じ
+        AppliesWhen = "applies_when",
+        NotWhen = "not_when",
+        EnvNote = "env_note",
+        Exception = "exception",
+        CheckedScope = "checked_scope",
+        Topic = "topic",
+        Cue = "cue",
+        // 根拠
+        Excerpt = "excerpt",
+        Note = "note",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -153,7 +165,32 @@ pub enum Change {
         obj: Obj,
         own: Material<Ulid>,
     },
-    /// 対象が使った参照。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
+    /// 知識の、一つの版。第1版なら、知識の行も作る。文章は、先に [`Self::Text`] で置く
+    Knowledge {
+        obj: Obj,
+        own: Knowledge<Ulid>,
+        author: By,
+    },
+    Evidence(Evidence),
+    /// `reason` は、文章のID
+    CancelEvidence {
+        id: Ulid,
+        reason: Ulid,
+    },
+    Relate {
+        id: Ulid,
+        knowledge: Ulid,
+        kind: Relation,
+        to: Obj,
+    },
+    Unrelate(Ulid),
+    /// 知識の有効性と、置き換え先
+    Validity {
+        id: Ulid,
+        state: State,
+        to: Option<Ulid>,
+    },
+    /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
     Refs {
         obj: Obj,
         role: Role,
@@ -166,7 +203,7 @@ pub enum Change {
 pub struct Item {
     pub obj: Obj,
     pub state: Option<State>,
-    /// 更新番号
+    /// 更新番号。`Some` なら、保存の側が、上げた後の番号に替える
     pub rev: Option<u32>,
     /// 新しく作ったか
     pub made: bool,

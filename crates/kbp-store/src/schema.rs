@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 13] = [
+const KEPT: [(&str, &str); 20] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -14,6 +14,13 @@ const KEPT: [(&str, &str); 13] = [
     ("scope_changes", "(op_id, key)"),
     ("copies", "op_id"),
     ("entries", "id"),
+    ("knowledge", "id"),
+    ("knowledge_versions", "(id, version)"),
+    ("version_works", "(id, version, n)"),
+    ("version_words", "(id, version, kind, n)"),
+    ("version_exceptions", "(id, version, n)"),
+    ("relations", "id"),
+    ("evidence", "id"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -26,7 +33,7 @@ const KEPT: [(&str, &str); 13] = [
 /// 進む。番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）。版の番号は、
 /// 値を持つどの種類でも `scopes` の鍵に付くので、種類を足しても、ここは変わらない。更新番号を持つ表を
 /// 足すときは、ここに1行を足す。控えから戻すときの引き継ぎは、`numbers` の全部の行に効く
-const NUMBERED: [(&str, &str, &str, &str); 2] = [
+const NUMBERED: [(&str, &str, &str, &str); 3] = [
     (
         "scopes",
         "key",
@@ -34,12 +41,37 @@ const NUMBERED: [(&str, &str, &str, &str); 2] = [
         "CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER)",
     ),
     ("entries", "rev", "'kbp:entry/' || NEW.id", "NEW.rev"),
+    ("knowledge", "rev", "'kbp:knowledge/' || NEW.id", "NEW.rev"),
 ];
 
 /// 版の一部になる表と、その版の表。どちらも `id` と `version` で指す。版の行を書いた後は、足せない
-const PARTS: [(&str, &str); 2] = [
+const PARTS: [(&str, &str); 5] = [
+    ("version_works", "knowledge_versions"),
+    ("version_words", "knowledge_versions"),
+    ("version_exceptions", "knowledge_versions"),
     ("source_toc", "source_versions"),
     ("source_files", "source_versions"),
+];
+
+/// 書いた後は、まったく変えられない表
+const FIXED: [&str; 11] = [
+    "knowledge_versions",
+    "version_works",
+    "version_words",
+    "version_exceptions",
+    "source_versions",
+    "source_toc",
+    "source_files",
+    "basis",
+    "refs",
+    "scope_changes",
+    "events",
+];
+
+/// 更新番号のある表と、番号と一緒にだけ変えられる列
+const REVISED: [(&str, &str); 2] = [
+    ("entries", "rev, changed"),
+    ("knowledge", "rev, changed, state, replaced_by"),
 ];
 
 const TABLES: &str = "
@@ -210,9 +242,132 @@ CREATE TABLE entries(
   body  TEXT NOT NULL UNIQUE,
   rev   INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
   op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- 最後に変えた操作
+  changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   own   TEXT AS ('kbp:entry/' || id) REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
+
+-- 知識の、版によらない所。第1版と一緒に作る
+CREATE TABLE knowledge(
+  id    TEXT PRIMARY KEY CHECK (length(id) = 26),
+  state TEXT NOT NULL CHECK (state IN ('current', 'superseded', 'retired')),
+  replaced_by TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  rev   INTEGER NOT NULL CHECK (rev >= 1),
+  -- 最後に変えた操作と、作った操作
+  changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  first INTEGER AS (1),
+  CHECK (replaced_by <> id),
+  CHECK (state <> 'current' OR replaced_by IS NULL),
+  CHECK (state <> 'superseded' OR replaced_by IS NOT NULL),
+  FOREIGN KEY (id, first) REFERENCES knowledge_versions(id, version)
+    DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE knowledge_versions(
+  id        TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  version   INTEGER NOT NULL CHECK (version >= 1),
+  kind      TEXT NOT NULL CHECK (kind IN ('finding', 'method')),
+  title     TEXT NOT NULL,
+  summary   TEXT NOT NULL,
+  applies_when TEXT,
+  not_when  TEXT,
+  env_note  TEXT,
+  checked_scope TEXT NOT NULL,
+  body      TEXT NOT NULL,
+  support   TEXT NOT NULL CHECK (support IN ('hypothesis', 'confirmed', 'refuted')),
+  impact    TEXT NOT NULL CHECK (impact IN ('high', 'normal')),
+  -- 案を書いた人。操作した人は、採用した人
+  author_kind TEXT NOT NULL CHECK (author_kind IN ('wmh', 'name')),
+  author_id TEXT NOT NULL CHECK (length(author_id) = 26),
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  author_name TEXT AS (CASE author_kind WHEN 'name' THEN author_id END)
+            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  own       TEXT AS ('kbp:knowledge/' || id || '@' || version)
+            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (id, version),
+  FOREIGN KEY (title, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (summary, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (applies_when, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (not_when, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (env_note, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (checked_scope, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE version_works(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  work    TEXT NOT NULL CHECK (length(work) > 0 AND work NOT GLOB '*[^a-z]*'),
+  PRIMARY KEY (id, version, n),
+  UNIQUE (id, version, work),
+  FOREIGN KEY (id, version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE version_words(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  kind    TEXT NOT NULL CHECK (kind IN ('topic', 'cue')),
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  word    TEXT NOT NULL,
+  own     TEXT AS ('kbp:knowledge/' || id || '@' || version),
+  PRIMARY KEY (id, version, kind, n),
+  FOREIGN KEY (id, version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (word, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE version_exceptions(
+  id      TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  n       INTEGER NOT NULL CHECK (n >= 1),
+  body    TEXT NOT NULL,
+  own     TEXT AS ('kbp:knowledge/' || id || '@' || version),
+  PRIMARY KEY (id, version, n),
+  FOREIGN KEY (id, version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+-- 知識どうしの関係。`removed` は、外した操作
+CREATE TABLE relations(
+  id        TEXT PRIMARY KEY CHECK (length(id) = 26),
+  knowledge TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  kind      TEXT NOT NULL
+            CHECK (kind IN ('premise', 'general', 'exception', 'conflict', 'supersedes')),
+  other     TEXT NOT NULL CHECK (other <> knowledge),
+  version   INTEGER NOT NULL,
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  removed   TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (other, version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE UNIQUE INDEX relations_once ON relations(knowledge, kind, other) WHERE removed IS NULL;
+
+-- 根拠。抜粋、補足、取り消した理由は、別の値を持つ文章。`cancelled` は、取り消した操作
+CREATE TABLE evidence(
+  id        TEXT PRIMARY KEY CHECK (length(id) = 26),
+  knowledge TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  ref       TEXT NOT NULL CHECK (ref NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
+  role      TEXT NOT NULL CHECK (role IN ('origin', 'support', 'counter', 'case', 'applied')),
+  depth     TEXT NOT NULL CHECK (depth IN ('checked', 'secondary', 'summary', 'unchecked')),
+  excerpt   TEXT UNIQUE,
+  note      TEXT UNIQUE,
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  cancelled TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  reason    TEXT UNIQUE,
+  target    TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
+                       WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
+                       ELSE '' END),
+  excerpt_own TEXT AS ('kbp:text/' || excerpt),
+  note_own  TEXT AS ('kbp:text/' || note),
+  reason_own TEXT AS ('kbp:text/' || reason),
+  CHECK ((cancelled IS NULL) = (reason IS NULL)),
+  FOREIGN KEY (excerpt, excerpt_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (note, note_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX evidence_knowledge ON evidence(knowledge);
+CREATE INDEX evidence_target ON evidence(target);
 
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない
@@ -296,27 +451,31 @@ CREATE TABLE scope_changes(
 ) STRICT, WITHOUT ROWID;
 
 CREATE TRIGGER basis_late BEFORE INSERT ON basis
-WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.item AND op_id <> NEW.op_id)
+WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.item)
 BEGIN SELECT RAISE(ABORT, '元は、作るときにだけ決められる'); END;
-CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+CREATE TRIGGER refs_late BEFORE INSERT ON refs
+WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.obj)
+BEGIN SELECT RAISE(ABORT, '使った参照は、作るときにだけ決められる'); END;
+CREATE TRIGGER knowledge_fixed BEFORE UPDATE OF id, op_id ON knowledge
+BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER relations_removed BEFORE UPDATE ON relations
+WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
+  OR (NEW.id, NEW.knowledge, NEW.kind, NEW.other, NEW.version, NEW.op_id)
+     <> (OLD.id, OLD.knowledge, OLD.kind, OLD.other, OLD.version, OLD.op_id)
+BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
+CREATE TRIGGER evidence_cancelled BEFORE UPDATE ON evidence
+WHEN OLD.cancelled IS NOT NULL OR NEW.cancelled IS NULL
+  OR (NEW.id, NEW.knowledge, NEW.ref, NEW.role, NEW.depth, NEW.op_id)
+     <> (OLD.id, OLD.knowledge, OLD.ref, OLD.role, OLD.depth, OLD.op_id)
+  OR NEW.excerpt IS NOT OLD.excerpt OR NEW.note IS NOT OLD.note
+BEGIN SELECT RAISE(ABORT, '一度だけ、取り消せる'); END;
 CREATE TRIGGER entries_fixed BEFORE UPDATE OF id, body, op_id ON entries
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
-CREATE TRIGGER source_versions_fixed BEFORE UPDATE ON source_versions
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
-CREATE TRIGGER source_toc_fixed BEFORE UPDATE ON source_toc
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
-CREATE TRIGGER source_files_fixed BEFORE UPDATE ON source_files
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
-CREATE TRIGGER refs_fixed BEFORE UPDATE ON refs
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
 WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name, NEW.at, NEW.generation, NEW.who)
      <> (OLD.op_id, OLD.kind, OLD.place, OLD.name, OLD.at, OLD.generation, OLD.who)
   OR NEW.done < OLD.done OR (OLD.sha256 IS NOT NULL AND NEW.sha256 IS NOT OLD.sha256)
 BEGIN SELECT RAISE(ABORT, '書き終えた印のほかは、書き換えられない'); END;
-CREATE TRIGGER scope_changes_fixed BEFORE UPDATE ON scope_changes
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER scopes_fixed BEFORE UPDATE OF key, op_id ON scopes
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER scopes_read
@@ -328,8 +487,6 @@ CREATE TRIGGER events_visibility_once BEFORE INSERT ON events
 WHEN NEW.kind = 'visibility' AND EXISTS (
   SELECT 1 FROM events WHERE kind = 'visibility' AND op_id = NEW.op_id AND obj = NEW.obj)
 BEGIN SELECT RAISE(ABORT, '公開範囲の変化は、一つの操作と対象に1件だけ'); END;
-CREATE TRIGGER events_fixed BEFORE UPDATE ON events
-BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER operations_fixed
 BEFORE UPDATE OF op_id, name, who, reply, by_kind, by_id, channel, source, at ON operations
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
@@ -397,6 +554,19 @@ pub(crate) fn schema() -> String {
              CREATE TRIGGER {table}_once BEFORE INSERT ON {table}
              WHEN EXISTS (SELECT 1 FROM {table} WHERE {key} = {new})
              BEGIN SELECT RAISE(ABORT, '使った番号'); END;\n"
+        );
+    }
+    for table in FIXED {
+        sql += &format!(
+            "CREATE TRIGGER {table}_fixed BEFORE UPDATE ON {table}
+             BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;\n"
+        );
+    }
+    for (table, columns) in REVISED {
+        sql += &format!(
+            "CREATE TRIGGER {table}_revised BEFORE UPDATE OF {columns} ON {table}
+             WHEN NEW.rev = OLD.rev OR NEW.changed = OLD.changed
+             BEGIN SELECT RAISE(ABORT, '更新番号は、変えた操作ごとに、1つだけ上げる'); END;\n"
         );
     }
     for (part, whole) in PARTS {

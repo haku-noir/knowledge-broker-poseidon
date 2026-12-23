@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kbp_rules::actors::{ActorKind, Claim, Name};
-use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Request};
+use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Request, State};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{
+    Proof, Relation, add_evidence, cancel_evidence, relate, revise, set_state, unrelate,
+};
 use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
@@ -17,6 +20,7 @@ use serde_json::json;
 
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
+use super::knowledge::{adopt, evidence, made as made_knowledge, revs, talk, write};
 use super::material::{given, made as made_one, put as put_source, read as opened};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
@@ -179,10 +183,11 @@ struct Shot {
     links: BTreeMap<Obj, Vec<Obj>>,
     texts: BTreeSet<String>,
     numbers: BTreeMap<String, u32>,
+    revs: BTreeMap<String, (u32, String)>,
 }
 
-/// 版の番号だけ。更新番号は、まだ進まない
-const NUMBERS: &str = "SELECT key || ' ' || last FROM numbers WHERE key GLOB '*@'";
+/// 版の番号と、更新番号
+const NUMBERS: &str = "SELECT key || ' ' || last FROM numbers";
 const LINKS: &str = "SELECT item || ' ' || source FROM basis";
 const TEXTS: &str = "SELECT id FROM texts";
 
@@ -207,6 +212,7 @@ impl Shot {
             links,
             texts,
             numbers,
+            revs: revs(&conn),
         }
     }
 
@@ -249,6 +255,8 @@ struct Truth {
     used: BTreeMap<Obj, String>,
     /// 対象ごとの、最後に使った番号。戻しても、減りも、飛びもしない
     numbers: BTreeMap<String, u32>,
+    /// 前の操作の後の、更新番号と中身。DBを直に変えた後は、`None`
+    revs: Option<BTreeMap<String, (u32, String)>>,
     /// 消した、文章の一部
     erased: BTreeSet<(String, String)>,
     /// 相手から最後に読んだ値
@@ -308,7 +316,21 @@ impl Truth {
     }
 
     /// どの操作の後にも成り立つこと
-    fn check(&mut self, store: &Store, why: &str) {
+    fn check(&mut self, root: &Path, store: &Store, why: &str) {
+        // KBP-33。中身が変わったものは、最後に使った番号の次に、1つだけ上がる。ほかは変わらない
+        let found = revs(&raw(root));
+        for (key, (rev, content)) in &found {
+            let last = self.numbers.get(key).copied().unwrap_or(0);
+            if let Some(all) = &self.revs {
+                let expected = match all.get(key) {
+                    Some((before, same)) if same == content => *before,
+                    _ => last + 1,
+                };
+                assert_eq!(*rev, expected, "{why}: {key} の更新番号");
+            }
+            self.numbers.insert(key.clone(), last.max(*rev));
+        }
+        self.revs = Some(found);
         let mut now = BTreeSet::new();
         for own in rows(
             store,
@@ -358,7 +380,8 @@ impl Truth {
     fn next(&self, store: &Store, number: u128) -> Obj {
         let id = Ulid::from_bits(number);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let next = |tx: &rusqlite::Transaction| crate::after::next_version(tx, Kind::Knowledge, id);
+        let of = crate::revs::Counter::Version(Kind::Knowledge, id);
+        let next = |tx: &rusqlite::Transaction| crate::revs::next_number(tx, of);
         let next = store.read_until(deadline, next).unwrap();
         let own = knowledge(number, next);
         let last = self.used.range(..knowledge(number, u32::MAX)).next_back();
@@ -520,6 +543,7 @@ impl Truth {
         for key in shot.numbers.keys() {
             self.numbers.entry(key.clone()).or_insert(floor);
         }
+        self.revs = Some(shot.revs.clone());
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
@@ -1250,6 +1274,82 @@ fn kbp_34_random_histories_survive_any_restore() {
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
+/// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか
+fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) {
+    let mark = "甲の話、乙の話";
+    let basis: Vec<Obj> = own
+        .iter()
+        .copied()
+        .filter(|own| own.kind() != Kind::Text)
+        .collect();
+    let report = obj(Kind::WmhReport, 1);
+    let mut pick = |all: &[Obj]| match all.is_empty() || roll(3) == 0 {
+        true => report,
+        false => all[roll(all.len() as u32) as usize],
+    };
+    let (one, other) = (pick(&basis), pick(&basis));
+    let write = write(mark, scope(roll), &[one]);
+    let written = "SELECT id || '@' || max(version) FROM knowledge_versions GROUP BY id";
+    let written: Vec<Obj> = rows(store, written)
+        .iter()
+        .map(|own| Obj::parse(&format!("kbp:knowledge/{own}")).unwrap())
+        .collect();
+    if written.len() < 2 || old || roll(4) == 0 {
+        made_knowledge(store, &write);
+        return;
+    }
+    let at = roll(written.len() as u32) as usize;
+    let (of, to) = (written[at], written[(at + 1) % written.len()]);
+    let role = Proof::ALL[roll(5) as usize];
+    let what = roll(6);
+    applied(adopt(store, |now, asked| {
+        let now = now.knowledge(of.id())?.unwrap();
+        let mut all = Vec::new();
+        // 一度に二つ以上を変えることもある
+        if what < 2 {
+            let at = (of.id(), now.next, now.version);
+            all.extend(revise(&mut fresh, asked, at, &write, talk())?.1);
+        }
+        let new = [evidence(other, mark, role)];
+        let more = add_evidence(&mut fresh, asked, of, Some(&now), &new, talk());
+        if what > 0
+            && what < 4
+            && let Ok(more) = more
+        {
+            all.extend(more);
+        }
+        if let (3 | 4, Some((id, ..))) = (what, now.evidence.first()) {
+            all.extend(cancel_evidence(
+                &mut fresh,
+                asked,
+                &now,
+                *id,
+                "誤り",
+                talk(),
+            )?);
+        }
+        match now.relations.first() {
+            Some(own) if what == 5 => all.extend(unrelate(&now, own.0)?),
+            None if what == 5 => {
+                all.extend(relate(
+                    &mut fresh,
+                    of,
+                    Some(&now),
+                    &[(Relation::General, to)],
+                )?);
+            }
+            _ => {}
+        }
+        if what > 3 {
+            all.extend(match now.state {
+                State::Current => set_state(of.id(), State::Superseded, Some(to.id()))?,
+                _ => set_state(of.id(), State::Current, None)?,
+            });
+        }
+        Ok(all)
+    }));
+}
+
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、のそれぞれの回数を返す
@@ -1257,7 +1357,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(118 + round));
+    let (store, mut dice) = (patient(root), dice(618 + round));
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -1267,6 +1367,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
         newest: 0,
         used: BTreeMap::new(),
         numbers: BTreeMap::new(),
+        revs: None,
         erased: BTreeSet::new(),
         theirs: BTreeMap::new(),
         restored: BTreeSet::new(),
@@ -1317,6 +1418,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
                 };
                 made_one(put_source(&store, last, &Given { material, ..given }));
             }
+            0..3 if roll(3) > 0 => grow(&store, &mut |most| roll(most), &own, truth.swapped),
             0..3 => {
                 let known: Vec<Obj> = values.keys().copied().collect();
                 let basis: Vec<_> = (0..roll(3)).map(|_| pick(roll, &known)).collect();
@@ -1382,6 +1484,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
             }
             8 | 9 if !own.is_empty() => {
                 loosen(root, pick(roll, &own), &deny(&[]));
+                truth.revs = None;
                 truth.counts[7] += 1;
             }
             10 if writable => {
@@ -1460,6 +1563,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
                     }
                     (truth.theirs, truth.restored) = (old.theirs, old.restored);
                     truth.numbers = old.shot.numbers;
+                    truth.revs = None;
                     (truth.gapped, truth.stale, truth.swapped) = (true, true, true);
                     truth.counts[8] += 1;
                 }
@@ -1500,7 +1604,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 11] {
             _ => {}
         }
         held.get_or_insert_with(|| super::reader(root));
-        truth.check(&store, &why);
+        truth.check(root, &store, &why);
     }
     truth.counts
 }

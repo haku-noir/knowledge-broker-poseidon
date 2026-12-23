@@ -14,9 +14,9 @@ use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
-use crate::after::last_version;
 use crate::change::{broken, cited, id, read_by, words};
 use crate::changes::unsigned;
+use crate::revs::{Counter, last_number};
 use crate::{Reply, Store, StoreError, material, scopes};
 
 /// 一つの対象を読んだ結果
@@ -169,7 +169,7 @@ impl View<'_> {
                 own,
             })
         })?;
-        let last = last_version(self.tx, obj.kind(), id)?;
+        let last = last_number(self.tx, Counter::Version(obj.kind(), id))?;
         Ok(match found {
             Found::Missing if version.is_some_and(|own| own <= last) => Found::Lost(newest),
             found => found,

@@ -8,7 +8,7 @@ use kbp_rules::change::{
     Change, Channel, EventKind, Field, Item, NewText, Outcome, Request, Source, State, Stricter,
 };
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::visibility::Reader;
@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::after::{Tightened, use_number};
+use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError};
+use crate::{CosmosFile, Shown, StoreError, knowledge};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -272,7 +273,7 @@ pub(crate) fn apply(
     settings: Option<CosmosFile>,
 ) -> Result<(Reply, Tightened), ChangeError> {
     use_number(tx, largest_number(&outcome))?;
-    let reply = Reply {
+    let mut reply = Reply {
         items: outcome.items,
         stricter: outcome.stricter,
         cited: Vec::new(),
@@ -288,8 +289,8 @@ pub(crate) fn apply(
         source: request.source.as_ref(),
         at: millis(request.at)?,
     };
-    entry.write(tx, &reply)?;
     let op = request.op.to_string();
+    let mut revised = Revised::default();
     let mut values = Values::new(tx, op.clone(), entry.at);
     for change in &outcome.changes {
         match change {
@@ -299,11 +300,46 @@ pub(crate) fn apply(
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),
             Change::Text(own) => write_words(tx, own, request.op),
-            Change::Entry { id, body } => write(
-                tx,
-                "INSERT INTO entries(id, body, op_id) VALUES (?1, ?2, ?3)",
-                (id.to_string(), body.to_string(), &op),
-            ),
+            Change::Entry { id, body } => {
+                revised.made(Kind::Entry, *id);
+                let sql = "INSERT INTO entries(id, body, op_id, changed) VALUES (?1, ?2, ?3, ?3)";
+                write(tx, sql, (id.to_string(), body.to_string(), &op))
+            }
+            Change::Knowledge { obj, own, author } => {
+                match obj.part() {
+                    Some(1) => revised.made(Kind::Knowledge, obj.id()),
+                    _ => revised.changed(Kind::Knowledge, obj.id()),
+                }
+                knowledge::save(tx, *obj, own, *author, &op)
+            }
+            Change::Evidence(own) => {
+                revised.changed(Kind::Knowledge, own.knowledge);
+                knowledge::save_evidence(tx, own, &op)
+            }
+            Change::CancelEvidence { id, reason } => {
+                let own = knowledge::end(tx, "evidence", *id, &op, Some(*reason))?;
+                revised.changed(Kind::Knowledge, own);
+                Ok(())
+            }
+            Change::Relate {
+                id,
+                knowledge: own,
+                kind,
+                to,
+            } => {
+                revised.changed(Kind::Knowledge, *own);
+                knowledge::relate(tx, (*id, *own, *kind, *to), &op)?;
+                Ok(())
+            }
+            Change::Unrelate(id) => {
+                let own = knowledge::end(tx, "relations", *id, &op, None)?;
+                revised.changed(Kind::Knowledge, own);
+                Ok(())
+            }
+            Change::Validity { id, state, to } => {
+                revised.state(*id, *state, *to);
+                Ok(())
+            }
             Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {
                 for (own, at) in all.iter().zip(1_u32..) {
@@ -349,6 +385,11 @@ pub(crate) fn apply(
             ),
         }?;
     }
+    revised.settle(tx, &op, values.own())?;
+    for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {
+        item.rev = revs::rev(tx, item.obj)?.or(item.rev);
+    }
+    entry.write(tx, &reply)?;
     let (_, tightened) = values.record()?;
     for item in &reply.items {
         let saved = scopes::value(tx, item.obj)?.map(|own| own.ai);

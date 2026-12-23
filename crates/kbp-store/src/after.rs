@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::visibility::{External, Scope};
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::backup::Backup;
-use crate::change::{broken, id, id_or_none, internal, write};
+use crate::change::{broken, id, id_or_none, write};
 use crate::changes::unsigned;
 use crate::config::sync_folder;
 use crate::store::{Store, hashed_id};
@@ -432,19 +432,6 @@ pub(crate) fn known(conn: &Connection) -> Result<Known, StoreError> {
 pub(crate) fn use_number(tx: &Transaction, number: u32) -> Result<(), StoreError> {
     tx.execute("UPDATE meta SET number = ?1 WHERE number < ?1", [number])?;
     Ok(())
-}
-
-/// 版のある対象の、最後に使った版の番号。これ以下なのに行がない版は、失われた（KBP-33）
-pub(crate) fn last_version(conn: &Connection, kind: Kind, id: Ulid) -> Result<u32, StoreError> {
-    let sql = "SELECT coalesce((SELECT last FROM numbers WHERE key = ?1), floor) FROM meta";
-    let mut found = conn.prepare_cached(sql)?;
-    Ok(found.query_row([format!("{}/{id}@", kind.name())], |row| row.get(0))?)
-}
-
-/// 次に付ける版の番号。版を作るときだけに使う。番号を使い切っても、今ある版は読める
-pub(crate) fn next_version(conn: &Connection, kind: Kind, id: Ulid) -> Result<u32, StoreError> {
-    let next = last_version(conn, kind, id)?.checked_add(1);
-    next.ok_or_else(|| internal("番号が尽きた"))
 }
 
 /// 残りが半分を切ったら、先へ伸ばす

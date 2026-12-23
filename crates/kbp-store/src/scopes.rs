@@ -296,15 +296,24 @@ impl<'a> Values<'a> {
         !self.made.is_empty() || !self.touched.is_empty()
     }
 
+    /// 値の変わった、KBPのもの。この操作で作ったものは除く
+    pub(crate) fn own(&self) -> Vec<Obj> {
+        let changed = self.touched.iter().filter(|(obj, (before, after))| {
+            obj.kind().is_own() && !self.made.contains(obj) && before.scopes() != after.scopes()
+        });
+        changed.map(|(obj, _)| *obj).collect()
+    }
+
     /// KBPのものを、値と元を付けて作る
     pub(crate) fn create(&mut self, new: &BTreeMap<Obj, New>) -> Result<(), ChangeError> {
         for (obj, own) in values(self.tx, new)? {
-            self.insert(obj, &Saved::own(own.value))?;
+            // 値の行があれば、元は、もう足せない
             for source in own.sources {
                 let sql = "INSERT INTO basis(item, source, op_id) VALUES (?1, ?2, ?3)";
                 let (item, source) = (obj.to_string(), source.to_string());
                 write(self.tx, sql, (item, source, &self.op))?;
             }
+            self.insert(obj, &Saved::own(own.value))?;
         }
         Ok(())
     }

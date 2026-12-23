@@ -29,6 +29,7 @@ use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, s
 use crate::changes::position;
 use crate::config::sync_folder;
 use crate::lock::Lock;
+use crate::revs::Revised;
 use crate::schema::tables;
 use crate::scopes::{Saved, Values, whole};
 use crate::store::{
@@ -336,7 +337,7 @@ impl Store {
             alone: own.plan.alone.clone(),
             redacted: erased,
         };
-        if !after.append(&tx, Some(op), noted, own.plan.floor)? {
+        if !after.append(&tx, Some(op), noted, known(&tx)?.number)? {
             return Err(Reason::RestoreNotNoted.into());
         }
         #[cfg(test)]
@@ -402,6 +403,8 @@ impl Store {
         let mut values = Values::new(tx, op.to_string(), millis(at)?);
         let current = own.current.as_ref().map(|own| &own.rows);
         values.restore(own.held.rows.clone(), current, &own.plan.values)?;
+        // 番号は、もう引き継いである。失われた分の番号とも、重ならない
+        Revised::default().settle(tx, &op.to_string(), values.own())?;
         let (changed, _) = values.record()?;
 
         let (mut fixed, mut erased) = (0, BTreeSet::new());
