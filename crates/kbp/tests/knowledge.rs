@@ -331,3 +331,83 @@ fn kbp_11_evidence_that_cannot_be_sent_is_not_counted() {
     let rows = linked(&agent(&place, "ai:claude"), &[&n3]).0;
     assert_eq!(rows[0].2, "目印の抜粋".len() as u64);
 }
+
+/// KBP-11。結んでいる側か、根拠の指す先を送れない行は、箇所やパスを変えて引いても、件数が変わらない
+#[test]
+fn kbp_11_the_count_does_not_reveal_a_heading() {
+    let place = place();
+    let head = |own: &str| format!("{own}#sec=目印");
+    let (r2, n3) = (head(R2), head(&format!("{N3}@1")));
+    knows(
+        &place,
+        None,
+        &write(&draft("狭い"), deny(&["codex"]), &[&r2]),
+    );
+    let k = knows(&place, None, &write(&draft("広い"), open(), &[]));
+    prove(&place, &k, &[(&n3, Proof::Case, "", None)]);
+    let claude = agent(&place, "ai:claude");
+    let git = "git:1111aaaa@2222bbbb";
+    let old = "wp:goal/g-1";
+    for source in [
+        &format!("{git}:目印.md#sec=目印"),
+        &head(old),
+        &format!("{git}:目印.md"),
+    ] {
+        let own = claude.clone().set("KBP_SOURCE", source);
+        let args = ["--body", "狭い", "--ai", "allow,codex=deny", "--basis", &r2];
+        own.ok("capture", &args, None);
+    }
+    let codex = agent(&place, "ai:codex");
+    let same = |all: &[String], expected: u64| {
+        for asked in all {
+            let args = [&**asked];
+            assert_eq!(linked(&codex, &args), (vec![], json!(expected)), "{asked}");
+        }
+    };
+    let places =
+        |own: &str| ["", "#sec=目印", "#sec=外れ", "#line=3"].map(|at| format!("{own}{at}"));
+    same(&places(R2), 4);
+    same(&places(&format!("{N3}@1")), 1);
+    same(&places(&format!("{git}:目印.md")), 2);
+    same(&places(&format!("{git}:外れ.md")), 2);
+    same(&places(git), 2);
+    same(&places(old), 1);
+    same(&places("wp:goal/g-2"), 0);
+    // 送れる相手には、箇所で絞ったものだけを返す
+    assert_eq!(linked(&claude, &[&head(R2)]).0.len(), 4);
+    assert_eq!(linked(&claude, &[&format!("{R2}#sec=外れ")]).0, []);
+}
+
+/// KBP-8。会話の値のファイルがなくても、知らせに従って挙げれば、根拠の不可を引き継げる
+#[test]
+fn kbp_8_following_the_notice_inherits_the_denial() {
+    let place = place();
+    let n3 = format!("{N3}@1#sec=見出し");
+    let own = agent(&place, "ai:claude");
+    let k = knows(&place, None, &write(&draft("広い"), open(), &[]));
+    prove(
+        &place,
+        &k,
+        &[(&n3, Proof::Case, "", None), (&n3, Proof::Origin, "", None)],
+    );
+    let cited = |asked: &str| -> Vec<String> {
+        let got = own.ok("links", &[asked], None);
+        let all = got["warnings"].as_array().unwrap().iter();
+        let all = all.inspect(|own| assert_eq!(own["code"], "cite_source"));
+        all.map(|own| own["ref"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let told = cited(N3);
+    assert_eq!(told, [k.clone(), n3.clone()]);
+    let mut args = vec!["--body", "続き"];
+    told.iter().for_each(|own| args.extend(["--basis", own]));
+    let made = own.ok("capture", &args, None);
+    assert_eq!(
+        made["data"]["items"][0]["ai"]["except"],
+        json!({"codex": "deny"})
+    );
+    // 知識の版と同じだけ厳しければ、知識だけでよい
+    let k = knows(&place, None, &write(&draft("狭い"), deny(&["codex"]), &[]));
+    prove(&place, &k, &[(&format!("{N3}@2"), Proof::Case, "", None)]);
+    assert_eq!(cited(&format!("{N3}@2#sec=ほか")), [k]);
+}

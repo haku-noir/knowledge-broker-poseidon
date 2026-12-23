@@ -422,8 +422,6 @@ pub struct Evidence {
 pub struct Current {
     /// 今の版
     pub version: u32,
-    /// 次に付ける版の番号
-    pub next: u32,
     pub rev: u32,
     pub state: State,
     /// 取り消していない根拠の、ID、参照、役割

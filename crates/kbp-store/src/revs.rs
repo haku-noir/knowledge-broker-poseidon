@@ -6,11 +6,12 @@ use std::fmt;
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::StoreError;
 use crate::after::use_number;
 use crate::change::{id_or_none, internal};
+use crate::{ChangeError, StoreError, knowledge};
 
 /// 番号の数え方。`numbers` の鍵になる
 #[derive(Clone, Copy)]
@@ -56,7 +57,7 @@ pub(crate) struct Revised {
     /// この操作で作ったもの。番号は1のまま
     made: BTreeSet<(Kind, Ulid)>,
     changed: BTreeSet<(Kind, Ulid)>,
-    /// 知識の有効性と置き換え先
+    /// 知識の、終わりの有効性と置き換え先
     states: BTreeMap<Ulid, (State, Option<Ulid>)>,
 }
 
@@ -70,7 +71,6 @@ impl Revised {
     }
 
     pub(crate) fn state(&mut self, id: Ulid, state: State, to: Option<Ulid>) {
-        self.changed(Kind::Knowledge, id);
         self.states.insert(id, (state, to));
     }
 
@@ -82,7 +82,7 @@ impl Revised {
         tx: &Transaction,
         op: &str,
         values: Vec<Obj>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), ChangeError> {
         for obj in values {
             if obj.kind() != Kind::Text {
                 self.changed(obj.kind(), obj.id());
@@ -95,6 +95,16 @@ impl Revised {
             while let Some(row) = rows.next()? {
                 self.changed
                     .extend(id_or_none(row, 0)?.map(|id| (Kind::Knowledge, id)));
+            }
+        }
+        for (id, (state, to)) in &self.states {
+            let before = knowledge::whole(tx, *id)?.ok_or(Reason::NoKnowledge)?;
+            if (before.state, before.replaced_by) != (*state, *to) {
+                // 作ったばかりの知識は、番号を上げずに変えることになる
+                if self.made.contains(&(Kind::Knowledge, *id)) {
+                    return Err(internal("作ったばかりの知識の有効性を変えた").into());
+                }
+                self.changed.insert((Kind::Knowledge, *id));
             }
         }
         for (kind, id) in self.changed.difference(&self.made) {
@@ -125,15 +135,7 @@ impl Revised {
                 }
             };
         }
-        // 作ったばかりの知識の有効性は、変えられない
-        match self
-            .states
-            .keys()
-            .any(|id| self.made.contains(&(Kind::Knowledge, *id)))
-        {
-            true => Err(internal("作ったばかりの知識の有効性を変えた")),
-            false => Ok(()),
-        }
+        Ok(())
     }
 }
 

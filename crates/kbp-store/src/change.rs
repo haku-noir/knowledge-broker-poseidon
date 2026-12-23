@@ -1,5 +1,6 @@
 //! 一つの操作の照合と、結果をDBに当てる所。
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -291,6 +292,7 @@ pub(crate) fn apply(
     };
     let op = request.op.to_string();
     let mut revised = Revised::default();
+    let mut proven = BTreeSet::new();
     let mut values = Values::new(tx, op.clone(), entry.at);
     for change in &outcome.changes {
         match change {
@@ -314,7 +316,9 @@ pub(crate) fn apply(
             }
             Change::Evidence(own) => {
                 revised.changed(Kind::Knowledge, own.knowledge);
-                knowledge::save_evidence(tx, own, &op)
+                proven.insert(own.knowledge);
+                knowledge::save_evidence(tx, own, &op)?;
+                Ok(())
             }
             Change::CancelEvidence { id, reason } => {
                 let own = knowledge::end(tx, "evidence", *id, &op, Some(*reason))?;
@@ -384,6 +388,9 @@ pub(crate) fn apply(
                 ],
             ),
         }?;
+    }
+    for own in proven {
+        knowledge::check_evidence(tx, own)?;
     }
     revised.settle(tx, &op, values.own())?;
     for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {

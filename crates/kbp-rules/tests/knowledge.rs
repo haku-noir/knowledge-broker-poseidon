@@ -248,7 +248,6 @@ fn evidence_relations_and_states_are_checked() {
     };
     let now = Current {
         version: 2,
-        next: 3,
         rev: 4,
         state: State::Current,
         evidence: vec![(id(20), Ref::parse(DOC).unwrap(), Proof::Origin)],

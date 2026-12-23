@@ -1,13 +1,13 @@
 //! 知識の版、根拠、関係、更新番号の保存の試験。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::actors::By;
 use kbp_rules::change::{Change, Item, Operation, Outcome, Request, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::*;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::reason::Reason;
+use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::{Conversation, Scope};
 use serde_json::json;
@@ -109,7 +109,7 @@ pub fn made(store: &Store, own: &Write) -> Obj {
 /// `from` の中身を写した、次の版
 pub fn revised(store: &Store, from: Obj, own: &Write) -> Reply {
     applied(adopt(store, |now, asked| {
-        let next = now.knowledge(from.id())?.unwrap().next;
+        let next = now.next_version(from.id())?;
         let at = (from.id(), next, from.part().unwrap());
         Ok(revise(&mut fresh, asked, at, own, talk())?.1)
     }))
@@ -190,6 +190,7 @@ fn kbp_2_versions_of_knowledge_never_change() {
     applied(adopt(&store, |_, _| {
         Ok(relate(&mut fresh, two, None, &tie)?)
     }));
+    applied(super::entry::put_on(&store, &[to(report)]));
     for row in dump(&store) {
         assert!(!row.contains("目印") || row.starts_with("texts "), "{row}");
     }
@@ -230,6 +231,15 @@ fn kbp_2_versions_of_knowledge_never_change() {
             "1つだけ",
         ),
         (&format!("UPDATE knowledge SET changed = {op}"), "1つだけ"),
+        // 番号を飛ばさない
+        (
+            &format!("UPDATE knowledge SET rev = 3, changed = {op} WHERE rev = 1"),
+            "1つだけ",
+        ),
+        (
+            &format!("UPDATE entries SET rev = 3, changed = {op}"),
+            "1つだけ",
+        ),
     ] {
         let error = conn.execute(edit, []).map_err(|own| own.to_string());
         assert!(
@@ -338,10 +348,7 @@ fn one_operation_raises_a_number_once() {
         held.unwrap()
     };
     let now = held(next);
-    assert_eq!(
-        (now.version, now.next, now.rev, now.evidence.len()),
-        (1, 2, 1, 1)
-    );
+    assert_eq!((now.version, now.rev, now.evidence.len()), (1, 1, 1));
     assert_eq!(held(old).state, State::Superseded);
     let again = prove(&store, next, &new).unwrap_err();
     assert!(matches!(again, ChangeError::Refused(own) if own.reason == Reason::EvidenceRepeated));
@@ -350,7 +357,7 @@ fn one_operation_raises_a_number_once() {
         let mut all = cancel_evidence(&mut fresh, asked, &now, now.evidence[0].0, "誤り", talk())?;
         all.extend(unrelate(&now, now.relations[0].0)?);
         all.extend(add_evidence(&mut fresh, asked, next, None, &new, talk())?);
-        all.extend(revise(&mut fresh, asked, (next.id(), now.next, 1), &own, talk())?.1);
+        all.extend(revise(&mut fresh, asked, (next.id(), 2, 1), &own, talk())?.1);
         all.extend(set_state(old.id(), State::Current, None)?);
         Ok(all)
     });
@@ -376,4 +383,249 @@ fn one_operation_raises_a_number_once() {
         )?)
     });
     assert!(matches!(error, Err(ChangeError::Refused(own)) if own.reason == Reason::NoKnowledge));
+}
+
+fn refused<T: std::fmt::Debug>(own: Result<T, ChangeError>) -> Reject {
+    match own {
+        Err(ChangeError::Refused(own)) => own,
+        own => panic!("{own:?}"),
+    }
+}
+
+fn at(own: &str, role: Proof, excerpt: bool) -> NewEvidence {
+    let body = "抜粋".into();
+    NewEvidence {
+        to: Ref::parse(own).unwrap(),
+        role,
+        depth: Depth::Checked,
+        excerpt: excerpt.then_some(Excerpt { body, copied: true }),
+        note: None,
+    }
+}
+
+/// KBP-8。抜粋がなくても、値の分からないもの、失われた版、一部のTurnだけが分かる会話は、根拠にできない
+#[test]
+fn kbp_8_evidence_needs_a_known_value() {
+    let dir = TempDir::new("knowledge-unknown");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let k = made(&store, &write("元", deny(&[]), &[]));
+    let turn = Obj::new(Kind::Turn, Ulid::from_bits(7), Some(1)).unwrap();
+    reread(&store, 1, turn, deny(&[]));
+    let thread = turn.to_string().replace("turn=1", "turn=1-2");
+    let lost = k.to_string().replace("@1", "@4");
+    let report = obj(Kind::WmhReport, 9).to_string();
+    let before = dump(&store);
+    for to in [&*report, &lost, &thread] {
+        let [plain, quoted] =
+            [false, true].map(|excerpt| refused(prove(&store, k, &[at(to, Proof::Case, excerpt)])));
+        assert_eq!(
+            (plain.reason, plain.refs.len()),
+            (Reason::SourceUnknown, 1),
+            "{to}"
+        );
+        assert_eq!(plain, quoted, "{to}");
+    }
+    assert!(dump(&store) == before);
+    let known = turn.to_string();
+    applied(prove(&store, k, &[at(&known, Proof::Case, false)]));
+}
+
+/// 部品を分けて呼んでも、一つの操作の後に、同じ参照と役割の根拠は二つ残らない。取り消して足し直すのは通す
+#[test]
+fn one_operation_cannot_add_the_same_evidence_twice() {
+    let dir = TempDir::new("knowledge-twice");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let report = obj(Kind::WmhReport, 1);
+    reread(&store, 1, report, deny(&[]));
+    let [k, other] = [(); 2].map(|()| made(&store, &write("元", deny(&[]), &[])));
+    let to = format!("{report}#sec=見出し");
+    let add = |asked: &Request, now: Option<&Current>, role| {
+        add_evidence(&mut fresh, asked, k, now, &[at(&to, role, false)], talk())
+    };
+    let before = dump(&store);
+    let twice = adopt(&store, |_, asked| {
+        Ok([
+            add(asked, None, Proof::Case)?,
+            add(asked, None, Proof::Case)?,
+        ]
+        .concat())
+    });
+    assert_eq!(refused(twice).reason, Reason::EvidenceRepeated);
+    let tie = |kind| relate(&mut fresh, k, None, &[(kind, other)]);
+    let twice = adopt(&store, |_, _| {
+        Ok([tie(Relation::General)?, tie(Relation::General)?].concat())
+    });
+    assert_eq!(refused(twice).reason, Reason::BadRelation);
+    assert!(dump(&store) == before);
+    applied(adopt(&store, |_, asked| {
+        Ok([
+            add(asked, None, Proof::Case)?,
+            add(asked, None, Proof::Origin)?,
+        ]
+        .concat())
+    }));
+    // 前の操作で足したものとも重ねられない。取り消せば、足し直せる
+    let again = adopt(&store, |_, asked| Ok(add(asked, None, Proof::Case)?));
+    assert_eq!(refused(again).reason, Reason::EvidenceRepeated);
+    applied(adopt(&store, |now, asked| {
+        let now = now.knowledge(k.id())?.unwrap();
+        let case = now
+            .evidence
+            .iter()
+            .find(|own| own.2 == Proof::Case)
+            .unwrap();
+        let cancel = cancel_evidence(&mut fresh, asked, &now, case.0, "直す", talk())?;
+        Ok([cancel, add(asked, None, Proof::Case)?].concat())
+    }));
+    assert_eq!(rev(&root, k), 3);
+}
+
+/// 終わりの状態が前と同じなら、番号は上がらない。ない知識の有効性は、変えられない
+#[test]
+fn an_unchanged_state_does_not_raise_the_number() {
+    let dir = TempDir::new("knowledge-same");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let [k, to] = [(); 2].map(|()| made(&store, &write("元", deny(&[]), &[])));
+    let state = |state, to: Option<Obj>| set_state(k.id(), state, to.map(|own| own.id()));
+    let current = || state(State::Current, None);
+    let replaced = || state(State::Superseded, Some(to));
+    let run = |all: &[Vec<Change>]| {
+        applied(adopt(&store, |_, _| Ok(all.concat())));
+        rev(&root, k)
+    };
+    assert_eq!(run(&[current().unwrap()]), 1);
+    assert_eq!(run(&[replaced().unwrap(), current().unwrap()]), 1);
+    assert_eq!(run(&[current().unwrap(), replaced().unwrap()]), 2);
+    assert_eq!(run(&[replaced().unwrap()]), 2);
+    assert_eq!(run(&[state(State::Retired, Some(to)).unwrap()]), 3);
+    let none = set_state(Ulid::from_bits(9), State::Retired, None).unwrap();
+    let none = refused(adopt(&store, |_, _| Ok(none)));
+    assert_eq!(none.reason, Reason::NoKnowledge);
+}
+
+/// 版の番号を使い切っても、根拠は足せる。作れなくなるのは、版だけ
+#[test]
+fn kbp_33_evidence_can_be_added_when_versions_run_out() {
+    let dir = TempDir::new("knowledge-end");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let report = obj(Kind::WmhReport, 1);
+    reread(&store, 1, report, deny(&[]));
+    let k = made(&store, &write("元", deny(&[]), &[]));
+    let end = "UPDATE meta SET number = 4294967295;
+               UPDATE numbers SET last = 4294967295 WHERE key LIKE '%@';";
+    raw(&root).execute_batch(end).unwrap();
+    applied(prove(
+        &store,
+        k,
+        &[at(&report.to_string(), Proof::Case, false)],
+    ));
+    assert_eq!(rev(&root, k), 2);
+    let next = adopt(&store, |now, asked| {
+        let next = now.next_version(k.id())?;
+        let own = write("次", deny(&[]), &[]);
+        Ok(revise(&mut fresh, asked, (k.id(), next, 1), &own, talk())?.1)
+    });
+    assert!(matches!(next, Err(ChangeError::Store(_))));
+}
+
+/// 消せない表の行は、`INSERT OR REPLACE` で、主キーのほかの一意の制約に当たっても消えない。一意の制約を足したら、
+/// ここにも足す
+#[test]
+fn rows_are_not_replaced_through_other_unique_columns() {
+    let dir = TempDir::new("knowledge-replace");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let report = obj(Kind::WmhReport, 1);
+    reread(&store, 1, report, deny(&[]));
+    applied(super::entry::put_on(&store, &[to(report)]));
+    let [k, other] = [(); 2].map(|()| made(&store, &write("元", deny(&[]), &[])));
+    applied(prove(&store, k, &[evidence(report, "一", Proof::Case)]));
+    applied(prove(&store, k, &[evidence(report, "二", Proof::Origin)]));
+    let tie = [(Relation::General, other)];
+    applied(adopt(&store, |_, _| Ok(relate(&mut fresh, k, None, &tie)?)));
+    let conn = raw(&root);
+    crate::store::configure(&conn).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
+    let new = "'01QAP30VM0WSGZ9J9NX2JTGCT9'";
+    let evidence = |column: &str| {
+        format!(
+            "INSERT OR REPLACE INTO evidence(id, knowledge, ref, role, depth, {column}, op_id)
+             SELECT {new}, knowledge, ref, role, depth, {column}, op_id FROM evidence LIMIT 1"
+        )
+    };
+    let reason = "UPDATE OR REPLACE evidence SET cancelled = op_id, reason = 'x'";
+    let edits: BTreeMap<&str, String> = [
+        ("evidence(excerpt)", evidence("excerpt")),
+        ("evidence(note)", evidence("note")),
+        ("evidence(reason)", reason.into()),
+        (
+            "relations(knowledge,kind,other)",
+            format!(
+                "INSERT OR REPLACE INTO relations(id, knowledge, kind, other, version, op_id)
+             SELECT {new}, knowledge, kind, other, version, op_id FROM relations"
+            ),
+        ),
+        (
+            "entries(body)",
+            format!(
+                "INSERT OR REPLACE INTO entries(id, body, op_id, changed)
+             SELECT {new}, body, op_id, changed FROM entries"
+            ),
+        ),
+        (
+            "actors(name_text)",
+            format!(
+                "INSERT OR REPLACE INTO actors(id, home, kind, name_text, op_id)
+             SELECT {new}, home, kind, name_text, op_id FROM actors LIMIT 1"
+            ),
+        ),
+        (
+            "actors(linked_to)",
+            format!(
+                "INSERT OR REPLACE INTO actors(id, home, kind, linked_to, op_id)
+             SELECT {new}, 'wmh', kind, id, op_id FROM actors LIMIT 1"
+            ),
+        ),
+        (
+            "version_works(id,version,work)",
+            "INSERT OR REPLACE INTO version_works(id, version, n, work)
+             SELECT id, version, 9, work FROM version_works"
+                .into(),
+        ),
+        (
+            "events(op_id,obj)",
+            "INSERT OR REPLACE INTO events(kind, obj, op_id)
+             SELECT kind, obj, op_id FROM events WHERE kind = 'visibility'"
+                .into(),
+        ),
+    ]
+    .into();
+    // 主キーを含むものは、主キーの守りで足りる
+    let sql = "SELECT t.name || '(' || (SELECT group_concat(name) FROM pragma_index_info(i.name))
+                      || ')'
+               FROM sqlite_schema AS t, pragma_index_list(t.name) AS i
+               WHERE t.type = 'table' AND i.\"unique\" AND i.origin <> 'pk'";
+    let unique: Vec<String> = rows_of(&conn, sql);
+    let unique = unique.iter().filter(|own| !own.starts_with("texts(id,"));
+    assert!(
+        unique
+            .map(|own| &**own)
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .eq(edits.keys())
+    );
+    let codex = deny(&["codex"]);
+    let entry = rows(&store, "SELECT own FROM entries").remove(0);
+    let tight = tighten([(Obj::parse(&entry).unwrap(), codex)]);
+    applied(super::scopes::change(&store, fresh(), tight));
+    let before = dump(&store);
+    for (name, edit) in edits {
+        let done = conn.execute(&edit, []);
+        assert!(done.is_err(), "{name}: {done:?}");
+    }
+    assert!(dump(&store) == before);
 }

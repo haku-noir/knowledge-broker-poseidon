@@ -284,6 +284,13 @@ pub fn links(call: &Call) -> Result<Reply, Refusal> {
     if !file.tell(shown, &mut warnings) {
         parts = split(&|ai| limited(ai) || file.sets_apart(ai, all));
     }
+    // 知識の版を元に挙げても、根拠の指す先の不可は引き継がれない。指す先も、別に知らせる
+    let stricter = parts.iter().flat_map(|(own, _)| own);
+    let stricter: Vec<_> = stricter
+        .filter_map(|own| Some((own.to.to_string(), &own.stricter.as_ref()?.ai)))
+        .collect();
+    let stricter = stricter.iter().map(|(to, ai)| (&**to, *ai));
+    file.cite(stricter, &mut warnings);
     let results = given.iter().zip(&parts).map(|(own, (items, apart))| {
         let items = items.iter().map(|own| {
             json!({"ref": own.obj.to_string(), "role": own.role, "title": own.title,

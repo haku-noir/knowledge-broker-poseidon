@@ -1309,11 +1309,12 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let role = Proof::ALL[roll(5) as usize];
     let what = roll(6);
     applied(adopt(store, |now, asked| {
+        let next = now.next_version(of.id())?;
         let now = now.knowledge(of.id())?.unwrap();
         let mut all = Vec::new();
         // 一度に二つ以上を変えることもある
         if what < 2 {
-            let at = (of.id(), now.next, now.version);
+            let at = (of.id(), next, now.version);
             all.extend(revise(&mut fresh, asked, at, &write, talk())?.1);
         }
         let new = [evidence(other, mark, role)];

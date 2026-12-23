@@ -116,6 +116,8 @@ pub struct Linked {
     pub obj: Obj,
     /// 結んでいる側の値。根拠なら、指す先の値も合わせる
     pub value: Scope,
+    /// 根拠の指す先の値。結んでいる側の値より厳しいときだけ入る
+    pub stricter: Option<Scope>,
     pub title: String,
     pub state: State,
     /// 投入では `None`
@@ -203,7 +205,7 @@ impl View<'_> {
             |obj, newest, value| {
                 let own = knowledge::load(self.tx, obj)?;
                 let own = own.try_map(|_, id| words(self.tx, id))?;
-                let whole = knowledge::whole(self.tx, id)?;
+                let whole = knowledge::whole(self.tx, id)?.ok_or_else(broken)?;
                 let to = whole.replaced_by.map(|to| -> Result<Obj, StoreError> {
                     let newest = knowledge::newest(self.tx, to)?.ok_or_else(broken)?;
                     knowledge::object(to, newest)
@@ -388,6 +390,19 @@ impl View<'_> {
             if known && obj.part() != knowledge::newest(self.tx, obj.id())? {
                 continue;
             }
+            let raw = cited(self.tx, &column)?.map(|own| own.body);
+            // 知識は読めて、根拠だけを送れないこともある
+            let pointed = match row.get(4)? {
+                true => self.evidence(&raw)?,
+                false => Some(Scope::OPEN),
+            };
+            let shown = self.pass(obj, |_| Ok(()))?;
+            if pointed.is_none() || !matches!(shown, Found::Shown(())) {
+                // 箇所で比べると、件数の変わり方から、送れないものが使った見出しを言い当てられる
+                let found = asked.whole().finds(&raw.whole());
+                withheld += usize::from(found.is_some_and(|own| !(same_version && own.1)));
+                continue;
+            }
             let to = self.reference(&column)?;
             // 文字を除いた後のもので比べる。元のもので比べると、合い方から見出しを言い当てられる
             let Some((how, other_version)) = asked.finds(&to.0) else {
@@ -396,24 +411,17 @@ impl View<'_> {
             if same_version && other_version {
                 continue;
             }
-            // 知識は読めて、根拠だけを送れないこともある
-            let pointed = match row.get(4)? {
-                true => self.evidence(&cited(self.tx, &column)?.map(|own| own.body))?,
-                false => Some(Scope::OPEN),
-            };
             let proof = Proof::from_name(&role).map(Proof::name);
             let role = proof.or(Role::from_name(&role).map(Role::name));
             let role = role.ok_or_else(broken)?;
             let excerpt = id_or_none(row, 3)?;
             let own = self.pass(obj, |value| {
-                let Some(pointed) = pointed else {
-                    return Ok(None);
-                };
                 let (title, state, impact) = match known {
                     true => {
                         let own = knowledge::load(self.tx, obj)?;
-                        let state = knowledge::whole(self.tx, obj.id())?.state;
-                        (words(self.tx, own.title)?, state, Some(own.impact))
+                        let whole = knowledge::whole(self.tx, obj.id())?.ok_or_else(broken)?;
+                        let title = words(self.tx, own.title)?;
+                        (title, whole.state, Some(own.impact))
                     }
                     false => {
                         let sql = "SELECT body FROM entries WHERE id = ?1";
@@ -431,9 +439,12 @@ impl View<'_> {
                         _ => 0,
                     },
                 };
-                Ok(Some(Linked {
+                let both = pointed.as_ref().map(|own| value.combine(own));
+                let both = both.unwrap_or_else(|| value.clone());
+                Ok(Linked {
                     obj,
-                    value: value.combine(&pointed),
+                    stricter: pointed.filter(|_| both.ai != value.ai),
+                    value: both,
                     title,
                     state,
                     impact,
@@ -442,12 +453,11 @@ impl View<'_> {
                     to,
                     how,
                     other_version,
-                }))
+                })
             })?;
             match own {
-                Found::Shown(Some(own)) => all.push(own),
-                Found::Shown(None) | Found::Withheld => withheld += 1,
-                Found::Missing | Found::Lost(_) => return Err(broken()),
+                Found::Shown(own) => all.push(own),
+                _ => return Err(broken()),
             }
         }
         all.sort_by_key(|own| own.other_version);

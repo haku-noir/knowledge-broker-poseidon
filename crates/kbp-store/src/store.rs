@@ -13,7 +13,7 @@ use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
 use kbp_rules::material::Current;
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
@@ -29,7 +29,7 @@ use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::material;
-use crate::revs::Revised;
+use crate::revs::{Counter, Revised, next_number};
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread, Values};
 use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
@@ -69,6 +69,11 @@ impl Now<'_> {
     /// 知識の今の状態。知識がなければ `None`
     pub fn knowledge(&self, id: Ulid) -> Result<Option<knowledge::Current>, StoreError> {
         crate::knowledge::current(self.tx, id)
+    }
+
+    /// 知識の次の版の番号。版を作るときだけに求める。番号を使い切っても、ほかの変更はできる
+    pub fn next_version(&self, id: Ulid) -> Result<u32, StoreError> {
+        next_number(self.tx, Counter::Version(Kind::Knowledge, id))
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
@@ -630,6 +635,8 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), StoreError> {
     for (name, value) in [
         ("secure_delete", 1), // 消した所を上書きする
         ("foreign_keys", 1),
+        // `INSERT OR REPLACE` が、一意の制約に当たった行を消すときも、消せない表の守りを効かせる
+        ("recursive_triggers", 1),
         ("synchronous", 2), // FULL。確定した変更を、停電でも失わない
         ("fullfsync", 1),   // macOSで、記憶装置まで届いたことを確かめる
         ("checkpoint_fullfsync", 1),

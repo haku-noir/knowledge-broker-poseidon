@@ -68,10 +68,14 @@ const FIXED: [&str; 11] = [
     "events",
 ];
 
-/// 更新番号のある表と、番号と一緒にだけ変えられる列
-const REVISED: [(&str, &str); 2] = [
-    ("entries", "rev, changed"),
-    ("knowledge", "rev, changed, state, replaced_by"),
+/// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
+const REVISED: [(&str, &str, &str); 2] = [
+    ("entries", "kbp:entry/", "rev, changed"),
+    (
+        "knowledge",
+        "kbp:knowledge/",
+        "rev, changed, state, replaced_by",
+    ),
 ];
 
 const TABLES: &str = "
@@ -562,10 +566,11 @@ pub(crate) fn schema() -> String {
              BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;\n"
         );
     }
-    for (table, columns) in REVISED {
+    for (table, start, columns) in REVISED {
         sql += &format!(
             "CREATE TRIGGER {table}_revised BEFORE UPDATE OF {columns} ON {table}
-             WHEN NEW.rev = OLD.rev OR NEW.changed = OLD.changed
+             WHEN NEW.changed = OLD.changed OR NEW.rev IS NOT
+               (SELECT last + 1 FROM numbers WHERE key = '{start}' || NEW.id)
              BEGIN SELECT RAISE(ABORT, '更新番号は、変えた操作ごとに、1つだけ上げる'); END;\n"
         );
     }

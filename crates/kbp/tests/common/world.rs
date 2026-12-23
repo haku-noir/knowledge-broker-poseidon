@@ -177,7 +177,7 @@ pub fn knows(place: &Place, last: Option<&str>, own: &Write) -> String {
         let (obj, all) = match last.map(|own| Obj::parse(own).unwrap()) {
             None => create(&mut fresh, asked, own, talk())?,
             Some(last) => {
-                let next = now.knowledge(last.id())?.unwrap().next;
+                let next = now.next_version(last.id())?;
                 let at = (last.id(), next, last.part().unwrap());
                 revise(&mut fresh, asked, at, own, talk())?
             }

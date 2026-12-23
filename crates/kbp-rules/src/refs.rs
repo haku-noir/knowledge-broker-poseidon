@@ -297,6 +297,24 @@ impl Ref {
         }
     }
 
+    /// 箇所とパスを、数だけの箇所も含めて除いたもの。形の分からないものは、対象を読めなければ、`#` と、Gitの
+    /// パスより前を残す。送れないものの件数を、引いた箇所によらずに数えるために使う
+    #[must_use]
+    pub fn whole(&self) -> Self {
+        let mut own = self.clone().without_words();
+        match &mut own {
+            Self::Object { spot, .. } | Self::Git { spot, .. } => *spot = None,
+            Self::Unknown(text) => {
+                let end = text.find('#').unwrap_or(text.len());
+                text.truncate(end);
+                let commit = text.find('@').filter(|_| text.starts_with("git:"));
+                let path = commit.and_then(|at| Some(at + text[at..].find(':')?));
+                text.truncate(path.unwrap_or(text.len()));
+            }
+        }
+        own
+    }
+
     /// 版、箇所、Gitのパスを除いた部分。DBの `refs` の `target` と同じ。形の分からないものでは空
     pub fn target(&self) -> String {
         match self {

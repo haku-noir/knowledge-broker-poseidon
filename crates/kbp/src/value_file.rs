@@ -79,13 +79,7 @@ impl ValueFile {
             return true;
         }
         if self.conversation == Some(Conversation::NoFile) {
-            for (own, ai) in shown.iter().filter(|(_, ai)| limited(ai)) {
-                let message = format!(
-                    "{}。この内容を元に書くときは、basis に挙げてください",
-                    cannot(ai)
-                );
-                warnings.push(json!({"code": "cite_source", "message": message, "ref": own}));
-            }
+            self.cite(shown.into_iter(), warnings);
             return true;
         }
         let written = self.append(&shown);
@@ -94,6 +88,27 @@ impl ValueFile {
             warnings.push(json!({"code": "value_file_failed", "message": message}));
         }
         written
+    }
+
+    /// ファイルがなければ、制限のあるものを、元にして書くときに挙げるように知らせる
+    pub fn cite<'a>(
+        &self,
+        all: impl Iterator<Item = (&'a str, &'a Ai)>,
+        warnings: &mut Vec<Value>,
+    ) {
+        if !self.used || self.conversation != Some(Conversation::NoFile) {
+            return;
+        }
+        for (own, ai) in all.filter(|(_, ai)| limited(ai)) {
+            let message = format!(
+                "{}。この内容を元に書くときは、basis に挙げてください",
+                cannot(ai)
+            );
+            let own = json!({"code": "cite_source", "message": message, "ref": own});
+            if !warnings.contains(&own) {
+                warnings.push(own);
+            }
+        }
     }
 
     /// 追記専用で開き、1回の書き込みで足す。ほかのプロセスが同時に足しても、行が欠けない

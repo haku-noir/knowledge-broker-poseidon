@@ -1,5 +1,7 @@
 //! 知識の版、根拠、関係の、読み込みと保存。
 
+use std::collections::BTreeSet;
+
 use kbp_rules::actors::By;
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
@@ -14,7 +16,6 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, write};
 use crate::changes::unsigned;
-use crate::revs::{Counter, next_number};
 use crate::{ChangeError, StoreError, scopes};
 
 pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, StoreError> {
@@ -37,7 +38,8 @@ pub(crate) struct Whole {
     pub(crate) at: u64,
 }
 
-pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Whole, StoreError> {
+/// ない知識なら `None`
+pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Option<Whole>, StoreError> {
     let sql = "SELECT state, replaced_by, rev, at FROM knowledge
                JOIN operations ON operations.op_id = changed WHERE id = ?1";
     let read = |row: &Row| {
@@ -50,7 +52,7 @@ pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Whole, StoreError> {
     };
     let mut found = conn.prepare_cached(sql)?;
     let found = found.query_row([own.to_string()], |row| Ok(read(row)));
-    found.optional()?.ok_or_else(broken)?
+    found.optional()?.transpose()
 }
 
 /// 採用を決めるときに読むもの
@@ -58,10 +60,9 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
     let Some(version) = newest(conn, own)? else {
         return Ok(None);
     };
-    let whole = whole(conn, own)?;
+    let whole = whole(conn, own)?.ok_or_else(broken)?;
     Ok(Some(Current {
         version,
-        next: next_number(conn, Counter::Version(Kind::Knowledge, own))?,
         rev: whole.rev,
         state: whole.state,
         evidence: evidence(conn, own)?,
@@ -160,7 +161,15 @@ pub(crate) fn save(
     )
 }
 
-pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), StoreError> {
+/// 根拠を足す。抜粋がなくても、指す先のすべての値が分からなければ断る（KBP-8）
+pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), ChangeError> {
+    let to = own.to.clone().map(|own| own.body);
+    let basis = to.basis()?.ok_or(Reason::SourceUnknown)?;
+    for obj in basis.objects() {
+        if scopes::value(tx, obj)?.is_none() {
+            return Err(refused(Reason::SourceUnknown, obj));
+        }
+    }
     write(
         tx,
         "INSERT INTO evidence(id, knowledge, ref, role, depth, excerpt, note, op_id)
@@ -175,7 +184,25 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
             own.note.map(|own| own.to_string()),
             op
         ],
-    )
+    )?;
+    Ok(())
+}
+
+fn refused(reason: Reason, obj: Obj) -> ChangeError {
+    let refs = vec![obj];
+    let own = reason.into();
+    Reject { refs, ..own }.into()
+}
+
+/// 操作の全部を当てた後に、取り消していない根拠の、参照と役割が重なっていないか。参照の中の文字は、書くたびに
+/// 別のIDになるので、文字に戻して比べる
+pub(crate) fn check_evidence(conn: &Connection, own: Ulid) -> Result<(), ChangeError> {
+    let mut once = BTreeSet::new();
+    let mut all = evidence(conn, own)?.into_iter();
+    match all.all(|(_, to, role)| once.insert((to.to_string(), role))) {
+        true => Ok(()),
+        false => Err(Reason::EvidenceRepeated.into()),
+    }
 }
 
 pub(crate) fn relate(
@@ -184,11 +211,14 @@ pub(crate) fn relate(
     op: &str,
 ) -> Result<(), ChangeError> {
     if scopes::value(tx, to)?.is_none() {
-        return Err(Reject {
-            refs: vec![to],
-            ..Reason::NoKnowledge.into()
-        }
-        .into());
+        return Err(refused(Reason::NoKnowledge, to));
+    }
+    let held = relations(tx, own)?;
+    if held
+        .iter()
+        .any(|(_, old, at)| *old == kind && at.id() == to.id())
+    {
+        return Err(Reason::BadRelation.into());
     }
     let sql = "INSERT INTO relations(id, knowledge, kind, other, version, op_id)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)";

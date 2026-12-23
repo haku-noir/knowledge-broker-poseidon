@@ -399,7 +399,7 @@ impl Store {
         at: Time,
         own: &Weighed,
         live: Option<&Connection>,
-    ) -> Result<(u64, u64, BTreeSet<Ulid>), StoreError> {
+    ) -> Result<(u64, u64, BTreeSet<Ulid>), ChangeError> {
         let mut values = Values::new(tx, op.to_string(), millis(at)?);
         let current = own.current.as_ref().map(|own| &own.rows);
         values.restore(own.held.rows.clone(), current, &own.plan.values)?;
