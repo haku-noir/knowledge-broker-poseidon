@@ -8,6 +8,7 @@ KBPのソースと設計の文書を置くリポジトリです。公開する�
 - 試験と見本は架空にする。検査で見つかるべき見本は、実行時に組み立てる。
 - 文書は今の状態だけを書く。経緯はコミット本文に書く。
 - `docs/detail.md` の決まりの番号（KBP-n）は振り直さない。
+- `contracts/` は写しなので直さない。直すときは、原本のあるリポジトリ（Integration Kronos）で直し、新しい番号の束を写す。
 - `crates/kbp-rules` は入出力に触れない。時刻、ID、参照を開いた結果は、呼ぶ側が渡す。
 - 部品を足すときは、ライセンスが `tools/check.py` の一覧に収まることを確かめる。
 - コミット文は日本語で書く。
@@ -23,13 +24,13 @@ cargo run --manifest-path tools/repo-guard/Cargo.toml -- install --words <語の
 
 ## 確認
 
-要るのは Rust と Python 3 です。リポジトリの根元で流します。Unix では `python3` にします。
+要るのは Rust と Python 3.12 以上です。リポジトリの根元で流します。Unix では `python3` にします。
 
 ```sh
 python -I -B tools/check.py
 ```
 
-書式、clippy、試験、写しの形、部品のライセンス、判断の規則の部品、`repo-guard tree` と `history` を順に流し、一つでも失敗すれば終了コード1です。語の一覧や作者のアドレスがない環境（CI）では、`--without-words` と `--without-identity` を付けます。
+書式、clippy、試験、写しの形、約束の写し、部品のライセンス、判断の規則の部品、`repo-guard tree` と `history` を順に流し、一つでも失敗すれば終了コード1です。語の一覧や作者のアドレスがない環境（CI）では、`--without-words` と `--without-identity` を付けます。
 
 ## フォルダ
 
@@ -37,6 +38,7 @@ python -I -B tools/check.py
 |---|---|
 | `docs/` | 設計の文書 |
 | `crates/kbp-rules/` | 判断の規則。入出力なし |
+| `contracts/` | 製品どうしの約束、入出力の形、例、試験データの写し |
 | `archive/` | 廃止した製品の記録の写し：形の部品、検査、架空の見本 |
 | `tools/check.py` | 確認を順に流す。試験は `tools/test_check.py` |
 | `tools/repo-guard/` | コミットしてはいけないものの検査 |

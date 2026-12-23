@@ -189,6 +189,7 @@ def steps(guard_flags):
         ("試験", command("cargo", "test", "--locked")),
         ("この検査の試験", script("tools/test_check.py")),
         ("写しの形", archive_problems),
+        ("約束の写し", script("contracts/bundle.py", "verify")),
         ("ライセンス", lambda: license_problems(packages())),
         ("判断の規則の部品", lambda: rules_problems(packages())),
         ("repo-guard tree", command(*guard, "tree", *guard_flags)),
