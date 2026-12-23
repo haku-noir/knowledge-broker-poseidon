@@ -1,7 +1,6 @@
 //! 資料の台帳の保存の試験。
 
 use kbp_rules::change::{Operation, Request};
-use kbp_rules::ids::Ulid;
 use kbp_rules::material::{self, Class, File, Given, Material};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::{Conversation, Reader, Scope};
@@ -63,14 +62,18 @@ pub fn made(done: Result<Done, ChangeError>) -> Obj {
 }
 
 /// 読んだ中身。開けなければ、開けない訳
-pub fn read(store: &Store, id: Ulid, version: u32) -> Result<Material, &'static str> {
-    let found = store.view(&Reader::Human, |view| view.source(id, Some(version)));
-    match found.unwrap() {
+pub fn read(store: &Store, all: &[Obj]) -> Vec<Result<Material, &'static str>> {
+    let found = store.view(&Reader::Human, |view| {
+        let all = all.iter().map(|own| view.source(own.id(), own.part()));
+        all.collect::<Result<Vec<_>, _>>()
+    });
+    let found = found.unwrap().into_iter().map(|own| match own {
         Found::Shown(own) => Ok(own.own),
         Found::Withheld => Err("withheld"),
         Found::Missing => Err("not_found"),
         Found::Lost(_) => Err("lost"),
-    }
+    });
+    found.collect()
 }
 
 /// KBP-2、KBP-30。文章は `texts` にだけある。改訂しても前の版は変わらず、DBも、書き換え、消すこと、
@@ -85,9 +88,9 @@ fn kbp_2_versions_of_a_source_never_change() {
     let next = given("次の目印", &Scope::OPEN);
     let two = made(put(&store, Some(one), &next));
     assert_eq!((two.id(), two.part()), (one.id(), Some(2)));
-    assert_eq!(read(&store, one.id(), 1), Ok(first.material));
-    assert_eq!(read(&store, one.id(), 2), Ok(next.material));
-    assert_eq!(read(&store, one.id(), 3), Err("not_found"));
+    let three = Obj::new(one.kind(), one.id(), Some(3)).unwrap();
+    let expected = [Ok(first.material), Ok(next.material), Err("not_found")];
+    assert_eq!(read(&store, &[one, two, three]), expected);
     for row in dump(&store) {
         assert!(!row.contains("目印") || row.starts_with("texts "), "{row}");
     }

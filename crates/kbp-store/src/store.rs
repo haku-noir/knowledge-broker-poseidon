@@ -22,7 +22,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::after::{self, After, Entry, Tightened};
+use crate::after::{After, Entry, Tightened};
 use crate::change::{self, Key, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
@@ -57,13 +57,6 @@ impl Now<'_> {
     /// これから書くものの値。`Change::Create` で書くものと、同じ計算をする
     pub fn written(&self, new: &BTreeMap<Obj, New>) -> Result<BTreeMap<Obj, Written>, ChangeError> {
         scopes::values(self.tx, new)
-    }
-
-    /// 対象に次に付ける、版か更新番号。`last` は、その対象の行にある最も大きい番号。
-    ///
-    /// 控えから戻した後は、失われた番号より後から始まる。新しく作る対象はIDが新しいので、1から始めてよい
-    pub fn next_number(&self, last: u32) -> Result<u32, StoreError> {
-        after::next_number(self.tx, last)
     }
 
     /// 改訂する資料の、今の版。資料がなければ `None`

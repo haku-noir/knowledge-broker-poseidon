@@ -5,7 +5,7 @@ use kbp_rules::material::{Class, Current, File, Material};
 use kbp_rules::objects::{Kind, Obj};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::after::next_number;
+use crate::after::next_version;
 use crate::change::{broken, id, id_or_none, internal, words, write};
 use crate::changes::unsigned;
 use crate::{StoreError, scopes};
@@ -30,7 +30,7 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
     Ok(Some(Current {
         version,
         value: value.ok_or_else(broken)?,
-        next: next_number(conn, version)?,
+        next: next_version(conn, Kind::Source, own)?,
     }))
 }
 

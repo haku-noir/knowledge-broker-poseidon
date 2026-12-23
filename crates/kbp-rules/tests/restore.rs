@@ -46,6 +46,7 @@ fn contents(report_is: Scope, items: &[(Obj, Scope, Obj)], number: u32) -> Conte
         ledger: builder.build(),
         texts: BTreeMap::new(),
         number,
+        numbers: BTreeMap::new(),
     }
 }
 
@@ -196,6 +197,43 @@ fn config() -> ProptestConfig {
     }
     config.failure_persistence = None;
     config
+}
+
+/// KBP-33。今のDBが読めれば、対象ごとに大きい方を引き継ぐ。今のDBで分からない対象だけが飛ぶ
+#[test]
+fn kbp_33_numbers_are_carried_for_each_object() {
+    let numbers = |all: &[(&str, u32)]| -> BTreeMap<String, u32> {
+        all.iter()
+            .map(|(key, last)| ((*key).into(), *last))
+            .collect()
+    };
+    let mut backup = contents(deny(&[]), &[], 9);
+    backup.numbers = numbers(&[("a", 2), ("b", 9), ("c", 1)]);
+    let mut current = contents(deny(&[]), &[], 20);
+    // `b` は、間に別の控えから戻していれば、控えの方が大きいことがある
+    current.numbers = numbers(&[("a", 5), ("b", 3), ("d", 7)]);
+    let mut given = Given {
+        backup,
+        current: Some(current),
+        later: Some(Later::default()),
+        unseen: None,
+        limit: 1000,
+        made: Time(0),
+        now: Time(0),
+    };
+    let run = |given: &Given| {
+        let own = plan(given).unwrap();
+        (own.numbers, own.carried)
+    };
+    let carried = numbers(&[("a", 5), ("b", 9), ("c", 20), ("d", 7)]);
+    assert_eq!(run(&given), (carried, true));
+    // 今のDBが古い写しなら、どの対象も飛ぶ。失われた対象の番号も残す
+    given.unseen = Some(Later::default());
+    let all = numbers(&[("a", 1000), ("b", 1000), ("c", 1000), ("d", 1000)]);
+    assert_eq!(run(&given), (all, false));
+    given.current = None;
+    let all = numbers(&[("a", 1000), ("b", 1000), ("c", 1000)]);
+    assert_eq!(run(&given), (all, false));
 }
 
 proptest! {

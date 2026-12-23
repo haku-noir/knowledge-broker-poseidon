@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::visibility::{External, Scope};
@@ -434,11 +434,12 @@ pub(crate) fn use_number(tx: &Transaction, number: u32) -> Result<(), StoreError
     Ok(())
 }
 
-/// 対象に次に付ける番号
-pub(crate) fn next_number(conn: &Connection, last: u32) -> Result<u32, StoreError> {
-    let floor: u32 = conn.query_row("SELECT floor FROM meta", [], |row| row.get(0))?;
-    let next = last.max(floor).checked_add(1);
-    next.ok_or_else(|| internal("番号が尽きた"))
+/// 版のある対象に、次に付ける版の番号。これより小さいのに行がない版は、失われた（KBP-33）
+pub(crate) fn next_version(conn: &Connection, kind: Kind, id: Ulid) -> Result<u32, StoreError> {
+    let sql = "SELECT coalesce((SELECT last FROM numbers WHERE key = ?1), floor) FROM meta";
+    let mut found = conn.prepare_cached(sql)?;
+    let last: u32 = found.query_row([format!("{}/{id}@", kind.name())], |row| row.get(0))?;
+    last.checked_add(1).ok_or_else(|| internal("番号が尽きた"))
 }
 
 /// 残りが半分を切ったら、先へ伸ばす

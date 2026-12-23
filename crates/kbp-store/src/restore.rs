@@ -142,8 +142,15 @@ impl Side {
             };
             texts.insert(crate::change::id(row, 0)?, own);
         }
+        let mut numbers = BTreeMap::new();
+        let mut found = conn.prepare("SELECT key, last FROM numbers")?;
+        let mut all = found.query([])?;
+        while let Some(row) = all.next()? {
+            numbers.insert(row.get(0)?, row.get(1)?);
+        }
         Ok(Self {
             contents: Contents {
+                numbers,
                 ledger,
                 texts,
                 number: known.number,
@@ -306,6 +313,14 @@ impl Store {
         use_number(&tx, own.plan.floor)?;
         let sql = "UPDATE meta SET generation = ?1, floor = max(floor, ?2)";
         write(&tx, sql, (generation.to_string(), own.plan.floor))?;
+        let held = &own.held.contents.numbers;
+        for (key, last) in &own.plan.numbers {
+            if held.get(key) != Some(last) {
+                let sql = "INSERT INTO numbers(key, last) VALUES (?1, ?2)
+                           ON CONFLICT(key) DO UPDATE SET last = excluded.last";
+                write(&tx, sql, (key, last))?;
+            }
+        }
         if let Some(live) = &live {
             keep_copies(live, &tx)?;
         }

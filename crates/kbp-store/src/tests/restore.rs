@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kbp_rules::actors::{ActorKind, Claim, Name};
 use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Request};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
+use super::material::{given, made as made_one, put as put_source, read as opened};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -55,6 +57,19 @@ fn back_up(store: &Store, to: Option<&Path>) -> Backup {
 
 fn knowledge(number: u128, version: u32) -> Obj {
     Obj::new(Kind::Knowledge, Ulid::from_bits(number), Some(version)).unwrap()
+}
+
+fn numbers_of(all: Vec<String>) -> BTreeMap<String, u32> {
+    let split = |own: String| {
+        let (key, last) = own.split_once(' ').unwrap();
+        (key.to_owned(), last.parse().unwrap())
+    };
+    all.into_iter().map(split).collect()
+}
+
+/// 番号の表の、版のものの鍵
+fn key(own: Obj) -> String {
+    format!("{}/{}@", own.kind().name(), own.id())
 }
 
 /// 消す操作は、まだない。記録に書いてから、文章の一部を消して確定する。その部分がなければ偽
@@ -163,8 +178,11 @@ struct Shot {
     values: BTreeMap<Obj, Levels>,
     links: BTreeMap<Obj, Vec<Obj>>,
     texts: BTreeSet<String>,
+    numbers: BTreeMap<String, u32>,
 }
 
+/// 版の番号だけ。更新番号は、まだ進まない
+const NUMBERS: &str = "SELECT key || ' ' || last FROM numbers WHERE key GLOB '*@'";
 const LINKS: &str = "SELECT item || ' ' || source FROM basis";
 const TEXTS: &str = "SELECT id FROM texts";
 
@@ -179,6 +197,7 @@ impl Shot {
         }
         let values = values_of(&rows_of(&conn, VALUES));
         let texts = rows_of(&conn, TEXTS).into_iter().collect();
+        let numbers = numbers_of(rows_of(&conn, NUMBERS));
         Self {
             own,
             from,
@@ -187,6 +206,7 @@ impl Shot {
             values,
             links,
             texts,
+            numbers,
         }
     }
 
@@ -227,6 +247,8 @@ struct Truth {
     newest: u32,
     /// 対象と番号の組と、それを作った操作
     used: BTreeMap<Obj, String>,
+    /// 対象ごとの、最後に使った番号。戻しても、減りも、飛びもしない
+    numbers: BTreeMap<String, u32>,
     /// 消した、文章の一部
     erased: BTreeSet<(String, String)>,
     /// 相手から最後に読んだ値
@@ -241,7 +263,7 @@ struct Truth {
     stale: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 10],
+    counts: [usize; 11],
 }
 
 /// DBの本体と、そのときの内容
@@ -287,6 +309,7 @@ impl Truth {
 
     /// どの操作の後にも成り立つこと
     fn check(&mut self, store: &Store, why: &str) {
+        let mut now = BTreeSet::new();
         for own in rows(
             store,
             "SELECT key || ' ' || op_id FROM scopes WHERE side = 'own'",
@@ -297,6 +320,26 @@ impl Truth {
                 .entry(Obj::parse(obj).unwrap())
                 .or_insert(op.into());
             assert_eq!(first, op, "{why}: {obj} が別の内容で出てきた");
+            let obj = Obj::parse(obj).unwrap();
+            now.insert(obj);
+            if let Some(part) = obj.part() {
+                let last = self.numbers.entry(key(obj)).or_default();
+                *last = part.max(*last);
+            }
+        }
+        assert_eq!(numbers_of(rows(store, NUMBERS)), self.numbers, "{why}");
+        // 本体が古ければ、失われた版も、まだない版に見える
+        let all = self.used.keys().filter(|own| own.kind() == Kind::Source);
+        let all: Vec<Obj> = all.filter(|_| !self.swapped).copied().collect();
+        for (obj, found) in all.iter().zip(opened(store, &all)) {
+            let any = now.iter().any(|own| own.id() == obj.id());
+            let expected = match now.contains(obj) {
+                true => None,
+                false if any => Some("lost"),
+                false => Some("not_found"),
+            };
+            assert_eq!(found.err(), expected, "{why}: {obj}");
+            self.counts[10] += usize::from(expected == Some("lost"));
         }
         for own in rows(store, "SELECT id || ' ' || body FROM texts") {
             if self.swapped {
@@ -314,15 +357,9 @@ impl Truth {
     /// 番号は、どの対象でも、使ったことのあるものより大きい
     fn next(&self, store: &Store, number: u128) -> Obj {
         let id = Ulid::from_bits(number);
-        let all = rows(store, "SELECT key FROM scopes").into_iter();
-        let all = all
-            .filter_map(|own| Obj::parse(&own))
-            .filter(|own| own.id() == id);
-        let last = all.filter_map(|own| own.part()).max().unwrap_or(0);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let next = store
-            .read_until(deadline, |tx| crate::after::next_number(tx, last))
-            .unwrap();
+        let next = |tx: &rusqlite::Transaction| crate::after::next_version(tx, Kind::Knowledge, id);
+        let next = store.read_until(deadline, next).unwrap();
         let own = knowledge(number, next);
         let last = self.used.range(..knowledge(number, u32::MAX)).next_back();
         assert!(
@@ -470,6 +507,19 @@ impl Truth {
                    WHERE side = 'peer'";
         assert_eq!(values_of(&rows(&store, sql)), self.theirs, "{why}");
         self.restored = self.theirs.keys().copied().collect();
+        // 今のDBを引き継げば、番号は飛ばない。飛ぶのは、今のDBで分からない対象だけ
+        let floor: u32 = rows(&store, "SELECT floor || '' FROM meta")[0]
+            .parse()
+            .unwrap();
+        if !readable {
+            self.numbers.clear();
+        }
+        if !done.carried {
+            self.numbers.values_mut().for_each(|last| *last = floor);
+        }
+        for key in shot.numbers.keys() {
+            self.numbers.entry(key.clone()).or_insert(floor);
+        }
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
@@ -636,7 +686,9 @@ fn kbp_34_an_old_backup_then_a_newer_one_keeps_denials_and_numbers() {
                 vec![Change::Create([(own, new(deny(&[]), &[]))].into())],
             )
         };
-        assert!(use_(versions[2]).is_err());
+        for used in [versions[1], versions[2], knowledge(2, 1)] {
+            assert!(use_(used).is_err(), "{used}");
+        }
         applied(use_(knowledge(1, 4)));
         super::scopes::reread(&store, 1, peer, deny(&["codex"]));
         if broken {
@@ -651,7 +703,18 @@ fn kbp_34_an_old_backup_then_a_newer_one_keeps_denials_and_numbers() {
         assert_eq!(bodies(&store), ["［消去］"]);
         let next = rows(&store, "SELECT floor || '' FROM meta").remove(0);
         assert_eq!(next, if broken { "1000" } else { "4" });
-        if !broken {
+        // 読めれば、対象ごとに続きから。初めの控えに戻して対象ごと失われた間も、番号は残っている
+        let last = |own| numbers_of(rows(&store, NUMBERS))[&key(own)];
+        let expected = if broken { [1000; 2] } else { [4, 1] };
+        assert_eq!([versions[0], knowledge(2, 1)].map(last), expected);
+        if broken {
+            // 失われたかもしれない対象では、`floor` までの版を作れない。新しい対象は、1から続けてよい
+            for number in [2, 1000] {
+                assert!(use_(knowledge(3, number)).is_err(), "{number}");
+            }
+            applied(use_(knowledge(3, 1)));
+            applied(use_(knowledge(3, 2)));
+        } else {
             // 別の控えに戻した後でも、前の操作を送り直せば、最初の返事が返る
             let again = restore(&store, first, Which::Id(old.id), false).unwrap();
             assert_eq!(again.position, once.position);
@@ -1160,7 +1223,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
     }
 }
 
-/// KBP-33、34。作る、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
+/// KBP-33、34。作る、資料を登録して改訂する、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
 /// 記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
@@ -1183,14 +1246,14 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 10, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 11, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
-/// 替わったまま別の操作をしてから戻した、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 10] {
+/// 替わったまま別の操作をしてから戻した、失われた版を開いた、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 11] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -1203,6 +1266,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 10] {
         epoch: 0,
         newest: 0,
         used: BTreeMap::new(),
+        numbers: BTreeMap::new(),
         erased: BTreeSet::new(),
         theirs: BTreeMap::new(),
         restored: BTreeSet::new(),
@@ -1210,7 +1274,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 10] {
         gapped: false,
         stale: false,
         swapped: false,
-        counts: [0; 10],
+        counts: [0; 11],
     };
     let mut writable = true;
     for step in 0..40 {
@@ -1236,6 +1300,23 @@ fn history(dir: &TempDir, round: u32) -> [usize; 10] {
         };
         let late = || !rows(&store, "SELECT op_id FROM unwritten").is_empty();
         match if step < 2 { 3 } else { roll(26) } {
+            0..3 if roll(2) == 0 => {
+                // 本体が古い間は、番号も戻っているので、改訂しない
+                let all = own.iter().filter(|own| own.kind() == Kind::Source);
+                let last = all.filter(|own| {
+                    let more = |other: &&Obj| other.id() == own.id() && other > own;
+                    !truth.swapped && !values.keys().any(|own| more(&own))
+                });
+                let last: Vec<Obj> = last.copied().collect();
+                let last = (!last.is_empty() && roll(3) > 0).then(|| pick(roll, &last));
+                let given = given("甲の話、乙の話", &scope(roll));
+                let material = Material {
+                    caution: None,
+                    toc: vec![],
+                    ..given.material
+                };
+                made_one(put_source(&store, last, &Given { material, ..given }));
+            }
             0..3 => {
                 let known: Vec<Obj> = values.keys().copied().collect();
                 let basis: Vec<_> = (0..roll(3)).map(|_| pick(roll, &known)).collect();
@@ -1378,6 +1459,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 10] {
                         own.gone = lost.then_some(true);
                     }
                     (truth.theirs, truth.restored) = (old.theirs, old.restored);
+                    truth.numbers = old.shot.numbers;
                     (truth.gapped, truth.stale, truth.swapped) = (true, true, true);
                     truth.counts[8] += 1;
                 }

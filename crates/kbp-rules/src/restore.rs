@@ -4,6 +4,7 @@
 //! 戻した後で新しい控えに戻すと、今のDBにない対象が、控えから戻ってくるため。
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::{Actor, ActorKind, Actors, By, Named, Origin};
@@ -31,6 +32,8 @@ pub struct Contents {
     pub texts: BTreeMap<Ulid, Text>,
     /// 使った最も大きい番号
     pub number: u32,
+    /// 対象ごとの、最後に使った番号。鍵の意味は、保存の側が決める
+    pub numbers: BTreeMap<String, u32>,
 }
 
 /// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
@@ -100,8 +103,10 @@ pub struct Plan {
     pub values: BTreeMap<Obj, Value>,
     /// 直す文章だけ
     pub texts: BTreeMap<Ulid, Fix>,
-    /// ここまでの番号は、どの対象でも、もう使ったものとする
+    /// `numbers` にない対象では、ここまでの番号を、もう使ったものとする
     pub floor: u32,
+    /// 対象ごとの、最後に使った番号。控えにない対象のものも残す
+    pub numbers: BTreeMap<String, u32>,
     /// 番号を、今のDBから正確に引き継いだか
     pub carried: bool,
     /// 戻すこと自体で不可になる分。書き戻す前に、記録へ書く。その対象だけに効く
@@ -189,12 +194,27 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
             floor.and_then(|own| own.try_into().ok())
         }
     };
+    let floor = floor.ok_or(Reason::NumbersRunOut)?;
+    let carried = current.is_some() && sure && !behind;
+    let mut numbers = backup.numbers.clone();
+    let now = current.map(|own| &own.numbers);
+    for key in now.into_iter().flat_map(BTreeMap::keys) {
+        numbers.entry(key.clone()).or_default();
+    }
+    for (key, last) in &mut numbers {
+        // 今のDBで分からない対象は、控えの後に、どこまで使ったか分からない
+        *last = match now.and_then(|own| own.get(key)).filter(|_| carried) {
+            Some(now) => *now.max(last),
+            None => floor,
+        };
+    }
     let own = current.into_iter().flat_map(|own| own.ledger.keys());
     let lost = own.filter(|obj| obj.kind().is_own() && !values.contains_key(obj));
     Ok(Plan {
         texts,
-        floor: floor.ok_or(Reason::NumbersRunOut)?,
-        carried: current.is_some() && sure && !behind,
+        floor,
+        numbers,
+        carried,
         alone,
         lost: lost.copied().collect(),
         unknown,

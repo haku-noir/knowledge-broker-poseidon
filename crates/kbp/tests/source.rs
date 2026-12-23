@@ -299,6 +299,60 @@ fn entries_can_be_based_on_a_source() {
     );
 }
 
+/// KBP-33。控えから戻して失われた版は、`lost` になり、題も値も返さない。次の版は、その続きから付く
+#[test]
+fn kbp_33_a_lost_version_is_never_reused() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let mut last = add(&own, &tool("道具"));
+    let person = place.with(&[]);
+    let made = person.ok("backup create", &["--as", ADMIN], None);
+    let empty = made["data"]["backup"]["id"].as_str().unwrap().to_owned();
+    let lost = add(&own, &tool("失われる道具"));
+    for _ in 2..=3 {
+        last = revise(&own, &last, &tool("道具"));
+    }
+    let made = person.ok("backup create", &["--as", ADMIN], None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap().to_owned();
+    revise(&own, &last, &tool("失われる版"));
+    let restore = |id: &str| {
+        let args = ["--as", ADMIN, "--for", "human", "--backup", id];
+        let done = person.ok("backup restore", &args, None);
+        assert_eq!(done["data"]["numbers"], "carried");
+    };
+    restore(&backup);
+
+    let example = example("resolve.lost-version");
+    let known = "kbp:knowledge/01QAP63QP0RW8FGP0885WWP7PX";
+    let whole = last.replace("@3", "");
+    let mut example = replaced(&example, &[(known, &whole)]);
+    let item = example.pointer_mut("/stdout/data/items/1").unwrap();
+    let ours = json!({"title": "道具", "summary": "用途", "state": "available", "rev": null});
+    *item = with(item.clone(), ours);
+    let got = same_with_file(&person, &example);
+    assert_eq!(
+        got["data"]["items"][0]["note"],
+        example["stdout"]["data"]["items"][0]["note"]
+    );
+    assert_eq!(revise(&own, &last, &tool("続き")), format!("{whole}@5"));
+
+    // もっと前に戻しても、間の版は失われたもの、対象ごとないものは、ないものになる
+    restore(&empty);
+    let versions = [1, 2, 5, 6].map(|at| format!("{whole}@{at}"));
+    let refs = [
+        &versions[0],
+        &versions[1],
+        &versions[2],
+        &versions[3],
+        &lost,
+    ];
+    let got = own.ok("resolve", &refs.map(|own| &**own), None);
+    let state = |at: usize| got["data"]["items"][at]["status"].clone();
+    let expected = ["ok", "lost", "lost", "not_found", "not_found"];
+    assert_eq!([0, 1, 2, 3, 4].map(state), expected.map(Value::from));
+    assert_eq!(revise(&own, &versions[0], &tool("続き")), versions[3]);
+}
+
 /// 断る文は、場所だけを知らせ、渡されたものを出さない（KBP-11、KBP-30）
 #[test]
 fn refusals_never_echo_what_was_given() {

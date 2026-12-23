@@ -504,6 +504,12 @@ fn reading_and_trying_change_nothing() {
     let place = place();
     let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
     let entry = capture(&agent(&place, "ai:claude"), json!({"body": "気づき"}));
+    let source = json!({"class": "tool", "title": "元", "summary": "用途", "place": "a"});
+    let source = agent(&place, "ai:claude").ok("source add", &[], Some(&source.to_string()));
+    let source = source["data"]["items"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
     let before = (files(&place), ai_file(&own));
 
@@ -517,6 +523,20 @@ fn reading_and_trying_change_nothing() {
     let tried = dry(&own, "capture", &["--body", "試し", "--basis", &entry]);
     let error = own.refused("capture", &["--body", &key, "--dry-run"], None, "blocked");
     assert_eq!(error["rule"], "KBP-30");
+    let tool = [
+        "--class",
+        "tool",
+        "--title",
+        "道具",
+        "--summary",
+        "用途",
+        "--place",
+        "a",
+    ];
+    let added = dry(&own, "source add", &tool);
+    assert_eq!(added["data"]["items"][0]["version"], 1);
+    let next = [&[&*source], &tool[..]].concat();
+    let revised = dry(&own, "source version", &next);
     let made = dry(&person, "backup create", &["--as", ADMIN]);
     let copied = dry(&person, "backup create", &["--as", ADMIN, "--to", &to]);
     own.refused(
@@ -551,6 +571,9 @@ fn reading_and_trying_change_nothing() {
         )
     };
     assert_eq!(part(&real), part(&tried));
+    // 改訂は、試した版の番号も使わない
+    let real_next = own.ok("source version", &next, None);
+    assert_eq!(real_next["data"], revised["data"]);
     let again = dry(&own, "capture", &["--body", "試し", "--basis", &entry]);
     assert_eq!(again["data"], real["data"]);
     let backup = person.ok("backup create", &["--as", ADMIN], None);
@@ -563,5 +586,5 @@ fn reading_and_trying_change_nothing() {
             .collect::<Vec<_>>()
     };
     assert_eq!((keys(&backup), keys(&backup)), (keys(&made), keys(&copied)));
-    assert_eq!(made["data"]["backup"]["objects"], 1);
+    assert_eq!(made["data"]["backup"]["objects"], 2);
 }

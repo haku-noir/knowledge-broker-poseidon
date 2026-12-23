@@ -20,16 +20,20 @@ const KEPT: [(&str, &str); 13] = [
     ("refs", "(obj, role, n)"),
 ];
 
-/// 版か更新番号を持つ列と、その番号。`meta` の `number` より大きい番号の行は、書けない。
-/// 番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）
-const NUMBERED: [(&str, &str, &str); 2] = [
+/// 版か更新番号を持つ列と、`numbers` の鍵、番号。鍵が空の行には、番号がない。
+///
+/// `meta` の `number` より大きい番号の行と、その対象でもう使った番号の行は、書けない。書けば、`numbers` が
+/// 進む。番号を使うには `after::use_number` を通るしかなく、そこから上限が効く（KBP-33）。版の番号は、
+/// 値を持つどの種類でも `scopes` の鍵に付くので、種類を足しても、ここは変わらない。更新番号を持つ表を
+/// 足すときは、ここに1行を足す。控えから戻すときの引き継ぎは、`numbers` の全部の行に効く
+const NUMBERED: [(&str, &str, &str, &str); 2] = [
     (
         "scopes",
         "key",
-        "CASE WHEN NEW.key GLOB 'kbp:*@*'
-          THEN CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER) ELSE 0 END",
+        "CASE WHEN NEW.key GLOB 'kbp:*@*' THEN substr(NEW.key, 1, instr(NEW.key, '@')) END",
+        "CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER)",
     ),
-    ("entries", "rev", "NEW.rev"),
+    ("entries", "rev", "'kbp:entry/' || NEW.id", "NEW.rev"),
 ];
 
 const TABLES: &str = "
@@ -42,7 +46,7 @@ CREATE TABLE meta(
   automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- KBPのものに使った最も大きい番号と、控えの後の記録で、ディスクに届いたと確かめた所まで
   number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 4294967295),
-  -- ここまでの番号は、どの対象でも、もう使ったものとする。控えから戻したときに決める
+  -- `numbers` にない対象では、ここまでの番号を、もう使ったものとする。控えから戻したときに決める
   floor          INTEGER NOT NULL DEFAULT 0 CHECK (floor BETWEEN 0 AND number),
   note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 4294967295),
   note_id        TEXT CHECK (length(note_id) = 26),
@@ -56,6 +60,13 @@ CREATE TABLE meta(
   note_lost      INTEGER NOT NULL DEFAULT 0 CHECK (note_lost IN (0, 1)),
   CHECK ((note_id IS NULL) = (note_n IS NULL) AND (note_id IS NULL) = (note_chain IS NULL))
 ) STRICT;
+
+-- 対象ごとの、最後に使った番号。版の番号の鍵は `<対象>@`、更新番号の鍵は対象のまま。番号のある行を書くと、
+-- 進む。控えから戻して対象ごと失われても、ここには残す
+CREATE TABLE numbers(
+  key  TEXT PRIMARY KEY CHECK (key GLOB 'kbp:*/*'),
+  last INTEGER NOT NULL CHECK (last BETWEEN 1 AND 4294967295)
+) STRICT, WITHOUT ROWID;
 
 -- 控えの後の記録に、まだ書けていないもの
 CREATE TABLE unwritten(
@@ -343,12 +354,15 @@ WHEN OLD.linked_to IS NOT NULL OR OLD.home <> 'kbp'
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.linked_to AND home = 'wmh' AND kind = OLD.kind)
 BEGIN SELECT RAISE(ABORT, '結べない担当'); END;
-CREATE TRIGGER scopes_floor BEFORE INSERT ON scopes
-WHEN instr(NEW.key, '@') > 0
-  AND CAST(substr(NEW.key, instr(NEW.key, '@') + 1) AS INTEGER) <= (SELECT floor FROM meta)
-  AND EXISTS (SELECT 1 FROM scopes WHERE key > substr(NEW.key, 1, instr(NEW.key, '@'))
-                                     AND key < substr(NEW.key, 1, instr(NEW.key, '@') - 1) || 'A')
-BEGIN SELECT RAISE(ABORT, '控えから戻す前に、使ったかもしれない番号'); END;
+CREATE TRIGGER numbers_kept BEFORE DELETE ON numbers
+BEGIN SELECT RAISE(ABORT, '消せない表'); END;
+CREATE TRIGGER numbers_new BEFORE INSERT ON numbers
+WHEN NEW.last > (SELECT number FROM meta)
+  OR NEW.last <= (SELECT last FROM numbers WHERE key = NEW.key)
+BEGIN SELECT RAISE(ABORT, '使ったことになっていないか、もう使った番号'); END;
+CREATE TRIGGER numbers_grow BEFORE UPDATE ON numbers
+WHEN NEW.key <> OLD.key OR NEW.last <= OLD.last OR NEW.last > (SELECT number FROM meta)
+BEGIN SELECT RAISE(ABORT, '最後に使った番号は、小さくならない'); END;
 CREATE TRIGGER meta_number BEFORE UPDATE OF number, floor, note_limit ON meta
 WHEN NEW.number < OLD.number OR NEW.floor < OLD.floor OR NEW.note_limit < OLD.note_limit
 BEGIN SELECT RAISE(ABORT, '使った番号と上限は、小さくならない'); END;
@@ -384,13 +398,23 @@ pub(crate) fn schema() -> String {
              BEGIN SELECT RAISE(ABORT, '使った番号'); END;\n"
         );
     }
-    for (table, column, number) in NUMBERED {
+    for (table, column, key, number) in NUMBERED {
         for event in ["INSERT".into(), format!("UPDATE OF {column}")] {
             let when = event.split(' ').next().unwrap_or_default();
+            // もう使った番号は、`numbers` が断る。`numbers` にない対象は、第1版だけはいつでも作れる。新しい
+            // 対象かを、DBでは見分けられない
             sql += &format!(
                 "CREATE TRIGGER {table}_number_{when} BEFORE {event} ON {table}
-                 WHEN {number} > (SELECT number FROM meta)
-                 BEGIN SELECT RAISE(ABORT, '使ったことになっていない番号'); END;\n"
+                 WHEN {key} IS NOT NULL AND {number} > (SELECT number FROM meta)
+                 BEGIN SELECT RAISE(ABORT, '使ったことになっていない番号'); END;
+                 CREATE TRIGGER {table}_used_{when} BEFORE {event} ON {table}
+                 WHEN {key} IS NOT NULL AND {number} BETWEEN 2 AND (SELECT floor FROM meta)
+                   AND NOT EXISTS (SELECT 1 FROM numbers WHERE key = {key})
+                 BEGIN SELECT RAISE(ABORT, '控えから戻す前に、使ったかもしれない番号'); END;
+                 CREATE TRIGGER {table}_last_{when} AFTER {event} ON {table}
+                 WHEN {key} IS NOT NULL
+                 BEGIN INSERT INTO numbers(key, last) VALUES ({key}, {number})
+                       ON CONFLICT(key) DO UPDATE SET last = excluded.last; END;\n"
             );
         }
     }

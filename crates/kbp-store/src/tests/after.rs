@@ -461,7 +461,7 @@ fn kbp_34_a_replaced_record_is_noticed_and_a_moved_one_is_not() {
             Some(bytes) => fs::write(file(&moved), bytes).unwrap(),
             None => fs::remove_file(file(&moved)).unwrap(),
         }
-        let reply = done(&store, vec![make(version(10 + at as u32))]);
+        let reply = done(&store, vec![make(version(10 + 2 * at as u32))]);
         assert_eq!(reply.warnings, RESTARTED, "{at}");
         assert!(ids.insert(read(&moved).head.id), "{at}");
         assert_eq!(lines(&moved).len(), 1);
@@ -470,7 +470,7 @@ fn kbp_34_a_replaced_record_is_noticed_and_a_moved_one_is_not() {
             assert_eq!(fs::read(file(&moved).with_file_name(aside)).unwrap(), bytes);
         }
         assert_eq!(
-            done(&store, vec![make(version(20 + at as u32))]).warnings,
+            done(&store, vec![make(version(11 + 2 * at as u32))]).warnings,
             []
         );
     }

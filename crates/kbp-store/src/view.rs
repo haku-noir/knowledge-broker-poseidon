@@ -14,7 +14,7 @@ use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
-use crate::after::next_number;
+use crate::after::next_version;
 use crate::change::{broken, cited, id, read_by, words};
 use crate::changes::unsigned;
 use crate::{Reply, Store, StoreError, material, scopes};
@@ -169,7 +169,7 @@ impl View<'_> {
                 own,
             })
         })?;
-        let used = next_number(self.tx, newest)?;
+        let used = next_version(self.tx, obj.kind(), id)?;
         Ok(match found {
             Found::Missing if version.is_some_and(|own| own < used) => Found::Lost(newest),
             found => found,
