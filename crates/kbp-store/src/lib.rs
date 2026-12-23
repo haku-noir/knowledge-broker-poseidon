@@ -1,11 +1,12 @@
-//! 原本のDBを作る所と開く所、場所と設定、一つの変更をまとめて保存する所、控えの後の
-//! 記録、変化を読む所（docs/detail.md 2章・3章・9章）。
+//! 原本のDBを作る所と開く所、場所と設定、一つの変更をまとめて保存する所、控えと、
+//! 控えの後の記録、変化を読む所（docs/detail.md 2章・3章・9章）。
 //!
 //! 環境変数は読まない。場所は、呼ぶ側が値で渡す。
 
 #![forbid(unsafe_code)]
 
 mod after;
+mod backup;
 mod change;
 mod changes;
 mod config;
@@ -24,6 +25,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+pub use backup::{BackedUp, Backup, Problem};
 pub use change::{ChangeError, Done, Reply, Warning};
 pub use changes::{Changes, Position, Recorded};
 pub use config::{

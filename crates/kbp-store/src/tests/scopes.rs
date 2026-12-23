@@ -48,8 +48,18 @@ pub fn new(own: Scope, basis: &[Obj]) -> New {
 
 /// 値の変更だけの操作。いつも同じ人が、同じ時刻に行う
 pub fn change(store: &Store, op: Ulid, changes: Vec<Change>) -> Result<Done, ChangeError> {
+    change_at(store, op, Time(1_797_000_000_000), changes)
+}
+
+pub fn change_at(
+    store: &Store,
+    op: Ulid,
+    at: Time,
+    changes: Vec<Change>,
+) -> Result<Done, ChangeError> {
     let own = Request {
         op,
+        at,
         ..request(Operation::Capture, Some(owner()))
     };
     let items = Vec::new();
@@ -1091,12 +1101,7 @@ fn kbp_4_spreading_stopped_midway_leaves_all_or_nothing() {
     denied_between(&base);
     let copy = |name: &str| {
         let root = dir.join(name);
-        fs::create_dir_all(folder(&root)).unwrap();
-        for (name, bytes) in contents(&base) {
-            let to = folder(&root).join(name);
-            fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::write(to, bytes).unwrap();
-        }
+        copy_to(&base, &root);
         root
     };
     let before = dump(&patient(&base));

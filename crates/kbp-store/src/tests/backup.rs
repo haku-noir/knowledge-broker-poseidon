@@ -1,0 +1,412 @@
+//! 控えの試験。
+
+use kbp_rules::actors::{ActorKind, By, Claim};
+use kbp_rules::backup::Maker;
+use kbp_rules::change::{Change, Operation, Request};
+use kbp_rules::ids::Ulid;
+use kbp_rules::objects::Kind;
+use kbp_rules::reason::Reason;
+use kbp_rules::visibility::Reader;
+
+use super::after::{lines, read};
+use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
+use super::scopes::{change_at, deny, new, obj, rows, tighten};
+use super::*;
+use crate::after::Read;
+use crate::{BackedUp, Backup, ChangeError, Position, Problem, Reply, Warning};
+
+type Made = Result<BackedUp, ChangeError>;
+
+fn day(number: u64) -> Time {
+    Time(1_797_000_000_000 + number * 86_400_000)
+}
+
+fn entry(number: u128) -> Change {
+    Change::Create([(obj(Kind::Entry, number), new(deny(&[]), &[]))].into())
+}
+
+/// `at` 日目に、一つ足す
+fn use_on(store: &Store, at: u64) -> Reply {
+    let number = u128::from(at) * 1000 + rows(store, "SELECT key FROM scopes").len() as u128;
+    applied(change_at(store, fresh(), day(at), vec![entry(number)]))
+}
+
+fn back_up(store: &Store, at: u64, op: Ulid, by: Claim, to: Option<&Path>) -> Made {
+    let own = Request {
+        op,
+        at: day(at),
+        ..request(Operation::BackupCreate, Some(by))
+    };
+    store.back_up(&own, to)
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let all = fs::read_dir(folder).unwrap();
+    let mut all: Vec<_> = all
+        .map(|own| own.unwrap().file_name().into_string().unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+fn backups(root: &Path) -> PathBuf {
+    folder(root).join("backups")
+}
+
+/// 一覧に出る控えはどれも壊れていない。`tidy` なら、記録と控えのほかには何もない
+fn assert_sound(store: &Store, folder: &Path, tidy: bool) -> Vec<Backup> {
+    let all = store.backups_in(folder).unwrap();
+    for own in &all {
+        assert_eq!(store.problems_of(&own.path), Ok(vec![]), "{own:?}");
+    }
+    let files = names(folder).into_iter().filter(|own| own != "after.jsonl");
+    assert!(!tidy || files.count() == all.len(), "{:?}", names(folder));
+    all
+}
+
+/// その日の最初の変更の前に、一つだけ作る。中身は、その変更の前のもの。手で作った日には作らない
+#[test]
+fn the_first_change_of_a_day_is_backed_up_before() {
+    let dir = TempDir::new("daily");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    assert_eq!(store.backups(), Ok(vec![]));
+    assert_eq!(use_on(&store, 0).warnings, []);
+    use_on(&store, 0);
+    use_on(&store, 1);
+    back_up(&store, 2, fresh(), owner(), None).unwrap();
+    use_on(&store, 2);
+    let read = [crate::Reading {
+        obj: obj(Kind::Document, 1),
+        reads: None,
+        seen: None,
+        value: deny(&[]),
+    }];
+    store.reread(fresh(), day(3), &read).unwrap();
+    let all = assert_sound(&store, &backups(&root), true);
+    let brief: Vec<_> = all.iter().map(|own| (own.maker, own.objects)).collect();
+    use Maker::{Auto, Person};
+    assert_eq!(brief, [(Auto, 0), (Auto, 2), (Person, 3), (Auto, 4)]);
+    let files: Vec<_> = names(&backups(&root)).into_iter().skip(1).collect();
+    let days = ["1211", "1212", "1213", "1214"].map(|own| format!("kbp-2026{own}-1440.sqlite3"));
+    assert_eq!(files, days);
+    assert_eq!(
+        all[0].position,
+        Position {
+            seq: 1,
+            ..store.position().unwrap()
+        }
+    );
+    // 記録の、どこから後を当てればよいかが分かる
+    let note = (super::after::read(&root).head.id, 1);
+    assert_eq!(all[0].note, Some(note));
+    assert_eq!((all[0].by, all[2].by.is_some()), (None, true));
+}
+
+/// 作り手を分け、再送には同じ控えを返す。ほかの場所へ写せるのは、人だけ（KBP-37）
+#[test]
+fn kbp_37_only_a_person_copies_a_backup_elsewhere() {
+    let dir = TempDir::new("copy");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let out = dir.join("外の場所");
+    fs::create_dir(&out).unwrap();
+    use_on(&store, 0);
+    applied(change_at(
+        &store,
+        fresh(),
+        day(0),
+        tighten([(obj(Kind::Entry, 0), deny(&["agy"]))]),
+    ));
+    let before = dump(&store);
+    let op = fresh();
+    let plain = back_up(&store, 0, op, owner(), None).unwrap();
+    assert_eq!(back_up(&store, 0, op, owner(), None), Ok(plain.clone()));
+    assert!(dump(&store) == before);
+
+    // 前に写したものが残っていても、控えも記録も上書きしない
+    fs::write(out.join("kbp-20261211-1440.after.jsonl"), "前の記録").unwrap();
+    let to = |op| back_up(&store, 0, op, owner(), Some(&out));
+    let first = to(id(OP)).unwrap();
+    assert_eq!(to(id(OP)), Ok(first.clone()));
+    let second = to(fresh()).unwrap();
+    let paths = [&first, &second].map(|own| own.backup.path.clone());
+    assert_eq!(
+        paths,
+        [2, 3].map(|at| out.join(format!("kbp-20261211-1440-{at}.sqlite3")))
+    );
+    assert_sound(&store, &out, false);
+    assert_eq!(names(&out).len(), 5);
+    let kept = fs::read_to_string(out.join("kbp-20261211-1440.after.jsonl"));
+    assert_eq!(kept.unwrap(), "前の記録");
+    let copy = Read::open(&out.join("kbp-20261211-1440-2.after.jsonl"));
+    let copy = copy.unwrap().unwrap();
+    assert_eq!(copy.lines().unwrap(), lines(&root));
+    assert_eq!(copy.head.copied_at, Some(day(0).0));
+    assert_eq!(read(&root).head.copied_at, None);
+    let place = out.to_str().unwrap();
+    assert_eq!(
+        rows(&store, "SELECT kind || place FROM copies"),
+        vec![format!("backup{place}"); 2]
+    );
+
+    let refused = |own: Made, reason: Reason| {
+        assert_eq!(own, Err(ChangeError::Refused(reason.into())));
+    };
+    for bad in [
+        Path::new("外の場所"),
+        &dir.join("ない場所"),
+        &backups(&root),
+    ] {
+        refused(
+            back_up(&store, 0, fresh(), owner(), Some(bad)),
+            Reason::BadPlace,
+        );
+    }
+    let mixed = back_up(&store, 0, id(OP), owner(), None);
+    refused(mixed, Reason::OpMismatch);
+
+    applied(first_link(&store, fresh(), owner()));
+    let agent = Claim::Wmh(fresh());
+    for (by, kind, reader, maker) in [
+        (agent, ActorKind::Agent, Reader::AnyAi, Maker::Agent),
+        (
+            Claim::Wmh(id(AUTOMATION)),
+            ActorKind::Automation,
+            Reader::Index,
+            Maker::Automation,
+        ),
+    ] {
+        let mut own = request(Operation::BackupCreate, Some(by));
+        (own.checked, own.given.reader_arg) = (Some(kind), Some(reader));
+        refused(store.back_up(&own, Some(&out)), Reason::CopyNeedsPerson);
+        let made = store.back_up(&own, None).unwrap().backup;
+        assert_eq!(
+            (made.maker, matches!(made.by, Some(By::Wmh(_)))),
+            (maker, true)
+        );
+        own.given.reader_arg = Some(Reader::Human);
+        assert!(store.back_up(&own, Some(&out)).is_err());
+    }
+}
+
+/// 一覧と確かめは、原本が壊れていても、鍵を取られていても働く。KBPが作ったと分からないファイルは、
+/// 一覧に出さず、消さない
+#[test]
+fn backups_are_listed_without_the_database() {
+    let dir = TempDir::new("list");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    for at in [0, 1, 2] {
+        use_on(&store, at);
+    }
+    let folder = backups(&root);
+    let theirs = [
+        "kbp-20200101-0000.sqlite3",
+        "kbp-20200101-0001.sqlite3",
+        "kbp-メモ.sqlite3",
+    ];
+    fs::write(folder.join(theirs[0]), "人が置いたもの").unwrap();
+    // 控えではなく、原本を写したもの
+    raw(&root)
+        .pragma_update(None, "wal_checkpoint", "TRUNCATE")
+        .unwrap();
+    fs::copy(db(&root), folder.join(theirs[1])).unwrap();
+    fs::copy(db(&root), folder.join(theirs[2])).unwrap();
+    use_on(&store, 40);
+    let all = store.backups().unwrap();
+    // 12月の最初の1個と、直前の1個と、新しいもの
+    let days: Vec<_> = all.iter().map(|own| own.at).collect();
+    assert_eq!(days, [0, 2, 40].map(day));
+    assert!(theirs.iter().all(|own| folder.join(own).exists()));
+
+    let mut child = Process::init(&root, Some("init:locked"));
+    child.wait_for(REACHED);
+    for end in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(super::folder(&root).join(format!("kbp.sqlite3{end}")));
+    }
+    fs::write(db(&root), "壊れた原本").unwrap();
+    let store = super::store(&root, Duration::ZERO);
+    assert_eq!(store.backups().as_ref(), Ok(&all));
+    assert_eq!(store.verify(all[0].id), Ok((all[0].clone(), vec![])));
+    let missing = Err(ChangeError::Refused(Reason::BackupNotFound.into()));
+    assert_eq!(store.verify(fresh()), missing);
+
+    let mut bytes = fs::read(&all[0].path).unwrap();
+    let from = bytes.len() / 2;
+    bytes[from..from + 4096].fill(0xff);
+    fs::write(&all[0].path, bytes).unwrap();
+    assert_eq!(store.verify(all[0].id).unwrap().1, [Problem::Damaged]);
+    let conn = Connection::open(&all[1].path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF; UPDATE backup SET objects = 99;
+                        INSERT INTO copies VALUES ('01QAP8QZ00NT9TMWC8GWBJWW7E', 'export', 'x');",
+    )
+    .unwrap();
+    drop(conn);
+    let found = store.verify(all[1].id).unwrap().1;
+    assert_eq!(found, [Problem::Links, Problem::Count]);
+}
+
+/// 自動の控えを確かめられなければ、古いものを消さず、知らせて変更を続け、次の変更でまた試す。
+/// 記録の途中の行が壊れていれば、控えのときに気づき、よけて新しく始める
+#[test]
+fn a_failed_backup_is_told_and_tried_again() {
+    let dir = TempDir::new("failed");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    for at in [0, 1, 2] {
+        use_on(&store, at);
+    }
+    let folder = backups(&root);
+    let before = names(&folder);
+    let path = folder.clone();
+    interrupt("backup:filled", move || {
+        let new = names(&path).into_iter().find(|own| own.contains(".new-"));
+        fs::write(path.join(new.unwrap()), "書けなかった").unwrap();
+    });
+    assert_eq!(use_on(&store, 40).warnings, [Warning::BackupFailed]);
+    assert_eq!(names(&folder), before);
+
+    applied(change_at(
+        &store,
+        fresh(),
+        day(2),
+        tighten([(obj(Kind::Entry, 0), deny(&["agy"]))]),
+    ));
+    let text = fs::read_to_string(folder.join("after.jsonl")).unwrap();
+    let broken = text.replacen("\"n\":1,", "\"n\":x,", 1);
+    assert_ne!(text, broken);
+    fs::write(folder.join("after.jsonl"), broken).unwrap();
+    let old = store.backups().unwrap()[0].note;
+    assert_eq!(use_on(&store, 40).warnings, [Warning::NoteRestarted]);
+    let new = store.backups().unwrap().pop().unwrap();
+    assert_eq!(new.at, day(40));
+    assert_eq!(new.note, Some((read(&root).head.id, 1)));
+    assert_ne!(new.note, old);
+}
+
+/// 子のプロセスで行うこと
+pub fn child(store: &Store, root: &Path, task: &str) {
+    if task != "write" {
+        println!("result={}", stopped(store, root, task));
+        return;
+    }
+    let [x, y] = [1, 2].map(|at| obj(Kind::Knowledge, at));
+    for at in 1..=WRITES {
+        // 一つの操作で、同じ不可を二つのものに足し、投入を一つ作る
+        let name = format!("p{at}");
+        let mut changes = tighten([x, y].map(|own| (own, deny(&[&name]))));
+        changes.push(entry(at));
+        applied(change_at(store, fresh(), day(0), changes));
+        std::thread::sleep(Duration::from_millis(at as u64 % 4 * 5));
+    }
+    println!("finished");
+}
+
+const WRITES: u128 = 60;
+
+/// 変更を続けるプロセスと、控えを作るプロセスを重ねる。どの控えも、ある一つの操作の直後の内容になる
+#[test]
+fn a_backup_holds_one_point_in_time() {
+    let dir = TempDir::new("overlapping");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let both = [1, 2].map(|at| obj(Kind::Knowledge, at));
+    let new = both.map(|own| (own, new(deny(&[]), &[])));
+    applied(change_at(
+        &store,
+        fresh(),
+        day(0),
+        vec![Change::Create(new.into())],
+    ));
+    let mut child = Process::start(&root, None, Some(("backup", "write")));
+    let mut points = Vec::new();
+    while points.last() != Some(&WRITES) {
+        let own = back_up(&store, 0, fresh(), owner(), None).unwrap().backup;
+        let conn = Connection::open(&own.path).unwrap();
+        let count =
+            |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap() as u128;
+        let done = count("SELECT count(*) FROM scopes WHERE key GLOB 'kbp:entry/*'");
+        assert_eq!(count("SELECT count(*) FROM operations"), done + 2);
+        assert_eq!(u128::from(own.position.seq), 1 + 2 * done);
+        assert_eq!(u128::from(own.objects), done + 2);
+        for own in both {
+            let own = crate::scopes::value(&conn, own).unwrap().unwrap();
+            assert_eq!(own.ai.except().count() as u128, done);
+        }
+        points.push(done);
+        drop(conn);
+        assert_eq!(store.problems_of(&own.path), Ok(vec![]));
+        // 溜まると、一覧に時間がかかる。もう一方のプロセスが開いていれば、残る
+        let _ = fs::remove_file(own.path);
+    }
+    child.wait_for("finished");
+    points.dedup();
+    assert!(points.is_sorted() && points.len() > 10, "{points:?}");
+}
+
+/// 途中の停止の試験でする操作。次の月の、最初の変更、手で作る控え、ほかの場所へ写す控え
+fn stopped(store: &Store, root: &Path, task: &str) -> bool {
+    let to = root.join("外の場所");
+    match task {
+        "change" => change_at(store, id(OP), day(40), vec![entry(9)]).is_ok(),
+        "create" => back_up(store, 40, id(OP), owner(), None).is_ok(),
+        _ => back_up(store, 40, id(OP), owner(), Some(&to)).is_ok(),
+    }
+}
+
+/// どこで止めても、一覧に出るのは開けるものだけで、送り直せば続けられ、作りかけは残らない。
+/// 写した控えには、必ず記録が付き、写す前から場所が残っている
+#[test]
+fn stopped_anywhere_only_whole_backups_are_listed() {
+    let dir = TempDir::new("backup-stop");
+    let base = made(&dir, "base");
+    for at in [0, 1, 2] {
+        use_on(&patient(&base), at);
+    }
+    std::thread::scope(|scope| {
+        for task in ["change", "create", "copy"] {
+            for point in POINTS.iter().filter(|own| own.starts_with("backup:")) {
+                if (task, *point) == ("change", "backup:noted")
+                    || (task, *point) == ("copy", "backup:removed")
+                {
+                    continue;
+                }
+                let root = dir.join(format!("{task}-{}", point.replace(':', "-")));
+                copy_to(&base, &root);
+                scope.spawn(move || {
+                    let store = patient(&root);
+                    let out = root.join("外の場所");
+                    fs::create_dir(&out).unwrap();
+                    let mut child = Process::start(&root, Some(point), Some(("backup", task)));
+                    child.wait_for(REACHED);
+                    child.kill();
+                    let copied = |all: Vec<Backup>| {
+                        for own in &all {
+                            let record = own.path.with_extension("after.jsonl");
+                            let record = Read::open(&record).unwrap().unwrap();
+                            assert_eq!(record.lines().unwrap(), lines(&root));
+                            assert!(record.head.copied_at.is_some());
+                        }
+                        all.len()
+                    };
+                    assert_sound(&store, &backups(&root), false);
+                    copied(assert_sound(&store, &out, false));
+                    let places = rows(&store, "SELECT place FROM copies").len();
+                    assert_eq!(places, usize::from(task == "copy"), "{point}");
+
+                    assert!(stopped(&store, &root, task), "{task} {point}");
+                    // 消す前に止まっていれば、次の控えのときに消す
+                    use_on(&store, 40);
+                    use_on(&store, 41);
+                    let all = assert_sound(&store, &backups(&root), true);
+                    let days: Vec<_> = all.iter().map(|own| own.at).collect();
+                    assert_eq!(days, [0, 40, 41].map(day), "{task} {point}");
+                    let copies = copied(assert_sound(&store, &out, false));
+                    assert_eq!(copies, usize::from(task == "copy"), "{point}");
+                });
+            }
+        }
+    });
+}

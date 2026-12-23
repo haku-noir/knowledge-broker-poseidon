@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kbp_rules::backup::Local;
+use kbp_rules::ids::Time;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
@@ -19,6 +21,7 @@ use crate::{
 use crate::{claim_data_root, data_root};
 
 mod after;
+mod backup;
 mod change;
 mod scopes;
 use change::init;
@@ -41,7 +44,8 @@ fn store_in(root: &Path, space: &str, lock_wait: Duration) -> Store {
         ..Settings::default()
     };
     let root = DataRoot::new(root.to_owned()).unwrap();
-    Store::new(&root, &Space::new(space).unwrap(), &settings)
+    let utc = |at: Time| Local((at.0 / 60_000) as i64);
+    Store::new(&root, &Space::new(space).unwrap(), &settings, utc)
 }
 
 /// 待たされるはずのない所で使う。上限が長いので、待てば時間で分かる
@@ -136,6 +140,7 @@ fn child_process() {
             println!("result={claimed:?}");
         }
         "after" => after::child(root),
+        "backup" => backup::child(&patient(root), root, &value),
         "scopes" => scopes::child(&patient(root), &value),
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
@@ -396,6 +401,15 @@ fn contents(root: &Path) -> Vec<(String, Vec<u8>)> {
         .collect();
     all.sort();
     all
+}
+
+/// 同じ中身の、別の場所を作る
+fn copy_to(from: &Path, root: &Path) {
+    for (name, bytes) in contents(from) {
+        let to = folder(root).join(name);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(to, bytes).unwrap();
+    }
 }
 
 /// 読んでも、`init` でも、変更でも、`expected` で断り、何も変えない

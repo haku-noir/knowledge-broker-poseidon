@@ -34,6 +34,8 @@ pub enum Warning {
     NoteFailed,
     /// 控えの後の記録が失われていたので、新しく始めた。DBが壊れると、前の控えには当て直せない
     NoteRestarted,
+    /// その日の最初の変更の前の控えを作れなかった。次の変更で、また試す
+    BackupFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,7 +361,7 @@ pub(crate) fn source(row: &Row, at: usize) -> Result<Option<Source>, StoreError>
     text.map(read).transpose()
 }
 
-fn by_kind(by: By) -> &'static str {
+pub(crate) fn by_kind(by: By) -> &'static str {
     match by {
         By::Wmh(_) => "wmh",
         By::Name(_) => "name",

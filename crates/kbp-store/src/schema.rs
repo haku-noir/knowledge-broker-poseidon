@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 7] = [
+const KEPT: [(&str, &str); 8] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -12,6 +12,7 @@ const KEPT: [(&str, &str); 7] = [
     ("scopes", "key"),
     ("basis", "(item, source)"),
     ("scope_changes", "(op_id, key)"),
+    ("copies", "op_id"),
 ];
 
 /// 版か更新番号を持つ列と、その番号。`meta` の `number` より大きい番号の行は、書けない。
@@ -42,6 +43,31 @@ CREATE TABLE meta(
 CREATE TABLE unwritten(
   op_id     TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   tightened TEXT NOT NULL CHECK (json_valid(tightened))
+) STRICT;
+
+-- 控えの中だけに、1行ある。原本では空
+CREATE TABLE backup(
+  one     INTEGER PRIMARY KEY CHECK (one = 1),
+  id      TEXT NOT NULL CHECK (length(id) = 26),
+  op_id   TEXT NOT NULL CHECK (length(op_id) = 26),
+  at      INTEGER NOT NULL CHECK (at >= 0),
+  local   INTEGER NOT NULL,
+  maker   TEXT NOT NULL CHECK (maker IN ('auto', 'automation', 'person', 'agent')),
+  by_kind TEXT CHECK (by_kind IN ('wmh', 'name')),
+  by_id   TEXT CHECK (length(by_id) = 26),
+  objects INTEGER NOT NULL CHECK (objects >= 0),
+  note_id TEXT CHECK (length(note_id) = 26),
+  note_n  INTEGER CHECK (note_n >= 1),
+  CHECK ((maker = 'auto') = (by_kind IS NULL)),
+  CHECK ((by_kind IS NULL) = (by_id IS NULL)),
+  CHECK ((note_id IS NULL) = (note_n IS NULL))
+) STRICT;
+
+-- ほかの場所へ書いたもの。日時は、操作のもの
+CREATE TABLE copies(
+  op_id TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  kind  TEXT NOT NULL CHECK (kind IN ('backup', 'export')),
+  place TEXT NOT NULL CHECK (length(place) > 0)
 ) STRICT;
 
 CREATE TABLE operations(
@@ -143,6 +169,8 @@ CREATE TRIGGER basis_late BEFORE INSERT ON basis
 WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.item AND op_id <> NEW.op_id)
 BEGIN SELECT RAISE(ABORT, '元は、作るときにだけ決められる'); END;
 CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
+BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
+CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER scope_changes_fixed BEFORE UPDATE ON scope_changes
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;

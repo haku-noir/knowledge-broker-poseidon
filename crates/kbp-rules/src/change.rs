@@ -19,6 +19,7 @@ names! {
         ActorAdd = "actor add",
         ActorLink = "actor link",
         Capture = "capture",
+        BackupCreate = "backup create",
     }
     /// 経路
     Channel {

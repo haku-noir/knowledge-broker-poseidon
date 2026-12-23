@@ -118,7 +118,7 @@ pub(crate) fn changes(
     Ok(read()?)
 }
 
-fn unsigned(row: &Row, at: usize) -> Result<u64, StoreError> {
+pub(crate) fn unsigned(row: &Row, at: usize) -> Result<u64, StoreError> {
     let value: i64 = row.get(at)?;
     value.try_into().map_err(|_| broken())
 }

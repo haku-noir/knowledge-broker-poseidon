@@ -64,6 +64,11 @@ reasons! {
     Resync,
     /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
     NumbersRunOut,
+    /// 控えをほかの場所へ写すのは、人だけ
+    CopyNeedsPerson,
+    /// 控えを写す先に使えない
+    BadPlace,
+    BackupNotFound,
 }
 
 impl Reason {
@@ -135,6 +140,17 @@ impl Reason {
                 Some(33),
                 "控えの場所の記録を書けないまま、使ってよい番号の上限に届いた。書けるようにしてから送り直す",
             ),
+            Self::CopyNeedsPerson => (
+                NeedsPerson,
+                Some(37),
+                "控えをほかの場所へ書けるのは、人が本人として行うときだけ",
+            ),
+            Self::BadPlace => (
+                InvalidInput,
+                None,
+                "控えを写す先は、KBPのフォルダの外にある、今あるフォルダの絶対パスで渡す",
+            ),
+            Self::BackupNotFound => (NotFound, None, "その控えはないか、開けない"),
         }
     }
 

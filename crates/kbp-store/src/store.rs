@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{Actors, By, Caller};
+use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
@@ -34,8 +35,6 @@ pub(crate) const APPLICATION_ID: i32 = 0x4b42_5064;
 
 /// DBのファイルの名前
 const DB: &str = "kbp.sqlite3";
-/// 控えと、控えの後の記録を置くフォルダの名前
-const BACKUPS: &str = "backups";
 /// 作っている途中のDBの名前の、世代の前の部分
 const UNFINISHED: &str = "kbp.sqlite3.init-";
 
@@ -66,20 +65,32 @@ impl Now<'_> {
 /// 一つの領域の保存先。作っただけでは、何も開かない
 #[derive(Debug, Clone)]
 pub struct Store {
-    space: Space,
-    folder: PathBuf,
+    pub(crate) space: Space,
+    pub(crate) folder: PathBuf,
     db: PathBuf,
+    pub(crate) backups: PathBuf,
     wait: Duration,
+    pub(crate) keep_days: u32,
+    pub(crate) local: fn(Time) -> Local,
 }
 
 impl Store {
-    pub fn new(root: &DataRoot, space: &Space, settings: &Settings) -> Self {
+    /// `local` は、時刻を、PCの時刻の暦の日時に直すもの。控えの日と月を数えるのに使う
+    pub fn new(
+        root: &DataRoot,
+        space: &Space,
+        settings: &Settings,
+        local: fn(Time) -> Local,
+    ) -> Self {
         let folder = root.path().join(space.name()).join("ocean");
         Self {
             space: space.clone(),
             db: folder.join(DB),
+            backups: folder.join("backups"),
             folder,
             wait: settings.lock_wait.min(MAX_WAIT),
+            keep_days: settings.backup_keep_days,
+            local,
         }
     }
 
@@ -111,14 +122,14 @@ impl Store {
             Ok(Some(reply)) => return Ok(Done::Replayed(reply)),
         }
         let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
-        self.remove_unfinished()?;
+        remove_unfinished(&self.folder, UNFINISHED)?;
         self.create(&generation.to_string(), deadline, |tx| {
             apply(tx, request, &key, by, outcome, Some(settings)).map(|(reply, _)| reply)
         })
         .map(Done::Applied)
         .inspect_err(|_| {
             // 残っても次の `init` が消すので、元の失敗を伝える
-            let _ = self.remove_unfinished();
+            let _ = remove_unfinished(&self.folder, UNFINISHED);
         })
     }
 
@@ -215,29 +226,38 @@ impl Store {
         })
     }
 
+    /// 鍵を取って、書く接続を開く
+    pub(crate) fn hold(&self) -> Result<(Lock, Connection), StoreError> {
+        if !exists(&self.folder)? {
+            return Err(StoreError::Missing);
+        }
+        let deadline = self.deadline();
+        let lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
+        #[cfg(test)]
+        crate::stop::at("change:locked");
+        Ok((lock, self.open_to_write(deadline)?))
+    }
+
     /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
     ///
-    /// `work` が厳しくした分と、使ってよい番号の上限は、確定の前に、控えの後の記録へ書く
+    /// その日の最初の変更なら、先に控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
+    /// 確定の前に、控えの後の記録へ書く
     fn locked<T>(
         &self,
         op: Ulid,
         at: Time,
         work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
     ) -> Result<(T, Vec<Warning>), ChangeError> {
-        if !exists(&self.folder)? {
-            return Err(StoreError::Missing.into());
-        }
-        let deadline = self.deadline();
-        let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
-        #[cfg(test)]
-        crate::stop::at("change:locked");
-        let mut conn = self.open_to_write(deadline)?;
+        let (_lock, mut conn) = self.hold()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(test)]
         crate::stop::at("change:begun");
-        let backups = self.folder.join(BACKUPS);
-        let fresh = || derived_id(at, "after", op);
-        let mut after = After::ready(&tx, &backups, self.space.name(), at, false, fresh)?;
+        let due = self.backup_due(at);
+        let mut after = After::ready(&tx, self, op, at, due)?;
+        // 控えは、別の接続で、この変更の前の内容を読む
+        if due && self.back_up_today(op, at, after.note()).is_err() {
+            after.warnings.push(Warning::BackupFailed);
+        }
         let (done, tightened) = work(&tx)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
@@ -269,7 +289,7 @@ impl Store {
         self.read_until(self.deadline(), |tx| changes(tx, after, kinds, limit))
     }
 
-    fn deadline(&self) -> Instant {
+    pub(crate) fn deadline(&self) -> Instant {
         Instant::now() + self.wait
     }
 
@@ -381,29 +401,28 @@ impl Store {
             }
         }
     }
+}
 
-    /// 途中で落ちた `init` が残したファイルを消す。鍵を持って呼ぶ
-    fn remove_unfinished(&self) -> Result<(), StoreError> {
-        for entry in fs::read_dir(&self.folder)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let ours = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(UNFINISHED)?.split_at_checked(26))
-                .is_some_and(|(generation, end)| {
-                    Ulid::parse(generation).is_some()
-                        && ["", "-journal", "-wal", "-shm"].contains(&end)
-                });
-            if ours {
-                fs::remove_file(entry.path())?;
-            }
+/// 途中で落ちたときに残した、`start` にIDを付けた名前のファイルを消す。鍵を持って呼ぶ
+pub(crate) fn remove_unfinished(folder: &Path, start: &str) -> Result<(), StoreError> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(start)?.split_at_checked(26))
+            .is_some_and(|(generation, end)| {
+                Ulid::parse(generation).is_some() && ["", "-journal", "-wal", "-shm"].contains(&end)
+            });
+        if ours {
+            fs::remove_file(entry.path())?;
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// 操作から決まるID。送り直しても、同じ時刻なら同じになる
-fn derived_id(at: Time, what: &str, op: Ulid) -> Ulid {
+pub(crate) fn derived_id(at: Time, what: &str, op: Ulid) -> Ulid {
     let hash = Sha256::digest(format!("{what} {op}"));
     let low = hash[..10]
         .iter()
@@ -411,16 +430,16 @@ fn derived_id(at: Time, what: &str, op: Ulid) -> Ulid {
     Ulid::from_bits(u128::from(at.0 & 0xffff_ffff_ffff) << 80 | low)
 }
 
-fn unavailable(why: &str) -> StoreError {
+pub(crate) fn unavailable(why: &str) -> StoreError {
     StoreError::Unavailable(why.into())
 }
 
-fn exists(path: &Path) -> Result<bool, StoreError> {
+pub(crate) fn exists(path: &Path) -> Result<bool, StoreError> {
     Ok(fs::exists(path)?)
 }
 
 /// SQLiteのファイルの先頭の100バイト。ファイルがなければ空
-fn read_header(path: &Path) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn read_header(path: &Path) -> Result<Vec<u8>, StoreError> {
     let mut header = Vec::new();
     match File::open(path) {
         Ok(file) => file.take(100).read_to_end(&mut header)?,
@@ -431,7 +450,7 @@ fn read_header(path: &Path) -> Result<Vec<u8>, StoreError> {
 }
 
 /// 先頭だけを見て、KBPの、扱える形のDBかを確かめる
-fn check_header(header: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn check_mark(header: &[u8]) -> Result<(), StoreError> {
     let number = |at: usize| {
         let bytes = header.get(at..at + 4)?.try_into().ok()?;
         Some(i32::from_be_bytes(bytes))
@@ -442,12 +461,16 @@ fn check_header(header: &[u8]) -> Result<(), StoreError> {
     {
         return Err(unavailable("KBPのDBではない"));
     }
-    check_version(number(60).unwrap_or_default().into())?;
-    // 読み方と書き方の版。2がWAL
-    if header[18..20] != [2, 2] {
-        return Err(unavailable("DBがWALを使っていない"));
+    check_version(number(60).unwrap_or_default().into())
+}
+
+/// 原本は、WALも使っている。読み方と書き方の版の2がWAL
+fn check_header(header: &[u8]) -> Result<(), StoreError> {
+    check_mark(header)?;
+    match header[18..20] == [2, 2] {
+        true => Ok(()),
+        false => Err(unavailable("DBがWALを使っていない")),
     }
-    Ok(())
 }
 
 fn check_version(found: i64) -> Result<(), StoreError> {
@@ -460,7 +483,7 @@ fn check_version(found: i64) -> Result<(), StoreError> {
 }
 
 /// 開いた後に、WALも含めた今の内容で確かめる
-fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreError> {
+pub(crate) fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreError> {
     let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
     if pragma("application_id")? != i64::from(APPLICATION_ID) {
         return Err(unavailable("KBPのDBではない"));
@@ -520,7 +543,7 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn set_journal_mode(conn: &Connection, mode: &str) -> Result<(), StoreError> {
+pub(crate) fn set_journal_mode(conn: &Connection, mode: &str) -> Result<(), StoreError> {
     let now: String = conn.pragma_update_and_check(None, "journal_mode", mode, |r| r.get(0))?;
     if now == mode {
         return Ok(());

@@ -21,12 +21,12 @@ fn file(root: &Path) -> PathBuf {
     folder(root).join("backups").join("after.jsonl")
 }
 
-fn read(root: &Path) -> Read {
+pub fn read(root: &Path) -> Read {
     Read::open(&file(root)).unwrap().expect("記録を読めない")
 }
 
 /// すべての行。途中に読めない行があれば失敗
-fn lines(root: &Path) -> Vec<Line> {
+pub fn lines(root: &Path) -> Vec<Line> {
     read(root).lines().expect("途中の行が壊れている")
 }
 
@@ -203,7 +203,7 @@ fn kbp_34_stopped_anywhere_the_record_is_ahead_of_the_database() {
     std::thread::scope(|scope| {
         for lost in [None, Some("missing"), Some("broken")] {
             for point in POINTS.iter().filter(|own| {
-                let used = !own.starts_with("claim:") && !own.starts_with("init:");
+                let used = own.starts_with("change:") || own.starts_with("note:");
                 used && (**own != "note:aside" || lost == Some("broken"))
                     && (lost.is_some() || !["note:ready", "note:placed"].contains(own))
             }) {
@@ -341,11 +341,12 @@ fn kbp_33_no_number_is_used_without_a_record() {
     let root = made(&dir, "root");
     let store = patient(&root);
     fs::write(folder(&root).join("backups"), "フォルダではない").unwrap();
+    let both = [Warning::NoteFailed, Warning::BackupFailed];
     let entry = obj(Kind::Entry, 1);
-    assert_eq!(done(&store, vec![make(entry)]).warnings, FAILED);
+    assert_eq!(done(&store, vec![make(entry)]).warnings, both);
     assert_eq!(
         done(&store, tighten([(entry, deny(&["agy"]))])).warnings,
-        FAILED
+        both
     );
     let refused = Err(ChangeError::Refused(Reason::NumbersRunOut.into()));
     assert_eq!(change(&store, fresh(), vec![make(version(1))]), refused);

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::{broken, id_or_none, write};
 use crate::config::sync_folder;
+use crate::store::{Store, derived_id};
 use crate::value::{ai_text, read_ai};
 use crate::{ChangeError, StoreError, Warning};
 
@@ -49,7 +50,7 @@ pub(crate) struct Head {
     /// この記録を始めたときに、DBが覚えていた記録。始めた操作が確定しなかったときに、続きから使う
     before: Option<Ulid>,
     /// KBPがほかの場所へ写したものなら、その日時
-    copied_at: Option<u64>,
+    pub(crate) copied_at: Option<u64>,
 }
 
 impl Head {
@@ -275,26 +276,25 @@ pub(crate) struct After<'a> {
 
 impl<'a> After<'a> {
     /// 変更の初めに、記録を使えるようにし、前に書けなかった分を足す。書けなくても、知らせて続ける。
-    /// `whole` なら、途中の行まで調べる。`fresh` は、新しく始めるときのID
+    /// `whole` なら、途中の行まで調べる
     pub(crate) fn ready(
         tx: &'a Transaction<'a>,
-        folder: &Path,
-        space: &str,
+        store: &Store,
+        op: Ulid,
         at: Time,
         whole: bool,
-        fresh: impl FnOnce() -> Ulid,
     ) -> Result<Self, StoreError> {
         let known = known(tx)?;
         let mut own = Self {
             tx,
-            path: folder.join(AFTER),
+            path: store.backups.join(AFTER),
             at,
             read: None,
             warnings: Vec::new(),
         };
         let late = own.unwritten()?;
         let whole = whole || late.is_some();
-        match own.open(&known, space, whole, fresh) {
+        match own.open(&known, store.space.name(), whole, op) {
             Ok((read, restarted)) => {
                 own.read = Some(read);
                 if restarted {
@@ -320,13 +320,7 @@ impl<'a> After<'a> {
 
     /// 記録を開く。使い続けているものでなければ、今あるものをよけて、新しく始める。
     /// 二つ目は、前の記録が失われたか
-    fn open(
-        &self,
-        known: &Known,
-        space: &str,
-        whole: bool,
-        fresh: impl FnOnce() -> Ulid,
-    ) -> io::Result<(Read, bool)> {
+    fn open(&self, known: &Known, space: &str, whole: bool, op: Ulid) -> io::Result<(Read, bool)> {
         let folder = self.path.parent().ok_or(ErrorKind::NotFound)?;
         fs::create_dir_all(folder)?;
         let place = place(folder)?;
@@ -352,7 +346,7 @@ impl<'a> After<'a> {
             }
         }
         let head = Head {
-            id: fresh(),
+            id: derived_id(self.at, "after", op),
             space: space.to_owned(),
             place,
             before: known.id,
@@ -373,6 +367,29 @@ impl<'a> After<'a> {
         let whole = (head.text() + &last.text()).into_bytes();
         self.replace(&whole)?;
         Ok((Read { head, last, whole }, exists || known.id.is_some()))
+    }
+
+    /// 記録の番号と、最後の行。控えに書いておく
+    pub(crate) fn note(&self) -> Option<(Ulid, u64)> {
+        let read = self.read.as_ref()?;
+        Some((read.head.id, read.last.n))
+    }
+
+    /// 控えと一緒に写すもの。見出しに、写した日時を入れる
+    pub(crate) fn copied(&self) -> Option<Vec<u8>> {
+        let read = self.read.as_ref()?;
+        let head = Head {
+            copied_at: Some(self.at.0),
+            ..read.head.clone()
+        };
+        let rest = read.whole.split_inclusive(|b| *b == b'\n').skip(1);
+        Some(
+            [head.text().as_bytes()]
+                .into_iter()
+                .chain(rest)
+                .collect::<Vec<_>>()
+                .concat(),
+        )
     }
 
     /// 今の記録を、まだない名前に変える
