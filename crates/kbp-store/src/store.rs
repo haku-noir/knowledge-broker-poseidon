@@ -2,15 +2,25 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kbp_rules::actors::{Actors, Caller};
+use kbp_rules::change::{EventKind, Outcome, Request};
+use kbp_rules::ids::Ulid;
+use kbp_rules::reason::Reason;
+use kbp_rules::setup::First;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use serde_json::Value;
 
-use crate::config::{DataRoot, MAX_WAIT, Space, sync_folder};
+use crate::change::{Key, apply, read_actors, seen};
+use crate::changes::{Changes, Position, changes, position};
+use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
-use crate::{SCHEMA_VERSION, Settings, StoreError};
+use crate::schema::schema;
+use crate::{ChangeError, Done, SCHEMA_VERSION, Settings, StoreError};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -20,16 +30,6 @@ pub(crate) const APPLICATION_ID: i32 = 0x4b42_5064;
 const DB: &str = "kbp.sqlite3";
 /// 作っている途中のDBの名前の、世代の前の部分
 const UNFINISHED: &str = "kbp.sqlite3.init-";
-
-const SCHEMA: &str = "
-CREATE TABLE meta(
-  one            INTEGER PRIMARY KEY CHECK (one = 1),
-  space          TEXT NOT NULL CHECK (length(space) > 0),
-  schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-  generation     TEXT NOT NULL
-                 CHECK (length(generation) = 26 AND generation NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*')
-) STRICT;
-";
 
 /// 一つの領域の保存先。作っただけでは、何も開かない
 #[derive(Debug, Clone)]
@@ -51,33 +51,111 @@ impl Store {
         }
     }
 
-    /// DBを作る。`generation` は、最初の世代のULID
-    pub fn init(&self, generation: &str) -> Result<(), StoreError> {
-        if !is_ulid(generation) {
-            return Err(StoreError::Internal("世代がULIDではない".into()));
-        }
-        fs::create_dir_all(&self.folder)?;
+    /// DBを作り、最初の人も一緒に保存する。`generation` は最初の世代、`settings` は、
+    /// 先に `claim_data_root` が `cosmos.toml` にしたこと。
+    ///
+    /// DBがもうあるときは、同じ操作の再送なら最初の返事を返し、ほかは `AlreadyExists` で断る
+    pub fn init(
+        &self,
+        generation: Ulid,
+        ids: &mut dyn FnMut() -> Ulid,
+        request: &Request,
+        input: &Value,
+        first: &First,
+        settings: CosmosFile,
+    ) -> Result<Done, ChangeError> {
+        let named = request.given.named()?;
+        named.for_init()?;
+        let key = Key::new(request, &named, None, input);
+        fs::create_dir_all(&self.folder).map_err(StoreError::from)?;
         let deadline = self.deadline();
         let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
         #[cfg(test)]
         crate::stop::at("init:locked");
-        match self.read_until(deadline, |_| Ok(())) {
-            Err(StoreError::Missing) => {}
+        match self.read_until(deadline, |tx| seen(tx, request.op, &key)) {
+            Err(ChangeError::Store(StoreError::Missing)) => {}
             Err(error) => return Err(error),
-            Ok(()) => return Err(StoreError::AlreadyExists),
+            Ok(None) => return Err(StoreError::AlreadyExists.into()),
+            Ok(Some(reply)) => return Ok(Done::Replayed(reply)),
         }
+        let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
         self.remove_unfinished()?;
-        self.create(generation, deadline).inspect_err(|_| {
+        self.create(&generation.to_string(), deadline, |tx| {
+            apply(tx, request, &key, by, outcome, Some(settings))
+        })
+        .map(Done::Applied)
+        .map_err(|error| {
             // 残っても次の `init` が消すので、元の失敗を伝える
             let _ = self.remove_unfinished();
+            error.into()
         })
     }
 
-    /// DBの世代。控えから戻すと変わる
-    pub fn generation(&self) -> Result<String, StoreError> {
-        self.read_until(self.deadline(), |tx| {
-            Ok(tx.query_row("SELECT generation FROM meta", [], |r| r.get(0))?)
-        })
+    /// 一つの変更。鍵と書き込みの権利を取り、`decide` が今の状態から決めた結果を、全部
+    /// 保存するか、何も保存しない（KBP-4）。同じ操作の再送には、`decide` を呼ばずに
+    /// 最初の返事を返す（KBP-5）。
+    ///
+    /// `input` は、入力の内容。発端、経路、会話の値、秘密ではないと確かめた印、WMHで確かめた
+    /// 種別は、送り直すときに変わり得るので入れない
+    pub fn change(
+        &self,
+        request: &Request,
+        input: &Value,
+        decide: impl FnOnce(&Actors, &Caller) -> Result<Outcome, Reason>,
+    ) -> Result<Done, ChangeError> {
+        let named = request.given.named()?;
+        if !exists(&self.folder)? {
+            return Err(StoreError::Missing.into());
+        }
+        let deadline = self.deadline();
+        let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
+        #[cfg(test)]
+        crate::stop::at("change:locked");
+        let mut conn = self.open_to_write(deadline)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        #[cfg(test)]
+        crate::stop::at("change:begun");
+        let mut actors = read_actors(&tx)?;
+        let caller = actors.caller(named, request.checked)?;
+        let key = Key::new(request, &caller.named, Some(caller.by), input);
+        if let Some(reply) = seen(&tx, request.op, &key)? {
+            return Ok(Done::Replayed(reply));
+        }
+        let mut outcome = actors.begin(&caller, request)?;
+        let decided = decide(&actors, &caller)?;
+        outcome.changes.extend(decided.changes);
+        outcome.items.extend(decided.items);
+        #[cfg(test)]
+        crate::stop::at("change:decided");
+        let reply = apply(&tx, request, &key, caller.by, outcome, None)?;
+        #[cfg(test)]
+        crate::stop::at("change:applied");
+        tx.commit().map_err(StoreError::from)?;
+        #[cfg(test)]
+        crate::stop::at("change:committed");
+        Ok(Done::Applied(reply))
+    }
+
+    /// 担当の一覧。WMHで種別を確かめる要があるかも、これで分かる
+    pub fn actors(&self) -> Result<Actors, StoreError> {
+        self.read_until(self.deadline(), |tx| read_actors(tx))
+    }
+
+    /// 今の位置。全体を読む前に取っておくと、読んでいる間の変化を落とさない
+    pub fn position(&self) -> Result<Position, StoreError> {
+        self.read_until(self.deadline(), |tx| position(tx))
+    }
+
+    /// `after` の後の変化。`kinds` にない種類は返さないが、返す位置はその先まで進む
+    pub fn changes(
+        &self,
+        after: Position,
+        kinds: &[EventKind],
+        limit: NonZeroU32,
+    ) -> Result<Changes, ChangeError> {
+        self.read_until(self.deadline(), |tx| changes(tx, after, kinds, limit))
     }
 
     fn deadline(&self) -> Instant {
@@ -88,18 +166,31 @@ impl Store {
     ///
     /// DBの本体、WAL、ジャーナルは、どんな形のDBでも変えない。先頭を見て、
     /// 知らない形なら開かない。開くときも読むだけの接続にし、閉じるときにWALを反映しない
-    fn read_until<T>(
+    pub(crate) fn read_until<T, E: From<StoreError>>(
         &self,
         deadline: Instant,
-        read: impl FnOnce(&Transaction) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+        read: impl FnOnce(&Transaction) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.check_files()?;
         let mut conn = connect(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY, deadline)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        let tx = conn.transaction()?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(StoreError::from)?;
+        let tx = conn.transaction().map_err(StoreError::from)?;
         // 新しい形にした変更が、まだWALにだけあることもある
         check_form(&tx, &self.space)?;
         read(&tx)
+    }
+
+    /// 書く接続を開く。鍵を持って呼ぶ。形を確かめ終わるまでは、読むときと同じく何も変えない
+    fn open_to_write(&self, deadline: Instant) -> Result<Connection, StoreError> {
+        self.check_files()?;
+        let conn = connect(&self.db, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
+        let keep_wal = |on| conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, on);
+        keep_wal(true)?;
+        check_form(&conn, &self.space)?;
+        configure(&conn)?;
+        keep_wal(false)?;
+        Ok(conn)
     }
 
     /// 開く前に、ファイルだけを見て確かめる
@@ -123,7 +214,12 @@ impl Store {
     }
 
     /// 別の名前で最後まで作ってから、DBの名前に変える。途中で落ちても、DBの名前では何も残らない
-    fn create(&self, generation: &str, deadline: Instant) -> Result<(), StoreError> {
+    fn create<T>(
+        &self,
+        generation: &str,
+        deadline: Instant,
+        fill: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let unfinished = self.folder.join(format!("{UNFINISHED}{generation}"));
         File::create_new(&unfinished)?;
         #[cfg(test)]
@@ -135,11 +231,12 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(&schema())?;
         tx.execute(
             "INSERT INTO meta(one, space, schema_version, generation) VALUES (1, ?1, ?2, ?3)",
             (self.space.name(), SCHEMA_VERSION, generation),
         )?;
+        let filled = fill(&tx)?;
         #[cfg(test)]
         crate::stop::at("init:written");
         tx.commit()?;
@@ -164,9 +261,13 @@ impl Store {
         sync_folder(&self.folder)?;
         #[cfg(test)]
         crate::stop::at("init:placed");
-        match self.generation()? == generation {
-            true => Ok(()),
-            false => Err(unavailable("作ったDBに、別のDBの内容が混ざった")),
+        // もう置いたので、確かめられないだけの失敗を `busy` とは返さない
+        match self.position() {
+            Ok(found) if found.generation.to_string() == generation => Ok(filled),
+            Ok(_) => Err(unavailable("作ったDBに、別のDBの内容が混ざった")),
+            Err(_) => Err(unavailable(
+                "作ったDBを確かめられない。もう作れているかもしれない",
+            )),
         }
     }
 
@@ -179,7 +280,8 @@ impl Store {
                 .to_str()
                 .and_then(|name| name.strip_prefix(UNFINISHED)?.split_at_checked(26))
                 .is_some_and(|(generation, end)| {
-                    is_ulid(generation) && ["", "-journal", "-wal", "-shm"].contains(&end)
+                    Ulid::parse(generation).is_some()
+                        && ["", "-journal", "-wal", "-shm"].contains(&end)
                 });
             if ours {
                 fs::remove_file(entry.path())?;
@@ -191,15 +293,6 @@ impl Store {
 
 fn unavailable(why: &str) -> StoreError {
     StoreError::Unavailable(why.into())
-}
-
-/// 大文字の26文字で、128ビットに収まるか
-fn is_ulid(text: &str) -> bool {
-    text.len() == 26
-        && text.as_bytes()[0] <= b'7'
-        && text
-            .bytes()
-            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
 }
 
 fn exists(path: &Path) -> Result<bool, StoreError> {
@@ -249,7 +342,7 @@ fn check_version(found: i64) -> Result<(), StoreError> {
 /// 開いた後に、WALも含めた今の内容で確かめる
 fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreError> {
     let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
-    if pragma("application_id")? != APPLICATION_ID.into() {
+    if pragma("application_id")? != i64::from(APPLICATION_ID) {
         return Err(unavailable("KBPのDBではない"));
     }
     check_version(pragma("user_version")?)?;
@@ -266,7 +359,7 @@ fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreError> {
         })?;
     match rows.as_slice() {
         [(1, found, version, generation)]
-            if *version == i64::from(SCHEMA_VERSION) && is_ulid(generation) =>
+            if *version == i64::from(SCHEMA_VERSION) && Ulid::parse(generation).is_some() =>
         {
             match found == space.name() {
                 true => Ok(()),

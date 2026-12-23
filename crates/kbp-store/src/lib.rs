@@ -1,12 +1,16 @@
-//! 原本のDBを作る所と開く所、場所と設定、変更の鍵を受け持つ部品（docs/detail.md 2章）。
+//! 原本のDBを作る所と開く所、場所と設定、一つの変更をまとめて保存する所、変化を読む所
+//! （docs/detail.md 2章・3章）。
 //!
 //! 環境変数は読まない。場所は、呼ぶ側が値で渡す。
 
 #![forbid(unsafe_code)]
 
+mod change;
+mod changes;
 mod config;
 mod error;
 mod lock;
+mod schema;
 mod store;
 
 #[cfg(test)]
@@ -17,6 +21,8 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+pub use change::{ChangeError, Done, Reply};
+pub use changes::{Changes, Position, Recorded};
 pub use config::{
     ConfigError, CosmosFile, DataRoot, Places, Settings, Space, claim_data_root, data_root,
     settings,

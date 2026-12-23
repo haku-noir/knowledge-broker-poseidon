@@ -1,16 +1,17 @@
 //! 決めた所に着いたときに、プロセスを待たせるか、割り込みを行う。試験のビルドだけにある。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 
 type Action = Box<dyn FnOnce()>;
 
 thread_local! {
     static INTERRUPT: RefCell<Option<(&'static str, Action)>> = const { RefCell::new(None) };
+    static PART: Cell<u32> = const { Cell::new(0) };
 }
 
 /// 止められる所のすべて。試験は、この一覧を順に試す
-pub const POINTS: [&str; 10] = [
+pub const POINTS: [&str; 15] = [
     "claim:written",
     "claim:placed",
     "init:locked",
@@ -21,6 +22,11 @@ pub const POINTS: [&str; 10] = [
     "init:ready",
     "init:checked",
     "init:placed",
+    "change:locked",
+    "change:begun",
+    "change:decided",
+    "change:applied",
+    "change:committed",
 ];
 /// 止める所の名前を渡す環境変数
 pub const STOP_AT: &str = "KBP_STORE_TEST_STOP_AT";
@@ -32,6 +38,12 @@ pub fn interrupt(point: &'static str, action: impl FnOnce() + 'static) {
     INTERRUPT.set(Some((point, Box::new(action))));
 }
 
+/// 変更を一つ書く前。`change:part:<何番目か>` で止められる
+pub fn part() {
+    PART.set(PART.get() + 1);
+    stop_at(&format!("change:part:{}", PART.get()));
+}
+
 /// 頼まれた割り込みを行う。`point` で止めるように頼まれていれば、合図を出し、
 /// 強制終了されるまで待つ
 pub fn at(point: &str) {
@@ -40,6 +52,10 @@ pub fn at(point: &str) {
         let (_, action) = INTERRUPT.take().unwrap();
         action();
     }
+    stop_at(point);
+}
+
+fn stop_at(point: &str) {
     if std::env::var(STOP_AT).is_ok_and(|p| p == point) {
         println!("{REACHED}");
         std::io::stdout().flush().unwrap();

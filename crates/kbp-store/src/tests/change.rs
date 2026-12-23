@@ -1,0 +1,632 @@
+//! 一つの変更と、変化を読む所の試験。判断は `kbp-rules` のものを使う。
+
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kbp_rules::actors::{ActorKind, By, Claim, Given, Name};
+use kbp_rules::change::{Change, Channel, EventKind, Operation, Outcome, Request, Source};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::reason::Reason;
+use kbp_rules::setup::{Checked, First, Link, NewActor, add, link};
+use kbp_rules::visibility::{Provider, Reader};
+use rusqlite::types::Value as Cell;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::{ChangeError, Done, Position, Reply};
+
+type Changed = Result<Done, ChangeError>;
+
+const OWNER: &str = "架空の持ち主";
+/// 送り直す操作のID
+const OP: &str = "01QAP8QZ00NT9TMWC8GWBJWW7E";
+const OWNER_AT_WMH: &str = "01QAP30VM0M9AH7HZ0YVNAG2HK";
+const AUTOMATION: &str = "01QAP386009DMAPE27ZVD7TV32";
+
+/// ほかのプロセスとも重ならないID
+fn fresh() -> Ulid {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let time = (now.as_millis() & 0xffff_ffff_ffff) << 80;
+    let process = u128::from(std::process::id()) << 32;
+    Ulid::from_bits(time | process | u128::from(COUNT.fetch_add(1, Ordering::Relaxed)))
+}
+
+fn id(text: &str) -> Ulid {
+    Ulid::parse(text).unwrap()
+}
+
+fn name(text: &str) -> Name {
+    Name::new(text).unwrap()
+}
+
+fn owner() -> Claim {
+    Claim::Name(name(OWNER))
+}
+
+fn at_wmh() -> Claim {
+    Claim::Wmh(id(OWNER_AT_WMH))
+}
+
+fn request(operation: Operation, by: Option<Claim>) -> Request {
+    Request {
+        op: fresh(),
+        operation,
+        given: Given {
+            actor_arg: by,
+            ..Given::default()
+        },
+        checked: None,
+        channel: Channel::Cli,
+        source: Some(Source::parse("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5").unwrap()),
+        at: Time(1_797_000_000_000),
+    }
+}
+
+fn init_with(store: &Store, generation: &str, op: Ulid) -> Changed {
+    let request = Request {
+        op,
+        ..request(Operation::Init, None)
+    };
+    let (first, input) = (First::Name(name(OWNER)), json!({"admin_name": OWNER}));
+    let made = CosmosFile::Created;
+    store.init(id(generation), &mut fresh, &request, &input, &first, made)
+}
+
+/// 毎回、新しい操作として作る
+pub fn init(store: &Store, generation: &str) -> Result<(), StoreError> {
+    match init_with(store, generation, fresh()) {
+        Ok(Done::Applied(_)) => Ok(()),
+        Err(ChangeError::Store(error)) => Err(error),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn add_name(store: &Store, request: &Request, own: &str, kind: ActorKind) -> Changed {
+    let new = NewActor::Name(name(own), kind);
+    store.change(request, &json!({"name": own}), |actors, caller| {
+        add(&mut fresh, request, actors, caller, &new)
+    })
+}
+
+fn add_by(store: &Store, by: Claim, own: &str) -> Changed {
+    let request = request(Operation::ActorAdd, Some(by));
+    add_name(store, &request, own, ActorKind::Agent)
+}
+
+/// DBがどんな形でも、変更を試みる
+pub fn attempt(store: &Store) -> Result<(), StoreError> {
+    match add_by(store, owner(), "架空の担当") {
+        Err(ChangeError::Store(error)) => Err(error),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 持ち主の名前を、WMHのActorに結ぶ最初の `actor link`
+fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
+    let request = Request {
+        op,
+        ..request(Operation::ActorLink, Some(by))
+    };
+    let checked = |own, kind| Checked {
+        id: id(own),
+        kind: Some(kind),
+    };
+    let own = Link {
+        name: name(OWNER),
+        to: checked(OWNER_AT_WMH, ActorKind::Person),
+        automation: Some(checked(AUTOMATION, ActorKind::Automation)),
+    };
+    let input = json!({"name": OWNER, "to": OWNER_AT_WMH, "automation": AUTOMATION});
+    store.change(&request, &input, |actors, caller| {
+        link(&request, actors, caller, &own)
+    })
+}
+
+/// 何も変えない操作。頼みだけが残る
+fn capture(store: &Store, request: &Request, input: &Value) -> Changed {
+    store.change(request, input, |_, _| Ok(Outcome::default()))
+}
+
+fn applied(changed: Changed) -> Reply {
+    match changed {
+        Ok(Done::Applied(reply)) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn refused(reason: Reason) -> Changed {
+    Err(ChangeError::Refused(reason))
+}
+
+/// すべての表の、すべての行
+fn dump(store: &Store) -> Vec<String> {
+    let read = |conn: &rusqlite::Transaction| -> Result<_, StoreError> {
+        let mut all = Vec::new();
+        for table in ["meta", "operations", "texts", "actors", "events"] {
+            let mut rows = conn.prepare(&format!("SELECT * FROM {table}"))?;
+            let count = rows.column_count();
+            let rows = rows.query_map([], |row| {
+                let cells = (0..count).map(|at| row.get::<_, Cell>(at));
+                cells.collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            all.extend(rows.map(|row| format!("{table} {:?}", row.unwrap())));
+        }
+        Ok(all)
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    store.read_until(deadline, read).unwrap()
+}
+
+/// 子のプロセスで行うこと。`link` は最初の結びつけ、ほかは、同じ操作の再送と違う操作を重ねる
+pub fn child(store: &Store, task: &str) {
+    if task == "link" {
+        println!("result={:?}", first_link(store, id(OP), owner()));
+        return;
+    }
+    for at in 0..8 {
+        let shared = Request {
+            op: id(OP),
+            ..request(Operation::ActorAdd, Some(owner()))
+        };
+        let same = add_name(store, &shared, "共に足す担当", ActorKind::Agent);
+        println!("same={}", matches!(same, Ok(Done::Applied(_))));
+        assert!(same.is_ok(), "{same:?}");
+        applied(add_by(store, owner(), &format!("担当{task}の{at}")));
+    }
+    println!("finished");
+}
+
+/// KBP-4。断られた変更と、途中まで書いてから当てられなくなった変更は、操作IDも残さない
+#[test]
+fn kbp_4_a_change_that_fails_leaves_nothing() {
+    let dir = TempDir::new("fails");
+    let store = patient(&made(&dir, "root"));
+    let before = dump(&store);
+    let request = request(Operation::ActorAdd, Some(owner()));
+    let taken = add_name(&store, &request, OWNER, ActorKind::Agent);
+    assert_eq!(taken, refused(Reason::AlreadyAdded));
+
+    type Edit = fn(&mut Outcome);
+    let edits: [(&str, Edit); 5] = [
+        ("二度足す", |own| {
+            own.changes.extend(own.changes.clone())
+        }),
+        ("文章がない", |own| drop(own.changes.remove(0))),
+        ("いない担当を結ぶ", |own| {
+            let (name, to) = (fresh(), fresh());
+            own.changes.push(Change::Link { name, to });
+        }),
+        ("いない自動処理", |own| {
+            own.changes.push(Change::Automation(fresh()));
+        }),
+        ("いない担当の変化", |own| {
+            for change in &mut own.changes {
+                if let Change::Event(event) = change {
+                    event.of = fresh();
+                }
+            }
+        }),
+    ];
+    for (what, edit) in edits {
+        let new = NewActor::Name(name("担当"), ActorKind::Agent);
+        let changed = store.change(&request, &json!({}), |actors, caller| {
+            let mut own = add(&mut fresh, &request, actors, caller, &new)?;
+            edit(&mut own);
+            Ok(own)
+        });
+        let internal = matches!(changed, Err(ChangeError::Store(StoreError::Internal(_))));
+        assert!(internal, "{what}: {changed:?}");
+        assert!(dump(&store) == before, "{what}");
+    }
+    applied(add_name(&store, &request, "担当", ActorKind::Agent));
+}
+
+/// KBP-4、KBP-5。最初の `actor link` を、決めた所のすべてで強制終了する。確定の前なら前のまま、
+/// 後なら全部ある。どちらも、同じ名前で送り直せる。直後なら、最初の返事が返る
+#[test]
+fn kbp_4_a_change_stopped_midway_leaves_all_or_nothing() {
+    let dir = TempDir::new("change-stop");
+    let named = POINTS.iter().filter(|point| point.starts_with("change:"));
+    // 変更は、担当2つと変化2つ、自動処理の印、結びつけとその変化の、7つ
+    let parts = (1..=7).map(|at| format!("change:part:{at}"));
+    let points: Vec<String> = named.map(|point| point.to_string()).chain(parts).collect();
+    std::thread::scope(|scope| {
+        for point in points {
+            let root = made(&dir, &point.replace(':', "-"));
+            scope.spawn(move || stop_and_resend(&root, &point));
+        }
+    });
+}
+
+fn stop_and_resend(root: &Path, point: &str) {
+    let store = patient(root);
+    let before = dump(&store);
+    let mut child = Process::start(root, Some(point), Some(("link", "")));
+    child.wait_for(REACHED);
+    child.kill();
+    let left = dump(&store);
+    let done = point == "change:committed";
+    assert_eq!(left == before, !done, "{point}");
+    match first_link(&store, id(OP), owner()) {
+        Ok(Done::Replayed(reply)) if done => {
+            assert_eq!(reply.items.len(), 2);
+            assert!(dump(&store) == left);
+        }
+        Ok(Done::Applied(_)) if !done => {}
+        other => panic!("{point}: {other:?}"),
+    }
+    let (actors, last) = (store.actors().unwrap(), store.position().unwrap().seq);
+    assert_eq!((actors.all.len(), last), (3, 4), "{point}");
+    let own = actors.named(&name(OWNER)).unwrap().by();
+    assert!(actors.same_person(own, By::Wmh(id(OWNER_AT_WMH))));
+    let conn = Connection::open(db(root)).unwrap();
+    let check = |pragma| conn.pragma_query_value(None, pragma, |r| r.get::<_, String>(0));
+    assert_eq!(check("integrity_check").unwrap(), "ok", "{point}");
+}
+
+/// KBP-5。同じ操作には最初の返事を返し、内容、操作、名乗り、読む相手が違えば断る
+#[test]
+fn kbp_5_a_resend_gets_the_first_reply() {
+    let dir = TempDir::new("resend");
+    let root = dir.join("root");
+    let store = patient(&root);
+    // `init` の照合では、もういる最初の人も「いない」とする
+    let op = fresh();
+    let first = applied(init_with(&store, GENERATION, op));
+    assert_eq!(first.settings, Some(CosmosFile::Created));
+    let again = init_with(&store, OTHER_GENERATION, op);
+    assert_eq!(again, Ok(Done::Replayed(first)));
+    assert_eq!(init(&store, GENERATION), Err(StoreError::AlreadyExists));
+
+    applied(add_by(&store, owner(), "担当"));
+    let base = request(Operation::Capture, Some(Claim::Name(name("担当"))));
+    let input = json!({"a": {"b": 1, "c": [1, 2]}, "d": null});
+    let reply = applied(capture(&store, &base, &input));
+    let before = dump(&store);
+    let edited = |edit: fn(&mut Request)| {
+        let mut own = base.clone();
+        edit(&mut own);
+        own
+    };
+    // 環境変数で渡し直しても、発端、経路、時刻が変わっても、同じ操作とみなす
+    let same = edited(|own| {
+        own.given.actor_env = own.given.actor_arg.take();
+        (own.source, own.channel, own.at) = (None, Channel::Screen, Time(9));
+    });
+    let moved = json!({"d": null, "a": {"c": [1, 2], "b": 1}});
+    let changed = json!({"a": {"b": 1, "c": [2, 1]}, "d": null});
+    let others = [
+        edited(|own| own.operation = Operation::ActorAdd),
+        edited(|own| own.given.actor_arg = Some(owner())),
+        edited(|own| own.given.actor_arg = Some(Claim::Thread(own.op))),
+        edited(|own| own.given.reader_arg = Some(claude())),
+    ];
+    for erased in [false, true] {
+        let never = |own: &Request, input: &Value| {
+            store.change(own, input, |_, _| panic!("もう一度判断した"))
+        };
+        assert_eq!(never(&same, &moved), Ok(Done::Replayed(reply.clone())));
+        for other in &others {
+            assert_eq!(
+                never(other, &input),
+                refused(Reason::OpMismatch),
+                "{erased}"
+            );
+        }
+        // 消去で入力の照合値を消した後は、内容を問わない
+        let expected = match erased {
+            false => refused(Reason::OpMismatch),
+            true => Ok(Done::Replayed(reply.clone())),
+        };
+        assert_eq!(never(&base, &changed), expected);
+        if !erased {
+            assert!(dump(&store) == before);
+            let erase = "UPDATE operations SET input = NULL";
+            raw(&root).execute(erase, []).unwrap();
+        }
+    }
+}
+
+fn claude() -> Reader {
+    Reader::Provider(Provider::new("claude").unwrap())
+}
+
+/// KBP-35。再送でも、食い違いと名乗りを先に確かめる。人が受けた返事を、エージェントは受け取れない
+#[test]
+fn kbp_35_the_caller_is_checked_before_a_resend_is_answered() {
+    let dir = TempDir::new("caller-first");
+    let store = patient(&made(&dir, "root"));
+    let mut first = request(Operation::ActorAdd, Some(owner()));
+    first.given.reader_arg = Some(Reader::Human);
+    applied(add_name(&store, &first, "担当", ActorKind::Agent));
+    let resend = |edit: fn(&mut Given)| {
+        let mut own = first.clone();
+        edit(&mut own.given);
+        add_name(&store, &own, "担当", ActorKind::Agent)
+    };
+    assert!(matches!(resend(|_| ()), Ok(Done::Replayed(_))));
+    let other = resend(|own| own.reader_env = Some(claude()));
+    assert_eq!(other, refused(Reason::OtherReader));
+    let other = resend(|own| own.actor_env = Some(Claim::Name(name("担当"))));
+    assert_eq!(other, refused(Reason::OtherActor));
+    let by_env = resend(|own| own.actor_env = own.actor_arg.clone());
+    assert_eq!(by_env, refused(Reason::PersonByEnvironment));
+    let nobody = resend(|own| own.actor_arg = None);
+    assert_eq!(nobody, refused(Reason::MissingActor));
+}
+
+/// つないだ後、名前では、前の操作を送り直せるが、新しい操作はできない。WMHで種別を確かめた相手は
+/// 覚え、確かめられなかった相手は、操作の記録にIDだけを残す
+#[test]
+fn a_connected_space_takes_wmh_actors_only() {
+    let dir = TempDir::new("connected");
+    let store = patient(&made(&dir, "root"));
+    assert_eq!(
+        add_by(&store, at_wmh(), "担当"),
+        refused(Reason::NotConnected)
+    );
+    let reply = applied(first_link(&store, id(OP), owner()));
+    let again = first_link(&store, id(OP), owner());
+    assert_eq!(again, Ok(Done::Replayed(reply)));
+    let as_actor = first_link(&store, id(OP), at_wmh());
+    assert_eq!(as_actor, refused(Reason::OpMismatch));
+    let new = add_by(&store, owner(), "担当");
+    assert_eq!(new, refused(Reason::NameAfterConnect));
+
+    for (checked, remembered) in [(None, false), (Some(ActorKind::Agent), true)] {
+        let agent = fresh();
+        let own = Request {
+            checked,
+            ..request(Operation::Capture, Some(Claim::Wmh(agent)))
+        };
+        applied(capture(&store, &own, &json!({})));
+        let actors = store.actors().unwrap();
+        assert_eq!(actors.all.contains_key(&agent), remembered);
+        // 後で種別を確かめられるかが変わっても、同じ操作とみなす
+        let resent = Request {
+            checked: Some(ActorKind::Agent),
+            ..own
+        };
+        let again = capture(&store, &resent, &json!({}));
+        assert!(matches!(again, Ok(Done::Replayed(_))), "{again:?}");
+        assert!(
+            dump(&store)
+                .iter()
+                .any(|row| row.starts_with("operations") && row.contains(&agent.to_string()))
+        );
+    }
+}
+
+/// KBP-2。足すだけの表は、SQLで直に触っても書き換わらない。書き換えられるのは、消去のときの
+/// 本文と、入力の照合値だけ。KBP-11。文章は `texts` にだけある
+#[test]
+fn kbp_2_kept_rows_cannot_be_rewritten() {
+    let dir = TempDir::new("kept");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    applied(add_by(&store, owner(), "別の担当"));
+    applied(first_link(&store, id(OP), owner()));
+    let before = dump(&store);
+    for row in &before {
+        assert!(row.is_ascii() || row.starts_with("texts "), "{row}");
+    }
+    let conn = raw(&root);
+    let mut wrong = vec![
+        "UPDATE texts SET body = '別の本文'".to_owned(),
+        "UPDATE texts SET body = '別の本文', erasures = erasures + 1".into(),
+        "UPDATE texts SET body = '［消去］'".into(),
+        "UPDATE texts SET erasures = erasures + 1".into(),
+        "UPDATE operations SET input = who".into(),
+        "UPDATE actors SET kind = 'agent'".into(),
+        "UPDATE actors SET linked_to = NULL WHERE linked_to IS NOT NULL".into(),
+        format!("UPDATE actors SET linked_to = '{OWNER_AT_WMH}' WHERE kind = 'agent'"),
+        format!("UPDATE actors SET linked_to = '{AUTOMATION}' WHERE kind = 'agent'"),
+        format!("UPDATE meta SET automation = '{OWNER_AT_WMH}'"),
+        "UPDATE events SET kind = 'x'".into(),
+    ];
+    for table in ["operations", "texts", "actors", "events"] {
+        wrong.push(format!("DELETE FROM {table}"));
+        let columns = match table {
+            "operations" => "op_id, name, who, input, reply, by_kind, by_id, channel, source, at",
+            _ => "*",
+        };
+        wrong.push(format!(
+            "INSERT OR REPLACE INTO {table} {} SELECT {columns} FROM {table}",
+            if columns == "*" {
+                String::new()
+            } else {
+                format!("({columns})")
+            }
+        ));
+    }
+    for sql in &wrong {
+        let refused = conn.execute(sql, []);
+        assert!(refused.is_err(), "{sql}: {refused:?}");
+    }
+    assert!(dump(&store) == before);
+
+    let erase = "UPDATE texts SET body = '［消去］', erasures = erasures + 1";
+    assert_eq!(conn.execute(erase, []), Ok(2));
+    let actors = store.actors().unwrap();
+    assert_eq!(actors.named(&name("［消去］")), None);
+    // 消去した名前では、名乗れない
+    let lost = add_by(&store, owner(), "担当");
+    assert_eq!(lost, refused(Reason::NotFound));
+}
+
+/// KBP-5。複数のプロセスから、同じ操作の再送と違う操作を重ねても、反映は一度だけで、
+/// 通し番号に抜けも重なりもない
+#[test]
+fn kbp_5_overlapping_processes_apply_each_operation_once() {
+    let dir = TempDir::new("overlap");
+    let root = made(&dir, "root");
+    let start = |task| Process::start(&root, None, Some(("overlap", task)));
+    let children: Vec<_> = ["1", "2", "3", "4"].map(start).into();
+    let mut same = 0;
+    for mut child in children {
+        let output = BufReader::new(child.0.stdout.as_mut().unwrap());
+        let lines: Vec<String> = output.lines().map(Result::unwrap).collect();
+        same += lines.iter().filter(|l| l.contains("same=true")).count();
+        assert!(lines.iter().any(|l| l.contains("finished")), "{lines:?}");
+    }
+    assert_eq!(same, 1);
+    let all = everything(&patient(&root));
+    let seqs: Vec<u64> = all.iter().map(|own| own.seq).collect();
+    assert_eq!(seqs, (1..=2 + 4 * 8).collect::<Vec<_>>());
+}
+
+fn everything(store: &Store) -> Vec<crate::Recorded> {
+    let start = Position {
+        seq: 0,
+        ..store.position().unwrap()
+    };
+    let all = store.changes(start, &EventKind::ALL, NonZeroU32::MAX);
+    all.unwrap().items
+}
+
+/// 無作為の操作の列の途中で、変化を小分けに読んでも、全部を一度ずつ読める。保存した担当は、
+/// 規則が決めたものと同じになる
+#[test]
+fn kbp_39_changes_read_in_pieces_are_complete() {
+    let mut seed = 0x9e37_79b9_u32;
+    let mut roll = move |sides: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % sides
+    };
+    let dir = TempDir::new("pieces");
+    for round in 0..4 {
+        let store = patient(&made(&dir, &round.to_string()));
+        let mut at = Position {
+            seq: 0,
+            ..store.position().unwrap()
+        };
+        let (mut linked_at, mut read, mut only) = (at, Vec::new(), Vec::new());
+        let mut expected = store.actors().unwrap();
+        for step in 0..60 {
+            let by = if roll(4) > 0 && expected.connected() {
+                at_wmh()
+            } else {
+                owner()
+            };
+            let own = match roll(12) {
+                0 => first_link(&store, fresh(), by),
+                1..6 => {
+                    let own = request(Operation::ActorAdd, Some(by));
+                    let new = match expected.connected() {
+                        true => NewActor::Wmh(Checked {
+                            id: Ulid::from_bits(roll(40).into()),
+                            kind: ActorKind::ALL.get(roll(4) as usize).copied(),
+                        }),
+                        false => NewActor::Name(name(&roll(40).to_string()), ActorKind::Agent),
+                    };
+                    store.change(&own, &json!(step), |actors, caller| {
+                        add(&mut fresh, &own, actors, caller, &new)
+                            .inspect(|made| expected.apply(&made.changes))
+                    })
+                }
+                _ => {
+                    let limit = NonZeroU32::new(1 + roll(3)).unwrap();
+                    let some = store.changes(at, &EventKind::ALL, limit).unwrap();
+                    let left = store.position().unwrap().seq - at.seq;
+                    assert_eq!(some.items.len() as u64 + some.remaining, left);
+                    (at, _) = (some.position, read.extend(some.items));
+                    // 除いた種類しか残っていなければ、最後まで進む
+                    let some = store.changes(linked_at, &[EventKind::ActorLinked], limit);
+                    let some = some.unwrap();
+                    assert_eq!(
+                        (some.position, some.remaining),
+                        (store.position().unwrap(), 0)
+                    );
+                    (linked_at, _) = (some.position, only.extend(some.items));
+                    continue;
+                }
+            };
+            if own.is_ok() && !expected.connected() && store.actors().unwrap().connected() {
+                expected = store.actors().unwrap();
+            }
+            assert!(
+                matches!(own, Ok(_) | Err(ChangeError::Refused(_))),
+                "{own:?}"
+            );
+            assert_eq!(store.actors().unwrap(), expected);
+        }
+        let limit = NonZeroU32::MIN;
+        while at != store.position().unwrap() {
+            let some = store.changes(at, &EventKind::ALL, limit).unwrap();
+            (at, _) = (some.position, read.extend(some.items));
+        }
+        let all = everything(&store);
+        assert!(all.len() > 5);
+        assert_eq!(read, all);
+        only.extend(
+            store
+                .changes(linked_at, &[EventKind::ActorLinked], limit)
+                .unwrap()
+                .items,
+        );
+        assert!(
+            only.iter().eq(all
+                .iter()
+                .filter(|own| own.event.kind == EventKind::ActorLinked))
+        );
+    }
+}
+
+/// 位置は `<世代>:<通し番号>`。世代が違うか、まだない番号なら、空ではなく `resync` を返す
+#[test]
+fn a_position_that_cannot_be_used_asks_for_a_resync() {
+    let dir = TempDir::new("resync");
+    let store = patient(&made(&dir, "root"));
+    let now = store.position().unwrap();
+    assert_eq!(now.to_string(), format!("{GENERATION}:1"));
+    assert_eq!(Position::parse(&now.to_string()), Some(now));
+    for wrong in [
+        "",
+        GENERATION,
+        "x:1",
+        &format!("{GENERATION}:"),
+        &format!("{GENERATION}:+1"),
+    ] {
+        assert_eq!(Position::parse(wrong), None, "{wrong}");
+    }
+    let read = |at| store.changes(at, &EventKind::ALL, NonZeroU32::MIN);
+    assert_eq!(read(now).unwrap().items, []);
+    let generation = id(OTHER_GENERATION);
+    for at in [2, u64::MAX].map(|seq| Position { seq, ..now }) {
+        assert_eq!(read(at), Err(ChangeError::Refused(Reason::Resync)));
+    }
+    let restored = read(Position { generation, ..now });
+    assert_eq!(restored, Err(ChangeError::Refused(Reason::Resync)));
+}
+
+/// DBを置いた後に確かめられなければ、`busy` ではなく、確定したか分からないと返す。送り直せば決まる
+#[test]
+fn init_that_cannot_be_checked_is_not_reported_as_busy() {
+    let dir = TempDir::new("init-unsure");
+    let root = dir.join("root");
+    let holder = Rc::new(RefCell::new(None));
+    let (held, path) = (holder.clone(), db(&root));
+    interrupt("init:placed", move || {
+        let conn = Connection::open(path).unwrap();
+        let hold = "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE meta SET one = 1;";
+        conn.execute_batch(hold).unwrap();
+        *held.borrow_mut() = Some(conn);
+    });
+    let op = fresh();
+    let unsure = init_with(
+        &super::store(&root, Duration::from_millis(25)),
+        GENERATION,
+        op,
+    );
+    let unavailable = matches!(unsure, Err(ChangeError::Store(StoreError::Unavailable(_))));
+    assert!(unavailable, "{unsure:?}");
+    holder.take();
+    let again = init_with(&patient(&root), GENERATION, op);
+    assert!(matches!(again, Ok(Done::Replayed(_))), "{again:?}");
+}

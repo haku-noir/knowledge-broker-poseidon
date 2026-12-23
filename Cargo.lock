@@ -183,7 +183,10 @@ dependencies = [
 name = "kbp-store"
 version = "0.1.0"
 dependencies = [
+ "kbp-rules",
  "rusqlite",
+ "serde_json",
+ "sha2",
  "toml",
 ]
 
