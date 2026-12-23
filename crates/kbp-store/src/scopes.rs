@@ -70,6 +70,8 @@ struct Peer {
     generation: Option<Ulid>,
     reads: i64,
     at: i64,
+    /// 控えから戻した後、まだ読み直していない
+    restored: bool,
 }
 
 impl Saved {
@@ -83,7 +85,8 @@ impl Saved {
     }
 }
 
-const COLUMNS: &str = "key, ai, external, their_ai, their_external, generation, reads, checked_at";
+const COLUMNS: &str = "key, ai, external, their_ai, their_external, generation, reads, checked_at,
+                       restored";
 
 /// 行を読む。同じ文字の値は多いので、一度だけ解釈する
 #[derive(Default)]
@@ -112,6 +115,7 @@ impl Reader {
                 generation: id_or_none(row, 5)?,
                 reads: row.get(6)?,
                 at: row.get(7)?,
+                restored: row.get(8)?,
             }),
         };
         let value = self.scope(row, 1)?.ok_or_else(broken)?;
@@ -330,12 +334,16 @@ impl<'a> Values<'a> {
         let (all, ledger) = reached(self.tx, once)?;
         let peer = |obj| all.get(&obj)?.peer.as_ref();
         let reads = |obj| peer(obj).map(|own| own.reads);
-        // 覚えている世代と、尋ねる前か後のどちらかが違えば、相手は控えから戻った
-        let restored =
-            |own: &Reading| match (peer(own.obj).and_then(|own| own.generation), own.seen) {
+        // 覚えている世代と、尋ねる前か後のどちらかが違えば、相手は控えから戻った。KBPが戻した後の
+        // 最初の読み直しも、同じに扱う。世代のない文書でも、保った不可を消さないため
+        let restored = |own: &Reading| {
+            let peer = peer(own.obj);
+            let other = match (peer.and_then(|own| own.generation), own.seen) {
                 (Some(known), Some(seen)) => seen.before != known || seen.after != known,
                 _ => false,
             };
+            other || peer.is_some_and(|own| own.restored)
+        };
         let generation = position(self.tx)?.generation;
         let (fresh, late): (Vec<_>, Vec<_>) = read.iter().partition(|own| {
             let count = own.reads.count.map(|reads| i64::try_from(reads).ok());
@@ -364,6 +372,7 @@ impl<'a> Values<'a> {
                 generation: read.seen.map(|seen| seen.before),
                 reads: reads(obj).unwrap_or(0) + 1,
                 at: self.at,
+                restored: false,
             });
             let own = Saved { value, peer };
             if before.is_some_and(|before| before.scopes() != own.scopes()) {
@@ -381,8 +390,8 @@ impl<'a> Values<'a> {
     /// 控えの値 `all` を、決めた値にする。`current` は、今のDBの値。値が変わったものには、戻したことを
     /// きっかけとして残す。
     ///
-    /// 相手の記録には、どの相手とも合わない世代を入れる。次の読み直しは、相手が控えから戻ったときと
-    /// 同じ扱いになり、厳しくなる向きだけを取り込む
+    /// 相手の記録には、戻した印を付ける。次の読み直しは、相手が控えから戻ったときと同じ扱いになり、
+    /// 厳しくなる向きだけを取り込む
     pub(crate) fn restore(
         &mut self,
         all: BTreeMap<Obj, Saved>,
@@ -397,9 +406,10 @@ impl<'a> Values<'a> {
                 let now = current.and_then(|all| all.get(obj)?.peer.as_ref());
                 own.peer = Some(Peer {
                     theirs: theirs.clone(),
-                    generation: peer.generation.map(|_| Ulid::from_bits(0)),
+                    generation: peer.generation,
                     reads: peer.reads + 1,
                     at: now.unwrap_or(peer).at,
+                    restored: true,
                 });
             }
             if before.scopes() != own.scopes() {
@@ -432,7 +442,7 @@ impl<'a> Values<'a> {
             };
             if let Some(own) = &after.peer {
                 let sql = "UPDATE scopes SET their_ai = ?2, their_external = ?3, generation = ?4,
-                                             reads = ?5, checked_at = ?6
+                                             reads = ?5, checked_at = ?6, restored = ?7
                            WHERE key = ?1";
                 let row = params![
                     obj.to_string(),
@@ -440,7 +450,8 @@ impl<'a> Values<'a> {
                     own.theirs.external.name(),
                     own.generation.map(|id| id.to_string()),
                     own.reads,
-                    own.at
+                    own.at,
+                    own.restored
                 ];
                 write(self.tx, sql, row)?;
             }

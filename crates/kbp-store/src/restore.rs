@@ -3,7 +3,7 @@
 //! 控えの写しを直し終えてから、今のDBへ一度に書き戻す。今のDBが読めなければ、そのファイルを
 //! `backups/` へ移し、写しをDBの名前に変える。どこで止まっても、同じ操作を送り直せば続けられる。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,10 @@ use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::restore::{Contents, Fix, Given, Later, Plan, Text, plan, restorer};
 use rusqlite::backup::{Backup as Copying, StepResult};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::types::Value as Cell;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +29,7 @@ use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, s
 use crate::changes::position;
 use crate::config::sync_folder;
 use crate::lock::Lock;
+use crate::schema::tables;
 use crate::scopes::{Saved, Values, whole};
 use crate::store::{
     BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
@@ -80,7 +84,7 @@ pub struct Restored {
     pub redacted: u64,
     /// 戻す前の内容の控えか、読めなかったDBのファイルを移したフォルダ。DBがなかったなら `None`
     pub previous: Option<PathBuf>,
-    /// 残さないので、再送では空になる
+    /// 再送では、今のDBが読めないまま戻したことだけを知らせる
     pub warnings: Vec<Warning>,
 }
 
@@ -102,11 +106,17 @@ struct Side {
     rows: BTreeMap<Obj, Saved>,
     actors: Actors,
     known: Known,
+    generation: Ulid,
     unwritten: Tightened,
 }
 
 impl Side {
     fn read(conn: &Connection) -> Result<Self, StoreError> {
+        for table in tables() {
+            if !conn.table_exists(None, table)? {
+                return Err(damaged("あるはずの表がない"));
+            }
+        }
         let (rows, ledger) = whole(conn)?;
         let known = known(conn)?;
         let mut texts = BTreeMap::new();
@@ -128,6 +138,7 @@ impl Side {
             },
             rows,
             actors: read_actors(conn)?,
+            generation: position(conn)?.generation,
             unwritten: unwritten(conn)?.unwrap_or_default(),
             known,
         })
@@ -150,7 +161,8 @@ impl Store {
     /// 戻すと何が失われ、何を当て直せないかを調べる。鍵を取らず、何も変えない
     pub fn preview_restore(&self, request: &Request, which: Which) -> Result<Preview, ChangeError> {
         let current = self.current(self.deadline())?;
-        let own = self.weigh(request, request.given.named()?, which, current)?;
+        let all = self.backups_in(&self.backups)?;
+        let own = self.weigh(request, request.given.named()?, which, current, &all)?;
         let mut lost_actors = Vec::new();
         if let Some(now) = &own.current {
             let held = &own.held.actors;
@@ -198,12 +210,16 @@ impl Store {
         let deadline = self.deadline();
         let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
         let current = self.current(deadline)?;
-        if let Some(own) = self.replayed(request, &named, &input, current.is_some())? {
-            // 書き戻した後で止まっていれば、作りかけが残っている
-            remove_unfinished(&self.backups, UNFINISHED)?;
+        let all = self.backups_in(&self.backups)?;
+        if let Some(own) = self.replayed(request, &named, &input, current.is_some(), &all)? {
+            // 書き戻した後で止まっていれば、作りかけが残っている。消せなくても、もう戻し終えている
+            let _ = remove_unfinished(&self.backups, UNFINISHED);
             return Ok(own);
         }
-        let own = self.weigh(request, named.clone(), which, current)?;
+        let own = self.weigh(request, named.clone(), which, current, &all)?;
+        if own.kept.passed(request.op) {
+            return Err(Reason::MayBeRestored.into());
+        }
         let Plan {
             unknown,
             unknown_texts,
@@ -215,9 +231,12 @@ impl Store {
         }
         let key = Key::new(request, &named, Some(own.by), &input);
         let new = self.backups.join(format!("{UNFINISHED}{generation}"));
-        let done = self.carry_out(request, generation, &key, &own, &new, deadline);
-        // 残っても控えには見えず、次の控えのときに消える
-        let _ = remove_database(&new);
+        let mut mine = false;
+        let done = self.carry_out(request, generation, &key, &own, (&new, &mut mine), deadline);
+        if mine {
+            // 残っても控えには見えず、次の控えのときに消える
+            let _ = remove_database(&new);
+        }
         let done = done?;
         // もう戻したので、確かめられないだけの失敗を `busy` とは返さない
         match self.position() {
@@ -226,14 +245,14 @@ impl Store {
         }
     }
 
-    /// 今の内容を残し、`new` に直した写しを作り、DBの名前へ移す
+    /// 今の内容を残し、`new` に直した写しを作り、DBの名前へ移す。`mine` は、`new` をここで作ったか
     fn carry_out(
         &self,
         request: &Request,
         generation: Ulid,
         key: &Key,
         own: &Weighed,
-        new: &Path,
+        (new, mine): (&Path, &mut bool),
         deadline: Instant,
     ) -> Result<Restored, ChangeError> {
         let (op, at) = (request.op, request.at);
@@ -257,6 +276,7 @@ impl Store {
         };
 
         File::create_new(new)?;
+        *mine = true;
         let mut conn = connect(new, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         // 落ちたら捨てるファイルなので、復旧用のジャーナルは要らない
         set_journal_mode(&conn, "memory")?;
@@ -269,7 +289,10 @@ impl Store {
         use_number(&tx, own.plan.floor)?;
         let sql = "UPDATE meta SET generation = ?1, floor = max(floor, ?2)";
         write(&tx, sql, (generation.to_string(), own.plan.floor))?;
-        let [tightened, redacted] = self.fix(&tx, op, at, own, live.as_ref())?;
+        if let Some(live) = &live {
+            keep_copies(live, &tx)?;
+        }
+        let (tightened, redacted, erased) = self.fix(&tx, op, at, own, live.as_ref())?;
 
         let after = match &mut after {
             Some(after) => after,
@@ -279,7 +302,7 @@ impl Store {
         let noted = Later {
             tightened: own.held.unwritten.clone(),
             alone: own.plan.alone.clone(),
-            ..Later::default()
+            redacted: erased,
         };
         if !after.append(&tx, Some(op), noted, own.plan.floor)? {
             return Err(Reason::RestoreNotNoted.into());
@@ -293,7 +316,11 @@ impl Store {
             tightened,
             redacted,
             previous,
-            warnings: Vec::new(),
+            warnings: live
+                .is_none()
+                .then_some(Warning::RestoredUnread)
+                .into_iter()
+                .collect(),
         };
         let entry = Entry {
             op,
@@ -309,7 +336,7 @@ impl Store {
         if !problems(&conn, &own.backup)?.is_empty() {
             return Err(unavailable("控えを直した写しが壊れている").into());
         }
-        done.warnings = std::mem::take(&mut after.warnings);
+        done.warnings.append(&mut after.warnings);
         match &mut live {
             Some(live) => {
                 #[cfg(test)]
@@ -325,14 +352,13 @@ impl Store {
                 #[cfg(test)]
                 crate::stop::at("restore:ready");
                 self.replace(new, done.previous.as_deref())?;
-                done.warnings.push(Warning::RestoredUnread);
             }
         }
         Ok(done)
     }
 
     /// 写しの中の値と文章を、決めたとおりに直し、変化に残す。`live` は、今のDB。
-    /// 控えの値から厳しくなったKBPのものと、直した文章の数を返す
+    /// 控えの値から厳しくなったKBPのものと、直した文章の数と、全体を消した文章を返す
     fn fix(
         &self,
         tx: &Transaction,
@@ -340,15 +366,15 @@ impl Store {
         at: Time,
         own: &Weighed,
         live: Option<&Connection>,
-    ) -> Result<[u64; 2], StoreError> {
+    ) -> Result<(u64, u64, BTreeSet<Ulid>), StoreError> {
         let mut values = Values::new(tx, op.to_string(), millis(at)?);
         let current = own.current.as_ref().map(|own| &own.rows);
         values.restore(own.held.rows.clone(), current, &own.plan.values)?;
         let (changed, _) = values.record()?;
 
-        let mut erased = 0;
-        for (id, fix) in &own.plan.texts {
-            let id = id.to_string();
+        let (mut fixed, mut erased) = (0, BTreeSet::new());
+        for (own, fix) in &own.plan.texts {
+            let id = own.to_string();
             let read = |conn: &Connection| {
                 let sql = "SELECT body, erasures FROM texts WHERE id = ?1";
                 conn.query_row(sql, [&id], |row| {
@@ -365,7 +391,10 @@ impl Store {
             if body == held.0 {
                 continue;
             }
-            erased += 1;
+            fixed += 1;
+            if *fix == Fix::Erase {
+                erased.insert(*own);
+            }
             let sql = "UPDATE texts SET body = ?2, erasures = ?3 WHERE id = ?1";
             write(tx, sql, (&id, body, erasures))?;
             // その文章を書いた操作の、入力の照合値も消す
@@ -377,7 +406,7 @@ impl Store {
                        WHERE id = ?1";
             write(tx, sql, (&id, EventKind::Redacted.name(), op.to_string()))?;
         }
-        Ok([changed.len() as u64, erased])
+        Ok((changed.len() as u64, fixed, erased))
     }
 
     /// 読めなかったDBのファイルを `aside` へ移し、`new` をDBの名前に変える。
@@ -454,15 +483,15 @@ impl Store {
         }
     }
 
-    /// 控えを開いて確かめ、何をどこから直すかを決める。何も変えない
+    /// 控えを開いて確かめ、何をどこから直すかを決める。何も変えない。`all` は、控えの場所にある控え
     fn weigh(
         &self,
         request: &Request,
         named: Named,
         which: Which,
         current: Option<Side>,
+        all: &[Backup],
     ) -> Result<Weighed, ChangeError> {
-        let all = self.backups_in(&self.backups)?;
         let path = match which {
             Which::Id(id) => all.iter().find(|own| own.id == id).map(|own| &*own.path),
             Which::File(path) => Some(path).filter(|path| path.is_absolute() && path.is_file()),
@@ -477,17 +506,30 @@ impl Store {
         let by = restorer(actors, &held.actors, named, request)?;
 
         let note = current.as_ref().map(|own| own.known.note.as_ref());
-        let kept = Kept::find(self, note, &all)?;
+        let kept = Kept::find(self, note, all)?;
         let mut later = backup.note.as_ref().and_then(|note| kept.later(note));
         if let (Some(later), Some(own)) = (&mut later, &current) {
             later.add(&own.unwritten, &Tightened::new(), []);
         }
+        // 同じ世代の中では、何も減らない。控えにあるものが今のDBになければ、今のDBの方が古い
+        let unseen = current.as_ref().and_then(|own| {
+            let (now, then) = (&own.contents, &held.contents);
+            let older = own.generation == held.generation
+                && !(then
+                    .ledger
+                    .keys()
+                    .all(|obj| now.ledger.value(obj).is_some())
+                    && then.texts.keys().all(|id| now.texts.contains_key(id)));
+            let noted = own.known.note.as_ref().and_then(|note| kept.unseen(note));
+            noted.or_else(|| older.then(Later::default))
+        });
         let limits = all.iter().map(|own| own.limit);
         let limits = limits.chain(current.as_ref().map(|own| own.known.limit));
         let given = Given {
             backup: held.contents.clone(),
             current: current.as_ref().map(|own| own.contents.clone()),
             later,
+            unseen,
             limit: limits.fold(backup.limit.max(kept.limit), u32::max),
             made: backup.at,
             now: request.at,
@@ -510,6 +552,7 @@ impl Store {
         named: &Named,
         input: &Value,
         readable: bool,
+        all: &[Backup],
     ) -> Result<Option<Restored>, ChangeError> {
         let find = |conn: &Connection| -> Result<Option<Restored>, ChangeError> {
             let actors = read_actors(conn)?;
@@ -524,7 +567,7 @@ impl Store {
         if readable && let Some(own) = self.read_until(self.deadline(), |tx| find(tx))? {
             return Ok(Some(own));
         }
-        for own in self.backups_in(&self.backups)? {
+        for own in all {
             let found = self.open_backup(&own.path).map_err(ChangeError::from);
             match found.and_then(|(conn, _)| find(&conn)) {
                 Ok(None) => {}
@@ -535,6 +578,24 @@ impl Store {
         }
         Ok(None)
     }
+}
+
+/// ほかの場所へ写したことを、今のDBから引き継ぐ。戻しても、写したファイルは残っている
+fn keep_copies(from: &Connection, to: &Transaction) -> Result<(), StoreError> {
+    let sql = "SELECT op_id, kind, place, name, done, at, generation, who FROM copies";
+    let mut found = from.prepare(sql)?;
+    let mut rows = found.query([])?;
+    while let Some(row) = rows.next()? {
+        let own = (0..8).map(|at| row.get::<_, Cell>(at));
+        let own = own.collect::<Result<Vec<_>, _>>()?;
+        let sql = "UPDATE copies SET done = max(done, ?2) WHERE op_id = ?1";
+        if to.execute(sql, [&own[0], &own[4]])? == 0 {
+            let sql = "INSERT INTO copies(op_id, kind, place, name, done, at, generation, who)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+            write(to, sql, params_from_iter(own))?;
+        }
+    }
+    Ok(())
 }
 
 /// 控えの中身の誤りは、控えが壊れているとして断る
@@ -585,7 +646,8 @@ impl Restored {
             "schema": own.schema, "position": own.position.to_string(), "objects": own.objects});
         let restored = json!({"backup": origin, "position": self.position.to_string(),
             "carried": self.carried, "tightened": self.tightened, "redacted": self.redacted,
-            "previous": self.previous});
+            "previous": self.previous,
+            "unread": self.warnings.contains(&Warning::RestoredUnread)});
         json!({"items": [], "settings": null, "restored": restored}).to_string()
     }
 
@@ -614,7 +676,11 @@ impl Restored {
             tightened: all["tightened"].as_u64()?,
             redacted: all["redacted"].as_u64()?,
             previous: all["previous"].as_str().map(PathBuf::from),
-            warnings: Vec::new(),
+            warnings: all["unread"]
+                .as_bool()?
+                .then_some(Warning::RestoredUnread)
+                .into_iter()
+                .collect(),
         })
     }
 }

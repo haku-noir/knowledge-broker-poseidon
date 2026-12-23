@@ -487,6 +487,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::AlreadyLinked, 40),
         (Reason::KindDiffers, 40),
         (Reason::CannotReapply, 34),
+        (Reason::MayBeRestored, 5),
         (Reason::BackupsLeft, 34),
     ];
     assert_eq!(blocked, expected.map(|(own, rule)| (own, Some(rule))));

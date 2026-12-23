@@ -279,6 +279,7 @@ impl Read {
 pub(crate) struct Kept {
     /// 使い続けている記録。続きを足せて、控えの後の行を当てられる
     pub(crate) read: Option<Read>,
+    id: Option<Ulid>,
     lines: Vec<(Line, String)>,
     /// 残っている記録の上限。使い続けているものでなくても、番号を飛ばすときに使う
     pub(crate) limit: u32,
@@ -293,6 +294,7 @@ impl Kept {
     ) -> io::Result<Self> {
         let mut own = Self {
             read: None,
+            id: None,
             lines: Vec::new(),
             limit: 0,
         };
@@ -301,39 +303,63 @@ impl Kept {
         };
         (own.lines, own.limit) = (read.lines(), read.last.limit);
         let head = &read.head;
+        own.id = Some(head.id);
         let same = match current {
-            Some(note) => note.is_some_and(|note| own.holds(head.id, note)),
+            Some(note) => note.is_some_and(|note| own.holds(note)),
             // 場所が違えば、写した後のことが入っていない
             None => head.copied_at.is_none() && head.place == place(&store.backups)?,
         };
         // どれかの控えが指す行がなければ、途中で切れたか、古いものに替わっている
-        let mut notes = backups.iter().filter_map(|own| own.note.as_ref());
-        let whole = notes.all(|note| note.id != head.id || own.holds(head.id, note));
-        if same && whole && head.space == store.space.name() {
+        let notes = || {
+            backups
+                .iter()
+                .filter_map(|own| Some((own.at, own.note.as_ref()?)))
+        };
+        let whole = notes().all(|(_, note)| note.id != head.id || own.holds(note));
+        // 最も新しい控えが別の記録を指していれば、記録ごと古いものに替わっている
+        let last = notes().map(|(at, _)| at).max();
+        let newest =
+            last.is_none() || notes().any(|(at, own)| Some(at) == last && own.id == head.id);
+        if same && whole && newest && head.space == store.space.name() {
             own.read = Some(read);
         }
         Ok(own)
     }
 
-    fn holds(&self, id: Ulid, note: &Note) -> bool {
+    fn holds(&self, note: &Note) -> bool {
         let at = note
             .n
             .checked_sub(1)
             .and_then(|at| usize::try_from(at).ok());
         let line = at.and_then(|at| self.lines.get(at));
-        id == note.id && line.is_some_and(|(_, chain)| *chain == note.chain)
+        self.id == Some(note.id) && line.is_some_and(|(_, chain)| *chain == note.chain)
     }
 
     /// `note` の後の行のすべて。その行が、使い続けている記録になければ `None`
     pub(crate) fn later(&self, note: &Note) -> Option<Later> {
-        let read = self.read.as_ref()?;
-        self.holds(read.head.id, note).then(|| {
-            let mut all = Later::default();
-            for (line, _) in self.lines.iter().filter(|(line, _)| line.n > note.n) {
-                all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
-            }
-            all
-        })
+        let usable = self.read.is_some() && self.holds(note);
+        usable.then(|| self.since(note.n))
+    }
+
+    /// 今のDBが指す行の後に、行があれば、そのすべて。当てても厳しくなるだけなので、使い続けている
+    /// 記録かは問わない
+    pub(crate) fn unseen(&self, note: &Note) -> Option<Later> {
+        let more = self.lines.last().is_some_and(|(last, _)| last.n > note.n);
+        (more && self.holds(note)).then(|| self.since(note.n))
+    }
+
+    fn since(&self, n: u64) -> Later {
+        let mut all = Later::default();
+        for (line, _) in self.lines.iter().filter(|(line, _)| line.n > n) {
+            all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
+        }
+        all
+    }
+
+    /// `op` の行があり、その後にほかの行もあるか
+    pub(crate) fn passed(&self, op: Ulid) -> bool {
+        let of = |(line, _): &(Line, String)| line.op == Some(op);
+        self.lines.iter().any(of) && !self.lines.last().is_some_and(of)
     }
 }
 

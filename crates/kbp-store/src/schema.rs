@@ -71,14 +71,18 @@ CREATE TABLE backup(
   CHECK ((note_id IS NULL) = (note_n IS NULL) AND (note_id IS NULL) = (note_chain IS NULL))
 ) STRICT;
 
--- ほかの場所へ書いたもの。書く前に残す。日時は、操作のもの。ファイルの名前は、どれも `name` から
--- 決まる。`done` は、書き終えて確かめたか
+-- ほかの場所へ書いたもの。書く前に残す。ファイルの名前は、どれも `name` から決まる。`done` は、
+-- 書き終えて確かめたか。`at`、`generation`、`who` は、書いた操作の日時、そのときの世代、操作の照合値。
+-- 控えから戻しても引き継ぐので、操作の行がないことがある
 CREATE TABLE copies(
-  op_id TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
-  kind  TEXT NOT NULL CHECK (kind IN ('backup', 'export')),
-  place TEXT NOT NULL CHECK (length(place) > 0),
-  name  TEXT NOT NULL CHECK (length(name) > 0),
-  done  INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
+  op_id      TEXT PRIMARY KEY CHECK (length(op_id) = 26),
+  kind       TEXT NOT NULL CHECK (kind IN ('backup', 'export')),
+  place      TEXT NOT NULL CHECK (length(place) > 0),
+  name       TEXT NOT NULL CHECK (length(name) > 0),
+  done       INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+  at         INTEGER NOT NULL CHECK (at >= 0),
+  generation TEXT NOT NULL CHECK (length(generation) = 26),
+  who        BLOB NOT NULL CHECK (length(who) = 32)
 ) STRICT;
 
 CREATE TABLE operations(
@@ -144,6 +148,8 @@ CREATE TABLE scopes(
   generation     TEXT CHECK (length(generation) = 26),
   reads          INTEGER CHECK (reads >= 1),
   checked_at     INTEGER CHECK (checked_at >= 0),
+  -- 控えから戻した後、まだ読み直していないか
+  restored       INTEGER NOT NULL DEFAULT 0 CHECK (restored IN (0, 1)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
@@ -152,6 +158,7 @@ CREATE TABLE scopes(
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
   CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
   CHECK ((side = 'peer') = (reads IS NOT NULL)),
+  CHECK (side = 'peer' OR restored = 0),
   CHECK ((side = 'peer') = (checked_at IS NOT NULL))
 ) STRICT;
 
@@ -183,7 +190,8 @@ BEGIN SELECT RAISE(ABORT, '元は、作るときにだけ決められる'); END;
 CREATE TRIGGER basis_fixed BEFORE UPDATE ON basis
 BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER copies_fixed BEFORE UPDATE ON copies
-WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name) <> (OLD.op_id, OLD.kind, OLD.place, OLD.name)
+WHEN (NEW.op_id, NEW.kind, NEW.place, NEW.name, NEW.at, NEW.generation, NEW.who)
+     <> (OLD.op_id, OLD.kind, OLD.place, OLD.name, OLD.at, OLD.generation, OLD.who)
   OR NEW.done < OLD.done
 BEGIN SELECT RAISE(ABORT, '書き終えた印のほかは、書き換えられない'); END;
 CREATE TRIGGER scope_changes_fixed BEFORE UPDATE ON scope_changes
@@ -191,7 +199,7 @@ BEGIN SELECT RAISE(ABORT, '足すだけの表'); END;
 CREATE TRIGGER scopes_fixed BEFORE UPDATE OF key, op_id ON scopes
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER scopes_read
-BEFORE UPDATE OF their_ai, their_external, generation, reads, checked_at ON scopes
+BEFORE UPDATE OF their_ai, their_external, generation, reads, checked_at, restored ON scopes
 WHEN NEW.reads <> OLD.reads + 1
 BEGIN SELECT RAISE(ABORT, '相手の値を書いたら、読んだ回数を一つ進める'); END;
 CREATE UNIQUE INDEX events_visibility ON events(op_id, obj) WHERE kind = 'visibility';
@@ -241,6 +249,12 @@ WHEN OLD.automation IS NOT NULL
                  WHERE id = NEW.automation AND home = 'wmh' AND kind = 'automation')
 BEGIN SELECT RAISE(ABORT, '自動処理の担当にできない'); END;
 ";
+
+/// あるはずの表の名前
+pub(crate) fn tables() -> impl Iterator<Item = &'static str> {
+    let own = TABLES.split("CREATE TABLE ").skip(1);
+    own.filter_map(|own| Some(own.split_once('(')?.0))
+}
 
 /// 全部の表を作るSQL
 pub(crate) fn schema() -> String {

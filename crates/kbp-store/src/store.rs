@@ -347,7 +347,12 @@ impl Store {
     pub(crate) fn check_files(&self) -> Result<(), StoreError> {
         let beside = |end| exists(&self.folder.join(format!("{DB}{end}")));
         // 本体より先に見る。後に見ると、間にほかのプロセスがDBを作って開いたときに、残り物と見誤る
-        let (journal, wal) = (beside("-journal")?, beside("-wal")?);
+        // 空のジャーナルには、戻すものがない
+        let journal = match fs::metadata(self.folder.join(format!("{DB}-journal"))) {
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            found => found?.len() > 0,
+        };
+        let wal = beside("-wal")?;
         let header = read_header(&self.db)?;
         if header.is_empty() {
             // 本体が空のまま開くと、SQLiteは、残っているWALを消す
@@ -357,10 +362,12 @@ impl Store {
                 StoreError::Missing
             });
         }
-        if journal {
-            return Err(damaged("書き込みの途中で止まったままになっている"));
+        // 形が新しければ、途中で止まっていても、壊れたものとはみなさない
+        match check_header(&header) {
+            Err(error @ StoreError::NewerSchema { .. }) => Err(error),
+            _ if journal => Err(damaged("書き込みの途中で止まったままになっている")),
+            checked => checked,
         }
-        check_header(&header)
     }
 
     /// 別の名前で最後まで作ってから、DBの名前に変える。途中で落ちても、DBの名前では何も残らない

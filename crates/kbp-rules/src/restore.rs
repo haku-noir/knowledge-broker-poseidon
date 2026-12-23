@@ -68,6 +68,9 @@ pub struct Given {
     pub current: Option<Contents>,
     /// 控えが指す行が、使い続けている記録になければ `None`
     pub later: Option<Later>,
+    /// 今のDBが古い写しに替わっていれば、今のDBが指す行より後の行の全部。確定の前に落ちた行でも、
+    /// 見分けられないので同じにする
+    pub unseen: Option<Later>,
     /// 控えと、残っている記録から分かる、最も大きい、使ってよい番号の上限
     pub limit: u32,
     /// 控えを作った日時と、今
@@ -112,7 +115,12 @@ pub struct Plan {
 
 /// 何をどこから直すかを決める。断るのは、番号が足りなくなるときだけ
 pub fn plan(given: &Given) -> Result<Plan, Reason> {
-    let (backup, current) = (&given.backup, given.current.as_ref());
+    let mut current = given.current.clone();
+    if let (Some(current), Some(unseen)) = (&mut current, &given.unseen) {
+        current.ledger.replay(&unseen.tightened, &unseen.alone);
+    }
+    let (backup, current) = (&given.backup, current.as_ref());
+    let behind = given.unseen.is_some();
     let mut ledger = backup.ledger.clone();
     if let Some(later) = &given.later {
         // 今のDBにある対象にも当てる。その先に、今のDBにない対象があるかもしれない
@@ -132,7 +140,8 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
             let now = current.and_then(|own| own.ledger.record_of(obj));
             now.map_or(Scope::OPEN, |now| now.theirs().clone())
         });
-        let denied = ours.denied_since(now.unwrap_or(&Scope::OPEN));
+        // 今のDBに当てた行は、後の控えより前のものかもしれない
+        let denied = ours.denied_since(now.filter(|_| !behind).unwrap_or(&Scope::OPEN));
         if denied != Scope::OPEN {
             alone.insert(*obj, denied);
         }
@@ -145,7 +154,11 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     let (mut texts, mut unknown_texts) = (BTreeMap::new(), Vec::new());
     for (id, held) in &backup.texts {
         let now = current.and_then(|own| own.texts.get(id));
+        let unseen = given.unseen.as_ref();
         match (now, &given.later) {
+            (Some(_), _) if unseen.is_some_and(|own| own.redacted.contains(id)) => {
+                texts.insert(*id, Fix::Erase);
+            }
             (Some(now), _) if now == held => {}
             (Some(now), _) if now.erasures > held.erasures => {
                 texts.insert(*id, Fix::Current);
@@ -161,14 +174,14 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     }
 
     let sure = unknown.is_empty() && unknown_texts.is_empty();
-    if !sure {
-        // 今のDBの値を引き継ぐと、次の読み直しが「変わっていない」と見え、補えなかったものへ、
-        // 相手の今の不可が伝わらない
+    if !sure || behind {
+        // 今のDBの値を引き継ぐと、次の読み直しが「変わっていない」と見え、控えから戻って
+        // きたものへ、相手の今の不可が伝わらない
         let theirs = values.values_mut().filter_map(|own| own.theirs.as_mut());
         theirs.for_each(|own| *own = Scope::OPEN);
     }
     let floor = match current {
-        Some(current) if sure => Some(current.number.max(backup.number)),
+        Some(current) if sure && !behind => Some(current.number.max(backup.number)),
         _ if sure => Some(given.limit),
         _ => {
             let days = given.now.0.saturating_sub(given.made.0) / DAY + 1;
@@ -181,7 +194,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     Ok(Plan {
         texts,
         floor: floor.ok_or(Reason::NumbersRunOut)?,
-        carried: current.is_some() && sure,
+        carried: current.is_some() && sure && !behind,
         alone,
         lost: lost.copied().collect(),
         unknown,

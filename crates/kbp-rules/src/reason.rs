@@ -82,6 +82,8 @@ reasons! {
     CannotReapply,
     /// 控えの後の記録に書けない
     RestoreNotNoted,
+    /// この操作で前に戻し終え、その後に別の操作をしたかもしれない
+    MayBeRestored,
     /// DBがないのに、控えの場所に何かある
     BackupsLeft,
 }
@@ -196,6 +198,11 @@ impl Reason {
                 Unavailable,
                 Some(34),
                 "控えの後の記録に書けないので、戻さない。書けるようにしてから送り直す",
+            ),
+            Self::MayBeRestored => (
+                Blocked,
+                Some(5),
+                "この操作では、もう戻し終えたかもしれない。もう一度戻すなら、新しい操作IDで行う",
             ),
             Self::BackupsLeft => (
                 Blocked,

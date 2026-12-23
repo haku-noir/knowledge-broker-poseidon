@@ -81,6 +81,7 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
             (knowledge(2), deny(&["claude"])),
             (report(), deny(&["codex"])),
         ])),
+        unseen: None,
         limit: 2000,
         made: Time(0),
         now: Time(3 * DAY),
@@ -100,6 +101,18 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
         [(knowledge(2), both.clone()), (proposal(), codex.clone())].into()
     );
     assert_eq!((own.lost.len(), own.unknown.len()), (0, 0));
+
+    // 今のDBが古い写しに替わっていれば、後の行を当ててから比べる。番号は、上限の次から始める
+    let mut old = given.clone();
+    let before = [(knowledge(1), open(), report())];
+    old.current = Some(contents(deny(&["claude"]), &before, 2));
+    old.unseen = Some(later(&[(report(), deny(&["codex"]))]));
+    let own = plan(&old).unwrap();
+    assert_eq!(own.values[&knowledge(1)].ours, codex);
+    // その行は、新しい控えより前のものかもしれないので、もう一度書く。最後に読んだ値は分からない
+    assert_eq!(own.alone[&knowledge(1)], codex);
+    assert_eq!(own.values[&report()].theirs, Some(Scope::OPEN));
+    assert_eq!((own.floor, own.carried), (2000, false));
 
     // 今のDBが読めなくても、値は同じ。相手から最後に読んだ値は分からないので、すべて可から始める
     given.current = None;
@@ -157,6 +170,7 @@ fn kbp_34_erased_text_stays_erased() {
         backup,
         current: Some(current),
         later: Some(later),
+        unseen: None,
         limit: 0,
         made: Time(0),
         now: Time(0),
@@ -167,7 +181,11 @@ fn kbp_34_erased_text_stays_erased() {
         (id(4), Fix::Erase),
     ];
     assert_eq!(plan(&given).unwrap().texts, fixes.into());
-    given.later = None;
+    // 今のDBが古ければ、今と同じ内容でも、後の行で消す
+    given.unseen = given.later.take();
+    let behind = plan(&given).unwrap();
+    assert_eq!(behind.texts.get(&id(1)), Some(&Fix::Erase));
+    given.unseen = None;
     assert_eq!(plan(&given).unwrap().unknown_texts, [id(4), id(5)]);
 }
 

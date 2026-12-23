@@ -108,7 +108,7 @@ impl From<StoreError> for ChangeError {
 
 /// 二つの照合値。文章が入り得るのは `input` だけで、消去のときは、そちらだけを消す
 pub(crate) struct Key {
-    who: [u8; 32],
+    pub(crate) who: [u8; 32],
     input: [u8; 32],
 }
 

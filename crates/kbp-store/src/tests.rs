@@ -536,7 +536,7 @@ fn a_left_journal_is_not_rolled_back() {
         fs::copy(db(&source), db(&root)).unwrap();
         fs::copy(journal(&source), journal(&root)).unwrap();
         assert!(fs::metadata(journal(&root)).unwrap().len() > 100_000);
-        assert_left_alone(&root, name, unavailable);
+        assert_left_alone(&root, name, if is_newer { newer } else { unavailable });
     }
 }
 

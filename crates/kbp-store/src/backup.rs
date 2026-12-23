@@ -12,7 +12,7 @@ use kbp_rules::change::Request;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
 use rusqlite::backup::{Backup as Copying, StepResult};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::after::{After, Read};
@@ -69,6 +69,34 @@ pub enum Problem {
 pub struct BackedUp {
     pub backup: Backup,
     pub warnings: Vec<Warning>,
+}
+
+/// ほかの場所へ写した控えの、`copies` の行
+struct Copied {
+    name: String,
+    done: bool,
+    at: u64,
+    generation: Ulid,
+}
+
+impl Copied {
+    /// 行と、操作の照合値と、写した先
+    fn find(conn: &Connection, op: Ulid) -> Result<Option<(Self, [u8; 32], String)>, StoreError> {
+        let sql = "SELECT name, done, at, generation, who, place FROM copies WHERE op_id = ?1";
+        let read = |row: &Row| {
+            let (name, done) = (row.get(0)?, row.get(1)?);
+            let (at, generation) = (unsigned(row, 2)?, id(row, 3)?);
+            let own = Self {
+                name,
+                done,
+                at,
+                generation,
+            };
+            Ok((own, row.get(4)?, row.get(5)?))
+        };
+        let found = conn.query_row(sql, [op.to_string()], |row| Ok(read(row)));
+        found.optional()?.transpose()
+    }
 }
 
 /// これから作る控え
@@ -175,7 +203,7 @@ impl Store {
         let place = to.map(|to| self.outside(to)).transpose()?;
         let input = json!({"to": place});
         let key = Key::new(request, &caller.named, Some(caller.by), &input);
-        let again = seen(&conn, request.op, &key)?.is_some();
+        seen(&conn, request.op, &key)?;
         // 自動の控えにあるのは、すぐ後の変更の操作IDで、控えを作る操作のものではない
         let mut made = self.backups_in(&self.backups)?.into_iter();
         let made = made.find(|own| own.op == request.op && own.by.is_some());
@@ -187,8 +215,14 @@ impl Store {
             Some(_) => return Err(Reason::OpMismatch.into()),
             None => {}
         }
-        if let (Some(to), true) = (to, again) {
-            return self.copied(&conn, request.op, to);
+        // 控えから戻すと、操作の行はなくなることがある
+        if let Some((own, who, before)) = Copied::find(&conn, request.op)? {
+            return match to {
+                Some(to) if who == key.who && Some(before) == place => {
+                    self.copied(&own, request.op, to)
+                }
+                _ => Err(Reason::OpMismatch.into()),
+            };
         }
         // 始めてよいかは、写さないときも確かめる
         let begun = actors.begin(&caller, request)?;
@@ -202,9 +236,9 @@ impl Store {
                 let taken = |name: &str| Ok(tx.prepare(sql)?.exists([&place, name])?);
                 let name = free_name(to, (self.local)(request.at), taken)?;
                 apply(&tx, request, &key, caller.by, begun, None)?;
-                let sql = "INSERT INTO copies(op_id, kind, place, name)
-                           VALUES (?1, 'backup', ?2, ?3)";
-                write(&tx, sql, (&op, &place, &name))?;
+                let sql = "INSERT INTO copies(op_id, kind, place, name, at, generation, who)
+                           SELECT ?1, 'backup', ?2, ?3, ?4, generation, ?5 FROM meta";
+                write(&tx, sql, (&op, &place, &name, millis(request.at)?, key.who))?;
                 Names::outside(to, &name)
             }
             _ => self.names(request.at, request.op)?,
@@ -238,16 +272,16 @@ impl Store {
     }
 
     /// 写す操作の送り直し。書き終えていて、控えも記録も、このDBのその操作のものとしてそろっていれば、
-    /// 成功を返す。ほかは、何にも触れずに断る。途中で止まったものを、後から人が置いたものと見分け
+    /// 成功を返す。世代は、写したときのものと比べる。ほかは、何にも触れずに断る。途中で止まったものを、後から人が置いたものと見分け
     /// られないので、続けも片付けもしない
-    fn copied(&self, conn: &Connection, op: Ulid, folder: &Path) -> Result<BackedUp, ChangeError> {
-        let sql = "SELECT copies.name, done, at FROM copies JOIN operations USING (op_id)
-                   WHERE op_id = ?1";
-        let (name, done, at) = conn.query_row(sql, [op.to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get(1)?, unsigned(row, 2)))
-        })?;
-        let (names, at) = (Names::outside(folder, &name), at?);
-        let generation = position(conn)?.generation;
+    fn copied(&self, own: &Copied, op: Ulid, folder: &Path) -> Result<BackedUp, ChangeError> {
+        let Copied {
+            done,
+            at,
+            generation,
+            ..
+        } = *own;
+        let names = Names::outside(folder, &own.name);
         let made = self.read_backup(&names.path, problems).ok();
         let made = made.filter(|(own, found)| {
             let record = Read::open(&names.record, own.note.as_ref(), true);
