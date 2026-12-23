@@ -22,6 +22,7 @@
 | [docs/design.md](docs/design.md) | 考え方と範囲 |
 | [docs/detail.md](docs/detail.md) | 詳細設計。変更案、照合、公開範囲、守る決まり |
 | [docs/reasons.md](docs/reasons.md) | 決めた理由 |
+| [docs/proof-trial.md](docs/proof-trial.md) | 証明の道具を試した結果 |
 | [docs/archive-format.md](docs/archive-format.md) | 廃止した製品の記録の写しの形と、確かめ方 |
 | [contracts/KBP-IO.md](contracts/KBP-IO.md) | 命令の入出力の形と例 |
 
