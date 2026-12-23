@@ -198,6 +198,334 @@ fn kbp_9_a_reread_that_changes_nothing_is_not_an_operation() {
     assert_eq!(now(&store, p), Some(deny(&["claude"])));
 }
 
+/// KBP-9。読んだ順は、時刻ではなく、尋ねる前に控えた回数で決める。遅れて届いた答えは、不可でも可でも、
+/// 控えから戻った後のものでも、何も変えずに尋ね直しになる。時刻は、すべて同じにしてある
+#[test]
+fn kbp_9_a_late_answer_changes_nothing_and_is_asked_again() {
+    let dir = TempDir::new("late");
+    let store = patient(&made(&dir, "root"));
+    let records = [1, 2, 3].map(|at| obj(Kind::WmhReport, at));
+    let (open, closed) = (deny(&[]), deny(&["claude"]));
+    let keep = |obj, reads, value: &Scope, resync| {
+        let (read, before) = ([reading(obj, reads, value.clone())], dump(&store));
+        let done = store.reread(fresh(), Time(1), &read, resync).unwrap();
+        assert!(done.again.is_empty() || dump(&store) == before);
+        done.again.is_empty()
+    };
+    // まだ読んだことのない記録も、同じ。先に保存した方だけが取り込まれる
+    for obj in records {
+        assert_eq!(note(&store, obj), None);
+        assert!(keep(obj, None, &open, false));
+        assert!(!keep(obj, None, &closed, false));
+        assert_eq!(note(&store, obj), Some(1));
+    }
+    let [a, b, c] = records;
+
+    // 不可、`resync` の可、遅れて届いた不可、可。保った不可は消えない
+    let late = note(&store, a);
+    assert!(keep(a, late, &closed, false));
+    assert!(keep(a, note(&store, a), &open, true));
+    assert!(!keep(a, late, &closed, false));
+    assert!(keep(a, note(&store, a), &open, false));
+    assert_eq!(now(&store, a), Some(closed.clone()));
+
+    // 同じ時に尋ねた、不可と可。後から届いた可は取り込まず、尋ね直した可は取り込む
+    let same = note(&store, b);
+    assert!(keep(b, same, &closed, false));
+    assert!(!keep(b, same, &open, false));
+    assert_eq!(now(&store, b), Some(closed.clone()));
+    assert!(keep(b, note(&store, b), &open, false));
+    assert_eq!(now(&store, b), Some(open.clone()));
+
+    // 不可、遅れて届いた `resync` の可、可。可になったことに気づける
+    let late = note(&store, c);
+    assert!(keep(c, late, &closed, false));
+    assert!(!keep(c, late, &open, true));
+    assert!(keep(c, note(&store, c), &open, false));
+    assert_eq!(now(&store, c), Some(open.clone()));
+
+    // 一つの読み直しに同じ対象が二度あるものと、相手の記録ではないものは断る
+    let own = obj(Kind::Entry, 1);
+    applied(create(&store, [(own, new(open.clone(), &[]))]));
+    let twice = reading(a, note(&store, a), open.clone());
+    for wrong in [vec![twice.clone(), twice], vec![reading(own, None, open)]] {
+        let refused = store.reread(fresh(), Time(1), &wrong, false);
+        let internal = matches!(refused, Err(ChangeError::Store(StoreError::Internal(_))));
+        assert!(internal, "{refused:?}");
+    }
+    assert!(store.reads(&[own]).is_err());
+}
+
+/// 相手の本当の履歴。後ろほど新しい。二つ目は、控えから戻ってその値になったか
+struct Truth(Vec<([Scope; 3], bool)>);
+
+impl Truth {
+    fn now(&self) -> &[Scope; 3] {
+        &self.0.last().unwrap().0
+    }
+
+    /// 控えから戻った回数
+    fn generation(&self) -> usize {
+        self.0.iter().filter(|own| own.1).count()
+    }
+
+    /// `from` の後、`to` までに、相手の側で本当に緩んだか。戻ったことによる変化は数えない
+    fn loosened(&self, record: usize, from: usize, to: usize, level: usize) -> bool {
+        let value = |at: usize| levels(&self.0[at].0[record])[level];
+        (from + 1..=to).any(|at| !self.0[at].1 && value(at) > value(at - 1))
+    }
+}
+
+/// 値を、別々に緩み得る所に分けたもの。大きいほど緩い
+fn levels(own: &Scope) -> [u8; 5] {
+    let of = |name| own.ai.of(&Provider::new(name).unwrap()) as u8;
+    let (external, all) = (own.external as u8, own.ai.all() as u8);
+    [external, all, of("claude"), of("codex"), of("agy")]
+}
+
+/// 読み手の、していること
+#[derive(Clone)]
+enum Reader {
+    Idle,
+    /// 回数を控えて、相手の世代を見た
+    Noted(Vec<(usize, Option<u64>)>, usize),
+    /// 相手が答えた。まだ保存していない。最後は、答えた時の履歴の番号
+    Asked(Vec<(usize, Reading)>, usize, usize),
+}
+
+/// KBP-9、10。複数の読み手が、尋ねる、待つ、保存する、尋ね直すを、無作為の順で行い、その間に、
+/// 相手の側で値が変わり、控えからも戻る。知った不可は、相手の側で本当に可に変わったときだけ消える。
+/// すべての読み手が尋ね直し終えれば、最後に読んだ値は、相手の今の値と同じになる
+#[test]
+fn kbp_9_overlapping_readers_neither_forget_nor_miss() {
+    let dir = TempDir::new("readers");
+    std::thread::scope(|scope| {
+        for round in 0..4 {
+            let store = patient(&made(&dir, &round.to_string()));
+            scope.spawn(move || overlap(&store, &mut dice(round)));
+        }
+    });
+}
+
+fn overlap(store: &Store, roll: &mut impl FnMut(u32) -> u32) {
+    const READERS: usize = 4;
+    let records = [Kind::WmhReport, Kind::Message, Kind::Turn].map(|kind| obj(kind, 1));
+    let item = obj(Kind::Knowledge, 1);
+    for record in records {
+        reread(store, 1, record, deny(&[]));
+    }
+    applied(create(store, [(item, new(deny(&[]), &records))]));
+
+    let mut truth = Truth(vec![([deny(&[]), deny(&[]), deny(&[])], false)]);
+    // 記録ごとの、取り込んだ値の履歴の番号と、そのときに見ていた世代
+    let mut taken = [(0, 0); 3];
+    let mut readers = vec![Reader::Idle; READERS];
+    // 相手から変わったと知らされて、まだ誰も尋ね始めていないもの
+    let mut waiting = BTreeSet::new();
+    // 尋ね直し、`resync`、緩んだ回数
+    let mut counts = [0; 3];
+    for step in 0..240 {
+        // 時々、相手を止めて、すべての読み手に終わらせる
+        let settling = step % 40 == 39;
+        let mut turns = 0;
+        loop {
+            if settling {
+                let idle = readers.iter().all(|own| matches!(own, Reader::Idle));
+                if idle && waiting.is_empty() {
+                    break;
+                }
+                turns += 1;
+                assert!(turns < 200, "尋ね直しが終わらない");
+            } else if roll(3) == 0 {
+                let mut next = truth.now().clone();
+                let back = roll(12) == 0;
+                match back {
+                    true => next = truth.0[roll(truth.0.len() as u32) as usize].0.clone(),
+                    false => next[roll(3) as usize] = scope(roll),
+                }
+                truth.0.push((next, back));
+                waiting.extend(0..3);
+                break;
+            }
+            let at = roll(READERS as u32) as usize;
+            readers[at] = match std::mem::replace(&mut readers[at], Reader::Idle) {
+                Reader::Idle => {
+                    // 知らせのあったものか、なければ、どれか一つ
+                    let some = match (waiting.is_empty(), settling) {
+                        (true, true) => continue,
+                        (true, false) => vec![roll(3) as usize],
+                        (false, _) => {
+                            let some = waiting.iter().copied().filter(|_| roll(2) == 0);
+                            some.collect::<Vec<_>>()
+                        }
+                    };
+                    waiting.retain(|own| !some.contains(own));
+                    let noted = some.iter().map(|own| (*own, note(store, records[*own])));
+                    Reader::Noted(noted.collect(), truth.generation())
+                }
+                Reader::Noted(noted, generation) => {
+                    let values = truth.now().clone();
+                    let read = noted.into_iter().map(|(own, reads)| {
+                        (own, reading(records[own], reads, values[own].clone()))
+                    });
+                    Reader::Asked(read.collect(), generation, truth.0.len() - 1)
+                }
+                Reader::Asked(read, generation, asked) => {
+                    // 尋ねた後に、世代をもう一度見る
+                    let seen = truth.generation();
+                    let known = |own: &(usize, Reading)| taken[own.0].1 == seen;
+                    let resync = generation != seen || !read.iter().all(known);
+                    let before: Vec<_> = records
+                        .iter()
+                        .map(|own| now(store, *own).unwrap())
+                        .collect();
+                    let list: Vec<_> = read.iter().map(|own| own.1.clone()).collect();
+                    let time = Time(u64::from(roll(9)));
+                    let done = store.reread(fresh(), time, &list, resync).unwrap();
+                    counts[0] += done.again.len();
+                    counts[1] += usize::from(resync);
+                    let mut again = Vec::new();
+                    for (own, _) in read {
+                        if done.again.contains(&records[own]) {
+                            assert_eq!(now(store, records[own]).as_ref(), Some(&before[own]));
+                            again.push((own, note(store, records[own])));
+                            continue;
+                        }
+                        let after = now(store, records[own]).unwrap();
+                        let (from, _) = std::mem::replace(&mut taken[own], (asked, generation));
+                        let pairs = levels(&before[own]).into_iter().zip(levels(&after));
+                        for (level, (was, is)) in pairs.enumerate() {
+                            if is > was {
+                                counts[2] += 1;
+                                assert!(truth.loosened(own, from, asked, level), "{step}: {own}");
+                            }
+                        }
+                    }
+                    // 元にしたものは、緩まず、使う値より緩くない
+                    let derived = now(store, item).unwrap();
+                    for record in records {
+                        let value = now(store, record).unwrap();
+                        assert_eq!(derived.combine(&value), derived, "{step}");
+                    }
+                    match again.is_empty() {
+                        true => Reader::Idle,
+                        false => Reader::Noted(again, truth.generation()),
+                    }
+                }
+            };
+            if !settling {
+                break;
+            }
+        }
+        if settling {
+            for (own, record) in records.iter().enumerate() {
+                let sql =
+                    format!("SELECT their_ai || their_external FROM scopes WHERE key = '{record}'");
+                let value = &truth.now()[own];
+                let expected = crate::value::ai_text(&value.ai) + value.external.name();
+                assert_eq!(rows(store, &sql), [expected], "{step}");
+            }
+        }
+    }
+    assert!(counts.iter().all(|count| *count > 5), "{counts:?}");
+}
+
+/// 直接変えた対象が一つだけなら、伝わったもののきっかけとして残す。二つ以上なら、空にする。
+/// 伝わった後に直接厳しくしたものには、直接のきっかけと理由を残す
+#[test]
+fn the_root_is_kept_only_when_there_is_one() {
+    let dir = TempDir::new("root-of");
+    let store = patient(&made(&dir, "root"));
+    let [a, b] = [1, 2].map(|at| obj(Kind::WmhReport, at));
+    let [x, y, z] = [1, 2, 3].map(|at| obj(Kind::Entry, at));
+    for record in [a, b] {
+        reread(&store, 1, record, deny(&[]));
+    }
+    applied(create(&store, [(x, new(deny(&[]), &[a]))]));
+    applied(create(&store, [(y, new(deny(&[]), &[b]))]));
+    applied(create(&store, [(z, new(deny(&[]), &[x]))]));
+    let kept = || {
+        let sql = "SELECT concat_ws(' ', key, cause, root, body) FROM scope_changes AS own
+                   LEFT JOIN texts ON texts.id = reason
+                   WHERE own.op_id = (SELECT op_id FROM scope_changes ORDER BY op_id DESC LIMIT 1)
+                   ORDER BY key";
+        rows(&store, sql)
+    };
+    let read = |values: [Scope; 2]| {
+        let read = [a, b].into_iter().zip(values);
+        let read = read.map(|(obj, value)| reading(obj, note(&store, obj), value));
+        let read: Vec<_> = read.collect();
+        store.reread(fresh(), Time(2), &read, false).unwrap()
+    };
+    // 一緒に読んでも、値の変わらなかった記録は、きっかけではない
+    read([deny(&["claude"]), deny(&[])]);
+    let expected = [
+        format!("{x} derived {a}"),
+        format!("{z} derived {a}"),
+        format!("{a} reread"),
+    ];
+    assert_eq!(kept(), expected);
+    // 片方が緩み、もう片方が厳しくなっても、二つなら決めない
+    read([deny(&[]), deny(&["claude"])]);
+    let expected = [
+        format!("{y} derived"),
+        format!("{a} reread"),
+        format!("{b} reread"),
+    ];
+    assert_eq!(kept(), expected);
+
+    // 一つの操作で、xを厳しくしてzに伝わった後、zも直接厳しくする
+    let reason = fresh();
+    let text = Change::Text(NewText {
+        id: reason,
+        obj: z,
+        field: Field::Reason,
+        body: "架空の理由".into(),
+    });
+    let mut changes = vec![text];
+    changes.extend(tighten([(x, deny(&["codex"]))]));
+    changes.push(Change::Tighten {
+        to: [(z, deny(&["codex", "agy"]))].into(),
+        reason: Some(reason),
+    });
+    applied(change(&store, fresh(), changes));
+    let expected = [format!("{x} tighten"), format!("{z} tighten 架空の理由")];
+    assert_eq!(kept(), expected);
+
+    // 二つを別々に厳しくしても、伝わったzのきっかけは、片方に決めない
+    let mut changes = tighten([(x, deny(&["new-ai"]))]);
+    changes.extend(tighten([(y, deny(&["new-ai"]))]));
+    applied(change(&store, fresh(), changes));
+    let expected = [
+        format!("{x} tighten"),
+        format!("{y} tighten"),
+        format!("{z} derived"),
+    ];
+    assert_eq!(kept(), expected);
+}
+
+/// 公開範囲の変化は、値を書く所だけが残す。相手の記録は、変更の頼みでは厳しくできない
+#[test]
+fn a_change_cannot_forge_a_visibility_event() {
+    let dir = TempDir::new("forge");
+    let store = patient(&made(&dir, "root"));
+    let [record, own] = [Kind::WmhReport, Kind::Entry].map(|kind| obj(kind, 1));
+    reread(&store, 1, record, deny(&[]));
+    applied(create(&store, [(own, new(deny(&[]), &[record]))]));
+    let before = dump(&store);
+    let forged = Change::Event(kbp_rules::change::Event {
+        kind: EventKind::Visibility,
+        obj: own,
+        source: None,
+    });
+    for changes in [vec![forged], tighten([(record, deny(&["claude"]))])] {
+        let refused = change(&store, fresh(), changes);
+        let internal = matches!(refused, Err(ChangeError::Store(StoreError::Internal(_))));
+        assert!(internal, "{refused:?}");
+        assert!(dump(&store) == before);
+    }
+}
+
 /// KBP-8。値を知らない資料と、知らないTurnを含む範囲は、元にできない。断れば何も残らない
 #[test]
 fn kbp_8_an_unknown_source_is_refused() {
