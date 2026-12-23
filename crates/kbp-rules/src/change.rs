@@ -8,6 +8,7 @@ use crate::actors::{Actor, ActorKind, Given};
 use crate::ids::{Time, Ulid};
 use crate::names::names;
 use crate::objects::Obj;
+use crate::reason::Reason;
 use crate::refs::{Ref, Role, Worded};
 use crate::visibility::{Ai, Scope};
 use crate::written::New;
@@ -80,6 +81,8 @@ pub struct Request {
     pub checked: Option<ActorKind>,
     pub channel: Channel,
     pub source: Option<Source>,
+    /// 発端を読めなかった理由。送り直しに最初の返事を返した後で断る
+    pub source_failed: Option<Reason>,
     pub at: Time,
     /// 秘密らしい文字列を、秘密ではないと確かめたか
     pub secret_checked: bool,

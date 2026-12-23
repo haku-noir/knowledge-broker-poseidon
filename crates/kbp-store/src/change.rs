@@ -20,7 +20,7 @@ use crate::after::{Tightened, use_number};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, StoreError};
+use crate::{CosmosFile, Shown, StoreError};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub struct Reply {
     pub items: Vec<Item>,
     /// 書き手が決めた値より、厳しくしたこと
     pub stricter: Vec<Stricter>,
+    /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
+    pub cited: Vec<Option<Shown>>,
     /// `init` が、`cosmos.toml` にしたこと
     pub settings: Option<CosmosFile>,
     /// 今回、知らせること。残さないので、再送では、その時のものになる
@@ -273,6 +275,7 @@ pub(crate) fn apply(
     let reply = Reply {
         items: outcome.items,
         stricter: outcome.stricter,
+        cited: Vec::new(),
         settings,
         warnings: Vec::new(),
     };
@@ -514,6 +517,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
     Some(Reply {
         items: items.collect::<Option<_>>()?,
         stricter: all.map(stricter).collect::<Option<_>>()?,
+        cited: Vec::new(),
         settings: optional(&value["settings"], settings)?,
         warnings: Vec::new(),
     })

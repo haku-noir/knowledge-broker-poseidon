@@ -162,6 +162,26 @@ fn kbp_8_a_capture_takes_the_strictest_value() {
     }
 }
 
+/// KBP-30。プロバイダの名前は後で消せないので、鍵の形のものは、渡した値でも、会話の値でも受けない
+#[test]
+fn kbp_30_a_key_is_never_kept_as_a_provider() {
+    let place = place();
+    let key = format!("{}{}", "sk-ant-", "a1b2".repeat(6));
+    let own = claude(&place).set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    let ai = format!("allow,{key}=deny");
+    let args = ["--body", "a", "--ai", &ai, "--secret-checked"];
+    let error = own.refused("capture", &args, None, "invalid_input");
+    assert!(!error.to_string().contains(&key));
+    let value = json!({"all": "allow", "except": {&*key: "deny"}});
+    let input = json!({"body": "a", "ai": value}).to_string();
+    own.refused("capture", &[], Some(&input), "invalid_input");
+    write_ai_file(&own, &[json!({"ai": value})]);
+    own.refused("capture", &["--body", "a"], None, "unavailable");
+    let reader = place.with(&[("KBP_FOR", &format!("ai:{key}"))]);
+    reader.refused("actor list", &[], None, "invalid_input");
+}
+
 /// KBP-11、KBP-30。断る文は、場所だけを知らせる。発端の中も調べ、確かめた印があれば通す
 #[test]
 fn refusals_name_the_place_and_never_echo_the_words() {
@@ -229,4 +249,105 @@ fn refusals_name_the_place_and_never_echo_the_words() {
     let add = ["--as", ADMIN, "--actor", ADMIN, "--source", &source];
     let error = place.with(&[]).refused("actor add", &add, None, "blocked");
     assert_eq!(error["next"], json!(["actor add --secret-checked"]));
+}
+
+/// 知らせは、新しく送れなくなった相手を書き、決まった値と食い違わない。同じ元は、一度だけ知らせる
+#[test]
+fn the_notice_tells_who_can_no_longer_read_it() {
+    let place = place();
+    let own = claude(&place);
+    let entry = |ai: &str| {
+        let made = own.ok(
+            "capture",
+            &["--body", "元", "--ai", ai, "--external", "none"],
+            None,
+        );
+        made["data"]["items"][0]["ref"].as_str().unwrap().to_owned()
+    };
+    let (closed, only_claude, agy) = (
+        entry("deny"),
+        entry("deny,claude=allow"),
+        entry("allow,agy=deny"),
+    );
+    let place_in = format!("{closed}#line=1");
+    for (basis, args, expected) in [
+        (
+            vec![&closed, &closed, &place_in],
+            ["--ai", "allow,codex=deny"],
+            vec!["どのAIにも送れない値にした（codex には、前から送れない）"],
+        ),
+        (
+            vec![&only_claude],
+            ["--ai", "allow,codex=deny"],
+            vec!["claude のほかには送れない値にした（codex には、前から送れない）"],
+        ),
+        (
+            vec![&only_claude, &closed],
+            ["--ai", "allow"],
+            vec!["どのAIにも送れない値にした"; 2],
+        ),
+        (
+            vec![&agy],
+            ["--external", "public"],
+            vec!["agy に送れない値にした。外部へ公開できる範囲を狭めた"],
+        ),
+        (vec![&closed], ["--ai", "deny"], vec![]),
+    ] {
+        let mut all = vec!["--body", "続き", args[0], args[1]];
+        basis.iter().for_each(|own| all.extend(["--basis", own]));
+        let got = own.ok("capture", &all, None);
+        let told = got["warnings"].as_array().unwrap().iter();
+        let told: Vec<_> = told.map(|own| own["message"].as_str().unwrap()).collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|own| format!("元にした資料に合わせ、{own}"))
+            .collect();
+        assert_eq!(told, expected);
+    }
+}
+
+/// KBP-5。発端のファイルがなくなっても、壊れても、送り直しには最初の返事を返す。新しい操作では断る
+#[test]
+fn kbp_5_a_resend_does_not_need_the_source_file() {
+    let place = place();
+    let own = claude(&place).set("KBP_SOURCE", "@turn.txt");
+    let file = place.dir.join("turn.txt");
+    // 除くのは、末尾の改行だけ
+    fs::write(&file, "new:発端 \r\n").unwrap();
+    let args = ["--body", "気づき", "--op", OP];
+    let first = own.ok("capture", &args, None);
+    let entry = first["data"]["items"][0]["ref"].as_str().unwrap();
+    let shown = own.ok("show", &[entry], None);
+    assert_eq!(shown["data"]["items"][0]["detail"]["source"], "new:発端 ");
+    fs::write(&file, "\n目印").unwrap();
+    assert_eq!(own.ok("capture", &args, None), first);
+    own.refused("capture", &["--body", "気づき"], None, "invalid_input");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(own.ok("capture", &args, None), first);
+    own.refused("capture", &["--body", "気づき"], None, "unavailable");
+    own.refused(
+        "capture",
+        &["--body", "別", "--op", OP],
+        None,
+        "op_mismatch",
+    );
+    // 名乗りの確かめは、発端より先
+    let other = own.clone().refused(
+        "capture",
+        &["--as", ADMIN, "--body", "a"],
+        None,
+        "not_permitted",
+    );
+    assert_eq!(other["rule"], "KBP-35");
+    // 直接渡した文字は、変えない
+    own.refused(
+        "capture",
+        &["--body", "a", "--source", " new:b"],
+        None,
+        "invalid_input",
+    );
+    let made = own.ok("capture", &["--body", "a", "--source", "new:b "], None);
+    let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let shown = own.ok("show", &[made], None);
+    assert_eq!(shown["data"]["items"][0]["detail"]["source"], "new:b ");
 }

@@ -151,6 +151,68 @@ fn each_reference_gets_its_own_answer() {
     }
 }
 
+/// KBP-11。送れない投入を指す参照は、見出しなどの文字を除いて返す。参照そのものは伏せない
+#[test]
+fn kbp_11_words_pointing_into_a_withheld_entry_are_left_out() {
+    let place = place();
+    let claude = agent(&place, "ai:claude");
+    let codex = agent(&place, "ai:codex");
+    let a = capture(
+        &claude,
+        json!({"body": "狭い", "ai": {"all": "allow", "except": {"codex": "deny"}}}),
+    );
+    let (head, unread) = (
+        format!("{a}#sec=見出し"),
+        "kbp:entry/01QAP30VM0NM418HTA2QJPQM4A#sec=知らない",
+    );
+    let refs = [
+        &*head,
+        &format!("{a}#line=3"),
+        &format!("{a}/見出し"),
+        &format!("{a}@2#sec=見出し"),
+        unread,
+    ];
+    let writer = claude.clone().set("KBP_SOURCE", &head);
+    let b = capture(&writer, json!({"body": "広い", "refs": refs}));
+    let detail = |own: &Caller| own.ok("show", &[&b], None)["data"]["items"][0]["detail"].clone();
+    let shown = detail(&claude);
+    assert_eq!(
+        (&shown["refs"], &shown["source"]),
+        (&json!(refs), &json!(head))
+    );
+    let shown = detail(&codex);
+    let plain = json!([a, format!("{a}#line=3"), a, format!("{a}@2"), unread]);
+    assert_eq!((&shown["refs"], &shown["source"]), (&plain, &json!(a)));
+
+    // 逆引きでも除く。合い方からも、見出しを言い当てられない
+    let linked = |own: &Caller, asked: &str| {
+        let got = own.ok("links", &[asked], None);
+        let rows = got["data"]["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        rows.iter()
+            .map(|own| (own["to"].clone(), own["match"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(linked(&claude, &head), [(json!(head), json!("overlap"))]);
+    assert_eq!(linked(&claude, &format!("{a}#sec=外れ")), []);
+    for guess in ["見出し", "外れ"] {
+        assert_eq!(
+            linked(&codex, &format!("{a}#sec={guess}")),
+            [(json!(a), json!("whole"))]
+        );
+    }
+
+    // 知らせの参照と、その送り直し
+    let args = ["--body", "続き", "--basis", &head, "--op", OP];
+    let first = codex.ok("capture", &args, None);
+    assert_eq!(first["warnings"][0]["ref"], json!(a));
+    assert_eq!(codex.ok("capture", &args, None), first);
+    let got = claude.ok("capture", &args[..4], None);
+    assert_eq!(got["warnings"][0]["ref"], json!(head));
+}
+
 fn lines(own: &Caller) -> Vec<(Value, Value)> {
     let all = ai_file(own).into_iter();
     all.skip(1)
@@ -304,15 +366,21 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             "body": format!("{mark}の題。{mark}の本文"), "ai": {"all": name(allowed[3]), "except": except},
             "refs": [format!("new:{mark}"), format!("git:1111aaaa@2222bbbb:{mark}.md")],
         });
+        // ほかの投入を指す参照の、見出しとパスに、その投入の目印を入れる
+        let other: Option<&(String, String, [bool; 4])> = entries.get(roll(at + 1));
+        let mut source = format!("{THREAD}#{mark}");
+        if let Some((other, mark, _)) = other {
+            let more = [format!("{other}#sec={mark}"), format!("{other}/{mark}.md")];
+            input["refs"]
+                .as_array_mut()
+                .unwrap()
+                .extend(more.map(Value::from));
+            source = format!("{other}#sec={mark}の題");
+        }
         if roll(2) == 0 {
             input["basis"] = json!([TURN]);
         }
-        let entry = capture(
-            &writer
-                .clone()
-                .set("KBP_SOURCE", &format!("{THREAD}#{mark}")),
-            input,
-        );
+        let entry = capture(&writer.clone().set("KBP_SOURCE", &source), input);
         entries.push((entry, mark, allowed));
     }
     let refs: Vec<&str> = entries.iter().map(|(own, ..)| &**own).collect();
@@ -345,7 +413,10 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let op = ["show", "resolve", "links"][roll(3)];
         let mut args = vec![op];
         match op {
-            "links" => args.extend([THREAD, TURN, "new:目印"]),
+            "links" => {
+                args.extend([THREAD, TURN, "new:目印"]);
+                args.extend(&refs);
+            }
             _ => args.extend(&refs),
         }
         if op == "links" && roll(2) == 0 {
@@ -366,8 +437,6 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
                 true => {}
                 false => {
                     assert!(!told.contains(mark), "{reader} {args:?} {told}");
-                    // 逆引きでは、参照も出さない
-                    assert!(op != "links" || !told.contains(entry), "{reader} {told}");
                     hidden += 1;
                 }
             }

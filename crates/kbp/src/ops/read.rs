@@ -4,7 +4,7 @@ use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, Reader};
-use kbp_store::{Entry, Found, Linked, Store, StoreError, View};
+use kbp_store::{Entry, Found, Linked, Shown, Store, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -132,8 +132,8 @@ fn item(given: &str, own: &Entry, whole: Option<&Actors>) -> Value {
             by => by_ref(by, None),
         };
         item["detail"] = json!({
-            "body": own.body, "refs": own.refs.iter().map(Ref::to_string).collect::<Vec<_>>(),
-            "source": own.source.as_ref().map(Ref::to_string), "created_by": by, "created_at": at,
+            "body": own.body, "refs": own.refs.iter().map(Shown::to_string).collect::<Vec<_>>(),
+            "source": own.source.as_ref().map(Shown::to_string), "created_by": by, "created_at": at,
             "used_in": null, "dropped_reason": null,
         });
     }

@@ -40,7 +40,7 @@ pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};
 pub use value::GivenAi;
-pub use view::{Entry, Found, Linked, View};
+pub use view::{Entry, Found, Linked, Shown, View};
 
 /// DBの形の版
 pub const SCHEMA_VERSION: u32 = 1;

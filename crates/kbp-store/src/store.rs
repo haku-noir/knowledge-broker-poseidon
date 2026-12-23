@@ -28,7 +28,7 @@ use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread, Values};
-use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, Warning};
+use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -171,7 +171,13 @@ impl Store {
                 caller.by,
                 Key::new(request, &caller.named, Some(caller.by), input),
             );
-            if let Some(reply) = seen(tx, request.op, &key)? {
+            let reader = caller.named.reader.clone();
+            let view = View {
+                tx,
+                reader: &reader,
+            };
+            if let Some(mut reply) = seen(tx, request.op, &key)? {
+                view.cite(&mut reply)?;
                 return Ok((Done::Replayed(reply), Tightened::new()));
             }
             let mut outcome = actors.begin(&caller, request)?;
@@ -182,7 +188,8 @@ impl Store {
             outcome.stricter.extend(decided.stricter);
             #[cfg(test)]
             crate::stop::at("change:decided");
-            let (reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
+            let (mut reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
+            view.cite(&mut reply)?;
             Ok((Done::Applied(reply), tightened))
         };
         let (done, warnings) = match request.dry_run {

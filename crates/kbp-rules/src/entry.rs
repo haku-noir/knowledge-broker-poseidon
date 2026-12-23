@@ -106,9 +106,14 @@ pub fn capture<E: From<Reject>>(
         }
     };
     note(None, written_value(&own.own, [], &conversation));
-    for (basis, at) in new[&obj].basis.iter().zip(0..) {
+    let basis = &new[&obj].basis;
+    for (at, own_basis) in basis.iter().enumerate() {
+        // 箇所だけが違うものも、同じ元とみなす
+        if basis[..at].contains(own_basis) {
+            continue;
+        }
         let mut sum = own.own.clone();
-        for source in basis.objects() {
+        for source in own_basis.objects() {
             sum = known(source)?.map_or(sum.clone(), |own| sum.combine(&own));
         }
         note(Some(at), sum);

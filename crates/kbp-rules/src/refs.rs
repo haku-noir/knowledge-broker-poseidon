@@ -13,6 +13,7 @@ use crate::ids::Ulid;
 use crate::names::names;
 use crate::objects::{Kind, Obj, number};
 use crate::reason::Reason;
+use crate::secrets::has_key;
 use crate::written::Basis;
 
 names! {
@@ -41,7 +42,7 @@ names! {
         Turn = "turn",
         Line = "line",
         Page = "page",
-        /// 秒。数はミリ秒で持つ
+        /// 秒
         Time = "t",
     }
     /// 対象が、その参照をどう使ったか
@@ -63,6 +64,18 @@ names! {
 /// 参照一つの長さの上限。文字の数
 const LONGEST: usize = 2000;
 
+/// 設定で割り当てた名前か、最初のコミットの番号。鍵の形のものは、後で消せるように、文字として扱う
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo(String);
+
+impl Repo {
+    fn parse(text: &str) -> Option<Self> {
+        let fits = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-' | b'_' | b'.');
+        let own = (1..=64).contains(&text.len()) && text.bytes().all(fits);
+        (own && !has_key(text)).then(|| Self(text.into()))
+    }
+}
+
 /// Gitの番号。小文字の16進で、7文字から64文字
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hex(String);
@@ -77,9 +90,9 @@ impl Hex {
 /// 参照の中の箇所
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spot<T> {
-    /// 両端を含む範囲。一点なら、二つの数は同じ
-    Range(Unit, u64, u64),
-    /// 数だけでは書けないもの。`#` の後のすべて
+    /// 数だけで書いた範囲。`turn=12-15` のような文字を、渡されたまま持つ
+    Range(String),
+    /// ほかの書き方。`#` の後のすべて
     Text(T),
 }
 
@@ -92,7 +105,7 @@ pub enum Ref<T = String> {
         spot: Option<Spot<T>>,
     },
     Git {
-        repo: Hex,
+        repo: Repo,
         commit: Hex,
         path: Option<T>,
         spot: Option<Spot<T>>,
@@ -167,14 +180,6 @@ impl Ref {
                 spot,
             } => (*kind, *id, *version, spot),
             Self::Git { .. } => return Ok(None),
-            // リポジトリIDは、設定で割り当てた名前のことがある
-            Self::Unknown(text) if self.is_git() => {
-                let commit = text.split_once('@').and_then(|(_, own)| {
-                    let own = own.split([':', '#']).next()?;
-                    Hex::parse(own)
-                });
-                return commit.map_or(bad, |_| Ok(None));
-            }
             Self::Unknown(_) if self.is_old() => return Ok(None),
             Self::Unknown(_) => return bad,
         };
@@ -196,9 +201,13 @@ impl Ref {
             )
             | (Target::WmhReport | Target::KbpEntry | Target::AczMessage, None) => Ok(one(None)),
             (Target::AczThread, None) => {
-                let turns = match spot.as_ref().and_then(Spot::range) {
+                let turns = match spot
+                    .as_ref()
+                    .and_then(|own| span(own.to_string().as_bytes()))
+                {
                     Some((Unit::Turn, from, to)) => {
-                        u32::try_from(from).ok().zip(to.try_into().ok())
+                        let whole = |own: u128| u32::try_from(own / SCALE).ok();
+                        whole(from).zip(whole(to))
                     }
                     _ => None,
                 };
@@ -231,6 +240,58 @@ impl Ref {
         Some((how, differs))
     }
 
+    /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す
+    pub fn object(&self) -> Option<(Target, Ulid, Option<u32>)> {
+        match self {
+            Self::Object {
+                kind, id, version, ..
+            } => Some((*kind, *id, *version)),
+            Self::Git { .. } => None,
+            Self::Unknown(text) => {
+                let (kind, rest) = text.split_once('/')?;
+                let id = rest.get(..26)?.to_ascii_uppercase();
+                Some((Target::from_name(kind)?, Ulid::parse(&id)?, None))
+            }
+        }
+    }
+
+    /// 箇所とパスの文字を除いたもの。数だけの箇所は残す
+    #[must_use]
+    pub fn without_words(self) -> Self {
+        let plain = |spot: Option<Spot<String>>| spot.filter(|own| matches!(own, Spot::Range(_)));
+        let known = self.object();
+        match self {
+            Self::Object {
+                kind,
+                id,
+                version,
+                spot,
+            } => Self::Object {
+                kind,
+                id,
+                version,
+                spot: plain(spot),
+            },
+            Self::Git {
+                repo, commit, spot, ..
+            } => Self::Git {
+                repo,
+                commit,
+                path: None,
+                spot: plain(spot),
+            },
+            Self::Unknown(all) => match known {
+                Some((kind, id, version)) => Self::Object {
+                    kind,
+                    id,
+                    version,
+                    spot: None,
+                },
+                None => Self::Unknown(all),
+            },
+        }
+    }
+
     /// 版、箇所、Gitのパスを除いた部分。DBの `refs` の `target` と同じ。形の分からないものでは空
     pub fn target(&self) -> String {
         match self {
@@ -240,8 +301,8 @@ impl Ref {
         }
     }
 
-    /// 対象、版、箇所
-    fn parts(&self) -> (String, Option<String>, Option<Spot<String>>) {
+    /// 対象、版、箇所。対象は、パーセント符号を解いた後のバイト列で比べる
+    fn parts(&self) -> (Vec<u8>, Option<String>, Option<Spot<String>>) {
         match self {
             Self::Object {
                 kind,
@@ -250,7 +311,8 @@ impl Ref {
                 spot,
             } => {
                 let version = version.map(|own| own.to_string());
-                (format!("{}/{id}", kind.name()), version, spot.clone())
+                let own = format!("{}/{id}", kind.name());
+                (own.into_bytes(), version, spot.clone())
             }
             Self::Git {
                 repo,
@@ -258,8 +320,11 @@ impl Ref {
                 path,
                 spot,
             } => {
-                let path = path.as_ref().map(|own| format!(":{}", decoded(own)));
-                let own = format!("git:{}{}", repo.0, path.unwrap_or_default());
+                let mut own = format!("git:{}", repo.0).into_bytes();
+                if let Some(path) = path {
+                    own.push(b':');
+                    own.extend(decoded(path));
+                }
                 (own, Some(commit.0.clone()), spot.clone())
             }
             Self::Unknown(all) => {
@@ -291,7 +356,7 @@ fn known(text: &str) -> Option<Ref> {
             Some((commit, path)) => (commit, Some(path.into())),
             None => (place, None),
         };
-        let (repo, commit) = (Hex::parse(repo)?, Hex::parse(commit)?);
+        let (repo, commit) = (Repo::parse(repo)?, Hex::parse(commit)?);
         return Some(Ref::Git {
             repo,
             commit,
@@ -313,62 +378,65 @@ fn known(text: &str) -> Option<Ref> {
 }
 
 impl Spot<String> {
-    /// 書き出すと元に戻るものだけを、範囲にする
     fn parse(text: &str) -> Self {
-        let own = range(text).map(|(unit, from, to)| Self::Range(unit, from, to));
-        let own = own.filter(|own| own.to_string() == text);
-        own.unwrap_or_else(|| Self::Text(text.into()))
-    }
-
-    /// 範囲。`12-12` のように、別の書き方をしたものも読む
-    fn range(&self) -> Option<(Unit, u64, u64)> {
-        match self {
-            Self::Range(unit, from, to) => Some((*unit, *from, *to)),
-            Self::Text(text) => range(text),
+        // 長い数字の並びは、後で消せるように、文字として持つ
+        let short = text
+            .split(|c: char| !c.is_ascii_digit())
+            .all(|own| own.len() <= 10);
+        match short && span(text.as_bytes()).is_some() {
+            true => Self::Range(text.into()),
+            false => Self::Text(text.into()),
         }
     }
 
+    /// 範囲が重なるか、同じ箇所か。離れていれば `None`。比べられなければ `Unclear`
     fn meets(&self, other: &Self) -> Option<Match> {
-        let name = |own: &Self| own.to_string().split('=').next().map(String::from);
-        let met = match (self.range(), other.range()) {
-            (Some((unit, from, to)), Some((theirs, first, last))) if unit == theirs => {
+        let [own, theirs] = [self, other].map(|own| decoded(&own.to_string()));
+        let name = |own: &[u8]| own.split(|b| *b == b'=').next().map(Vec::from);
+        let numbered = Unit::ALL
+            .iter()
+            .any(|unit| name(&own).as_deref() == Some(unit.name().as_bytes()));
+        let met = match (span(&own), span(&theirs)) {
+            (Some((unit, from, to)), Some((other, first, last))) if unit == other => {
                 from <= last && first <= to
             }
-            (None, None) if name(self) == name(other) => {
-                decoded(&self.to_string()) == decoded(&other.to_string())
-            }
+            _ if own == theirs => true,
+            (None, None) if name(&own) == name(&theirs) && !numbered => false,
             _ => return Some(Match::Unclear),
         };
         met.then_some(Match::Overlap)
     }
 }
 
-fn range(text: &str) -> Option<(Unit, u64, u64)> {
-    let (unit, range) = text.split_once('=')?;
+/// 数の1を、これだけに分けて比べる。小数は18桁まで
+const SCALE: u128 = 10_u128.pow(18);
+
+/// 両端を含む範囲。一点なら、二つの数は同じ。数の前に0を付けた書き方も読む
+fn span(text: &[u8]) -> Option<(Unit, u128, u128)> {
+    let (unit, range) = core::str::from_utf8(text).ok()?.split_once('=')?;
     let unit = Unit::from_name(unit)?;
-    let read = |text| match unit {
-        Unit::Time => seconds(text),
-        _ => number(text).filter(|own| *own > 0).map(u64::from),
+    let digits = |own: &str| {
+        let plain = !own.is_empty() && own.bytes().all(|b| b.is_ascii_digit());
+        plain
+            .then(|| own.parse::<u64>().ok())
+            .flatten()
+            .map(u128::from)
+    };
+    let read = |text: &str| match text.split_once('.') {
+        None => Some(digits(text)? * SCALE),
+        Some((whole, part)) if unit == Unit::Time => {
+            let scale = 10_u128.pow(18_u32.checked_sub(part.len().try_into().ok()?)?);
+            Some(digits(whole)? * SCALE + digits(part)? * scale)
+        }
+        Some(_) => None,
     };
     let (from, to) = range.split_once('-').unwrap_or((range, range));
     let (from, to) = (read(from)?, read(to)?);
     (from <= to).then_some((unit, from, to))
 }
 
-/// `509.5` のような秒を、ミリ秒にする
-fn seconds(text: &str) -> Option<u64> {
-    let digits = |own: &str| {
-        own.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| own.parse::<u32>().ok())?
-    };
-    let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
-    let scale = 10_u64.pow(3_u32.checked_sub(part.len().try_into().ok()?)?);
-    Some(u64::from(digits(whole)?) * 1000 + u64::from(digits(part)?) * scale)
-}
-
 /// パーセント符号を解く。符号になっていない所は、そのまま残す
-pub(crate) fn decoded(text: &str) -> String {
+pub(crate) fn decoded(text: &str) -> Vec<u8> {
     let (mut out, mut rest) = (Vec::with_capacity(text.len()), text.as_bytes());
     let digit = |b: u8| char::from(b).to_digit(16);
     while let [first, after @ ..] = rest {
@@ -381,7 +449,7 @@ pub(crate) fn decoded(text: &str) -> String {
         }
         out.push(own);
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 impl Ref<Ulid> {
@@ -421,7 +489,7 @@ impl<T> Ref<T> {
         let spot = |own: Option<Spot<T>>, text: &mut dyn FnMut(T) -> Result<U, E>| {
             own.map(|own| {
                 Ok(match own {
-                    Spot::Range(unit, from, to) => Spot::Range(unit, from, to),
+                    Spot::Range(own) => Spot::Range(own),
                     Spot::Text(own) => Spot::Text(text(own)?),
                 })
             })
@@ -457,21 +525,9 @@ impl<T> Ref<T> {
 
 impl<T: fmt::Display> fmt::Display for Spot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (unit, from, to) = match self {
-            Self::Range(unit, from, to) => (*unit, *from, *to),
-            Self::Text(own) => return own.fmt(f),
-        };
-        let shown = |own: u64| match unit {
-            Unit::Time => {
-                let text = format!("{}.{:03}", own / 1000, own % 1000);
-                text.trim_end_matches('0').trim_end_matches('.').into()
-            }
-            _ => own.to_string(),
-        };
-        write!(f, "{}={}", unit.name(), shown(from))?;
-        match from == to {
-            true => Ok(()),
-            false => write!(f, "-{}", shown(to)),
+        match self {
+            Self::Range(own) => f.write_str(own),
+            Self::Text(own) => own.fmt(f),
         }
     }
 }

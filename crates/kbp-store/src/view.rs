@@ -2,7 +2,10 @@
 //!
 //! 一つの時点の内容を読み、**読む相手で絞ってから返す**（KBP-11）。返すものは、必ず [`View::pass`] を通る。
 
+use std::fmt;
+
 use kbp_rules::actors::By;
+use kbp_rules::change::Stricter;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
@@ -12,7 +15,7 @@ use rusqlite::{OptionalExtension, Row, Transaction};
 
 use crate::change::{broken, cited, id, read_by, words};
 use crate::changes::unsigned;
-use crate::{Store, StoreError, scopes};
+use crate::{Reply, Store, StoreError, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -22,13 +25,23 @@ pub enum Found<T> {
     Missing,
 }
 
+/// 読む相手に返してよい形にした参照。[`View::reference`] だけが作る
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown(Ref);
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// 投入の全体
 pub struct Entry {
     pub value: Scope,
     pub body: String,
-    pub refs: Vec<Ref>,
+    pub refs: Vec<Shown>,
     /// 発端。送れない会話でも伏せない
-    pub source: Option<Ref>,
+    pub source: Option<Shown>,
     pub by: By,
     pub at: Time,
     pub rev: u32,
@@ -40,14 +53,14 @@ pub struct Linked {
     pub value: Scope,
     pub title: String,
     pub role: Role,
-    pub to: Ref,
+    pub to: Shown,
     pub how: Match,
     pub other_version: bool,
 }
 
 pub struct View<'a> {
-    tx: &'a Transaction<'a>,
-    reader: &'a Reader,
+    pub(crate) tx: &'a Transaction<'a>,
+    pub(crate) reader: &'a Reader,
 }
 
 impl Store {
@@ -76,7 +89,8 @@ impl View<'_> {
     }
 
     pub fn entry(&self, own: Ulid) -> Result<Found<Entry>, StoreError> {
-        self.pass(Obj::entry(own), |value| {
+        let obj = Obj::entry(own);
+        self.pass(obj, |value| {
             let sql =
                 "SELECT body, rev, by_kind, by_id, at FROM entries JOIN operations USING (op_id)
                        WHERE id = ?1";
@@ -85,8 +99,8 @@ impl View<'_> {
                 Ok(Entry {
                     value,
                     body: words(self.tx, id(row, 0)?)?,
-                    refs: self.refs(own, Role::Cited)?,
-                    source: self.refs(own, Role::Source)?.pop(),
+                    refs: self.refs(obj, Role::Cited)?,
+                    source: self.refs(obj, Role::Source)?.pop(),
                     by,
                     at: Time(unsigned(row, 4)?),
                     rev: row.get(1)?,
@@ -98,20 +112,45 @@ impl View<'_> {
         })
     }
 
-    /// 投入が使った参照を、書かれた順に
-    fn refs(&self, own: Ulid, role: Role) -> Result<Vec<Ref>, StoreError> {
+    /// 対象が使った参照を、書かれた順に
+    fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Shown>, StoreError> {
         let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
         let mut found = self.tx.prepare_cached(sql)?;
-        let mut rows = found.query([&*Obj::entry(own).to_string(), role.name()])?;
+        let mut rows = found.query([&*obj.to_string(), role.name()])?;
         let mut all = Vec::new();
         while let Some(row) = rows.next()? {
-            all.push(self.plain(&row.get::<_, String>(0)?)?);
+            all.push(self.reference(&row.get::<_, String>(0)?)?);
         }
         Ok(all)
     }
 
-    fn plain(&self, column: &str) -> Result<Ref, StoreError> {
-        Ok(cited(self.tx, column)?.map(|own| own.body))
+    /// 参照を返せる形にする。参照は伏せないが、指す対象を送れないと分かっていれば、箇所とパスの文字を
+    /// 除く。見出しから、中身が分かることがあるため
+    fn reference(&self, column: &str) -> Result<Shown, StoreError> {
+        let own = cited(self.tx, column)?.map(|own| own.body);
+        let Some((kind, id, version)) = own.object() else {
+            return Ok(Shown(own));
+        };
+        let mut known = scopes::values_of(self.tx, &format!("{}/{id}", kind.name()))?;
+        // 版ごとに値があり、その版の値が分かれば、それだけで決める
+        if known
+            .iter()
+            .any(|(obj, _)| obj.kind().is_own() && obj.part() == version)
+        {
+            known.retain(|(obj, _)| obj.part() == version);
+        }
+        let sent = known.iter().all(|(_, own)| own.ai.readable_by(self.reader));
+        Ok(Shown(if sent { own } else { own.without_words() }))
+    }
+
+    /// 厳しくしたことの知らせに付ける、元の参照を入れる
+    pub(crate) fn cite(&self, reply: &mut Reply) -> Result<(), StoreError> {
+        if let (Some(item), false) = (reply.items.first(), reply.stricter.is_empty()) {
+            let all = self.refs(item.obj, Role::Basis)?;
+            let of = |own: &Stricter| own.basis.and_then(|at| all.get(at).cloned());
+            reply.cited = reply.stricter.iter().map(of).collect();
+        }
+        Ok(())
     }
 
     /// `asked` を、本文の元か発端にしている投入と、送れずに省いた件数。同じ版のものを先に並べる
@@ -127,8 +166,9 @@ impl View<'_> {
         let (mut all, mut withheld) = (Vec::new(), 0);
         while let Some(row) = rows.next()? {
             let [obj, role, to] = [0, 1, 2].map(|at| row.get::<_, String>(at));
-            let (obj, to) = (Obj::parse(&obj?).ok_or_else(broken)?, self.plain(&to?)?);
-            let Some((how, other_version)) = asked.finds(&to) else {
+            let (obj, to) = (Obj::parse(&obj?).ok_or_else(broken)?, self.reference(&to?)?);
+            // 文字を除いた後のもので比べる。元のもので比べると、合い方から見出しを言い当てられる
+            let Some((how, other_version)) = asked.finds(&to.0) else {
                 continue;
             };
             if same_version && other_version {

@@ -147,6 +147,22 @@ pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreE
     Ok(row(conn, obj)?.map(|own| own.value))
 }
 
+/// 対象の、版かTurnごとの値のすべて。`whole` は、版もTurnも付けない鍵
+pub(crate) fn values_of(conn: &Connection, whole: &str) -> Result<Vec<(Obj, Scope)>, StoreError> {
+    // `#` と `@` は、`A` より前に並ぶ
+    let sql = format!(
+        "SELECT {COLUMNS} FROM scopes WHERE key = ?1 OR (key >= ?1 || '#' AND key < ?1 || 'A')"
+    );
+    let (mut reader, mut all) = (Reader::default(), Vec::new());
+    let mut found = conn.prepare_cached(&sql)?;
+    let mut rows = found.query([whole])?;
+    while let Some(row) = rows.next()? {
+        let (obj, own) = reader.saved(row)?;
+        all.push((obj, own.value));
+    }
+    Ok(all)
+}
+
 /// 相手の記録を、これまでに読んだ回数
 pub(crate) fn reads(conn: &Connection, obj: Obj) -> Result<Option<u64>, StoreError> {
     must_be_peer(obj)?;

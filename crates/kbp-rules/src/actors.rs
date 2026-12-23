@@ -308,8 +308,11 @@ impl Actors {
     }
 }
 
-/// 発端の中に、秘密らしい文字列がないか（KBP-30）
+/// 発端を読めたか、その中に、秘密らしい文字列がないか（KBP-30）
 pub(crate) fn check_source(request: &Request) -> Result<(), Reject> {
+    if let Some(reason) = request.source_failed {
+        return Err(reason.into());
+    }
     match request.source.as_ref().filter(|_| !request.secret_checked) {
         Some(own) => secrets::reference(&own.clone().map(|own| own.body), Place::Source),
         None => Ok(()),

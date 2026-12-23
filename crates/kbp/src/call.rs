@@ -100,23 +100,29 @@ impl Call {
     }
 
     /// 発端。`@<ファイル>` なら、操作のたびにファイルを読む
-    fn source(&self, ids: &mut NewIds) -> Result<Option<Source>, Refusal> {
+    /// 読めなければ、その理由を返す。送り直しでは発端を使わないので、断るのは、その照合の後にする
+    fn source(&self, ids: &mut NewIds) -> Result<Result<Option<Source>, Reason>, Refusal> {
         let given = match self.args.value("source") {
             Some(own) => Some(own.to_owned()),
             None => variable("KBP_SOURCE")?,
         };
-        let Some(own) = given else { return Ok(None) };
-        let own = match own.strip_prefix('@') {
-            None => own,
-            Some(path) => std::fs::read_to_string(path)
-                .map_err(|_| Refusal::new("unavailable", "発端のファイルを読めない"))?,
+        let Some(mut own) = given else {
+            return Ok(Ok(None));
         };
-        let own = Ref::parse(own.trim()).ok_or(Reason::BadSource)?;
+        if let Some(path) = own.strip_prefix('@') {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return Ok(Err(Reason::SourceUnreadable));
+            };
+            own = text.trim_end_matches(['\r', '\n']).into();
+        }
+        let Some(own) = Ref::parse(&own) else {
+            return Ok(Err(Reason::BadSource));
+        };
         let worded = |body| Worded {
             id: ids.next(),
             body,
         };
-        Ok(Some(own.map(worded)))
+        Ok(Ok(Some(own.map(worded))))
     }
 
     /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため。今のDBが
@@ -124,6 +130,7 @@ impl Call {
     pub fn request(&self, actors: Option<&Actors>) -> Result<Request, Refusal> {
         let internal = || Refusal::new("internal", "変更の操作ではない");
         let (given, at) = (self.given()?, now());
+        let source = self.source(&mut NewIds::new(at)?)?;
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
             operation: change::Operation::from_name(self.args.operation.name)
@@ -134,7 +141,8 @@ impl Call {
                 .args
                 .read("channel", Channel::from_name)?
                 .unwrap_or(Channel::Cli),
-            source: self.source(&mut NewIds::new(at)?)?,
+            source_failed: source.as_ref().err().copied(),
+            source: source.ok().flatten(),
             at,
             secret_checked: self.args.has(SECRET_CHECKED),
             dry_run: self.args.dry_run(),

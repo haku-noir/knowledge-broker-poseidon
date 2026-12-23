@@ -9,7 +9,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::{Match, Ref, Target, Worded};
-use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
+use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Rejected, Scope};
 use proptest::prelude::*;
 
 const ID: &str = "01QAP30VM0NM418HTA2QJPQM4A";
@@ -29,7 +29,7 @@ fn known(own: &Ref) -> bool {
 fn a_reference_is_written_back_as_it_was() {
     let mut all: Vec<(String, bool)> = Vec::new();
     for kind in Target::ALL {
-        let ends = " @2 #sec=見出し @2#line=10-20 #page=3 #%E6%84%8F #t=509.5-518.7 #t=0.05 #t=1.50 #turn=12-12 #turn=5-3";
+        let ends = " @2 #sec=見出し @2#line=10-20 #page=3 #%E6%84%8F #t=509.5-518.7 #t=0.05 #t=1.50 #turn=12-12 #turn=5-3 #line=01-03 #t=0.1234 #line=12345678901";
         all.extend(
             ends.split(' ')
                 .map(|end| (format!("{}/{ID}{end}", kind.name()), true)),
@@ -114,7 +114,22 @@ C:a.md C:b.md -
 C:a%20b.md C:a%20b.md object
 ad:thread/0a ad:thread/0a#seq=1..2 object
 D wmh:task/01QAP30VM0NM418HTA2QJPQM4A -
-C git:9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c@3333cccc object";
+C git:9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c@3333cccc object
+git:docs@1111aaaa:a.md#line=1-5 git:docs@1111aaaa:a.md#line=5 overlap
+git:docs@1111aaaa:a.md git:docs@2222bbbb:a.md#line=5 object!
+git:docs@1111aaaa git:docs.v1@1111aaaa -
+D#t=0.1234 D#t=0.1-0.2 overlap
+D#t=0.1234 D#t=0.12341 -
+D#t=0.1234567890123456789 D#t=0.1 unclear
+D#line=01-03 D#line=2 overlap
+D#line=01-03 D#line=4 -
+D#line=%31-3 D#line=2 overlap
+D#line=3- D#line=2 unclear
+D#line=x D#line=y unclear
+D#line=5-3 D#line=5-3 overlap
+D#sec=%ff D#sec=%fe -
+C:%ff.md C:%fe.md -
+C:%ff.md C:%FF.md object";
 
 /// 逆引きの合い方。`contracts/kbp-io/rules.py` の `link_match` に、短く書いたコミットを足したもの
 #[test]
@@ -155,6 +170,7 @@ fn request(source: Option<&str>) -> Request {
         channel: Channel::Cli,
         source: source.map(|own| parse(own).map(worded)),
         at: Time(1),
+        source_failed: None,
         secret_checked: false,
         dry_run: false,
     }
@@ -243,10 +259,10 @@ fn a_capture_is_refused_by_size_and_by_loose_basis() {
 
     let good = "wmh:task/ID@1 wmh:doc/ID@2#sec=x wmh:report/ID kbp:entry/ID kbp:knowledge/ID@1 \
                 kbp:source/ID@1 acz:message/ID acz:thread/ID#turn=3 acz:thread/ID#turn=3-3 wp:goal/g-1 \
-                w-01234567 git:1111aaaa@2222bbbb git:1111aaaa@2222bbbb:a.md git:名前@2222bbbb:a.md";
+                w-01234567 git:1111aaaa@2222bbbb git:1111aaaa@2222bbbb:a.md git:docs_v1.0@2222bbbb:a.md";
     let loose = "wmh:task/ID wmh:report/ID@1 wmh:project/ID wmh:run/ID kbp:knowledge/ID kbp:source/ID \
                  kbp:entry/ID@1 acz:thread/ID acz:thread/ID#line=3 acz:thread/ID#turn=5-3 \
-                 acz:profile/ID new:kind/1 wmh:new/1 git:名前@枝:a.md";
+                 acz:profile/ID new:kind/1 wmh:new/1 git:名前@2222bbbb:a.md git:docs@main:a.md";
     let first = "kbp:entry/01QAP30VM0WSGZ9J9NX2JTGCT9";
     let value = [(Obj::parse(first).unwrap(), scope(deny("codex")))];
     for (all, expected) in [(good, Reason::SourceUnknown), (loose, Reason::BadBasis)] {
@@ -307,6 +323,13 @@ fn kbp_30_keys_are_found_wherever_words_are_kept() {
         "AIza",
         "xoxb-",
         "tskey-",
+        "glpat-",
+        "npm_",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "sk-or-v1-",
+        "hf_",
     ]
     .map(|head| format!("{head}{body}"))
     .into();
@@ -321,7 +344,15 @@ fn kbp_30_keys_are_found_wherever_words_are_kept() {
             secret(Place::Body(2)),
             "{key:.8}"
         );
+        for before in ["鍵", "_", "1", "x\\n", "x\\t"] {
+            let found = found(&plain(&format!("{before}{key}"), &[]));
+            assert_eq!(found, secret(Place::Body(1)), "{before}{key:.8}");
+        }
         let encoded: String = key.bytes().map(|b| format!("%{b:02X}")).collect();
+        assert_eq!(
+            found(&plain(&format!("一\n二 {encoded}"), &[])),
+            secret(Place::Body(2))
+        );
         for text in [
             format!("new:{key}"),
             format!("wmh:doc/{ID}@1#sec={encoded}"),
@@ -346,15 +377,22 @@ fn kbp_30_keys_are_found_wherever_words_are_kept() {
             assert!(run(&checked, &refs, Some(Conversation::NoFile), &[]).is_ok());
         }
     }
-    let short = [
+    let long = "abcdefgh0".repeat(5);
+    let capital = "REGIONALOFFICESTAFFLIST";
+    let innocent = [
         "sk-short",
         "task-list",
         "ghp_abc",
         "-----BEGIN CERTIFICATE-----",
         "AKIA",
         "%zz sk-%",
+        &format!("task-{long}"),
+        &format!("disk-{long}"),
+        &format!("risk-ant-{long}"),
+        &format!("ASIA{capital}"),
+        &format!("AKIA{capital}2030"),
     ];
-    for own in short {
+    for own in innocent {
         assert!(
             run(
                 &request(None),
@@ -365,6 +403,19 @@ fn kbp_30_keys_are_found_wherever_words_are_kept() {
             .is_ok(),
             "{own}"
         );
+    }
+}
+
+/// 後で消せない所には、鍵の形のものを入れない。プロバイダの名前は断り、リポジトリIDなら `texts` に置く
+#[test]
+fn kbp_30_names_are_never_shaped_like_keys() {
+    for head in ["sk-ant-", "tskey-", "xoxb-", "glpat-", "x_sk-proj-"] {
+        let key = format!("{head}{}", "a1b2".repeat(5));
+        assert_eq!(Provider::new(&key), Err(Rejected::ProviderName), "{head}");
+        assert!(!known(&parse(&format!("git:{key}@1111aaaa"))), "{head}");
+    }
+    for name in ["claude", "task-runner-0123456789abcdefghij", "sk-short"] {
+        assert!(Provider::new(name).is_ok(), "{name}");
     }
 }
 

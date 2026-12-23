@@ -14,11 +14,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::names::names;
+use crate::secrets::has_key;
 
 /// 断る理由
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
-    /// プロバイダの名前に、英小文字、数字、`-`、`_` のほかの文字があるか、空か、32文字を超える
+    /// プロバイダの名前に、英小文字、数字、`-`、`_` のほかの文字があるか、空か、32文字を超えるか、
+    /// 鍵の形をしている
     ProviderName,
     /// 読む相手の書き方が違う
     Reader,
@@ -38,9 +40,10 @@ pub enum Rejected {
 pub struct Provider(String);
 
 impl Provider {
+    /// 名前は `texts` に置かず、後で消せないので、鍵の形のものは受けない（KBP-30）
     pub fn new(name: &str) -> Result<Self, Rejected> {
         let usable = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b);
-        if !(1..=32).contains(&name.len()) || !name.bytes().all(usable) {
+        if !(1..=32).contains(&name.len()) || !name.bytes().all(usable) || has_key(name) {
             return Err(Rejected::ProviderName);
         }
         Ok(Self(name.into()))

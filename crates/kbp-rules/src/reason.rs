@@ -39,6 +39,8 @@ reasons! {
     /// 操作する人の書き方か、名前だけの担当の名前が使えない
     BadActor,
     BadSource,
+    /// 発端のファイルを読めない
+    SourceUnreadable,
     MissingBody,
     /// 本文か、参照の件数が、上限を超える
     TooLarge,
@@ -108,6 +110,7 @@ impl Reason {
                 "操作する人の書き方が違う。名前は1行120字までで、前後に空白を置けない",
             ),
             Self::BadSource => (InvalidInput, None, "発端の書き方が違う"),
+            Self::SourceUnreadable => (Unavailable, None, "発端のファイルを読めない"),
             Self::MissingBody => (InvalidInput, None, "本文がない"),
             Self::TooLarge => (
                 InvalidInput,

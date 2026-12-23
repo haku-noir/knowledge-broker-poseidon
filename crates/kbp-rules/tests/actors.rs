@@ -43,6 +43,7 @@ fn request(operation: Operation, given: Given) -> Request {
         channel: Channel::Cli,
         source: None,
         at: Time(1),
+        source_failed: None,
         secret_checked: false,
         dry_run: false,
     }

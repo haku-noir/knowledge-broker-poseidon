@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::change::{OP, applied, dump, fresh, id, owner, request, source};
 use super::*;
-use crate::{ChangeError, Done, Found};
+use crate::{ChangeError, Done, Found, Shown};
 
 /// 発端と `refs` に、パス、見出し、形の分からない参照のある投入。文字には、どれも `目印` が入る
 pub fn put(store: &Store, op: Ulid, body: &str) -> Result<Done, ChangeError> {
@@ -133,7 +133,7 @@ fn an_entry_with_erased_words_can_be_read() {
     let Ok(Found::Shown(own)) = read else {
         panic!("開けない");
     };
-    let refs: Vec<String> = own.refs.iter().map(Ref::to_string).collect();
+    let refs: Vec<String> = own.refs.iter().map(Shown::to_string).collect();
     let git = "git:1111aaaa@2222bbbb:［消去］#［消去］";
     let task = "wmh:task/01QAP4EMF01XGQQACED87M4S8Q";
     assert_eq!(refs, ["erased:［消去］", git, task]);

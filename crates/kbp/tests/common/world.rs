@@ -58,6 +58,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
         channel: Channel::Cli,
         source: None,
         at: now(),
+        source_failed: None,
         secret_checked: false,
         dry_run: false,
     }

@@ -103,7 +103,7 @@ CREATE TABLE operations(
   by_id   TEXT CHECK (length(by_id) = 26),
   channel TEXT CHECK (channel IN ('cli', 'screen')),
   -- 参照。文字のある所には、文章のIDを入れる
-  source  TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
+  source  TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
   at      INTEGER NOT NULL CHECK (at >= 0),
   by_name TEXT AS (CASE by_kind WHEN 'name' THEN by_id END)
           REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
@@ -142,7 +142,7 @@ CREATE TABLE events(
   kind   TEXT NOT NULL,
   obj    TEXT NOT NULL
          CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'operation/*'),
-  source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
+  source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
          REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
@@ -196,7 +196,7 @@ CREATE TABLE refs(
   obj    TEXT NOT NULL REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   role   TEXT NOT NULL CHECK (role IN ('basis', 'source', 'cited')),
   n      INTEGER NOT NULL CHECK (n >= 1),
-  ref    TEXT NOT NULL CHECK (ref NOT GLOB '*[^a-zA-Z0-9:/#=@.-]*'),
+  ref    TEXT NOT NULL CHECK (ref NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   target TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
                        WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
