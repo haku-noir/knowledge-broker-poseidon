@@ -476,6 +476,7 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
         let denied = super::scopes::deny(&["codex"]);
         let stricter = [None, Some(3)].map(|basis| Stricter {
             basis,
+            made: basis.is_none().then_some(items[0].obj),
             denied: denied.clone(),
         });
         let reply = Reply {

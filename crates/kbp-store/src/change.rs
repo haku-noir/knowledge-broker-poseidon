@@ -496,6 +496,12 @@ pub(crate) fn apply(
                 reply.items.push(mark::beside(tx, own)?);
             }
         }
+        for item in reply.items.iter_mut().filter(|own| own.made) {
+            if let Some(target) = visible::asked(&outcome.changes, item.obj) {
+                item.ai = scopes::value(tx, item.obj)?.map(|own| own.ai);
+                reply.hidden.push(target);
+            }
+        }
     }
     for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {
         item.rev = revs::rev(tx, item.obj)?.or(item.rev);
@@ -641,7 +647,10 @@ pub(crate) fn reply_text(reply: &Reply) -> String {
     });
     let items: Vec<_> = items.collect();
     let stricter = reply.stricter.iter();
-    let stricter = stricter.map(|own| json!([own.basis, scope_text(&own.denied)]));
+    let stricter = stricter.map(|own| {
+        let made = own.made.map(|own| own.to_string());
+        json!([own.basis, scope_text(&own.denied), made])
+    });
     let left = reply.left.iter().map(|(obj, all)| {
         let all: Vec<_> = all.iter().map(|own| own.name()).collect();
         json!([obj.to_string(), all])
@@ -679,6 +688,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         Some(Stricter {
             basis: optional(&own[0], |own| own.as_u64()?.try_into().ok())?,
             denied: read_scope(own[1].as_str()?)?,
+            made: optional(&own[2], |own| Obj::parse(own.as_str()?))?,
         })
     };
     let left = |own: &Value| {

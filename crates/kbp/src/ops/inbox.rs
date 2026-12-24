@@ -47,7 +47,11 @@ fn proposal(own: Awaited, actors: &Actors) -> Value {
     let data = plan::whole(own.plan, actors, false, Vec::new()).data;
     let changes = data["changes"].as_array().map_or(&[][..], Vec::as_slice);
     let before = match action {
-        Action::New => words(&data["replaces"]),
+        Action::New => {
+            let both = [side(changes, "before"), words(&data["replaces"])];
+            let both: Vec<String> = both.into_iter().flatten().collect();
+            (!both.is_empty()).then(|| both.join("\n"))
+        }
         _ => side(changes, "before"),
     };
     json!({

@@ -180,6 +180,11 @@ fn child_process() {
                 visible::hide(&patient(root), own, change::id(change::OP))
             );
         }
+        "record" => {
+            let own = Obj::parse(&value).unwrap();
+            let done = review::record_at(&patient(root), own, change::id(change::OP));
+            println!("{done:?}");
+        }
         "review" => {
             let own = Obj::parse(&value).unwrap();
             println!(

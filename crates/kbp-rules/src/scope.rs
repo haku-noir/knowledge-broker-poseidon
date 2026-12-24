@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::actors::{ActorKind, By, Caller};
+use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Field, Item, Outcome, Request, State};
 use crate::decision::{item, told};
 use crate::ids::Ulid;
@@ -166,6 +166,19 @@ pub fn for_someone(done: Result<Outcome, Reject>) -> Reject {
     }
 }
 
+/// どのように厳しくなったか。変更案は、判断した版
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// 直に変えた
+    Direct,
+    /// 元から伝わった
+    Derived,
+    /// 変更案の採用で、前の版より厳しい版ができた
+    Adopted(Obj),
+    /// 採用の取り消しで有効に戻るか、中身を写した版が、採用の後に厳しくなっていた
+    Returned(Obj),
+}
+
 /// 値が厳しくなる、有効な知識の今の版
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -174,21 +187,33 @@ pub struct Hit {
     pub impact: Impact,
     pub before: Scope,
     pub after: Scope,
-    /// 直に変えたか
-    pub direct: bool,
+    pub how: How,
     /// この知識が直接か間接に元にしたもののうち、直に変わったもの
     pub roots: Vec<Obj>,
 }
 
 /// 厳しくした操作
+#[derive(Clone, Copy)]
 pub struct Cause<'a> {
     /// 「元に戻す」変更案の作成者。WMHを読む自動処理の担当か、いなければ操作した人
     pub author: By,
     pub by: ActorKind,
-    /// 人が本人として行ったか。直に指した知識では、戻すかを本人に尋ねない
+    /// 人が本人として行ったか。直に指した知識と、採用した知識では、戻すかを本人に尋ねない
     pub itself: bool,
     /// 渡された理由の、文章のIDと中身
     pub reason: Option<(Ulid, &'a str)>,
+}
+
+impl Cause<'_> {
+    /// 理由は渡されていない
+    pub fn new(actors: &Actors, caller: &Caller) -> Self {
+        Self {
+            author: actors.automation.map_or(caller.by, By::Wmh),
+            by: caller.kind,
+            itself: caller.is_person_itself(),
+            reason: None,
+        }
+    }
 }
 
 /// 理由に並べる、きっかけの参照の数
@@ -196,12 +221,12 @@ const NAMED: usize = 3;
 /// 変更案の理由の、字数の上限
 const LONGEST: usize = 1000;
 
-/// 伝わって厳しくなった知識に付ける印と、伏せられた、影響が「大」の知識を「元に戻す」変更案。[`Change::Tighten`] か
-/// 読み直しと、一つの取引で当てる。返事に出すものは、作った変更案
+/// 伝わって厳しくなった知識に付ける印と、伏せられた、影響が「大」の知識を「元に戻す」変更案。厳しくする変更の後に、一つの取引で
+/// 当てる。どの道で伏せられても、尋ねるかは、ここだけで決める。返事に出すものは、作った変更案
 pub fn hidden(ids: &mut dyn FnMut() -> Ulid, all: &[Hit], cause: &Cause) -> Outcome {
     let mut outcome = Outcome::default();
     for own in all {
-        if !own.direct {
+        if own.how == How::Derived {
             outcome.changes.push(Change::Mark {
                 knowledge: own.obj.id(),
                 kind: Mark::Scope,
@@ -214,7 +239,8 @@ pub fn hidden(ids: &mut dyn FnMut() -> Ulid, all: &[Hit], cause: &Cause) -> Outc
         }
         // `external` だけが厳しくなったときは、尋ねない
         let denied = own.after.denied_since(&own.before).ai != Scope::OPEN.ai;
-        if own.impact == Impact::High && denied && !(own.direct && cause.itself) {
+        let known = cause.itself && matches!(own.how, How::Direct | How::Adopted(_));
+        if own.impact == Impact::High && denied && !known {
             let (made, changes) = restoring(ids, own, cause);
             outcome.changes.extend(changes);
             outcome.items.push(Item {
@@ -234,7 +260,18 @@ fn named(own: &Obj) -> bool {
 /// なぜ伏せられたか。直に伏せたなら、渡された理由だけ
 fn why(own: &Hit, given: &str) -> String {
     let mut told = String::new();
-    if !own.direct {
+    let direct = own.how == How::Direct;
+    if let How::Adopted(of) = own.how {
+        let what = match own.obj.part() {
+            Some(1) => "置き換え",
+            _ => "改訂",
+        };
+        return format!("{what}の採用で、元にした資料か会話の値に合わせて厳しくなった（{of}）");
+    }
+    if let How::Returned(of) = own.how {
+        return format!("採用の取り消しで元に戻したが、採用の後に厳しくなっていた（{of}）");
+    }
+    if !direct {
         let shown = own.roots.iter().filter(|own| named(own)).take(NAMED);
         let shown: Vec<String> = shown.map(ToString::to_string).collect();
         let rest = own.roots.len() - shown.len();
@@ -245,7 +282,7 @@ fn why(own: &Hit, given: &str) -> String {
         };
         told = format!("元にした {}{more} が厳しくなった", shown.join("、"));
     }
-    told += match (given.is_empty(), own.direct) {
+    told += match (given.is_empty(), direct) {
         (true, true) => "理由を書かずに、AIに送らない設定にされた",
         (true, false) => "",
         (false, true) => given,
@@ -266,8 +303,9 @@ fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, V
     // 第1版なので、番号は必ず合う
     let id = ids();
     let obj = Obj::new(Kind::Proposal, id, Some(1)).unwrap_or(Obj::entry(id));
+    let by_hand = matches!(own.how, How::Direct | How::Derived);
     let about = match cause.by {
-        ActorKind::Agent => "エージェントが伏せた知識を、元に戻すか",
+        ActorKind::Agent if by_hand => "エージェントが伏せた知識を、元に戻すか",
         _ => "伏せられた知識を、元に戻すか",
     };
     let reason = why(own, cause.reason.map_or("", |own| own.1));
@@ -281,6 +319,7 @@ fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, V
         changes.push(text(id, obj, field, body));
         texts.push((field, 1, id));
     }
+    let wanted = own.after.with_loosened(&own.after, &own.before);
     changes.push(Change::Proposal {
         own: Box::new(Version {
             obj,
@@ -301,8 +340,8 @@ fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, V
                 hide: Vec::new(),
                 scope: Loosening {
                     wanted: Wanted {
-                        ai: Some(own.before.ai.clone()),
-                        external: Some(own.before.external),
+                        ai: Some(wanted.ai),
+                        external: Some(wanted.external),
                     },
                     written: Some(own.after.clone()),
                     restores: true,

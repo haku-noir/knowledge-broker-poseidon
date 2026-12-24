@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kbp_rules::change::{Change, Item, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::scope::{Hit, Pointed};
+use kbp_rules::scope::{Hit, How, Pointed};
 use kbp_rules::visibility::{Event, Reader, Scope};
 use rusqlite::Connection;
 
@@ -89,7 +89,10 @@ pub(crate) fn hits(
             impact: own.impact,
             before: ledger.value(&obj).ok_or_else(broken)?.clone(),
             after,
-            direct: direct.contains(&obj),
+            how: match direct.contains(&obj) {
+                true => How::Direct,
+                false => How::Derived,
+            },
             roots: roots
                 .iter()
                 .copied()
@@ -99,6 +102,14 @@ pub(crate) fn hits(
         });
     }
     Ok(all)
+}
+
+/// `made` が、`changes` で作った「元に戻す」変更案なら、対象の知識
+pub(crate) fn asked(changes: &[Change], made: Obj) -> Option<Obj> {
+    changes.iter().find_map(|own| match own {
+        Change::Proposal { own, .. } if own.obj == made && own.own.scope.restores => own.own.target,
+        _ => None,
+    })
 }
 
 /// 指した対象の後に、値の変わったものを、参照の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
@@ -173,11 +184,7 @@ pub(crate) fn complete(
         });
     }
     for item in made {
-        let target = changes.iter().find_map(|own| match own {
-            Change::Proposal { own, .. } if own.obj == item.obj => own.own.target,
-            _ => None,
-        });
-        let target = target.ok_or_else(broken)?;
+        let target = asked(changes, item.obj).ok_or_else(broken)?;
         if !sent(target, &scopes::value(conn, target)?.ok_or_else(broken)?) {
             reply.withheld += 1;
             continue;

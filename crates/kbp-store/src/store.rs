@@ -134,10 +134,8 @@ impl Now<'_> {
             .map(|own| Event::Tighten(*own, to[own].clone()));
         let hits = crate::visible::hits(self.tx, events.collect(), &direct)?;
         let cause = Cause {
-            author: self.actors.automation.map_or(self.caller.by, By::Wmh),
-            by: self.caller.kind,
-            itself: self.caller.is_person_itself(),
             reason: reason.map(|id| (id, why)),
+            ..Cause::new(&self.actors, &self.caller)
         };
         let more = scope::hidden(ids, &hits, &cause);
         done.changes.extend(more.changes);

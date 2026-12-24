@@ -306,7 +306,7 @@ impl Reason {
             Self::RestoringNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "伏せられた知識を元に戻すかは、人が決める。エージェントは、差し戻し、却下、直しのどれもできない",
+                "伏せられた知識を元に戻すかは、人が本人として決める。エージェントは、差し戻し、却下、直しのどれもできず、代わりにも記録できない",
             ),
             Self::RestoringStays => (
                 Blocked,

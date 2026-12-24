@@ -314,12 +314,27 @@ fn a_loosening_must_loosen() {
 /// 伏せて、返事と、作った変更案を返す。作らなければ `None`
 fn hide(own: &Caller, known: &str, args: &[&str]) -> (Value, Option<String>) {
     let done = own.ok("visibility", &[&[known], args].concat(), None);
-    let items = done["data"]["items"].as_array().unwrap().iter();
-    let mut made = items.filter(|own| own["made"] == true);
-    let made = made.next().map(|own| own["ref"].as_str().unwrap().into());
-    let told = done["warnings"].to_string().contains("restore_proposed");
-    assert_eq!(told, made.is_some(), "{done}");
+    let made = asked(&done);
     (done, made)
+}
+
+/// 返事の終わりにある、「元に戻す」変更案。作ったときだけ、知らせがある
+fn asked(done: &Value) -> Option<String> {
+    let last = done["data"]["items"].as_array().unwrap().last().unwrap();
+    let plan = last["ref"].as_str().unwrap();
+    let made = last["made"] == true && plan.starts_with("kbp:proposal/");
+    let told = done["warnings"].to_string().contains("restore_proposed");
+    assert_eq!(told, made, "{done}");
+    made.then(|| plan.into())
+}
+
+/// 知らせの、参照と文
+fn told<'a>(done: &'a Value, code: &str) -> Vec<(&'a str, &'a str)> {
+    let all = done["warnings"].as_array().unwrap().iter();
+    let all = all.filter(|own| own["code"] == code);
+    all.map(|own| ["ref", "message"].map(|name| own[name].as_str().unwrap()))
+        .map(|[to, message]| (to, message))
+        .collect()
 }
 
 /// KBP-7。「元に戻す」変更案は、伏せたエージェントも、ほかのエージェントも、採用、差し戻し、却下、直し、取り下げのどれも
@@ -336,6 +351,16 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
     let judge = [&*plan, "--expect", "1", "--reason", "不要"];
     let fix = json!({"action": "scope", "target": k, "reason": "狭める", "external": "public"})
         .to_string();
+    // 利用者の判断としても記録できない
+    for op in ["accept", "return", "reject"].map(|own| format!("proposal {own}")) {
+        let given = if op.ends_with("accept") { 3 } else { 5 };
+        let args = [&judge[..given], &PROXY].concat();
+        let error = hider.refused(&op, &args, None, "needs_person");
+        assert_eq!(
+            (&error["rule"], &error["next"]),
+            (&json!("KBP-7"), &json!(["inbox"]))
+        );
+    }
     for who in [&hider, &agent(&place, AGENT)] {
         who.refused("proposal accept", &judge[..3], None, "needs_person");
         let error = who.refused("proposal return", &judge, None, "needs_person");
@@ -493,4 +518,177 @@ fn whether_to_ask_depends_on_who_and_what_was_hidden() {
     assert!(!done.to_string().contains(bare(k)));
     let args = [&["--ai", "allow,gpt-5=deny"][..], &PERSON].concat();
     assert!(hide(&person, entry, &args).1.is_some());
+}
+
+/// KBP-7、8。影響が「大」の知識が、採用で前より厳しくなれば、採用の前と後に示し、知らせて、戻すかを人に尋ねる。変更案だけを厳しくしても、
+/// 制限のある投入を挙げても、制限のある会話で書いても、置き換えても同じ。人が本人として採用したときは、知らせるだけにする
+#[test]
+fn kbp_7_an_adoption_that_hides_is_shown_and_asked() {
+    let place = place();
+    let (own, other, person) = (agent(&place, AGENT), agent(&place, OTHER), place.with(&[]));
+    let args = ["--body", "話", "--ai", "allow,codex=deny"];
+    let made = own.ok("capture", &args, None);
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let file = place.path("ai.jsonl");
+    fs::write(
+        &file,
+        "{\"ai\": {\"all\": \"allow\", \"except\": {\"codex\": \"deny\"}}}\n",
+    )
+    .unwrap();
+    let talking = own.clone().set("KBP_AI", &format!("@{file}"));
+    let [open, codex] = [except("allow", &[]), except("allow", &[("codex", "deny")])];
+    let field = |plan: &str| {
+        let shown = other.ok("proposal show", &[plan], None);
+        let all = shown["data"]["changes"].as_array().unwrap().clone();
+        all.into_iter().find(|own| own["field"] == "ai")
+    };
+    for (way, impact) in [
+        ("変更案", "大"),
+        ("投入", "大"),
+        ("会話", "大"),
+        ("置き換え", "大"),
+        ("投入", "通常"),
+        ("狭めない", "大"),
+    ] {
+        // 本人の採用は、改訂と置き換えで一度ずつ見る
+        let both = matches!(way, "変更案" | "置き換え");
+        for itself in [false, true].into_iter().filter(|own| both || !own) {
+            let high = [Impact::Normal, Impact::High][usize::from(impact == "大")];
+            let k = version(&place, None, "元", high);
+            let mut more = json!({"target": k, "impact": impact, "body": "直した本文"});
+            if way == "投入" {
+                more["basis"] = json!([entry]);
+            }
+            let plan = match way {
+                "置き換え" => {
+                    let more = json!({"replaces": [k], "impact": impact, "basis": [entry]});
+                    propose(&own, "new", "元", more)
+                }
+                "会話" => propose(&talking, "revise", "元", more),
+                _ => propose(&own, "revise", "元", more),
+            };
+            let mut rev = "1";
+            if way == "変更案" {
+                assert_eq!(field(&plan), None);
+                hide(&own, &plan, &["--ai", "allow,codex=deny"]);
+                rev = "2";
+            }
+            let wanted = json!({"field": "ai", "before": open, "after": codex});
+            let narrowed = way != "狭めない";
+            assert_eq!(field(&plan), narrowed.then_some(wanted), "{way}");
+            if way == "置き換え" {
+                let items = person.ok("inbox", &PERSON, None)["data"]["items"].take();
+                let item = items
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|own| own["ref"] == *plan);
+                let before = item.unwrap()["before"].as_str().unwrap();
+                assert_eq!(
+                    before,
+                    format!("ai: {{\"all\": \"allow\", \"except\": {{}}}}\n{k}")
+                );
+                let after = item.unwrap()["after"].as_str().unwrap();
+                assert!(
+                    after.contains("ai: {\"all\": \"allow\", \"except\": {\"codex\": \"deny\"}}")
+                );
+            }
+            let args = [&*plan, "--expect", rev];
+            let done = match (itself, way) {
+                (true, _) => person.ok("proposal accept", &[&args[..], &PERSON].concat(), None),
+                (_, "変更案" | "会話") => other.ok("proposal accept", &args, None),
+                _ => own.ok("proposal accept", &[&args[..], &PROXY].concat(), None),
+            };
+            let made = done["data"]["items"][1]["ref"].as_str().unwrap();
+            let why = "作った版を、元にした資料か会話の値に合わせ、codex に送れない値にした";
+            let wanted = if narrowed { vec![(made, why)] } else { vec![] };
+            assert_eq!(told(&done, "stricter_applied"), wanted, "{way}");
+            let ask = asked(&done);
+            assert_eq!(
+                ask.is_some(),
+                narrowed && impact == "大" && !itself,
+                "{way}"
+            );
+            // 終わった変更案では、比べない
+            assert_eq!(field(&plan), None);
+            let Some(ask) = ask else {
+                continue;
+            };
+            assert_eq!(told(&done, "restore_proposed")[0].0, made);
+            let shown = own.ok("proposal show", &[&ask], None)["data"].take();
+            let what = if way == "置き換え" { way } else { "改訂" };
+            let reason =
+                format!("{what}の採用で、元にした資料か会話の値に合わせて厳しくなった（{plan}）");
+            assert_eq!(
+                (&shown["reason"], &shown["target"]["ref"], &shown["ai"]),
+                (&json!(reason), &json!(made), &codex)
+            );
+            let change = json!([{"field": "ai", "before": codex, "after": open}]);
+            assert_eq!(shown["changes"], change);
+            assert_eq!(values(&place, made).0, codex);
+            assert_eq!(accept(&place, &ask, "1")["ok"], true);
+            assert_eq!(values(&place, made).0, open);
+        }
+    }
+}
+
+/// KBP-7、32。代理の採用を取り消して、影響が「大」の知識が有効に戻るとき、採用の後に不可になった分があれば、戻すかを尋ねる。廃止、
+/// 影響を下げる改訂、置き換えのどれでも同じ。採用の前からの不可と、影響が「通常」のものは、尋ねない
+#[test]
+fn kbp_7_a_cancelled_adoption_asks_about_what_was_hidden_since() {
+    let place = place();
+    let (own, person) = (agent(&place, AGENT), place.with(&[]));
+    for (way, impact, hides) in [
+        ("retire", Impact::High, true),
+        ("revise", Impact::High, true),
+        ("new", Impact::High, true),
+        ("retire", Impact::High, false),
+        ("retire", Impact::Normal, true),
+    ] {
+        let k = version(&place, None, "元", impact);
+        // 採用の前からの不可は、人が知っている
+        person.ok(
+            "visibility",
+            &[&[&*k, "--ai", "allow,agy=deny"][..], &PERSON].concat(),
+            None,
+        );
+        let more = match way {
+            "new" => json!({"replaces": [k]}),
+            _ => json!({"target": k}),
+        };
+        let plan = propose(&own, way, "元の次", more);
+        let args = [&[&*plan, "--expect", "1"][..], &PROXY].concat();
+        assert_eq!(asked(&own.ok("proposal accept", &args, None)), None);
+        if hides {
+            // 有効でないか、影響が「通常」の間は、尋ねない
+            let bare = k.split('@').next().unwrap();
+            assert_eq!(hide(&own, bare, &["--ai", "allow,codex=deny"]).1, None);
+        }
+        let shown = own.ok("proposal show", &[&plan], None);
+        let record = &shown["data"]["decisions"][0]["record"];
+        let input = json!({"items": [{"record": record, "action": "cancel", "reason": "まだ"}]});
+        let done = person.ok("review", &PERSON, Some(&input.to_string()));
+        let ask = asked(&done);
+        assert_eq!(ask.is_some(), hides && impact == Impact::High, "{way}");
+        let Some(ask) = ask else {
+            continue;
+        };
+        let back = match way {
+            "revise" => k.replace("@1", "@3"),
+            _ => k,
+        };
+        assert_eq!(told(&done, "restore_proposed")[0].0, back, "{way}");
+        let [agy, both] = [
+            &[("agy", "deny")][..],
+            &[("agy", "deny"), ("codex", "deny")],
+        ]
+        .map(|own| except("allow", own));
+        assert_eq!(values(&place, &back).0, both);
+        let shown = own.ok("proposal show", &[&ask], None)["data"].take();
+        let change = json!([{"field": "ai", "before": both, "after": agy}]);
+        assert_eq!(shown["changes"], change);
+        assert!(shown["reason"].as_str().unwrap().contains(&*plan));
+        assert_eq!(accept(&place, &ask, "1")["ok"], true);
+        assert_eq!(values(&place, &back).0, agy);
+    }
 }

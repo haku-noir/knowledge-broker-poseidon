@@ -18,6 +18,7 @@ use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Edge, changed, reaches};
 use crate::reason::{Reason, Reject};
 use crate::refs::{Ref, Worded};
+use crate::scope::{Cause, Hit, hidden};
 use crate::visibility::{Conversation, Scope};
 
 names! {
@@ -137,6 +138,8 @@ pub struct Since {
     pub copied: bool,
     /// 改訂なら、採用の前の版
     pub back: Option<Back>,
+    /// 元に戻すと有効に戻る知識か、中身を写す版の、採用した時の値と、今の値
+    pub returned: Vec<Hit>,
 }
 
 /// 中身を戻す版と、これから作る版の番号
@@ -313,12 +316,14 @@ impl Recorded {
         }
     }
 
-    /// 取り消す。戻せなければ、変更案の状態も変えない。`reason` は、取り消した理由
+    /// 取り消す。戻せなければ、変更案の状態も変えない。`reason` は、取り消した理由。採用の後に伏せられていた知識は、伏せたことを
+    /// 本人が知らないかもしれないので、戻すかを尋ねる
     fn cancel(
         &self,
         ids: &mut dyn FnMut() -> Ulid,
         reason: &Worded,
         edges: &[Edge],
+        cause: &Cause,
         outcome: &mut Outcome,
         done: &mut Review,
     ) -> Result<(), Reject> {
@@ -340,10 +345,18 @@ impl Recorded {
             self.mark(ids, reason, outcome);
             return Ok(());
         }
+        let mut asked = Outcome::default();
         if let Some(since) = &self.since {
             let (changes, items) = since.undo(ids, reason)?;
             outcome.changes.extend(changes);
             let of = &items[0];
+            // 改訂では、これから作る版が有効になる
+            let made = of.restored_from.map(|_| of.obj);
+            let hits = since.returned.iter().cloned().map(|own| Hit {
+                obj: made.unwrap_or(own.obj),
+                ..own
+            });
+            asked = hidden(ids, &hits.collect::<Vec<_>>(), cause);
             done.made = of.restored_from.and(of.obj.part());
             let copies = since.copied.then_some(of.obj);
             let copies = copies.into_iter().chain(since.copies.iter().copied());
@@ -356,6 +369,8 @@ impl Recorded {
             outcome.changes.push(Change::Reopen(*entry));
             outcome.items.push(item(Obj::entry(*entry), *state));
         }
+        outcome.changes.extend(asked.changes);
+        outcome.items.extend(asked.items);
         Ok(())
     }
 }
@@ -398,7 +413,8 @@ pub fn review(
         };
         if let (Act::Cancel, Some(id)) = (asked.act, reason) {
             let body = body.clone();
-            own.cancel(ids, &Worded { id, body }, edges, &mut outcome, &mut done)?;
+            let (why, cause) = (Worded { id, body }, Cause::new(actors, caller));
+            own.cancel(ids, &why, edges, &cause, &mut outcome, &mut done)?;
         } else if !outcome.items.iter().any(|item| item.obj == own.now) {
             outcome.items.push(item(own.now, own.state));
         }

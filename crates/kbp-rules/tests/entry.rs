@@ -315,6 +315,7 @@ fn kbp_29_a_capture_is_never_looser_than_what_was_read() {
     assert_eq!(done.items[0].ai, Some(deny("codex").combine(&deny("agy"))));
     let stricter = [(None, "codex"), (Some(1), "agy")].map(|(basis, name)| Stricter {
         basis,
+        made: None,
         denied: scope(deny(name)),
     });
     assert_eq!(done.stricter, stricter);

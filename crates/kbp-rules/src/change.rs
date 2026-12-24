@@ -279,6 +279,8 @@ pub struct Item {
 pub struct Stricter {
     /// `basis` の何番目に合わせたか。0から数える。会話の値に合わせたなら `None`
     pub basis: Option<usize>,
+    /// 採用で、前の版より厳しくなったなら、作った版。`basis` は `None`
+    pub made: Option<Obj>,
     /// 新しく不可になった分だけが不可で、ほかは可の値
     pub denied: Scope,
 }

@@ -5,7 +5,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::actors::{ActorKind, Actors, By, Caller};
-use crate::change::{Change, Field, Item, Outcome, Request, State};
+use crate::change::{Change, Field, Item, Outcome, Request, State, Stricter};
 use crate::entry::Handled;
 use crate::ids::Ulid;
 use crate::knowledge::{
@@ -17,8 +17,9 @@ use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Check, Current, Proposal, Revised, Seen, Target, Version, changed};
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::Ref;
+use crate::scope::{Cause, Hit, How, hidden};
 use crate::visibility::{Conversation, Scope};
-use crate::written::{Basis, written};
+use crate::written::{Basis, New, written};
 
 names! {
     /// 要る判断
@@ -249,6 +250,33 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     }
 }
 
+/// 採用で作る版と比べる、前の値。改訂では対象の値、置き換えでは、置き換える知識の値を合わせたもの。影響が「大」のものがあれば、
+/// それだけを合わせる。比べるものがなければ `None`
+pub fn value_before(own: &Proposal, around: &Around) -> Option<Scope> {
+    let all: Vec<&Held> = match own.action {
+        Action::Revise => around.target.iter().collect(),
+        Action::New => around.replaces.iter().collect(),
+        _ => return None,
+    };
+    let high = |own: &&&Held| own.own.own.impact == Impact::High;
+    let any = all.iter().any(|own| high(&own));
+    let mut all = all.iter().filter(|own| !any || high(own));
+    let first = &all.next()?.own.value;
+    Some(Scope::combine_all(first, all.map(|own| &own.own.value)))
+}
+
+/// 今、採用したら、作る版の値になるもの。[`accept`] と同じ計算をする。`of` は、変更案の版
+pub fn value_after(own: &Proposal, of: Obj, around: &Around) -> New {
+    let cited = own.basis.iter().filter_map(|own| own.basis().ok()?);
+    let target = around.target.iter().map(|own| own.obj);
+    let more = [of].into_iter().chain(target).map(Basis::one);
+    New {
+        own: first(),
+        conversation: Conversation::NoFile,
+        basis: cited.chain(more).collect(),
+    }
+}
+
 fn refused(reason: Reason, refs: Vec<Obj>) -> Reject {
     Reject {
         refs,
@@ -289,11 +317,12 @@ fn judged<'a>(
         ActorKind::Automation => Some(Reason::AutomationJudges),
         ActorKind::Person if !caller.is_person_itself() => Some(Reason::JudgeAsPerson),
         ActorKind::Person => None,
-        // 判断したのは人なので、エージェントの決まりは当てない
-        ActorKind::Agent if caller.behalf().is_some() => None,
+        // 伏せたことに本人が気づかないまま、終わりにできないようにする。代わりにも記録できない
         ActorKind::Agent if now.restores && to != State::Accepted => {
             Some(Reason::RestoringNeedsPerson)
         }
+        // 判断したのは人なので、エージェントの決まりは当てない
+        ActorKind::Agent if caller.behalf().is_some() => None,
         ActorKind::Agent if by_author && to != State::Accepted => Some(Reason::OwnJudged),
         ActorKind::Agent if to == State::Rejected && now.authors.iter().any(person) => {
             Some(Reason::PersonsProposal)
@@ -476,6 +505,28 @@ pub fn accept<E: From<Reject>>(
     let value = new.map(|own| written(own, known)).transpose()?;
     let value = value.and_then(|mut own| own.remove(&target));
     let value = value.map(|own| own.value).or(read.loosened());
+    let (mut stricter, mut asked) = (Vec::new(), Outcome::default());
+    if let (Some(after), Some(before)) = (&value, value_before(own, &read.around)) {
+        let denied = after.denied_since(&before);
+        if denied != Scope::OPEN {
+            let (basis, made) = (None, Some(target));
+            stricter.push(Stricter {
+                basis,
+                made,
+                denied,
+            });
+        }
+        let hit = Hit {
+            obj: target,
+            title: own.draft.title.clone(),
+            impact: own.draft.impact.unwrap_or(Impact::Normal),
+            before,
+            after: after.clone(),
+            how: How::Adopted(of),
+            roots: Vec::new(),
+        };
+        asked = hidden(ids, &[hit], &Cause::new(actors, caller));
+    }
     items.push(Item {
         made: own.action == Action::New,
         ai: value.map(|own| own.ai),
@@ -507,9 +558,12 @@ pub fn accept<E: From<Reject>>(
         }
     }
     changes.push(changed(of, now.source.clone()));
+    changes.extend(asked.changes);
+    items.extend(asked.items);
     Ok(Outcome {
         changes,
         items,
+        stricter,
         ..Outcome::default()
     })
 }
@@ -579,6 +633,7 @@ pub fn accept_new<E: From<Reject>>(
         }
     }
     made.changes.extend(done.changes);
+    made.stricter.extend(done.stricter);
     // 変更案は、作ったものとして、一度だけ返す
     made.items
         .iter_mut()

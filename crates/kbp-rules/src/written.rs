@@ -130,7 +130,11 @@ pub(crate) fn stricter<E>(
     let mut note = |basis, value: Scope| {
         let denied = value.denied_since(&new.own);
         if denied != Scope::OPEN {
-            all.push(Stricter { basis, denied });
+            all.push(Stricter {
+                basis,
+                made: None,
+                denied,
+            });
         }
     };
     note(None, written_value(&new.own, [], &new.conversation));

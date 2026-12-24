@@ -304,8 +304,12 @@ fn write(
     let written = written_value(&value, [], &conversation);
     let denied = written.denied_since(&value);
     if denied != Scope::OPEN {
-        let basis = None;
-        outcome.stricter.push(Stricter { basis, denied });
+        let (basis, made) = (None, None);
+        outcome.stricter.push(Stricter {
+            basis,
+            made,
+            denied,
+        });
     }
     let new = New {
         own: value,

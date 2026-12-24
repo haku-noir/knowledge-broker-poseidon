@@ -39,6 +39,11 @@ pub fn record(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
     decide(store, own, to, fresh(), Some(recorder()))
 }
 
+/// 持ち主の判断として、代わりに採用する
+pub fn record_at(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
+    decide(store, own, State::Accepted, op, Some(recorder()))
+}
+
 /// 持ち主が、本人として確かめる
 pub fn review(store: &Store, all: &[(Ulid, Act)], op: Ulid) -> Result<Done, ChangeError> {
     let mut own = request(Operation::Review, Some(owner()));

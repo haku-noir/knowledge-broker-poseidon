@@ -14,11 +14,23 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
     let mut told = warnings(&done.warnings);
     let now = done.items.first().and_then(|own| own.ai.as_ref());
     for (stricter, basis) in done.stricter.iter().zip(&done.cited) {
-        let from = match stricter.basis {
-            Some(_) => "元にした資料",
-            None => "会話で読んだもの",
+        let from = match (stricter.made, stricter.basis) {
+            (Some(_), _) => "作った版を、元にした資料か会話の値",
+            (_, Some(_)) => "元にした資料",
+            _ => "会話で読んだもの",
         };
-        let what = denied(&stricter.denied, now, &before);
+        let what = match stricter.made {
+            None => denied(&stricter.denied, now, &before),
+            // 比べる前が一つなので、新しく不可になっていない不可は、どれも前からのもの
+            Some(made) => {
+                let mut items = done.items.iter();
+                let now = items.find(|own| own.obj == made);
+                let was = |denied: &Ai, now: &Ai, name: &Provider| {
+                    (denied.of(name), now.of(name)) == (Permit::Allow, Permit::Deny)
+                };
+                denied(&stricter.denied, now.and_then(|own| own.ai.as_ref()), &was)
+            }
+        };
         let mut warning =
             json!({"code": "stricter_applied", "message": format!("{from}に合わせ、{what}")});
         if let Some(basis) = basis {

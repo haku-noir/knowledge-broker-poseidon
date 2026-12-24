@@ -4,7 +4,9 @@ use std::collections::btree_map::Entry;
 
 use kbp_rules::actors::By;
 use kbp_rules::change::{Field, State};
-use kbp_rules::decision::{Adoption, Around, Decision, Needed, Why, needed};
+use kbp_rules::decision::{
+    Adoption, Around, Decision, Needed, Why, needed, value_after, value_before,
+};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     Depth, Draft, Evidence, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort,
@@ -476,7 +478,8 @@ pub struct Plan {
     pub base: Option<(Knowledge, Vec<Shown>)>,
     /// 対象の今の版
     pub current: Option<u64>,
-    /// 公開範囲を緩める変更案の、今の値と、採用した後の値。終わったものと、対象を今は送れないものでは、書いたときの値で示す
+    /// 公開範囲を緩める変更案の、今の値と、採用した後の値。終わったものと、対象を今は送れないものでは、書いたときの値で示す。ほかの
+    /// 変更案では、採用で前より狭まるときだけ、前の値と、作る版の値。終わったものと、前の知識を送れないものでは、示さない
     pub scope: Option<(Scope, Scope)>,
     pub needed: Needed,
     pub why: Option<Why>,
@@ -627,6 +630,8 @@ impl View<'_> {
             let now = now.filter(|_| examined.is_some());
             let now = now.unwrap_or_else(|| written.clone());
             scope = Some((now.clone(), own.scope.on(&now)));
+        } else if examined.is_some() {
+            scope = self.narrowed(&own, obj, &around)?;
         }
         let mut authors = Vec::new();
         for by in self::current(self, obj.id())?.ok_or_else(broken)?.authors {
@@ -655,6 +660,26 @@ impl View<'_> {
             examined,
             decisions,
         })
+    }
+
+    /// 採用で前より狭まるなら、前の値と、作る版の値。前の知識を送れなければ、示さない（KBP-11）
+    fn narrowed(
+        &self,
+        own: &Proposal,
+        of: Obj,
+        around: &Around,
+    ) -> Result<Option<(Scope, Scope)>, StoreError> {
+        let Some(before) = value_before(own, around).filter(|own| self.readable(own)) else {
+            return Ok(None);
+        };
+        let new = value_after(own, of, around);
+        let mut after = Scope::combine_all(&new.own, []);
+        for basis in &new.basis {
+            let known = scopes::known(self.tx, basis)?;
+            after = Scope::combine_all(&after, known.values());
+        }
+        let narrower = after.denied_since(&before) != Scope::OPEN;
+        Ok(narrower.then_some((before, after)))
     }
 
     pub(crate) fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
