@@ -120,7 +120,7 @@ fn the_example_in_the_design_is_saved_the_same_from_either_format() {
         fs::write(place.dir.join(name), text).unwrap();
         let got = own.ok("proposal check", &[from, name], None);
         assert_eq!(failed(&got), [""; 0], "{got}");
-        assert_eq!(got["data"]["not_checked"], json!(["quote", "examples"]));
+        assert_eq!(got["data"]["not_checked"], json!(["examples"]));
         assert_eq!(got["data"]["similar"], json!([]));
         own.ok("proposal add", &[from, name], None);
     }
@@ -166,7 +166,7 @@ fn kbp_11_a_proposal_follows_what_its_writer_may_read() {
         fs::write(place.dir.join("a.json"), retire(target)).unwrap();
         let got = codex.ok("proposal check", &["--input", "a.json"], None);
         assert_eq!(failed(&got), ["refs"]);
-        let left = ["quote", "examples", "base", "cycle"];
+        let left = ["examples", "base", "cycle"];
         assert_eq!(got["data"]["not_checked"], json!(left));
         assert!(!got.to_string().contains("目印"));
     }
@@ -374,6 +374,15 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
             with(&retire, json!({"replaced_by": k})),
             with(&link, json!({"evidence": proof(k)})),
             with(&finding(), json!({"basis": [k]})),
+            // 送れない中身からの、合う引用と抜粋
+            with(
+                &finding(),
+                json!({"basis": [k], "body": format!("[Quote] 「甲の本文」（{k}#line=1）")}),
+            ),
+            with(
+                &link,
+                json!({"evidence": [{"ref": k, "role": "case", "depth": "checked", "excerpt": "甲の本文"}]}),
+            ),
             // 似た知識を探す文。送れない知識と、題、要点、語が同じ
             with(
                 &finding(),
@@ -416,9 +425,65 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
         let [one, two] = [false, true].map(|other| scope.spawn(move || replies(other)));
         (one.join().unwrap(), two.join().unwrap())
     });
-    assert_eq!(one.len(), 51);
+    assert_eq!(one.len(), 57);
     for (one, two) in one.iter().zip(&two) {
         assert_eq!(one, two);
+    }
+}
+
+/// 引用と抜粋は、投入、知識、変更案、台帳の文章と照らす。別の値を持つ文章とは照らさず、台帳にないものは、場所を示して
+/// 照らせなかったものとする。断る文に、原本の文字を出さない
+#[test]
+fn quotes_and_excerpts_are_matched_with_every_kind_of_original() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let made = |op: &str, input: Value| item(&own.ok(op, &[], Some(&input.to_string()))).0;
+    let entry = made("capture", json!({"body": "一行目\n二行目の目印"}));
+    let k = knows(
+        &place,
+        None,
+        &write(&draft("目印"), Ai::new(Permit::Allow, []), &[]),
+    );
+    let paper = json!({"class": "paper", "title": "論文の題", "summary": "要点", "place": "棚", "caution": "目印の注意"});
+    let source = made("source add", paper);
+    let mut plan = finding();
+    plan["reason"] = "目印の訳".into();
+    plan["evidence"] =
+        json!([{"ref": entry, "role": "case", "depth": "checked", "note": "目印の補足"}]);
+    let plan = made("proposal add", plan);
+    let (found, unlike, unread) = (Some(true), Some(false), None);
+    for (to, text, expected) in [
+        (format!("{entry}#line=2"), "二行目の目印", found),
+        (format!("{entry}#line=1"), "二行目の目印", unlike),
+        (format!("{k}#line=1"), "目印の本文", found),
+        (k.clone(), "目印の例外", found),
+        (format!("{k}#line=1"), "目印の例外", unlike),
+        (plan.clone(), "目印の訳", found),
+        (plan, "目印の補足", unlike),
+        (format!("{source}#page=3"), "目印の注意", found),
+        (format!("{source}#page=3"), "論文の中身", unread),
+        (REPORT.into(), "報告", unread),
+    ] {
+        let mut input = finding();
+        input["body"] = format!("一\n[Quote] 「{text}」（{to}）").into();
+        input["evidence"] =
+            json!([{"ref": to, "role": "case", "depth": "checked", "excerpt": text}]);
+        let input = input.to_string();
+        fs::write(place.dir.join("a.json"), &input).unwrap();
+        let got = own.ok("proposal check", &["--input", "a.json"], None);
+        let failed = if expected == unlike { 2 } else { 0 };
+        assert_eq!(self::failed(&got), vec!["quote"; failed], "{to} {text}");
+        let at = match expected {
+            None => json!({"quote": ["body の2行目", "evidence の1番目の excerpt"]}),
+            _ => json!({}),
+        };
+        assert_eq!(got["data"]["not_checked_at"], at, "{to} {text}");
+        if expected == unlike {
+            let error = own.refused("proposal add", &[], Some(&input), "invalid_input");
+            assert!(!error.to_string().contains("目印"), "{error}");
+        } else {
+            own.ok("proposal add", &[], Some(&input));
+        }
     }
 }
 

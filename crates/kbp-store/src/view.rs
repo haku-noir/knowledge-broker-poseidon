@@ -15,7 +15,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, likeness};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
-use rusqlite::{OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
@@ -159,6 +159,14 @@ pub struct Linked {
 pub struct View<'a> {
     pub(crate) tx: &'a Transaction<'a>,
     pub(crate) reader: &'a Reader,
+}
+
+pub(crate) fn entry_body(conn: &Connection, own: Ulid) -> Result<String, StoreError> {
+    let mut found = conn.prepare_cached("SELECT body FROM entries WHERE id = ?1")?;
+    words(
+        conn,
+        found.query_row([own.to_string()], |row| Ok(id(row, 0)))??,
+    )
 }
 
 impl Store {
@@ -553,11 +561,8 @@ impl View<'_> {
                         (title, whole.state, Some(own.impact))
                     }
                     _ => {
-                        let sql = "SELECT body FROM entries WHERE id = ?1";
-                        let mut found = self.tx.prepare_cached(sql)?;
-                        let key = [obj.id().to_string()];
-                        let body = found.query_row(key, |row| Ok(id(row, 0)))??;
-                        (title(&words(self.tx, body)?), State::Unhandled, None)
+                        let body = entry_body(self.tx, obj.id())?;
+                        (title(&body), State::Unhandled, None)
                     }
                 };
                 let excerpt = excerpt.and_then(|id| Some((Obj::new(Kind::Text, id, None)?, id)));

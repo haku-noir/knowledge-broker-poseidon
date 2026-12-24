@@ -1,5 +1,7 @@
 //! 変更案の、読み込みと保存。
 
+use std::collections::btree_map::Entry;
+
 use kbp_rules::actors::By;
 use kbp_rules::change::{Field, State};
 use kbp_rules::decision::{Adoption, Around, Decision, Needed, Why, needed};
@@ -9,8 +11,9 @@ use kbp_rules::knowledge::{
     Support, Work,
 };
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{Action, Check, Current, Proposal, Seen, Target, Version};
-use kbp_rules::reason::{Place, Reason, Reject};
+use kbp_rules::proposal::{Action, Current, Examined, Proposal, Seen, Target, Version};
+use kbp_rules::quote::{Original, Words};
+use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::{Ai, Permit, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -405,8 +408,8 @@ pub struct Plan {
     pub why: Option<Why>,
     /// 今の版を送れない知識があるので、要る判断を、見ていた版だけで決めたか
     pub masked: bool,
-    /// 外れた検査と、使えない参照があって見られない検査があるか。終わった変更案では検査しない
-    pub failed: Option<(Vec<(Check, Reject)>, bool)>,
+    /// 検査の結果。終わった変更案では検査しない
+    pub examined: Option<Examined>,
     /// すべての版への判断を、した順に
     pub decisions: Vec<Decided>,
 }
@@ -478,11 +481,8 @@ impl View<'_> {
         let adopted = decisions.iter().rev().find_map(|own| own.adopted);
         let adopted = adopted.filter(|_| head.state == State::Accepted);
         let (needed, why) = adopted.unwrap_or((now.needed, now.why));
-        let failed = match head.state {
-            State::Open | State::Returned => {
-                let seen = self.look(&own, true)?;
-                Some((own.examine(true, &seen), !seen.closed.is_empty()))
-            }
+        let examined = match head.state {
+            State::Open | State::Returned => Some(own.examined(true, &self.look(&own, true)?)),
             _ => None,
         };
 
@@ -555,7 +555,7 @@ impl View<'_> {
             needed,
             why,
             masked: masked && adopted.is_none(),
-            failed,
+            examined,
             decisions,
         })
     }
@@ -703,7 +703,73 @@ impl View<'_> {
         if !own.relations.is_empty() || own.replaced_by.is_some() {
             seen.edges = knowledge::edges(self.tx)?;
         }
+        for to in own.quoted() {
+            if let Entry::Vacant(own) = seen.originals.entry(to.to_string()) {
+                own.insert(self.original(&to)?);
+            }
+        }
         Ok(seen)
+    }
+
+    /// 引用と抜粋を照らす、原本の文字。WMH、ACZ、Gitを読めるようにするときは、ここに足す。別の値を持つ文章
+    /// （抜粋、補足、理由）は入れない
+    fn original(&self, to: &Ref) -> Result<Original, StoreError> {
+        let Ref::Object {
+            kind, id, version, ..
+        } = to
+        else {
+            return Ok(Original::Unread);
+        };
+        let obj = Kind::from_name(kind.name()).and_then(|kind| Obj::new(kind, *id, *version));
+        let Some(obj) = obj else {
+            return Ok(Original::Unread);
+        };
+        let split = |all: Vec<(Place, &str)>| {
+            let (body, others) = all
+                .into_iter()
+                .partition::<Vec<_>, _>(|own| own.0 == Place::Item(Field::Body));
+            Words {
+                body: body.iter().map(|own| own.1).collect(),
+                others: others.iter().map(|own| own.1.into()).collect(),
+                partial: false,
+            }
+        };
+        let found = self.pass(obj, |_| {
+            Ok(Some(match obj.kind() {
+                Kind::Entry => Words {
+                    body: crate::view::entry_body(self.tx, *id)?,
+                    ..Words::default()
+                },
+                Kind::Knowledge => {
+                    let mut all = Vec::new();
+                    knowledge::load(self.tx, obj)?.try_map(|place, id| {
+                        all.push((place, words(self.tx, id)?));
+                        Ok::<_, StoreError>(())
+                    })?;
+                    split(all.iter().map(|own| (own.0, &*own.1)).collect())
+                }
+                Kind::Proposal => split(self::version(self.tx, obj)?.own.texts()),
+                Kind::Source => {
+                    let mut others = Vec::new();
+                    let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
+                    own.try_map(|_, own| {
+                        others.push(own);
+                        Ok::<_, StoreError>(())
+                    })?;
+                    Words {
+                        others,
+                        partial: true,
+                        ..Words::default()
+                    }
+                }
+                _ => return Ok(None),
+            }))
+        })?;
+        Ok(match found {
+            Found::Shown(Some(own)) => Original::Open(own),
+            Found::Withheld => Original::Withheld,
+            _ => Original::Unread,
+        })
     }
 
     fn knows(&self, obj: Obj) -> Result<Option<Reason>, StoreError> {

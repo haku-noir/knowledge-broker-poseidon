@@ -1772,7 +1772,9 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let last = open.first().filter(|_| !old && roll(5) > 0);
     let Some(last) = last.map(|own| Obj::parse(own).unwrap()) else {
         let mut pick = || near[roll(near.len() as u32) as usize];
-        let (basis, proof) = (pick(), evidence(pick(), mark, Proof::Case));
+        let (basis, mut proof) = (pick(), evidence(pick(), mark, Proof::Case));
+        // 一部を消した後にも、原本にある
+        proof.excerpt.as_mut().unwrap().body = "の話".into();
         let known = "SELECT 'kbp:knowledge/' || id || '@' || max(version) FROM knowledge
                      JOIN knowledge_versions USING (id) WHERE state = 'current' GROUP BY id";
         let known = rows(store, known);

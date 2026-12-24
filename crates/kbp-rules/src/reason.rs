@@ -89,6 +89,12 @@ reasons! {
     NoChange,
     /// 場面か確認範囲に、見出しの行がある
     HeadingInText,
+    /// `[Quote]` の後が、決まった書き方でない
+    QuoteForm,
+    /// 引用した参照を、本文の元にも根拠にも挙げていない
+    QuoteNotCited,
+    /// 引用文か抜粋が、示した箇所にない
+    QuoteUnlike,
     /// 関係の項目で、置き換えを足すか外そうとした
     UseReplaces,
     Cycle,
@@ -248,7 +254,7 @@ impl Reason {
             Self::WholeCommit => (
                 InvalidInput,
                 None,
-                "コミットの全体を指す参照には該当箇所がないので、原文と照合した根拠にも、抜粋にもできない",
+                "コミットの全体を指す参照には該当箇所がないので、原文と照合した根拠にも、引用や抜粋にもできない",
             ),
             Self::EvidenceRepeated => (InvalidInput, None, "同じ参照と役割の根拠が、もうある"),
             Self::BadRelation => (
@@ -281,6 +287,21 @@ impl Reason {
                 InvalidInput,
                 None,
                 "場面と確認範囲には、`## ` で始まる行を書けない",
+            ),
+            Self::QuoteForm => (
+                InvalidInput,
+                None,
+                "引用の書き方が違う。`[Quote] 「引用文」（参照）` と書く",
+            ),
+            Self::QuoteNotCited => (
+                InvalidInput,
+                Some(8),
+                "引用した参照を、同じ変更案の basis か evidence にも挙げる。会話では、引用したTurnのすべてを挙げる",
+            ),
+            Self::QuoteUnlike => (
+                InvalidInput,
+                None,
+                "引用文か抜粋が、示した箇所にそのままない",
             ),
             Self::UseReplaces => (
                 InvalidInput,

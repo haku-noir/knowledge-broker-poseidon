@@ -82,6 +82,8 @@ names! {
     }
 }
 
+/// 抜粋の上限。文字の数
+pub(crate) const EXCERPT: usize = 600;
 /// 本文の上限。UTF-8のバイト数
 const BODY: usize = 32 * 1024;
 const WORKS: usize = 5;
@@ -298,7 +300,7 @@ pub(crate) fn check(secret_checked: bool, place: Place, text: String) -> Result<
         Field::Body => (usize::MAX, false),
         Field::CheckedScope => (2000, false),
         Field::Note | Field::Reason => (1000, false),
-        Field::Excerpt => (600, false),
+        Field::Excerpt => (EXCERPT, false),
         _ => (240, true),
     };
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');

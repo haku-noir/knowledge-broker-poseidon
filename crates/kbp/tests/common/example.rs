@@ -100,7 +100,7 @@ fn plan(own: &mut Value, wanted: &mut Value) {
     for own in own["similar"].as_array_mut().unwrap() {
         own.as_object_mut().unwrap().remove("ai");
     }
-    for name in ["not_checked", "restricted", "examples"] {
+    for name in ["not_checked", "not_checked_at", "restricted", "examples"] {
         own.as_object_mut().unwrap().remove(name);
     }
 }

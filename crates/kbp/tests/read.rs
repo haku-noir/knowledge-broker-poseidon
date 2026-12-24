@@ -405,14 +405,14 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             sources.push(made.clone());
             entries.push((made, mark, allowed));
             let (basis, _, own) = entries[roll(entries.len())].clone();
-            let (proof, _, other) = entries[roll(entries.len())].clone();
+            let (proof, excerpt, other) = entries[roll(entries.len())].clone();
             let mut allowed = std::array::from_fn(|at| own[at] && other[at]);
             let mark = format!("案{at:02}");
             let input = json!({
                 "action": "new", "kind": "知見", "title": format!("{mark}の題"), "about": mark,
                 "summary": "裏の要点", "checked_scope": "裏の範囲", "body": "裏の本文", "reason": "裏の理由",
                 "support": "仮説", "impact": "大", "basis": [format!("{basis}#sec={mark}")],
-                "evidence": [{"ref": proof, "role": "由来", "depth": "未照合", "excerpt": "裏の抜粋"}],
+                "evidence": [{"ref": proof, "role": "由来", "depth": "未照合", "excerpt": excerpt}],
             });
             let last = plans.last().filter(|_| at % 4 != 0).cloned();
             let mut args = vec!["--as", ADMIN, "--for", "human"];

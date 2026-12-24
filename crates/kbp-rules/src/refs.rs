@@ -211,10 +211,7 @@ impl Ref {
                     .as_ref()
                     .and_then(|own| span(own.to_string().as_bytes()))
                 {
-                    Some((Unit::Turn, from, to)) => {
-                        let whole = |own: u128| u64::try_from(own / SCALE).ok();
-                        whole(from).zip(whole(to))
-                    }
+                    Some((Unit::Turn, from, to)) => whole(from).zip(whole(to)),
                     _ => None,
                 };
                 let turns = turns.and_then(|(from, to)| Basis::turns(id, from, to));
@@ -258,6 +255,37 @@ impl Ref {
                 (Some(a), Some(b)) => self.is_same_version(&a, &b),
                 (a, b) => a == b,
             }
+    }
+
+    /// 行の指定。両端を含む
+    pub(crate) fn lines(&self) -> Option<(u64, u64)> {
+        match span(&decoded(&self.parts().2?.to_string()))? {
+            (Unit::Line, from, to) => Some((whole(from)?, whole(to)?)),
+            _ => None,
+        }
+    }
+
+    /// 引用した箇所の値が、`cited` に挙げたものの値に入っているか。会話の値はTurnごとなので、引用したTurnの
+    /// すべてを挙げてあるかを見る
+    pub(crate) fn is_covered(&self, cited: &[&Self]) -> bool {
+        let mut same = cited.iter().filter(|own| own.same_source(self));
+        let turns = |own: &Self| {
+            let own = own.basis().ok().flatten()?;
+            (own.first().kind() == Kind::Turn).then_some((own.first().part()?, own.last()?))
+        };
+        if !matches!(self, Self::Object { kind, .. } if *kind == Target::AczThread) {
+            return same.next().is_some();
+        }
+        let mut all: Vec<_> = same.filter_map(|own| turns(own)).collect();
+        all.sort_unstable();
+        turns(self).is_some_and(|(mut next, last)| {
+            for (from, to) in all {
+                if from <= next {
+                    next = next.max(to + 1);
+                }
+            }
+            next > last
+        })
     }
 
     /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す。KBPのものなら、
@@ -469,6 +497,11 @@ impl Spot<String> {
 
 /// 数の1を、これだけに分けて比べる。小数は18桁まで
 const SCALE: u128 = 10_u128.pow(18);
+
+/// [`span`] の数を、分ける前に戻す
+fn whole(own: u128) -> Option<u64> {
+    u64::try_from(own / SCALE).ok()
+}
 
 /// 両端を含む範囲。一点なら、二つの数は同じ。数の前に0を付けた書き方も読む
 fn span(text: &[u8]) -> Option<(Unit, u128, u128)> {

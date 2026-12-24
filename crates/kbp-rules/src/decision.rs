@@ -352,13 +352,9 @@ pub fn turn_down(
 }
 
 impl Adoption {
-    /// 採用した後に外れる検査。保存のときは通っていたので、根拠、関係、版の食い違いは、知識が変わったため。
+    /// 変更案を出した後に外れた検査を、断る理由にする。保存のときは通っていたので、根拠、関係、版の食い違いは、知識が変わったため。
     /// 鍵の形の文字列は、書き手が、保存するときに確かめている
-    fn examined(&self) -> Result<(), Reject> {
-        let failed = self.saved.own.examine(true, &self.seen).into_iter().next();
-        let Some((check, own)) = failed else {
-            return Ok(());
-        };
+    fn refuse(&self, (check, own): (Check, Reject)) -> Reject {
         use Reason::*;
         let moved = match own.reason {
             KnowledgeChanged | NoEvidence | EvidenceRepeated | NoRelation | BadRelation => true,
@@ -372,12 +368,12 @@ impl Adoption {
         let target = target.filter(|_| moved && own.refs.is_empty());
         let refs = own.refs.iter().copied().chain(target);
         let refs = refs.map(newest).collect();
-        Err(Reject {
+        Reject {
             reason: if moved { KnowledgeMoved } else { own.reason },
             refs,
             readable: true,
             ..own
-        })
+        }
     }
 }
 
@@ -399,8 +395,9 @@ pub fn accept<E: From<Reject>>(
     let now = Some(read.now.clone());
     let last = Revised { id, seen, now };
     // 挙げたものに送れないものがあれば、中身を比べた答えを、何も返さない（KBP-11）
-    let mut closed = read.seen.closed.iter();
-    if read.now.readable && closed.any(|own| own.1 == Reason::RefWithheld) {
+    let failed = read.saved.own.examine(true, &read.seen).into_iter().next();
+    let withheld = |own: &(Check, Reject)| own.1.reason == Reason::RefWithheld;
+    if read.now.readable && failed.as_ref().is_some_and(withheld) {
         return Err(Reject::from(Reason::RefWithheld).into());
     }
     let to = State::Accepted;
@@ -418,7 +415,9 @@ pub fn accept<E: From<Reject>>(
             return Err(refused(reason, refs).into());
         }
     }
-    read.examined()?;
+    if let Some(own) = failed {
+        return Err(read.refuse(own).into());
+    }
 
     let (reason, mut changes) = told(ids, request, Field::Note, note, conversation)?;
     let mut items = Vec::from([item(of, to)]);

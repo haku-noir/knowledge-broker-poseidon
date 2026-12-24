@@ -203,7 +203,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
     let author = agent(&place, AGENT, "ai:claude").set("KBP_SOURCE", TURN);
     let other = agent(&place, OTHER, "ai:claude").set("KBP_SOURCE", REASON);
     let [k, near, old] = ["元", "隣", "前"].map(|mark| known(&place, mark));
-    let entry = author.ok("capture", &["--body", "気づき"], None);
+    let entry = author.ok("capture", &["--body", "隣の気づき"], None);
     let entry = entry["data"]["items"][0]["ref"].as_str().unwrap();
     prove(&place, &k, &[(REPORT, Proof::Case, "", None)]);
     let near_next = version(&place, Some(&near), "隣の次", Impact::Normal);
@@ -220,7 +220,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
             &[(Relation::Conflict, Obj::parse(&near).unwrap())],
         )?)
     });
-    let proof = |to: &str| json!({"ref": to, "role": "裏付け", "depth": "要約だけ", "excerpt": "抜粋", "note": "補足"});
+    let proof = |to: &str| json!({"ref": to, "role": "裏付け", "depth": "要約だけ", "excerpt": "隣", "note": "補足"});
 
     // 新規：項目の全部。根拠は、今も同じかが分かる
     let more = json!({
@@ -254,7 +254,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
     let now: Vec<_> = now
         .map(|own| (own["now"].as_str().unwrap(), &own["excerpt"], &own["note"]))
         .collect();
-    let (excerpt, note) = (json!("抜粋"), json!("補足"));
+    let (excerpt, note) = (json!("隣"), json!("補足"));
     let row = |now| (now, &excerpt, &note);
     assert_eq!(now, ["unknown", "same", "changed", "same"].map(row));
     let codes = first["checks"].as_array().unwrap().iter();
@@ -263,7 +263,12 @@ fn a_proposal_stays_readable_after_it_is_decided() {
         .collect();
     let passed = ["fields", "refs", "base", "cycle", "secret"].map(|own| (own, &json!(true)));
     assert_eq!(codes, passed);
-    assert_eq!(first["not_checked"], json!(["quote", "examples"]));
+    // WMHの報告は、まだ読めないので、抜粋と照らせない
+    let at = json!({"quote": ["evidence の1番目の excerpt"]});
+    assert_eq!(
+        (&first["not_checked"], &first["not_checked_at"]),
+        (&json!(["examples", "quote"]), &at)
+    );
     assert_eq!(
         (&first["needed"], &first["authors"]),
         (&json!("other"), &json!([AGENT]))
@@ -354,7 +359,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
         assert_eq!(got["checks"] != json!([]), open, "{own}");
         assert_eq!(
             got["not_checked"].as_array().unwrap().len(),
-            if open { 2 } else { 7 }
+            if open { 1 } else { 7 }
         );
         assert_eq!(got["similar"], json!([]));
         assert!(got["target"].is_null() || got["target"]["stale"] == open);

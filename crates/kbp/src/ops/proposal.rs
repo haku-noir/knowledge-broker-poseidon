@@ -8,7 +8,7 @@ use kbp_rules::knowledge::{
 };
 use kbp_rules::material::is_under;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{self, Action, Check, Proposal, Revised};
+use kbp_rules::proposal::{self, Action, Check, Examined, Proposal, Revised};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::Reader;
@@ -194,28 +194,29 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let (_, own) = given(call)?;
     let (store, _, reader) = call.opened()?;
     let seen = store.view(&reader, |view| view.seen(&own))?;
-    let failed = own.examine(call.args.has("secret_checked"), &seen);
-    // 対象と比べられなければ、外れたとも、通ったとも言えない
-    let lacking = own.target.is_none() && own.action != Action::New;
-    let unread = lacking || !seen.closed.is_empty();
-    let (checks, not_checked) = checks(Some(&(failed, unread)));
+    let examined = own.examined(call.args.has("secret_checked"), &seen);
     let mut reply = Reply {
         warnings: home_path(&own).into_iter().collect(),
-        ..Reply::new(json!({"checks": checks, "not_checked": not_checked}))
+        ..Reply::new(checks(Some(&examined)))
     };
     let near = store.view(&reader, |view| similar(view, &own))?;
     with_similar(call, &mut reply, &reader, near);
     Ok(reply)
 }
 
-/// 検査ごとの結果と、見ていない検査。`failed` は、外れたものと、参照が使えずに見られない検査があるか。検査して
-/// いなければ `None`
-pub fn checks(failed: Option<&(Vec<(Check, Reject)>, bool)>) -> (Vec<Value>, Vec<&'static str>) {
-    let mut not_checked = vec!["quote", "examples"];
-    let Some((failed, unread)) = failed else {
+/// 検査ごとの結果、見ていない検査、照らせなかった引用と抜粋の場所。検査していなければ `None`
+pub fn checks(own: Option<&Examined>) -> Value {
+    let mut not_checked = vec!["examples"];
+    let Some(Examined {
+        failed,
+        skipped,
+        unread,
+    }) = own
+    else {
         not_checked.extend(Check::ALL.map(Check::name));
-        return (Vec::new(), not_checked);
+        return json!({"checks": [], "not_checked": not_checked, "not_checked_at": {}});
     };
+    not_checked.extend(skipped.iter().map(|own| own.name()));
     let mut checks = Vec::new();
     let told = |own: &(Check, Reject)| {
         let (code, own) = (own.0.name(), Refusal::from(own.1.clone()));
@@ -228,15 +229,16 @@ pub fn checks(failed: Option<&(Vec<(Check, Reject)>, bool)>) -> (Vec<Value>, Vec
         let code = check.name();
         let bad: Vec<_> = failed.iter().filter(|own| own.0 == check).collect();
         checks.extend(bad.iter().filter(|own| !first(own)).map(|own| told(own)));
-        if !bad.is_empty() {
-            continue;
-        }
-        match *unread && matches!(check, Check::Base | Check::Cycle) {
-            true => not_checked.push(code),
-            false => checks.push(json!({"code": code, "ok": true, "message": "通った"})),
+        if bad.is_empty() && !skipped.contains(&check) {
+            checks.push(json!({"code": code, "ok": true, "message": "通った"}));
         }
     }
-    (checks, not_checked)
+    let mut places = Map::new();
+    if !unread.is_empty() {
+        let unread: Vec<_> = unread.iter().map(ToString::to_string).collect();
+        places.insert(Check::Quote.name().into(), unread.into());
+    }
+    json!({"checks": checks, "not_checked": not_checked, "not_checked_at": places})
 }
 
 /// 似た知識。知識の中身を書かない種類では `None`

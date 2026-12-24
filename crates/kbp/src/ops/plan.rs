@@ -79,7 +79,7 @@ pub fn read(
     let found = view.plan(id, version)?;
     let near = match &found {
         // 終わった変更案では探さない。採用でできた知識そのものが、似たものになる
-        Found::Shown(own) if own.failed.is_some() => similar(view, &own.own)?,
+        Found::Shown(own) if own.examined.is_some() => similar(view, &own.own)?,
         _ => None,
     };
     let near = near.unwrap_or_default();
@@ -147,14 +147,14 @@ fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
         }));
     }
     // 終わった変更案は、知識が先へ進んでも、直すことはない
-    let behind = |base| own.failed.is_some() && own.current != base;
+    let behind = |base| own.examined.is_some() && own.current != base;
     let target = own.own.target.map(|base| {
         json!({"ref": base.to_string(), "base_version": base.part(),
                "current_version": own.current, "stale": behind(base.part())})
     });
     let basis = own.basis.iter();
     let basis = basis.map(|(to, ai)| json!({"ref": to.to_string(), "ai": ai_json(ai)}));
-    let (checks, not_checked) = checks(own.failed.as_ref());
+    let checks = checks(own.examined.as_ref());
     let replaces = own.own.replaces.iter().map(ToString::to_string);
     let authors = own.authors.iter().map(|by| writer(*by, actors));
     let head = own.head;
@@ -165,7 +165,8 @@ fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
         "why": own.why.map(|own| own.name()), "target": target,
         "replaces": replaces.collect::<Vec<_>>(), "changes": changes, "reason": own.own.reason,
         "authors": authors.collect::<Vec<_>>(), "evidence": evidence,
-        "basis": basis.collect::<Vec<_>>(), "checks": checks, "not_checked": not_checked,
+        "basis": basis.collect::<Vec<_>>(), "checks": checks["checks"],
+        "not_checked": checks["not_checked"], "not_checked_at": checks["not_checked_at"],
         "decisions": decisions, "ai": ai_json(&head.value.ai), "external": head.value.external.name(),
     });
     if head.action == Action::New {

@@ -126,6 +126,7 @@ fn seen() -> Seen {
             (Relation::Premise, id(9), id(8)),
             (Relation::Supersedes, id(9), id(6)),
         ],
+        originals: BTreeMap::new(),
     }
 }
 

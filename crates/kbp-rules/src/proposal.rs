@@ -10,11 +10,12 @@ use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Sou
 use crate::decision::Decision;
 use crate::ids::Ulid;
 use crate::knowledge::{
-    self, Draft, Evidence, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check, first,
-    secret, sources, text, too_many, worded,
+    self, Draft, Evidence, Excerpt, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check,
+    first, secret, sources, text, too_many, worded,
 };
 use crate::names::names;
 use crate::objects::{Kind, Obj};
+use crate::quote::{Match, Original, Quote, quotes};
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role};
 use crate::secrets;
@@ -36,6 +37,8 @@ names! {
         Refs = "refs",
         Base = "base",
         Cycle = "cycle",
+        /// 引用と抜粋の照合
+        Quote = "quote",
         Secret = "secret",
     }
 }
@@ -74,6 +77,18 @@ pub struct Seen {
     pub newest: BTreeMap<Ulid, (u64, State)>,
     /// 今ある前提、一般化、置き換え
     pub edges: Vec<(Relation, Ulid, Ulid)>,
+    /// 引用と抜粋の指す先を読んだもの。鍵は、書かれたままの参照（[`Proposal::quoted`]）
+    pub originals: BTreeMap<String, Original>,
+}
+
+/// 検査の結果
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Examined {
+    pub failed: Vec<(Check, Reject)>,
+    /// 見られない所のある検査
+    pub skipped: Vec<Check>,
+    /// 照らせなかった、引用と抜粋の場所
+    pub unread: Vec<Place>,
 }
 
 /// 対象の知識の、今の版
@@ -161,7 +176,7 @@ pub fn likeness(own: (&[String], &str), other: (&[String], &str)) -> Option<(usi
 
 impl Proposal {
     /// 変更案の文章。別の値を持つもの（抜粋、補足、取り消す理由）は入れない
-    fn texts(&self) -> Vec<(Place, &str)> {
+    pub fn texts(&self) -> Vec<(Place, &str)> {
         let mut all = self.draft.texts();
         all.push((Place::Item(Field::About), &self.about));
         all.push((Place::Item(Field::Reason), &self.reason));
@@ -197,6 +212,13 @@ impl Proposal {
             .chain(evidence.map(|(own, at)| (Place::Part(Field::Reference, at), &own.to)))
     }
 
+    /// 照らすか写すのに要る、引用と抜粋の指す先
+    pub fn quoted(&self) -> Vec<Ref> {
+        let quotes = quotes(&self.draft.body).into_iter().flatten();
+        let excerpts = self.evidence.iter().map(|own| &own.to);
+        quotes.map(|own| own.to).chain(excerpts.cloned()).collect()
+    }
+
     /// 今の版でなければならない知識と、場所
     pub fn current(&self) -> impl Iterator<Item = (Place, Obj)> {
         let target = self.target.map(|own| (Place::Named("target"), own));
@@ -230,6 +252,87 @@ impl Proposal {
         ];
         all.extend(more.iter().filter(|own| own.1).map(|own| own.0));
         all
+    }
+
+    /// 検査の結果。見られない検査も分かる
+    pub fn examined(&self, secret_checked: bool, seen: &Seen) -> Examined {
+        // 対象と比べられなければ、外れたとも、通ったとも言えない
+        let lacking = self.target.is_none() && self.action != Action::New;
+        let unread = self.matched(seen).into_iter();
+        let unread = unread.filter(|own| own.1 == Ok(Match::Unread));
+        let unread: Vec<Place> = unread.map(|own| own.0).collect();
+        let unseen = lacking || !seen.closed.is_empty();
+        let skipped = [
+            (Check::Base, unseen),
+            (Check::Cycle, unseen),
+            (Check::Quote, !unread.is_empty()),
+        ];
+        let skipped = skipped.into_iter().filter(|own| own.1);
+        Examined {
+            failed: self.examine(secret_checked, seen),
+            skipped: skipped.map(|own| own.0).collect(),
+            unread,
+        }
+    }
+
+    /// 本文の引用と、書き手が渡した抜粋を、原本と照らした結果
+    fn matched(&self, seen: &Seen) -> Vec<(Place, Result<Match, Reason>)> {
+        let look = |to: &Ref, text: &str| match seen.originals.get(&to.to_string()) {
+            Some(own) => own.matches(to, text),
+            None => Match::Unread,
+        };
+        let cited: Vec<&Ref> = self.cited().map(|own| own.1).collect();
+        let base = seen.target.as_ref().map(|own| quotes(&own.own.body));
+        let base: Vec<Quote> = base.into_iter().flatten().flatten().collect();
+        let quote = |own: &Quote| {
+            // 対象の版の値は、必ず引き継がれる。原本が後で消えても、関係のない改訂を止めない
+            let mut base = base.iter();
+            if base.any(|old| (&old.text, &old.to) == (&own.text, &own.to)) {
+                return Ok(match look(&own.to, &own.text) {
+                    Match::Same => Match::Same,
+                    _ => Match::Unread,
+                });
+            }
+            match (&own.to, look(&own.to, &own.text)) {
+                (Ref::Git { path: None, .. }, _) => Err(Reason::WholeCommit),
+                (to, _) if !to.is_covered(&cited) => Err(Reason::QuoteNotCited),
+                (_, Match::Unlike) => Err(Reason::QuoteUnlike),
+                (_, Match::Withheld) => Err(Reason::RefWithheld),
+                (_, own) => Ok(own),
+            }
+        };
+        let quotes = quotes(&self.draft.body).into_iter().map(|own| match own {
+            Ok(own) => (Place::Body(own.line), quote(&own)),
+            Err(line) => (Place::Body(line), Err(Reason::QuoteForm)),
+        });
+        let excerpts = self.evidence.iter().zip(1..).filter_map(|(own, at)| {
+            let found = match look(&own.to, &own.excerpt.as_ref()?.body) {
+                Match::Unlike => Err(Reason::QuoteUnlike),
+                // 送れない根拠は、その参照で断る
+                Match::Withheld => Ok(Match::Unread),
+                own => Ok(own),
+            };
+            Some((Place::Part(Field::Excerpt, at), found))
+        });
+        quotes.chain(excerpts).collect()
+    }
+
+    /// 原本にある抜粋を、KBPが写したものとし、抜粋がなければ、示された行を写す
+    fn with_excerpts(&self, seen: &Seen) -> Self {
+        let mut own = self.clone();
+        for proof in &mut own.evidence {
+            let Some(original) = seen.originals.get(&proof.to.to_string()) else {
+                continue;
+            };
+            match &mut proof.excerpt {
+                Some(own) => own.copied = original.matches(&proof.to, &own.body) == Match::Same,
+                None => {
+                    let copy = original.copy(&proof.to);
+                    proof.excerpt = copy.map(|body| Excerpt { body, copied: true });
+                }
+            }
+        }
+        own
     }
 
     /// 外れた検査のすべて。送れない参照を初めに、後は検査の順に並べる。使えない参照があれば、版と循環は、まだ
@@ -298,6 +401,11 @@ impl Proposal {
                 fail(Check::Fields, Reason::NoChange.into());
             }
             self.cycles(seen, &mut fail);
+        }
+        for (place, own) in self.matched(seen) {
+            if let Err(reason) = own {
+                fail(Check::Quote, at(place, reason));
+            }
         }
         if !secret_checked {
             for (place, own) in self.all_texts() {
@@ -450,9 +558,13 @@ pub fn write<E: From<Reject>>(
     mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
 ) -> Result<Outcome, E> {
     // 送れるかは、直す変更案との食い違いや、ほかの誤りより先に示す（KBP-11）
-    let mut closed = seen.closed.iter();
-    if let Some((place, reason, own)) = closed.find(|own| own.1 == Reason::RefWithheld) {
-        return Err(refused(*place, *reason, *own).into());
+    let failed = own.examine(request.secret_checked, seen).into_iter().next();
+    let failed = failed.map(|own| own.1);
+    if let Some(own) = failed
+        .clone()
+        .filter(|own| own.reason == Reason::RefWithheld)
+    {
+        return Err(own.into());
     }
     let (id, version, before) = match revised {
         None => (ids(), 1, None),
@@ -466,9 +578,10 @@ pub fn write<E: From<Reject>>(
     };
     let obj = Obj::new(Kind::Proposal, id, Some(version));
     let obj = obj.ok_or(Reject::from(Reason::NoProposal))?;
-    if let Some((_, own)) = own.examine(request.secret_checked, seen).into_iter().next() {
+    if let Some(own) = failed {
         return Err(own.into());
     }
+    let own = &own.with_excerpts(seen);
     let conversation = conversation.ok_or(Reject::from(Reason::ConversationUnreadable))?;
 
     let mut changes = Vec::new();
