@@ -759,9 +759,9 @@ fn kbp_7_who_decides_follows_the_design() {
     let cases: &[(Action, Edit, Answer)] = &[
         // 根拠を足すだけ。反例でも、影響が「大」でも
         (Link, |own, held| { high(held); add(own, NEW) }, AUTHOR),
-        // 誤字の直し：題、要点、本文の、合わせて20字以下
+        // 誤字の直し：題、要点、本文の、合わせて20字以下。影響が「大」なら使えない
         (Revise, |own, _| own.draft.title = "代".into(), AUTHOR),
-        (Revise, |own, held| { keep_high(own, held); own.draft.summary = "用点".into() }, AUTHOR),
+        (Revise, |own, held| { keep_high(own, held); own.draft.summary = "用点".into() }, OTHER),
         (Revise, |own, _| own.draft.body = format!("## 本{}文\n\n一行", long(20)), AUTHOR),
         (Revise, |own, _| own.draft.body = format!("## 本{}文\n\n一行", long(21)), OTHER),
         (Revise, |own, _| { own.draft.body += &long(10); own.draft.title += &long(10) }, AUTHOR),
@@ -934,7 +934,7 @@ fn kbp_7_who_decides_agrees_with_a_plain_reading() {
                     if new.iter().collect::<String>().trim().is_empty() || old == new {
                         continue;
                     }
-                    author = size <= 20 && !near && !held.slip;
+                    author = size <= 20 && !near && !held.slip && !is_high;
                 }
             },
         }

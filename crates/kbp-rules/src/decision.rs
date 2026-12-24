@@ -122,10 +122,12 @@ impl Held {
     /// 誤字の直しか：題、要点、本文の、合わせて20字以下の、数字に触れない変更だけ
     fn slipped_by(&self, own: &Proposal) -> bool {
         let basis = own.basis.iter().map(Ref::to_string).collect();
-        if self.slip || own.touches_parts() || self.own.basis != basis {
+        let old = &self.own.own;
+        // 数字に触れない短い変更でも、「してはならない」を「してもよい」にできる
+        let high = old.impact == Impact::High;
+        if high || self.slip || own.touches_parts() || self.own.basis != basis {
             return false;
         }
-        let old = &self.own.own;
         let Ok(new) = own.draft.checked_as(true) else {
             return false;
         };
