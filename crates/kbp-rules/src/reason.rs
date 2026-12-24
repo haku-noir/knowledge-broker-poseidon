@@ -120,6 +120,8 @@ reasons! {
     /// 初めの人が人でないか、自動処理の担当が自動処理でない
     WrongKind,
     KindUnknown,
+    /// 渡された自動処理の担当では、WMHを読めない
+    CannotReadWmh,
     /// 元にした資料の値を知らない
     SourceUnknown,
     OpMismatch,
@@ -323,6 +325,11 @@ impl Reason {
             Self::KindDiffers => (Blocked, Some(40), "人、エージェント、自動処理の種別が違う"),
             Self::WrongKind => (InvalidInput, None, "担当の種別が、求められたものと違う"),
             Self::KindUnknown => (Unavailable, None, "担当の種別を、WMHで確かめられない"),
+            Self::CannotReadWmh => (
+                InvalidInput,
+                None,
+                "渡された自動処理の担当では、WMHを読めない。活動中の、自動処理の担当を渡す",
+            ),
             Self::SourceUnknown => (
                 Unavailable,
                 Some(8),

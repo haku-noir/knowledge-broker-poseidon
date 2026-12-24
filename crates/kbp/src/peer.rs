@@ -25,8 +25,12 @@ const INTERVAL: Duration = Duration::from_millis(5);
 /// 相手の返事を使えない訳。相手の返事の中身は入れない
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unread {
-    /// 見つからない、上限までに終わらない、返事の形が違う、断られた
+    /// 見つからない、上限までに終わらない、返事の形が違う、今は答えられない
     Unreachable,
+    /// 渡した担当が、相手の側にいない
+    NotFound,
+    /// 渡した担当に、その読み方が許されていない
+    NotPermitted,
     /// 約束の版が合わない。`update` は、更新する製品
     Mismatch { update: &'static str },
 }
@@ -67,9 +71,11 @@ impl Peer {
             let update = if old { self.name } else { "KBP" };
             return Err(Unread::Mismatch { update });
         }
-        match own["ok"] == true && text.1 {
-            true => Ok(own["data"].take()),
-            false => Err(Unread::Unreachable),
+        match (own["ok"].as_bool(), text.1, own["error"]["code"].as_str()) {
+            (Some(true), true, _) => Ok(own["data"].take()),
+            (Some(false), false, Some("not_found")) => Err(Unread::NotFound),
+            (Some(false), false, Some("not_permitted")) => Err(Unread::NotPermitted),
+            _ => Err(Unread::Unreachable),
         }
     }
 

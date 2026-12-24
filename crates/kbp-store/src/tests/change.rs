@@ -127,7 +127,7 @@ pub fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
     };
     let checked = |own, kind| Checked {
         id: id(own),
-        kind: Some(kind),
+        kind: Ok(kind),
     };
     let own = Link {
         name: name(OWNER),
@@ -303,7 +303,7 @@ fn a_newcomer_adding_itself_is_saved_once() {
     };
     let new = NewActor::Wmh(Checked {
         id: me,
-        kind: own.checked,
+        kind: Ok(ActorKind::Person),
     });
     let add_self = || {
         store.change(&own, &json!({"id": me.to_string()}), |now| {
@@ -734,7 +734,10 @@ fn kbp_39_changes_read_in_pieces_are_complete() {
                     let new = match expected.connected() {
                         true => NewActor::Wmh(Checked {
                             id: Ulid::from_bits(roll(40).into()),
-                            kind: ActorKind::ALL.get(roll(4) as usize).copied(),
+                            kind: ActorKind::ALL
+                                .get(roll(4) as usize)
+                                .copied()
+                                .ok_or(Reason::KindUnknown),
                         }),
                         false => NewActor::Name(name(&roll(40).to_string()), ActorKind::Agent),
                     };

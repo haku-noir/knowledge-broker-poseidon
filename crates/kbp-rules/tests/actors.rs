@@ -30,7 +30,7 @@ fn wmh(number: u128) -> Claim {
 fn checked(number: u128, kind: ActorKind) -> Checked {
     Checked {
         id: id(number),
-        kind: Some(kind),
+        kind: Ok(kind),
     }
 }
 
@@ -290,7 +290,10 @@ fn linking_follows_the_order_and_refuses_what_does_not_fit() {
         .add(by(&named("人")), NewActor::Name(name("別の人"), Person))
         .unwrap();
     let (me, person, reader) = (by(&named("人")), checked(1, Person), checked(2, Automation));
-    let unsure = |own: Checked| Checked { kind: None, ..own };
+    let unsure = |own: Checked| Checked {
+        kind: Err(Reason::KindUnknown),
+        ..own
+    };
     for (own, to, automation, expected) in [
         ("別の人", person, Some(reader), Reason::FirstLinkNotSelf),
         (
@@ -692,7 +695,7 @@ fn a_space_can_start_connected() {
         Err(Reason::WrongKind)
     );
     let unsure = Checked {
-        kind: None,
+        kind: Err(Reason::KindUnknown),
         ..person
     };
     assert_eq!(start(unsure, reader), Err(Reason::KindUnknown));

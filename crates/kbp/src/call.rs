@@ -23,6 +23,9 @@ use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now};
 
+/// WMHに尋ねたものの種別か、確かめられない理由
+type Kinds = BTreeMap<Ulid, Result<ActorKind, Reason>>;
+
 pub struct Call {
     pub args: Args,
     /// 変更の操作だけにある
@@ -168,7 +171,7 @@ impl Call {
         let claim = given.actor_env.as_ref().or(given.actor_arg.as_ref());
         match (claim, actors) {
             (Some(Claim::Wmh(id)), Some(own)) if own.connected() => {
-                Ok(self.checked(*id, own)?.kind)
+                Ok(self.checked(*id, own)?.kind.ok())
             }
             _ => Ok(None),
         }
@@ -180,7 +183,7 @@ impl Call {
         Ok(own)
     }
 
-    /// 自動処理の担当 `by` として、まとめて尋ねる。確かめられなければ、種別は `None`（KBP-20）
+    /// 自動処理の担当 `by` として、まとめて尋ねる。確かめられなくても、断るかは規則が決める（KBP-20）
     pub fn checked_by<const N: usize>(
         &self,
         by: Option<Ulid>,
@@ -193,22 +196,34 @@ impl Call {
             Some(by) if !asked.is_empty() => self.ask_kinds(by, &asked)?,
             _ => BTreeMap::new(),
         };
+        let asked = |id: &Ulid| found.get(id).copied().unwrap_or(Err(Reason::KindUnknown));
         Ok(ids.map(|id| Checked {
             id,
-            kind: known(&id).or_else(|| found.get(&id).copied()),
+            kind: known(&id).map_or_else(|| asked(&id), Ok),
         }))
     }
 
-    fn ask_kinds(&self, by: Ulid, ids: &[Ulid]) -> Result<BTreeMap<Ulid, ActorKind>, Refusal> {
+    /// 尋ねたものの種別か、確かめられない理由。答えがなければ入れない
+    fn ask_kinds(&self, by: Ulid, ids: &[Ulid]) -> Result<Kinds, Refusal> {
         let places = places(self.args.value("data"))?;
         let wmh = Peer::wmh(&places, &settings(&places.config_dir)?)?;
         let refs: Vec<String> = ids.iter().map(|id| wmh_actor(*id)).collect();
-        let by = wmh_actor(by);
-        let mut args = vec!["resolve", "--as", &by, "--for", "index"];
+        let named = wmh_actor(by);
+        let mut args = vec!["resolve", "--as", &named, "--for", "index"];
         args.extend(refs.iter().map(String::as_str));
         let data = match wmh.ask(&args) {
             Ok(own) => own,
-            Err(Unread::Unreachable) => return Ok(BTreeMap::new()),
+            // 担当ごと断られると、ほかも確かめられない。今渡された担当なら、渡し直せば通る
+            Err(own @ (Unread::NotFound | Unread::NotPermitted)) if ids.contains(&by) => {
+                let reason = match own {
+                    Unread::NotFound => Reason::NotFound,
+                    _ => Reason::CannotReadWmh,
+                };
+                return Ok(ids.iter().map(|id| (*id, Err(reason))).collect());
+            }
+            Err(Unread::Unreachable | Unread::NotFound | Unread::NotPermitted) => {
+                return Ok(BTreeMap::new());
+            }
             Err(Unread::Mismatch { update }) => {
                 self.update.set(Some(update));
                 return Ok(BTreeMap::new());
@@ -217,10 +232,12 @@ impl Call {
         let items = data["items"].as_array().into_iter().flatten();
         let kinds = items.filter_map(|own| {
             let at = refs.iter().position(|id| own["ref"] == **id)?;
-            let kind = own["actor_kind"]
-                .as_str()
-                .filter(|_| own["status"] == "ok")?;
-            Some((ids[at], ActorKind::from_name(kind)?))
+            let kind = match own["status"].as_str()? {
+                "ok" => Ok(ActorKind::from_name(own["actor_kind"].as_str()?)?),
+                "not_found" => Err(Reason::NotFound),
+                _ => return None,
+            };
+            Some((ids[at], kind))
         });
         Ok(kinds.collect())
     }

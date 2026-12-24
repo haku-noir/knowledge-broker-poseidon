@@ -6,17 +6,17 @@ use crate::ids::Ulid;
 use crate::objects::Obj;
 use crate::reason::{Reason, Reject};
 
-/// WMHのActorと、WMHで確かめた種別。確かめられなければ `None`
+/// WMHのActorと、WMHで確かめた種別。確かめられなければ、その理由
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub id: Ulid,
-    pub kind: Option<ActorKind>,
+    pub kind: Result<ActorKind, Reason>,
 }
 
 impl Checked {
     fn known(self, actors: &Actors) -> Result<ActorKind, Reason> {
         let own = actors.all.get(&self.id).map(|own| own.kind);
-        own.or(self.kind).ok_or(Reason::KindUnknown)
+        own.map_or(self.kind, Ok)
     }
 
     fn must_be(self, kind: ActorKind, actors: &Actors) -> Result<(), Reason> {

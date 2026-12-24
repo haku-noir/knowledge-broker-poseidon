@@ -72,7 +72,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
 fn checked(actor: &str, kind: ActorKind) -> Checked {
     Checked {
         id: Ulid::parse(actor.strip_prefix("wmh:actor/").unwrap()).unwrap(),
-        kind: Some(kind),
+        kind: Ok(kind),
     }
 }
 

@@ -31,8 +31,9 @@ fn main() -> ExitCode {
     if std::env::args().any(|own| own == "--list") {
         return ExitCode::SUCCESS;
     }
-    let tests: [fn(); 6] = [
+    let tests: [fn(); 7] = [
         init_matches_the_example,
+        an_actor_wmh_will_not_accept_is_told_from_no_answer,
         a_wmh_actor_is_added_only_when_the_kind_is_known,
         names_are_linked_one_to_one,
         only_the_chosen_environment_is_passed,
@@ -64,6 +65,13 @@ fn stand_in(folder: &Path) -> ExitCode {
         AGENT => Some("agent"),
         _ => None,
     };
+    // 実際の `wmh` と同じに、`index` で読めるのは、いる自動処理の担当だけ
+    let refusal = match known(&args[2]) {
+        _ if mode == "refused" => Some("internal"),
+        None => Some("not_found"),
+        Some("automation") => None,
+        Some(_) => Some("not_permitted"),
+    };
     let refs = args[1..].iter().skip_while(|own| *own != "index").skip(1);
     let items = refs
         .take_while(|own| *own != "--space")
@@ -81,11 +89,11 @@ fn stand_in(folder: &Path) -> ExitCode {
     };
     let items: Vec<Value> = items.collect();
     let mut reply = json!({"contract": contract, "ok": true, "data": {"items": items}});
+    if let Some(code) = refusal {
+        reply =
+            json!({"contract": contract, "ok": false, "error": {"code": code, "message": SECRET}});
+    }
     match &*mode {
-        "refused" => {
-            reply["ok"] = json!(false);
-            reply["error"] = json!({"code": "internal", "message": SECRET});
-        }
         "large" => reply["more"] = json!("多".repeat(3 << 20)),
         "slow" => {
             std::thread::sleep(Duration::from_millis(900));
@@ -106,7 +114,12 @@ fn stand_in(folder: &Path) -> ExitCode {
         _ => &text,
     };
     println!("{text}");
-    ExitCode::from(if mode == "crash" { 3 } else { 0 })
+    ExitCode::from(match refusal {
+        Some("internal") => 4,
+        Some(_) => 1,
+        None if mode == "crash" => 3,
+        None => 0,
+    })
 }
 
 /// 代役を `folder` に置く
@@ -280,6 +293,44 @@ fn init_matches_the_example() {
     assert_eq!(same(&place.with(&[]), &own), first);
 }
 
+/// WMHが答えたのに通らない担当は、待っても通らないので、`unavailable` にしない。何も作らず、直せば通る
+fn an_actor_wmh_will_not_accept_is_told_from_no_answer() {
+    let place = Place::new();
+    let own = with_stand_in(&place, "");
+    let cases = [
+        (ADMIN, AGENT, "invalid_input"),
+        (ADMIN, ADMIN, "invalid_input"),
+        (AGENT, AUTOMATION, "invalid_input"),
+        (UNKNOWN, AUTOMATION, "not_found"),
+        (ADMIN, UNKNOWN, "not_found"),
+        (UNKNOWN, UNKNOWN, "not_found"),
+    ];
+    for (admin, automation, code) in cases {
+        let args = ["--admin", admin, "--automation", automation, "--op", OP];
+        let error = own.refused("init", &args, None, code);
+        assert!(!error.to_string().contains(SECRET), "{error}");
+        assert!(!place.db().exists() && !place.root_of("APPDATA").join("cosmos.toml").exists());
+    }
+    let args = [&INIT[..], &["--op", OP]].concat();
+    own.ok("init", &args, None);
+
+    // 最初の `actor link` でも同じ
+    let place = Place::new();
+    place.init();
+    let own = with_stand_in(&place, "");
+    let me = format!("name:{OWNER}");
+    for (actor, automation, code) in cases {
+        let link = ["--as", &me, "--name", OWNER, "--actor", actor];
+        let link = [&link[..], &["--automation", automation, "--op", OP]].concat();
+        // 人でない相手に、人の名前は結べない
+        let code = if actor == AGENT { "blocked" } else { code };
+        own.refused("actor link", &link, None, code);
+    }
+    let link = ["--as", &me, "--name", OWNER, "--actor", ADMIN, "--op", OP];
+    let link = [&link[..], &["--automation", AUTOMATION]].concat();
+    own.ok("actor link", &link, None);
+}
+
 /// 設定ファイルを別の場所にし、代役を見つけられなくした呼び出し
 fn without_stand_in(place: &Place) -> Caller<'_> {
     let data = place.root_of("LOCALAPPDATA");
@@ -316,7 +367,8 @@ fn a_wmh_actor_is_added_only_when_the_kind_is_known() {
     let error = own.refused("actor add", &args, None, "blocked");
     assert_eq!(error["rule"], "KBP-40");
     let args = [&me[..], &[UNKNOWN]].concat();
-    own.refused("actor add", &args, None, "unavailable");
+    own.refused("actor add", &args, None, "not_found");
+    alone.refused("actor add", &args, None, "unavailable");
     let name = ["--as", ADMIN, "--name", "名前", "--kind", "agent"];
     own.refused("actor add", &name, None, "not_permitted");
 
