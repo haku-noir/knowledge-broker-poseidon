@@ -1,6 +1,9 @@
 //! `contracts/kbp-io/kbp.schema.json` との照らし合わせ。そこで使っている書き方だけに対応し、
 //! 知らない書き方があれば止まる。
 
+use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex};
+
 use regex::Regex;
 use serde_json::Value;
 
@@ -9,12 +12,23 @@ use super::contract;
 /// 注記だけの書き方
 const NOTES: [&str; 1] = ["description"];
 
+/// 形の定義と、操作の一覧。返事のたびに読み直すと、試験が遅くなる
+static KNOWN: LazyLock<[Value; 2]> =
+    LazyLock::new(|| ["kbp.schema", "ops"].map(|own| contract(&format!("kbp-io/{own}.json"))));
+
+/// 正規表現も、一度作ったものを使い回す
+fn fits(pattern: &str, text: &str) -> bool {
+    static MADE: Mutex<BTreeMap<String, Regex>> = Mutex::new(BTreeMap::new());
+    let mut made = MADE.lock().unwrap();
+    let own = made.entry(pattern.into());
+    let own = own.or_insert_with(|| Regex::new(pattern).unwrap()).clone();
+    drop(made);
+    own.is_match(text)
+}
+
 /// 返事の全体が、`op` の形と、終了コードの表に合うか
 pub fn check(op: &str, reply: &Value, exit: i32) {
-    let (schema, ops) = (
-        contract("kbp-io/kbp.schema.json"),
-        contract("kbp-io/ops.json"),
-    );
+    let [schema, ops] = &*KNOWN;
     let defs = &schema["$defs"];
     let ok = reply["ok"] == true;
     let mut found = Vec::new();
@@ -91,8 +105,8 @@ fn compare(value: &Value, shape: &Value, defs: &Value, at: &str, found: &mut Vec
                 }
             }
             "pattern" => {
-                let pattern = Regex::new(own.as_str().unwrap()).unwrap();
-                if !value.as_str().is_some_and(|text| pattern.is_match(text)) {
+                let pattern = own.as_str().unwrap();
+                if !value.as_str().is_some_and(|text| fits(pattern, text)) {
                     wrong(found, at, &format!("書き方が合わない: {value}"));
                 }
             }

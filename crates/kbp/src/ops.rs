@@ -3,6 +3,7 @@
 mod backup;
 mod capture;
 mod page;
+mod plan;
 mod proposal;
 mod read;
 mod source;
@@ -151,6 +152,14 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Read(proposal::list),
         texts: &["state", "action", "limit", "after"],
         flags: &["show_restricted"],
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal show",
+        about: "変更案の、前と後、根拠、検査の結果、判断の記録を返す",
+        run: Run::Read(plan::show),
+        flags: &["show_restricted"],
+        target: Some(plan::SHOWN),
         ..PLAIN
     },
     Operation {

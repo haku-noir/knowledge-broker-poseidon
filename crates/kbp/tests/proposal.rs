@@ -143,8 +143,6 @@ fn the_example_in_the_design_is_saved_the_same_from_either_format() {
     ] {
         own.refused("proposal add", &[], Some(&more.to_string()), code);
     }
-    let shown = format!("kbp:proposal/{OP}@1");
-    own.refused("show", &[&shown], None, "unsupported");
 }
 
 /// KBP-5、11、29。送れない知識への変更は、何も示さずに断り、人には `--for human` を案内する。会話の値と、前の版の

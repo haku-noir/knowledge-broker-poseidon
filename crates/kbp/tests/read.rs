@@ -325,7 +325,7 @@ fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
 }
 
 /// KBP-11。値の違う投入、資料、知識、変更案を多く作り、一部を採用し、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
-/// 出ない。抜粋と補足は、送れるものも、開く操作がまだないので出ない
+/// 出ない。抜粋、補足、理由は、変更案の全体だけに出る
 #[test]
 fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let place = place();
@@ -501,7 +501,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             "check" => args = vec!["proposal", "check", "--input", "-"],
             "template" => args = vec!["proposal", "template", "--target", target],
             "plans" => args = vec!["proposal", "list", "--limit", "50"],
-            "resolve" => {
+            "resolve" | "show" => {
                 args.extend(&refs);
                 args.extend(plans.iter().map(|own| &*own.0));
             }
@@ -524,13 +524,14 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let refused = op == "template" && !may(own);
         assert_eq!(out.code, i32::from(refused), "{}", out.stderr);
         let told = out.stdout + &out.stderr;
-        assert!(!told.contains('裏'), "{told}");
+        let open = op == "show" && plans.iter().any(|own| may(&own.2));
+        assert_eq!(told.contains('裏'), open, "{told}");
         if op == "check" || op == "template" {
             assert_eq!(told.contains("送れないもの"), !may(own), "{reader} {told}");
             near += usize::from(op == "check" && told.contains("の題"));
         }
         for (_, mark, allowed) in &plans {
-            let shown = op == "resolve" && may(allowed);
+            let shown = ["resolve", "show"].contains(&op) && may(allowed);
             // 一覧と逆引きには、会話の値と合うときなどに、一部だけが出る
             if !["plans", "links"].contains(&op) || !may(allowed) {
                 assert_eq!(told.contains(mark), shown, "{reader} {args:?} {told}");

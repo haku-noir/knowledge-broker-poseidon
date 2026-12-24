@@ -4,6 +4,7 @@
 
 mod args;
 mod call;
+mod diff;
 mod input;
 mod ops;
 mod peer;

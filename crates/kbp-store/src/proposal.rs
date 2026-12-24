@@ -1,23 +1,25 @@
 //! 変更案の、読み込みと保存。
 
+use kbp_rules::actors::By;
 use kbp_rules::change::{Field, State};
-use kbp_rules::decision::{Adoption, Around, Decision};
+use kbp_rules::decision::{Adoption, Around, Decision, Needed, Why, needed};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
-    Depth, Draft, Evidence, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
+    Depth, Draft, Evidence, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort,
+    Support, Work,
 };
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{Action, Current, Proposal, Seen, Target, Version};
-use kbp_rules::reason::{Place, Reason};
+use kbp_rules::proposal::{Action, Check, Current, Proposal, Seen, Target, Version};
+use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::{Ref, Role};
-use kbp_rules::visibility::Scope;
+use kbp_rules::visibility::{Ai, Permit, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::change::{
     broken, by_kind, cited, id, id_or_none, internal, read_by, source, words, write,
 };
 use crate::changes::unsigned;
-use crate::{Found, Proposed, StoreError, View, knowledge, scopes};
+use crate::{Found, Proposed, Shown, StoreError, View, knowledge, material, scopes};
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Proposal, id, Some(version)).ok_or_else(broken)
@@ -371,25 +373,261 @@ pub(crate) fn adoption(view: &View, own: Ulid) -> Result<Option<Adoption>, Store
     Ok(Some(Adoption {
         now,
         seen: view.look(&saved.own, true)?,
-        around: around(view.tx, &saved.own)?,
+        around: view.around(&saved.own, false)?.0,
         kept,
         saved,
     }))
 }
 
-/// 対象と置き換える知識の、今の版
-fn around(conn: &Connection, own: &Proposal) -> Result<Around, StoreError> {
-    let held = |own: &Obj| {
-        let newest = knowledge::newest(conn, own.id())?.ok_or_else(broken)?;
-        knowledge::held(conn, knowledge::object(own.id(), newest)?)
-    };
-    Ok(Around {
-        target: own.target.as_ref().map(held).transpose()?,
-        replaces: own.replaces.iter().map(held).collect::<Result<_, _>>()?,
-    })
+/// 別の値を持つ文章と、その値。書かれていなければ `None`、送れなければ `Some(None)`
+pub type Apart = Option<Option<(String, Ai)>>;
+
+/// 変更案の、一つの版の全体
+pub struct Plan {
+    pub head: Proposed,
+    /// 本文の元、根拠、取り消す根拠には、送れない文字があり得るので、空にし、下の項目で返す
+    pub own: Proposal,
+    /// 初めの `cited` 件は書き手が挙げたもので、残りは、対象と置き換える知識
+    pub basis: Vec<(Shown, Ai)>,
+    pub cited: usize,
+    pub evidence: Vec<Proved>,
+    /// 指す先を送れずに省いた根拠の件数
+    pub withheld: usize,
+    pub cancelled: Vec<Cancelled>,
+    pub removed: Vec<(Ulid, Relation, Obj)>,
+    /// どれかの版を書いた担当を、書いた順に
+    pub authors: Vec<By>,
+    /// 見ていた版の対象の、中身と本文の元
+    pub base: Option<(Knowledge, Vec<Shown>)>,
+    /// 対象の今の版
+    pub current: Option<u64>,
+    pub needed: Needed,
+    pub why: Option<Why>,
+    /// 今の版を送れない知識があるので、要る判断を、見ていた版だけで決めたか
+    pub masked: bool,
+    /// 外れた検査と、使えない参照があって見られない検査があるか。終わった変更案では検査しない
+    pub failed: Option<(Vec<(Check, Reject)>, bool)>,
+    /// すべての版への判断を、した順に
+    pub decisions: Vec<Decided>,
+}
+
+/// 変更案に挙げた根拠
+pub struct Proved {
+    pub id: Ulid,
+    pub to: Shown,
+    /// 指す先の値
+    pub ai: Ai,
+    pub role: Proof,
+    pub depth: Depth,
+    /// 指す先が、今も同じか
+    pub now: &'static str,
+    pub excerpt: Apart,
+    pub note: Apart,
+}
+
+/// 取り消す根拠と、指す先、その値、役割、取り消す理由。指す先を送れなければ、IDだけ
+pub type Cancelled = (Ulid, Option<(Shown, Ai, Proof, Apart)>);
+
+/// 変更案の判断
+pub struct Decided {
+    pub id: Ulid,
+    pub result: State,
+    pub by_author: bool,
+    pub reason: Apart,
+    pub op: Ulid,
+    pub by: By,
+    pub channel: String,
+    pub source: Option<Shown>,
+    pub at: Time,
+    /// 採用で要った判断
+    adopted: Option<(Needed, Option<Why>)>,
 }
 
 impl View<'_> {
+    /// 対象と置き換える知識の、今の版。`shown` なら、今の版を送れない知識は、見ていた版にし、そうしたかも返す
+    fn around(&self, own: &Proposal, shown: bool) -> Result<(Around, bool), StoreError> {
+        let mut masked = false;
+        let mut held = |own: &Obj| {
+            let newest = knowledge::newest(self.tx, own.id())?.ok_or_else(broken)?;
+            let mut obj = knowledge::object(own.id(), newest)?;
+            if shown && !matches!(self.pass(obj, |_| Ok(()))?, Found::Shown(())) {
+                (obj, masked) = (*own, true);
+            }
+            knowledge::held(self.tx, obj)
+        };
+        let target = own.target.as_ref().map(&mut held).transpose()?;
+        let replaces = own.replaces.iter().map(held).collect::<Result<_, _>>()?;
+        Ok((Around { target, replaces }, masked))
+    }
+
+    /// 変更案の全体。`version` を省けば、今の版
+    pub fn plan(&self, id: Ulid, version: Option<u64>) -> Result<Found<Plan>, StoreError> {
+        let newest = newest(self.tx, id)?;
+        self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
+            self.whole(obj, value)
+        })
+    }
+
+    fn whole(&self, obj: Obj, value: Scope) -> Result<Plan, StoreError> {
+        let saved = version(self.tx, obj)?;
+        let (mut own, head) = (saved.own, load(self.tx, obj, value)?);
+        let decisions = self.decisions(obj.id())?;
+        let (around, masked) = self.around(&own, true)?;
+        let now = needed(&own, &around);
+        // 採用した後は、知識が案と同じ中身になっているので、採用したときの判断を返す
+        let adopted = decisions.iter().rev().find_map(|own| own.adopted);
+        let adopted = adopted.filter(|_| head.state == State::Accepted);
+        let (needed, why) = adopted.unwrap_or((now.needed, now.why));
+        let failed = match head.state {
+            State::Open | State::Returned => {
+                let seen = self.look(&own, true)?;
+                Some((own.examine(true, &seen), !seen.closed.is_empty()))
+            }
+            _ => None,
+        };
+
+        let mut basis = Vec::new();
+        for to in self.refs(obj, Role::Basis)? {
+            let value = knowledge::pointed(self.tx, &to.0)?;
+            basis.push((to, value.map_or(Ai::new(Permit::Deny, []), |own| own.ai)));
+        }
+        let (mut evidence, mut withheld) = (Vec::new(), 0);
+        for own in saved.evidence {
+            let to = own.to.clone().map(|own| own.body);
+            let Some(value) = self.evidence(&to)? else {
+                withheld += 1;
+                continue;
+            };
+            evidence.push(Proved {
+                id: own.id,
+                now: self.still(&to)?,
+                to: self.reference(&own.to.column())?,
+                ai: value.ai,
+                role: own.role,
+                depth: own.depth,
+                excerpt: self.apart(own.excerpt)?,
+                note: self.apart(own.note)?,
+            });
+        }
+        let mut cancelled = Vec::new();
+        for (id, reason) in saved.cancel {
+            let (column, role) = knowledge::proof(self.tx, id)?;
+            let to = cited(self.tx, &column)?.map(|own| own.body);
+            let shown = match self.evidence(&to)? {
+                Some(value) => {
+                    let reason = self.apart(Some(reason))?;
+                    Some((self.reference(&column)?, value.ai, role, reason))
+                }
+                None => None,
+            };
+            cancelled.push((id, shown));
+        }
+        let removed = own.remove.iter();
+        let removed = removed.map(|own| knowledge::relation(self.tx, *own));
+        let (mut base, mut current) = (None, None);
+        if let Some(target) = own.target {
+            current = knowledge::newest(self.tx, target.id())?;
+            // 変更案の値には、見ていた版の値も合わせてあるので、いつも送れる
+            if let Found::Shown(known) = self.knowledge(target.id(), target.part())? {
+                base = Some((known.own, self.refs(target, Role::Basis)?));
+            }
+        }
+        let mut authors = Vec::new();
+        for by in self::current(self, obj.id())?.ok_or_else(broken)?.authors {
+            if !authors.contains(&by) {
+                authors.push(by);
+            }
+        }
+        let (cited, removed) = (own.basis.len(), removed.collect::<Result<_, _>>()?);
+        (own.basis, own.evidence, own.cancel) = Default::default();
+        Ok(Plan {
+            head,
+            own,
+            basis,
+            cited,
+            evidence,
+            withheld,
+            cancelled,
+            removed,
+            authors,
+            base,
+            current,
+            needed,
+            why,
+            masked: masked && adopted.is_none(),
+            failed,
+            decisions,
+        })
+    }
+
+    fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
+        let Some(id) = own else {
+            return Ok(None);
+        };
+        let found = self.pass(Obj::text(id), |value| Ok((words(self.tx, id)?, value.ai)))?;
+        Ok(Some(match found {
+            Found::Shown(own) => Some(own),
+            _ => None,
+        }))
+    }
+
+    /// KBPのものは、今の版と比べる。ほかは、読み直しがまだないので、分からない
+    fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
+        let Some((target, id, version)) = to.object() else {
+            return Ok("unknown");
+        };
+        let newest = match Kind::from_name(target.name()) {
+            Some(Kind::Knowledge) => knowledge::newest(self.tx, id)?,
+            Some(Kind::Proposal) => newest(self.tx, id)?,
+            Some(Kind::Source) => material::newest(self.tx, id)?,
+            Some(Kind::Entry) => None,
+            _ => return Ok("unknown"),
+        };
+        Ok(match knowledge::pointed(self.tx, to)? {
+            None => "missing",
+            Some(_) if newest == version => "same",
+            Some(_) => "changed",
+        })
+    }
+
+    fn decisions(&self, own: Ulid) -> Result<Vec<Decided>, StoreError> {
+        let sql = "SELECT id, result, by_author, reason, op_id, by_kind, by_id, channel, source,
+                          at, needed, why, version
+                   FROM decisions JOIN operations USING (op_id) WHERE proposal = ?1
+                   ORDER BY decisions.rowid";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let mut rows = found.query([own.to_string()])?;
+        let mut all = Vec::new();
+        while let Some(row) = rows.next()? {
+            let text = |at: usize| row.get::<_, Option<String>>(at);
+            let (source, why) = (text(8)?, text(11)?);
+            let needed = text(10)?.map(|own| Needed::from_name(&own).ok_or_else(broken));
+            let needed = needed.transpose()?;
+            // 判断からは、判断した版の中身が分かることがある。人が書いた理由には制限がないので、版の値を合わせる
+            let of = match self.pass(object(own, row.get(12)?)?, |own| Ok(own.ai))? {
+                Found::Shown(own) => Some(own),
+                _ => None,
+            };
+            let reason = self.apart(id_or_none(row, 3)?)?;
+            let both = |((body, ai), of): ((String, Ai), &Ai)| (body, ai.combine(of));
+            all.push(Decided {
+                id: id(row, 0)?,
+                result: State::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?,
+                by_author: row.get(2)?,
+                reason: reason.map(|own| own.zip(of.as_ref()).map(both)),
+                op: id(row, 4)?,
+                by: read_by(&row.get::<_, String>(5)?, id(row, 6)?).ok_or_else(broken)?,
+                channel: row.get(7)?,
+                source: source.map(|own| self.reference(&own)).transpose()?,
+                at: Time(unsigned(row, 9)?),
+                adopted: needed
+                    .filter(|_| of.is_some())
+                    .map(|own| (own, why.and_then(|own| Why::from_name(&own)))),
+            });
+        }
+        Ok(all)
+    }
+
     /// 変更案に挙げられたものの、今の状態。**送れるかを先に見て、送れないものは、何も入れない**（KBP-11）
     pub fn seen(&self, own: &Proposal) -> Result<Seen, StoreError> {
         self.look(own, false)

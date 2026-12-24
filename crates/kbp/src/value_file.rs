@@ -57,6 +57,11 @@ impl ValueFile {
         }
     }
 
+    /// AIに返すのに、ファイルを渡されていないか
+    pub fn is_missing(&self) -> bool {
+        self.used && self.conversation == Some(Conversation::NoFile)
+    }
+
     /// 一覧で、題を出さずに分けるか。会話の今の値より厳しくなるものを分ける。`all` なら分けない。
     /// ファイルを読めなければ、制限のあるものをすべて分ける
     pub fn sets_apart(&self, ai: &Ai, all: bool) -> bool {
@@ -78,7 +83,7 @@ impl ValueFile {
         if !self.used || shown.is_empty() {
             return true;
         }
-        if self.conversation == Some(Conversation::NoFile) {
+        if self.is_missing() {
             self.cite(shown.into_iter(), warnings);
             return true;
         }
@@ -96,7 +101,7 @@ impl ValueFile {
         all: impl Iterator<Item = (&'a str, &'a Ai)>,
         warnings: &mut Vec<Value>,
     ) {
-        if !self.used || self.conversation != Some(Conversation::NoFile) {
+        if !self.is_missing() {
             return;
         }
         for (own, ai) in all.filter(|(_, ai)| limited(ai)) {

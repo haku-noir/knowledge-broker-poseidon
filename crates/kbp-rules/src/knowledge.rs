@@ -234,6 +234,11 @@ impl Draft {
         self.checked_as(request.secret_checked)
     }
 
+    /// 保存してある中身。足りない項目のあるもの（根拠だけの変更など）では `None`
+    pub fn content(&self) -> Option<Knowledge> {
+        self.checked_as(true).ok()
+    }
+
     pub(crate) fn checked_as(&self, secret_checked: bool) -> Result<Knowledge, Reject> {
         let (Some(sort), Some(support), Some(impact), []) =
             (self.sort, self.support, self.impact, &*self.missing())

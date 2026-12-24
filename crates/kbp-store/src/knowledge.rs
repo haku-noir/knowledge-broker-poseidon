@@ -150,6 +150,26 @@ pub(crate) fn relations(
     Ok(all)
 }
 
+/// 外したものも含めた、一つの関係
+pub(crate) fn relation(conn: &Connection, own: Ulid) -> Result<(Ulid, Relation, Obj), StoreError> {
+    let sql = "SELECT kind, other, version FROM relations WHERE id = ?1";
+    let read = |row: &Row| {
+        let kind = Relation::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        Ok((own, kind, object(id(row, 1)?, row.get(2)?)?))
+    };
+    conn.query_row(sql, [own.to_string()], |row| Ok(read(row)))?
+}
+
+/// 取り消したものも含めた、一つの根拠の、参照の列と役割
+pub(crate) fn proof(conn: &Connection, own: Ulid) -> Result<(String, Proof), StoreError> {
+    let sql = "SELECT ref, role FROM evidence WHERE id = ?1";
+    let read = |row: &Row| {
+        let role = Proof::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?;
+        Ok((row.get(0)?, role))
+    };
+    conn.query_row(sql, [own.to_string()], |row| Ok(read(row)))?
+}
+
 /// 版を書く。文章は、先に書いておく。版の行は最後に書く。先に書くと、DBが、子の行を断る
 pub(crate) fn save(
     tx: &Transaction,

@@ -9,7 +9,6 @@ pub const OPERATIONS: &[&str] = &[
     "open",
     "kinds",
     "inbox",
-    "proposal show",
     "source check",
     "visibility",
     "review",

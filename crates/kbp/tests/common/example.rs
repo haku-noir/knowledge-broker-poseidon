@@ -60,6 +60,9 @@ pub fn same(own: &Caller, example: &Value) -> Value {
     let input = input.map(Value::to_string);
     let got = own.reply(example["op"].as_str().unwrap(), &argv, input.as_deref());
     let (mut even, mut wanted) = (even(got.clone()), even(example["stdout"].clone()));
+    if example["op"] == "proposal show" {
+        plan(&mut even["data"], &mut wanted["data"]);
+    }
     if example["op"] == "capture" {
         // 投入のIDは、呼ぶたびに新しい
         for own in [&mut even, &mut wanted] {
@@ -70,6 +73,36 @@ pub fn same(own: &Caller, example: &Value) -> Value {
     }
     assert_eq!(even, wanted, "{}", example["name"]);
     got
+}
+
+/// 変更案の全体のうち、例が一部だけを書いた並びを、例にあるものにそろえる。`own` は実際の返事
+fn plan(own: &mut Value, wanted: &mut Value) {
+    let all = |own: &mut Value| own.take().as_array().unwrap().clone();
+    // 照合例の検査は、まだない。足りない項目は、例にはない
+    let [mut checks, mut known] = [&mut own["checks"], &mut wanted["checks"]].map(all);
+    known.retain(|own| own["code"] != "examples");
+    checks.retain(|own| known.iter().any(|one| one["code"] == own["code"]));
+    let told = checks.iter_mut().chain(&mut known);
+    told.for_each(|own| {
+        assert_ne!(own["message"].take(), "");
+        own.as_object_mut().unwrap().remove("missing");
+    });
+    (own["checks"], wanted["checks"]) = (checks.into(), known.into());
+    let mut changes = all(&mut own["changes"]);
+    let known = wanted["changes"].as_array().unwrap();
+    changes.retain(|own| known.iter().any(|one| one["field"] == own["field"]));
+    own["changes"] = changes.into();
+    // ほかの製品の記録が今も同じかは、まだ読み直せない
+    for own in wanted["evidence"].as_array_mut().unwrap() {
+        own["now"] = "unknown".into();
+    }
+    // 例にない項目
+    for own in own["similar"].as_array_mut().unwrap() {
+        own.as_object_mut().unwrap().remove("ai");
+    }
+    for name in ["not_checked", "restricted", "examples"] {
+        own.as_object_mut().unwrap().remove(name);
+    }
 }
 
 /// 決まらない値をそろえる。文は、空でないことだけを見る。控えの番号、日時、場所、位置は、書き方だけを、
@@ -94,7 +127,8 @@ fn loosen(own: &mut Value) {
     for (key, own) in own.as_object_mut().into_iter().flatten() {
         match (&**key, &mut *own) {
             (
-                "id" | "at" | "place" | "position" | "previous_place" | "updated_at" | "created_at",
+                "id" | "at" | "op" | "record" | "place" | "position" | "previous_place"
+                | "updated_at" | "created_at",
                 Value::String(text),
             ) => {
                 *text = form(text);

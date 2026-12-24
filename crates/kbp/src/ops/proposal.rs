@@ -198,7 +198,25 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
     // 対象と比べられなければ、外れたとも、通ったとも言えない
     let lacking = own.target.is_none() && own.action != Action::New;
     let unread = lacking || !seen.closed.is_empty();
-    let (mut checks, mut not_checked) = (Vec::new(), vec!["quote", "examples"]);
+    let (checks, not_checked) = checks(Some(&(failed, unread)));
+    let mut reply = Reply {
+        warnings: home_path(&own).into_iter().collect(),
+        ..Reply::new(json!({"checks": checks, "not_checked": not_checked}))
+    };
+    let near = store.view(&reader, |view| similar(view, &own))?;
+    with_similar(call, &mut reply, &reader, near);
+    Ok(reply)
+}
+
+/// 検査ごとの結果と、見ていない検査。`failed` は、外れたものと、参照が使えずに見られない検査があるか。検査して
+/// いなければ `None`
+pub fn checks(failed: Option<&(Vec<(Check, Reject)>, bool)>) -> (Vec<Value>, Vec<&'static str>) {
+    let mut not_checked = vec!["quote", "examples"];
+    let Some((failed, unread)) = failed else {
+        not_checked.extend(Check::ALL.map(Check::name));
+        return (Vec::new(), not_checked);
+    };
+    let mut checks = Vec::new();
     let told = |own: &(Check, Reject)| {
         let (code, own) = (own.0.name(), Refusal::from(own.1.clone()));
         json!({"code": code, "ok": false, "message": own.message, "missing": own.missing_json()})
@@ -213,22 +231,16 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
         if !bad.is_empty() {
             continue;
         }
-        match unread && matches!(check, Check::Base | Check::Cycle) {
+        match *unread && matches!(check, Check::Base | Check::Cycle) {
             true => not_checked.push(code),
             false => checks.push(json!({"code": code, "ok": true, "message": "通った"})),
         }
     }
-    let mut reply = Reply {
-        warnings: home_path(&own).into_iter().collect(),
-        ..Reply::new(json!({"checks": checks, "not_checked": not_checked}))
-    };
-    let near = store.view(&reader, |view| similar(view, &own))?;
-    with_similar(call, &mut reply, &reader, near);
-    Ok(reply)
+    (checks, not_checked)
 }
 
 /// 似た知識。知識の中身を書かない種類では `None`
-fn similar(view: &View, own: &Proposal) -> Result<Option<Vec<Similar>>, StoreError> {
+pub fn similar(view: &View, own: &Proposal) -> Result<Option<Vec<Similar>>, StoreError> {
     if !matches!(own.action, Action::New | Action::Revise) {
         return Ok(None);
     }
@@ -238,7 +250,7 @@ fn similar(view: &View, own: &Proposal) -> Result<Option<Vec<Similar>>, StoreErr
 }
 
 /// 返事に、似た知識を添える。会話の今の値を厳しくするものは、題を出さずに分ける
-fn with_similar(call: &Call, reply: &mut Reply, reader: &Reader, all: Option<Vec<Similar>>) {
+pub fn with_similar(call: &Call, reply: &mut Reply, reader: &Reader, all: Option<Vec<Similar>>) {
     let Some(all) = all else {
         return;
     };
@@ -251,7 +263,12 @@ fn with_similar(call: &Call, reply: &mut Reply, reader: &Reader, all: Option<Vec
     let own = page::split(&ValueFile::read(reader), items.collect(), whole);
     reply.data["similar"] = own.items.into();
     reply.data["restricted"] = own.restricted.into();
-    reply.warnings.extend(own.warnings);
+    for own in own.warnings {
+        // 書き足せないことは、一度だけ知らせる
+        if !reply.warnings.contains(&own) {
+            reply.warnings.push(own);
+        }
+    }
 }
 
 /// 書き方のひな形。`--target` があれば、その版を指し、改訂なら、その中身も入れる
@@ -288,6 +305,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
         }
         own.insert("target".into(), name.into());
         if action == Action::Revise {
+            let basis: Vec<_> = basis.iter().map(Shown::to_string).collect();
             fill(&mut own, found.own, &basis);
         }
     }
@@ -300,9 +318,8 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
 }
 
 /// 知識の、一つの版の中身を入れる
-fn fill(to: &mut Map<String, Value>, own: Knowledge, basis: &[Shown]) {
+pub fn fill(to: &mut Map<String, Value>, own: Knowledge, basis: &[String]) {
     let works: Vec<_> = own.works.iter().map(|own| own.name()).collect();
-    let basis: Vec<_> = basis.iter().map(ToString::to_string).collect();
     let all = json!({
         "kind": own.sort.name(), "title": own.title, "summary": own.summary, "works": works,
         "topics": own.topics, "cues": own.cues, "support": own.support.name(),

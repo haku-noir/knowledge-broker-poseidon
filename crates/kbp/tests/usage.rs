@@ -156,7 +156,7 @@ fn help_is_for_people_and_needs_nothing() {
         assert_eq!(help(args), capture, "{args:?}");
     }
     assert!(help(&["resolve", "--help"]).contains("kbp resolve <参照>..."));
-    assert!(help(&["proposal", "show", "--help"]).contains("まだ扱えない"));
+    assert!(help(&["source", "check", "--help"]).contains("まだ扱えない"));
     // 使い方には、動く指定だけを書く。まだ扱えない指定は、使うと、そう分かるように断る
     let accept = help(&["proposal", "accept", "--help"]);
     assert!(accept.contains("--expect") && !accept.contains("--decided-by"));
@@ -188,7 +188,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
         ]
         .contains(&op)
             || op.starts_with("backup ")
-            || (op.starts_with("proposal ") && op != "proposal show")
+            || op.starts_with("proposal ")
         {
             continue;
         }

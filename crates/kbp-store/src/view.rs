@@ -45,7 +45,7 @@ impl<T> Found<T> {
 
 /// 読む相手に返してよい形にした参照。[`View::reference`] だけが作る
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown(Ref);
+pub struct Shown(pub(crate) Ref);
 
 impl fmt::Display for Shown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -447,7 +447,7 @@ impl View<'_> {
     /// 参照を返せる形にする。参照は伏せないが、箇所とパスの文字は、送れないと分かっていれば除く。見出しから、
     /// 中身が分かることがあるため。KBPのものでは、指した版の値が分かって送れるときのほかは、人だけに返す。
     /// 失われた版にも、送れなかったものがある
-    fn reference(&self, column: &str) -> Result<Shown, StoreError> {
+    pub(crate) fn reference(&self, column: &str) -> Result<Shown, StoreError> {
         let own = cited(self.tx, column)?.map(|own| own.body);
         let Some((target, id, version)) = own.object() else {
             return Ok(Shown(own));

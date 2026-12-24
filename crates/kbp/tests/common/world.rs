@@ -13,13 +13,13 @@ use kbp_rules::knowledge::{
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::Ref;
-use kbp_rules::setup::{Checked, First, NewActor, add};
+use kbp_rules::setup::{self, Checked, First, NewActor};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
 use kbp_rules::written::New;
 use kbp_store::{ChangeError, CosmosFile, DataRoot, Now, Reading, Seen, Settings, Space, Store};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::Place;
+use super::{Caller, Place};
 
 /// 約束の例の利用者、自動処理の担当、エージェント
 pub const ADMIN: &str = "wmh:actor/01QAP30VM0M9AH7HZ0YVNAG2HK";
@@ -101,7 +101,8 @@ pub fn connected(place: &Place) {
 pub fn joined(place: &Place, agent: &str) {
     let request = request(Operation::ActorAdd, Some(ADMIN));
     let agent = NewActor::Wmh(checked(agent, ActorKind::Agent));
-    let add = |now: &kbp_store::Now| add(&mut fresh, &request, &now.actors, &now.caller, &agent);
+    let add =
+        |now: &kbp_store::Now| setup::add(&mut fresh, &request, &now.actors, &now.caller, &agent);
     store(place).change(&request, &json!({}), add).unwrap();
 }
 
@@ -272,4 +273,40 @@ pub fn ruin(place: &Place) {
     let mut bytes = fs::read(place.db()).unwrap();
     bytes[..100].fill(7);
     fs::write(place.db(), bytes).unwrap();
+}
+
+/// 知識を作るか、`last` の次の版を作る
+pub fn version(place: &Place, last: Option<&str>, mark: &str, impact: Impact) -> String {
+    let own = Draft {
+        impact: Some(impact),
+        ..draft(mark)
+    };
+    knows(place, last, &write(&own, Ai::new(Permit::Allow, []), &[]))
+}
+
+/// [`version`] と同じ中身に、`more` を重ねた変更案
+pub fn plan(action: &str, mark: &str, more: Value) -> Value {
+    let mut own = json!({"action": action, "about": "変更", "reason": "理由"});
+    if ["new", "revise"].contains(&action) {
+        own = json!({
+            "action": action, "about": "変更", "reason": "理由", "kind": "知見", "support": "仮説",
+            "impact": "通常", "title": format!("{mark}の題"), "summary": format!("{mark}の要点"),
+            "applies_when": format!("{mark}の場面"), "exceptions": [format!("{mark}の例外")],
+            "checked_scope": format!("{mark}の範囲"), "body": format!("{mark}の本文"),
+            "topics": [format!("{mark}の対象")], "cues": [format!("{mark}の語")],
+        });
+    }
+    let more = more.as_object().unwrap().clone();
+    own.as_object_mut().unwrap().extend(more);
+    own
+}
+
+pub fn add(own: &Caller, args: &[&str], input: &Value) -> String {
+    let made = own.ok("proposal add", args, Some(&input.to_string()));
+    made["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+/// [`plan`] の変更案を出す
+pub fn propose(own: &Caller, action: &str, mark: &str, more: Value) -> String {
+    add(own, &[], &plan(action, mark, more))
 }

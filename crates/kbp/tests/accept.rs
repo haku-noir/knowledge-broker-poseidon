@@ -8,11 +8,11 @@
 mod common;
 
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
-use common::world::{self, ADMIN, AGENT, OTHER, deny_codex, draft, knows, prove, write};
+use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, plan, propose, prove, version};
 use common::{Caller, Place};
-use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, cancel_evidence, relate};
+use kbp_rules::knowledge::{Impact, Proof, Relation, cancel_evidence, relate};
 use kbp_rules::objects::Obj;
-use kbp_rules::visibility::{Ai, Conversation, Permit};
+use kbp_rules::visibility::Conversation;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -40,37 +40,6 @@ fn known(place: &Place, mark: &str) -> String {
     version(place, None, mark, Impact::Normal)
 }
 
-/// 知識を作るか、`last` の次の版を作る
-fn version(place: &Place, last: Option<&str>, mark: &str, impact: Impact) -> String {
-    let own = Draft {
-        impact: Some(impact),
-        ..draft(mark)
-    };
-    knows(place, last, &write(&own, Ai::new(Permit::Allow, []), &[]))
-}
-
-/// [`known`] と同じ中身に、`more` を重ねた変更案
-fn plan(action: &str, mark: &str, more: Value) -> Value {
-    let mut own = json!({"action": action, "about": "変更", "reason": "理由"});
-    if ["new", "revise"].contains(&action) {
-        own = json!({
-            "action": action, "about": "変更", "reason": "理由", "kind": "知見", "support": "仮説",
-            "impact": "通常", "title": format!("{mark}の題"), "summary": format!("{mark}の要点"),
-            "applies_when": format!("{mark}の場面"), "exceptions": [format!("{mark}の例外")],
-            "checked_scope": format!("{mark}の範囲"), "body": format!("{mark}の本文"),
-            "topics": [format!("{mark}の対象")], "cues": [format!("{mark}の語")],
-        });
-    }
-    let more = more.as_object().unwrap().clone();
-    own.as_object_mut().unwrap().extend(more);
-    own
-}
-
-fn add(own: &Caller, args: &[&str], input: &Value) -> String {
-    let made = own.ok("proposal add", args, Some(&input.to_string()));
-    made["data"]["items"][0]["ref"].as_str().unwrap().into()
-}
-
 /// 変わった対象の、参照、状態、更新番号
 fn items(reply: &Value) -> Vec<(String, String, u64)> {
     let text = |own: &Value| own.as_str().unwrap().to_owned();
@@ -78,11 +47,6 @@ fn items(reply: &Value) -> Vec<(String, String, u64)> {
     let rev = |own: &Value| own["rev"].as_u64().unwrap();
     all.map(|own| (text(&own["ref"]), text(&own["state"]), rev(own)))
         .collect()
-}
-
-/// [`plan`] の変更案を出す
-fn propose(own: &Caller, action: &str, mark: &str, more: Value) -> String {
-    add(own, &[], &plan(action, mark, more))
 }
 
 /// 採用が、`code` で断られることを確かめる
@@ -378,14 +342,15 @@ fn kbp_3_only_one_of_two_adoptions_at_once_succeeds() {
     assert_eq!(won.iter().sum::<u32>(), 6);
 }
 
-/// KBP-11。読む相手に送れない、今の版、取り消す根拠の指す先、矛盾の相手の中身だけが違っても、採否の返事は同じ
+/// KBP-11。読む相手に送れない、今の版、取り消す根拠の指す先、矛盾の相手の中身だけが違っても、採否の返事も、
+/// 変更案の全体も同じ
 #[test]
 fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
     let replies = |other: bool| {
         let place = place();
         let author = agent(&place, AGENT, "ai:claude");
         let codex = agent(&place, OTHER, "ai:codex");
-        let ulid = Regex::new("[0-9A-HJKMNP-TV-Z]{26}").unwrap();
+        let ulid = Regex::new("[0-9A-HJKMNP-TV-Z]{26}|2[0-9]{3}-[0-9T:.-]+Z").unwrap();
         // 案を出した後に、codex に送れない今の版ができる
         let k = known(&place, "見える");
         let more = json!({"target": k, "body": "別の、長く書き直した本文"});
@@ -424,6 +389,8 @@ fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
                 ("proposal accept", vec!["--expect", "2"]),
                 ("proposal accept", vec!["--expect", "1"]),
                 ("proposal return", vec!["--expect", "1", "--reason", "理由"]),
+                ("proposal show", vec![]),
+                ("show", vec![]),
             ] {
                 let got = codex
                     .call(op, &[&[&**own], &more[..]].concat(), None)
@@ -445,8 +412,8 @@ fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
         own["error"]["code"].as_str().unwrap_or("ok").to_owned()
     };
     let codes: Vec<String> = one.iter().map(code).collect();
-    let expected = "withheld withheld ok withheld withheld ok conflict needs_person ok \
-                    withheld withheld ok";
+    let expected = "withheld withheld ok ok ok withheld withheld ok ok ok \
+                    conflict needs_person ok ok ok withheld withheld ok ok ok";
     assert_eq!(codes.join(" "), expected);
 }
 

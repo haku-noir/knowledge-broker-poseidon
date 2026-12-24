@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input;
+use crate::ops::plan::{self, Whole};
+use crate::ops::proposal::with_similar;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, actor, ai_json, by_ref};
 use crate::stamp::rfc3339;
@@ -32,6 +34,17 @@ struct Open {
     /// 会話の値のファイルに書く参照。渡された参照に版がなければ、開いた版を付ける
     told: String,
     item: Value,
+    /// 変更案の全体。`ai` と `told` も、ここから取る
+    plan: Option<Whole>,
+}
+
+impl Open {
+    /// 会話の値のファイルに書く、参照と値のすべて
+    fn all_told(&self) -> impl Iterator<Item = (&str, &Ai)> {
+        let more = self.plan.iter().flat_map(|own| &own.told[1..]);
+        let more = more.map(|(name, ai)| (&**name, ai));
+        [(&*self.told, &self.ai)].into_iter().chain(more)
+    }
 }
 
 pub fn resolve(call: &Call) -> Result<Reply, Refusal> {
@@ -67,6 +80,7 @@ fn answer(
     given: &str,
     own: &Ref,
     whole: Option<&Actors>,
+    file: &ValueFile,
 ) -> Result<Answer, StoreError> {
     let closed = |status, note: &str| {
         let note = (!note.is_empty()).then(|| note.into());
@@ -113,10 +127,21 @@ fn answer(
             id,
             version,
             ..
-        } => answered(
-            view.proposal(*id, *version)?
-                .map(|found| proposal(given, &opened(own, found.obj), &found)),
-        ),
+        } => {
+            let shown = |found: &Proposed| proposal(given, &opened(own, found.obj), found);
+            answered(match whole {
+                None => view.proposal(*id, *version)?.map(|found| shown(&found)),
+                Some(actors) => {
+                    let found = plan::read(view, actors, file, *id, *version)?;
+                    found.map(|plan| {
+                        let mut own = shown(&plan.head);
+                        own.ai.clone_from(&plan.told[0].1);
+                        own.plan = Some(plan);
+                        own
+                    })
+                }
+            })
+        }
         own if own.is_foreign() => closed("foreign", ""),
         own if own.is_git() => closed(
             "unavailable",
@@ -132,34 +157,44 @@ fn answer(
 
 fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let (given, refs) = targets(call)?;
-    let proposal = |own: &Ref| matches!(own.object(), Some((Target::KbpProposal, ..)));
-    if whole && refs.iter().any(proposal) {
-        let message = "変更案の show は、この版では扱えない。resolve で見出しを返す";
-        return Err(Refusal::new("unsupported", message));
-    }
     let (store, actors, reader) = call.opened()?;
     let whole = whole.then_some(&actors);
+    let file = ValueFile::read(&reader);
     let mut answers = store.view(&reader, |view| {
         let all = given.iter().zip(&refs);
-        let all = all.map(|(given, own)| answer(view, given, own, whole));
+        let all = all.map(|(given, own)| answer(view, given, own, whole, &file));
         all.collect::<Result<Vec<_>, _>>()
     })?;
     let mut warnings = Vec::new();
     let shown = answers.iter().filter_map(|own| match own {
-        Answer::Open(own) => Some((&*own.told, &own.ai)),
+        Answer::Open(own) => Some(own.all_told()),
         Answer::Closed(..) => None,
     });
-    if !ValueFile::read(&reader).tell(shown, &mut warnings) {
+    if !file.tell(shown.flatten(), &mut warnings) {
         for own in &mut answers {
-            if matches!(own, Answer::Open(own) if limited(&own.ai)) {
+            if matches!(own, Answer::Open(own) if own.all_told().any(|own| limited(own.1))) {
                 *own = Answer::Closed("unavailable", None);
             }
+        }
+    }
+    let mut omitted = 0;
+    for own in &mut answers {
+        if let Answer::Open(own) = own
+            && let Some(plan) = own.plan.take()
+        {
+            let mut part = Reply {
+                warnings: std::mem::take(&mut warnings),
+                ..Reply::new(plan.data)
+            };
+            with_similar(call, &mut part, &reader, Some(plan.near));
+            (own.item["detail"], warnings) = (part.data, part.warnings);
+            omitted += plan.withheld;
         }
     }
     let withheld = answers
         .iter()
         .filter(|own| matches!(own, Answer::Closed("withheld", _)));
-    let withheld = withheld.count();
+    let withheld = withheld.count() + omitted;
     let items = given
         .iter()
         .zip(answers)
@@ -197,6 +232,7 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
         ai: own.value.ai.clone(),
         told: given.into(),
         item,
+        plan: None,
     }
 }
 
@@ -232,6 +268,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>) -> 
         ai: value.ai.clone(),
         told: told.to_string(),
         item,
+        plan: None,
     }
 }
 
@@ -247,11 +284,12 @@ fn proposal(given: &str, told: &Ref, own: &Proposed) -> Open {
         ai: value.ai.clone(),
         told: told.to_string(),
         item,
+        plan: None,
     }
 }
 
 /// 書いた人の参照
-fn writer(by: By, actors: &Actors) -> String {
+pub fn writer(by: By, actors: &Actors) -> String {
     match by {
         By::Name(id) => actor(actors, id),
         by => by_ref(by, None),
@@ -284,6 +322,7 @@ fn source(given: &str, told: &Ref, found: &Sourced, whole: bool) -> Open {
         ai: value.ai.clone(),
         told: told.to_string(),
         item,
+        plan: None,
     }
 }
 
