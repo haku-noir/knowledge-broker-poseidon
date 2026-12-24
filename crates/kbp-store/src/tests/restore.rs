@@ -14,7 +14,7 @@ use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::setup::{NewActor, add};
-use kbp_rules::visibility::{Reader, Scope};
+use kbp_rules::visibility::{Permit, Provider, Reader, Scope};
 use rusqlite::TransactionBehavior;
 use serde_json::json;
 
@@ -188,6 +188,8 @@ struct Shot {
     gone: Vec<usize>,
     /// どの記録の時のものか
     epoch: u32,
+    /// 古いと分かり、その後の行のあった記録を失ったDBから作ったか
+    partial: bool,
     values: BTreeMap<Obj, Levels>,
     links: BTreeMap<Obj, Vec<Obj>>,
     texts: BTreeSet<String>,
@@ -201,7 +203,7 @@ const LINKS: &str = "SELECT item || ' ' || source FROM basis";
 const TEXTS: &str = "SELECT id FROM texts";
 
 impl Shot {
-    fn new(own: Backup, from: usize, gone: Vec<usize>, epoch: u32) -> Self {
+    fn new(own: Backup, from: usize, gone: Vec<usize>, epoch: u32, partial: bool) -> Self {
         let conn = Connection::open(&own.path).unwrap();
         let mut links: BTreeMap<Obj, Vec<Obj>> = BTreeMap::new();
         for own in rows_of(&conn, LINKS) {
@@ -217,6 +219,7 @@ impl Shot {
             from,
             gone,
             epoch,
+            partial,
             values,
             links,
             texts,
@@ -299,7 +302,7 @@ impl Truth {
         let all = self.past.iter().enumerate();
         let gone = all.filter(|(_, own)| own.gone.is_some());
         let gone = gone.map(|(at, _)| at).collect();
-        Shot::new(own, self.past.len(), gone, self.epoch)
+        Shot::new(own, self.past.len(), gone, self.epoch, self.doubtful)
     }
 
     /// 控えを作り、控えの場所のものなら、そのときのDBの本体も取っておく
@@ -442,7 +445,7 @@ impl Truth {
             false => Which::File(&shot.own.path),
         };
         // 最も新しい控えが別の記録を指していれば、記録は使われない
-        let known = (shot.epoch == self.epoch && self.newest == self.epoch)
+        let known = (shot.epoch == self.epoch && self.newest == self.epoch && !shot.partial)
             || !self.doubtful
                 && before.as_ref().is_some_and(|(values, texts, _)| {
                     shot.values.keys().all(|obj| values.contains_key(obj))
@@ -1250,6 +1253,155 @@ fn kbp_34_an_older_database_is_noticed_from_a_broken_record() {
     }
 }
 
+/// 承知しなければ断り、承知しても番号を引き継がない
+fn needs_consent(store: &Store, which: Which, why: &str) {
+    let refused = restore(store, fresh(), which, false);
+    assert!(
+        matches!(&refused, Err(ChangeError::Refused(own)) if own.reason == Reason::CannotReapply),
+        "{why}: {refused:?}"
+    );
+    let done = restore(store, fresh(), which, true).unwrap();
+    assert!(!done.carried, "{why}");
+}
+
+fn version_two() -> Vec<Change> {
+    vec![Change::Create(
+        [(knowledge(1, 2), new(deny(&[]), &[]))].into(),
+    )]
+}
+
+/// KBP-33、34。記録が始め直されていても、手元に残る新しい控えから、今のDBが古いと分かる。間に別の操作が入っても、
+/// 控えを作っても忘れない。版を作っただけで、変化の残らない場面でも同じ
+#[test]
+fn kbp_34_an_older_database_is_noticed_from_a_newer_backup() {
+    let dir = TempDir::new("older-backup");
+    for how in ["direct", "created", "changed", "backed-up"] {
+        let (store, root) = small(&dir, how);
+        let (own, old) = (back_up(&store, None), body(&root));
+        applied(change(&store, fresh(), version_two()));
+        if how != "created" {
+            let codex = tighten([(knowledge(1, 1), deny(&["codex"]))]);
+            applied(change(&store, fresh(), codex));
+        }
+        fs::remove_file(file(&root)).unwrap();
+        applied(change(&store, fresh(), vec![]));
+        back_up(&store, None);
+        put(&root, &old);
+        match how {
+            // 操作が増えて、数では分からなくなっても
+            "changed" => {
+                for _ in 0..5 {
+                    applied(change(&store, fresh(), vec![]));
+                }
+            }
+            "backed-up" => drop(back_up(&store, None)),
+            _ => {}
+        }
+        needs_consent(&store, Which::Id(own.id), how);
+        assert!(
+            change(&store, fresh(), version_two()).is_err(),
+            "{how}: 使った番号"
+        );
+    }
+}
+
+/// KBP-33。記録が続いていれば、今のDBが古くても値は確かめられるので、承知は要らない。番号は引き継がない
+#[test]
+fn kbp_33_an_older_database_with_its_record_only_skips_numbers() {
+    let dir = TempDir::new("older-noted");
+    let (store, root) = small(&dir, "root");
+    let (own, old) = (back_up(&store, None), body(&root));
+    applied(change(&store, fresh(), version_two()));
+    back_up(&store, None);
+    put(&root, &old);
+    assert!(!again(&store, &own).carried);
+    assert!(change(&store, fresh(), version_two()).is_err());
+}
+
+/// KBP-34。古いと分かったDBから作った控えでは、その後の記録がすべてあっても、確かめられたことにならない。
+/// 今のDBが読めなければ、分かる分の不可を当てる
+#[test]
+fn kbp_34_a_backup_of_an_older_database_is_never_whole() {
+    let dir = TempDir::new("older-made");
+    for readable in [true, false] {
+        let (store, root) = small(&dir, &format!("made-{readable}"));
+        let old = body(&root);
+        applied(change(&store, fresh(), version_two()));
+        for name in ["codex", "agy", "gpt"] {
+            super::scopes::reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[name]));
+        }
+        lose_a_line(&root);
+        put(&root, &old);
+        let made = back_up(&store, None);
+        if !readable {
+            ruin(&root, 1);
+        }
+        needs_consent(&store, Which::Id(made.id), &readable.to_string());
+        let left = now(&store, knowledge(1, 1)).unwrap();
+        assert!(left.ai.except().count() > 0, "{readable}");
+    }
+}
+
+/// 終わりから2行目を失った記録にする
+fn lose_a_line(root: &Path) {
+    let text = fs::read_to_string(file(root)).unwrap();
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    lines.remove(lines.len() - 2);
+    fs::write(file(root), lines.concat()).unwrap();
+}
+
+/// KBP-34。壊れた記録から読めた不可と消去は、記録を始め直しても残る。始め直した所で止まっても、もう一度壊れても、
+/// 間に別の操作が入っても同じ
+#[test]
+fn kbp_34_what_a_broken_record_told_is_kept_when_it_starts_again() {
+    let dir = TempDir::new("told");
+    for how in [
+        "changed",
+        "note:aside",
+        "note:ready",
+        "note:placed",
+        "twice",
+    ] {
+        let (store, root) = small(&dir, &how.replace(':', "-"));
+        let (own, old) = (back_up(&store, None), body(&root));
+        let codex = tighten([(knowledge(1, 1), deny(&["codex"]))]);
+        applied(change(&store, fresh(), codex));
+        assert!(redact(&store, id(OP), "甲"));
+        // 上限だけの行と、途中を失う行
+        for version in [900, 1800] {
+            let new = Change::Create([(knowledge(1, version), new(deny(&[]), &[]))].into());
+            applied(change(&store, fresh(), vec![new]));
+        }
+        lose_a_line(&root);
+        put(&root, &old);
+        let none = || drop(applied(change(&store, fresh(), vec![])));
+        match how {
+            "changed" => none(),
+            "twice" => {
+                none();
+                for name in ["agy", "gpt"] {
+                    let more = tighten([(knowledge(1, 1), deny(&[name]))]);
+                    applied(change(&store, fresh(), more));
+                }
+                lose_a_line(&root);
+                none();
+            }
+            point => {
+                assert!(crash_at(point, none), "{how}");
+                none();
+            }
+        }
+        needs_consent(&store, Which::Id(own.id), how);
+        let left = now(&store, knowledge(1, 1)).unwrap().ai;
+        assert_eq!(
+            left.of(&Provider::new("codex").unwrap()),
+            Permit::Deny,
+            "{how}"
+        );
+        assert_eq!(bodies(&store), ["［消去］"], "{how}");
+    }
+}
+
 /// KBP-34。記録に書けなかった不可は、使える記録がなくても、今のDBから、控えから戻ってくるものへ伝える
 #[test]
 fn kbp_34_what_could_not_be_noted_reaches_what_comes_back() {
@@ -1919,6 +2071,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                     }
                     (truth.theirs, truth.restored) = (old.theirs, old.restored);
                     truth.numbers = old.shot.numbers;
+                    truth.doubtful = old.shot.partial;
                     truth.revs = None;
                     (truth.gapped, truth.stale, truth.swapped) = (true, true, true);
                     truth.counts[8] += 1;
@@ -1941,6 +2094,8 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                         with_text(truth.next(&store, number), scope(roll), &[], fresh(), "甲");
                     applied(change(&store, fresh(), made));
                 }
+                // その日の最初の変更なので、自動の控えができた
+                truth.newest = truth.epoch;
                 truth.counts[12] += 1;
             }
             19.. if !truth.shots.is_empty() => {

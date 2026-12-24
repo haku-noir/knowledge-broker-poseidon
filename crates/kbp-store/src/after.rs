@@ -68,12 +68,14 @@ pub(crate) struct Head {
     place: String,
     /// KBPがほかの場所へ写したものなら、その日時
     pub(crate) copied_at: Option<u64>,
+    /// DBの方が古いと分かって始めたか。始めた所で止まると、DBには残らないので、ここにも書く
+    old: bool,
 }
 
 impl Head {
     fn text(&self) -> String {
         json!({"form": FORM, "id": self.id.to_string(), "space": self.space, "place": self.place,
-               "copied_at": self.copied_at})
+               "copied_at": self.copied_at, "old": self.old})
         .to_string()
             + "\n"
     }
@@ -95,6 +97,7 @@ impl Head {
                     Value::Null => None,
                     at => Some(at.as_u64()?),
                 },
+                old: own["old"] == true,
             })
         };
         Ok(read().filter(|_| own["form"] == FORM))
@@ -357,19 +360,22 @@ impl Kept {
     }
 
     /// 今のDBに反映していない行のすべて。なければ `None`。当てても厳しくなるだけなので、使い続けて
-    /// いる記録かは問わない。二つ目は、ほかにも行があったはずで、すべては分からないか
+    /// いる記録かは問わない。二つ目は、ほかにも行があったはずで、すべては分からないか。`outrun` は、ほかから、
+    /// 今のDBが古いと分かっているか
     pub(crate) fn unseen(
         &self,
         note: &Note,
         gap: Option<u64>,
         done: &Done,
+        outrun: bool,
     ) -> (Option<Later>, bool) {
         if self.holds(note) {
             // 新しく始めた記録では、始めの行からとしてある。前の記録にあった行は、もう分からない
-            return (self.missing(note, gap, done), gap == Some(1));
+            let missing = self.missing(note, gap, done);
+            return (missing.or(outrun.then(Later::default)), gap == Some(1));
         }
-        let broken = self.broken.as_ref().and_then(|own| own.after(note));
-        let old = broken.is_some() || gap.is_some();
+        let broken = self.broken.as_ref().and_then(|own| own.after(note, gap));
+        let old = broken.is_some() || gap.is_some() || outrun;
         (old.then(|| broken.unwrap_or_default()), old)
     }
 
@@ -395,7 +401,7 @@ impl Kept {
     }
 }
 
-/// 途中が壊れた記録。つながりによらず、書き終えた行のうち読めるもの
+/// 途中が壊れていてもよい記録。つながりによらず、書き終えた行のうち読めるもの
 struct Broken {
     id: Option<Ulid>,
     lines: Vec<(Line, String)>,
@@ -424,19 +430,21 @@ impl Broken {
         all.max().unwrap_or(0)
     }
 
-    /// `note` を覚えているDBが、この記録より古ければ、読める行のうち、その後のもの。`note` の行が見つからない
-    /// ときも、古いとみなす。見つかり、後ろに何もなければ `None`
-    fn after(&self, note: &Note) -> Option<Later> {
+    /// `note` を覚えているDBが、この記録より古ければ、読める行のうち、その後のものと、`gap` から後のもの。別の
+    /// 記録なら、どの行も入れる。`note` の行が見つからないときも、古いとみなす。見つかり、後ろに何もなく、`gap` もなければ `None`
+    fn after(&self, note: &Note, gap: Option<u64>) -> Option<Later> {
         let id = self.id.is_none_or(|own| own == note.id);
         let same = |(line, chain): &(Line, String)| line.n == note.n && *chain == note.chain;
         let same = id && self.lines.iter().any(same);
-        let lines = self.lines.iter().map(|(line, _)| line);
-        let after: Vec<_> = lines.filter(|line| id && line.n > note.n).collect();
+        let from = if id { note.n + 1 } else { 1 };
+        let lines = || self.lines.iter().map(|(line, _)| line);
+        let old = !same || gap.is_some() || lines().any(|line| line.n >= from);
+        let from = gap.map_or(from, |gap| gap.min(from));
         let mut all = Later::default();
-        for line in &after {
+        for line in lines().filter(|line| line.n >= from) {
             all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
         }
-        (!same || !after.is_empty()).then_some(all)
+        old.then_some(all)
     }
 }
 
@@ -547,18 +555,21 @@ impl After {
         let mut changed = false;
         match own.open(&known, store.space.name(), whole || late.is_some(), op) {
             Ok((read, started, old)) => {
+                let old = old || (started && store.outrun(&tx)?);
                 let seen = known.note.as_ref().map(|own| own.n);
                 let ahead = seen != Some(read.last.n);
                 own.read = Some(read);
                 // 最後の行まで覚えると、反映していない行があることを忘れるので、始めの位置を残す。
-                // 新しく始めた記録では、始めの行から後とする。前の行は、もう分からない
+                // 前の行が分からないときは、始めの行から後とする
                 let gap = match started {
-                    true => known.gap.or(old.then_some(1)).map(|_| 1),
+                    _ if old || (started && known.gap.is_some()) => Some(1),
+                    true => None,
                     false => known.gap.or(seen.filter(|_| ahead).map(|n| n + 1)),
                 };
                 if gap != known.gap {
                     let gap = gap.map(i64::try_from).transpose().map_err(|_| broken())?;
                     write(&tx, "UPDATE meta SET note_gap = ?1", [gap])?;
+                    changed = true;
                 }
                 if started {
                     own.lost |= known.note.is_some();
@@ -619,7 +630,7 @@ impl After {
     }
 
     /// 記録を開く。DBが覚えている行がなければ、今あるものをよけて、新しく始める。
-    /// 二つ目は、新しく始めたか。三つ目は、途中の壊れた記録から、DBの方が古いと分かったか
+    /// 二つ目は、新しく始めたか。三つ目は、よけた記録から、DBの方が古いと分かったか
     fn open(
         &mut self,
         known: &Known,
@@ -646,14 +657,16 @@ impl After {
             }
             return Ok((own, false, false));
         }
-        let broken = match Read::open(&self.path, None, true)? {
-            Some(_) => None,
-            None => Broken::read(&self.path)?,
+        let left = Broken::read(&self.path)?;
+        // DBに反映していないかもしれない不可と消去は、よける前に、新しい記録の始めの行へ移す
+        let told = left.as_ref().zip(known.note.as_ref());
+        let told = told.and_then(|(own, note)| own.after(note, known.gap));
+        let old = match Read::open(&self.path, None, true)? {
+            Some(own) => own.head.old && known.note.is_some(),
+            None => told.is_some(),
         };
-        let note = known.note.as_ref();
-        let old = broken.as_ref().zip(note);
-        let old = old.is_some_and(|(own, note)| own.after(note).is_some());
-        let left = broken.filter(|_| old).map_or(0, |own| own.limit());
+        let left = left.filter(|_| old).map_or(0, |own| own.limit());
+        let told = told.unwrap_or_default();
         // 前のどれとも、二組に写して別々に始めたものとも、重ならないようにする
         let from = known.note.as_ref().map_or("", |own| &own.chain);
         let (generation, starts) = (known.generation, known.starts);
@@ -663,6 +676,7 @@ impl After {
             space: space.to_owned(),
             place,
             copied_at: None,
+            old,
         };
         let last = Line {
             n: 1,
@@ -673,14 +687,17 @@ impl After {
                 .limit
                 .max((known.number + AHEAD).min(LARGEST))
                 .max(left),
-            tightened: Tightened::new(),
-            alone: Tightened::new(),
-            redacted: BTreeSet::new(),
+            tightened: told.tightened,
+            alone: told.alone,
+            redacted: told.redacted,
         };
         self.replaced = fs::exists(&self.path)?;
         if self.replaced {
-            // この記録を始めた操作が、確定しなかったときもここに来る。それを指す控えは、まだない
-            self.put_aside(&self.path)?;
+            // この記録を始めた操作が、確定しなかったときもここに来る。それを指す控えは、まだない。写しておき、
+            // 新しいものを一度に被せる。先に動かすと、間で止まったときに、読めた不可を忘れる
+            fs::copy(&self.path, self.free_name()?)?;
+            #[cfg(test)]
+            crate::stop::at("note:aside");
         }
         let line = last.text();
         let whole = (head.text() + &line).into_bytes();
@@ -711,24 +728,21 @@ impl After {
         Some([head.text().as_bytes(), &read.whole[first + 1..]].concat())
     }
 
-    /// 記録の場所にあるものを、まだない名前に変える
-    fn put_aside(&self, path: &Path) -> io::Result<()> {
+    /// よけるときの、まだない名前
+    fn free_name(&self) -> io::Result<PathBuf> {
         let mut names = (1..).map(|at| self.path.with_file_name(format!("{AFTER}.old-{at}")));
         let free = names.find_map(|to| match fs::exists(&to) {
             Ok(true) => None,
             other => Some(other.map(|_| to)),
         });
-        fs::rename(path, free.ok_or(ErrorKind::AlreadyExists)??)?;
-        #[cfg(test)]
-        crate::stop::at("note:aside");
-        Ok(())
+        free.ok_or(ErrorKind::AlreadyExists)?
     }
 
     /// 別の名前で書き終えてから、記録の名前に変える。その名前のものが残っていれば、よける
     fn replace(&self, whole: &[u8]) -> io::Result<()> {
         let new = self.path.with_file_name(format!("{AFTER}.new"));
         if fs::exists(&new)? {
-            self.put_aside(&new)?;
+            fs::rename(&new, self.free_name()?)?;
         }
         let mut file = File::create_new(&new)?;
         file.write_all(whole)?;

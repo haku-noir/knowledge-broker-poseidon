@@ -72,6 +72,8 @@ pub struct Given {
     pub current: Option<Contents>,
     /// 控えが指す行が、使い続けている記録になければ `None`
     pub later: Option<Later>,
+    /// 控えが、古いと分かった後のDBから作られ、`later` の前にも、当てていない行があるかもしれないか
+    pub partial: bool,
     /// 今のDBが古い写しに替わっていれば、今のDBが指す行より後の行の全部。確定の前に落ちた行でも、
     /// 見分けられないので同じにする
     pub unseen: Option<Later>,
@@ -155,6 +157,8 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         let since = since.filter(|(_, own)| *own != Scope::OPEN).collect();
         ledger.replay(&since, &BTreeMap::new());
     }
+    // 控えの後のことが、すべて分かるか
+    let whole = given.later.is_some() && !given.partial;
     let (mut values, mut alone, mut unknown) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
     for obj in backup.ledger.keys() {
         let (Some(held), Some(noted)) = (backup.ledger.value(obj), ledger.value(obj)) else {
@@ -173,7 +177,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         if denied != Scope::OPEN {
             alone.insert(*obj, denied);
         }
-        if (now.is_none() || given.doubtful) && given.later.is_none() {
+        if (now.is_none() || given.doubtful) && !whole {
             unknown.push(*obj);
         }
         values.insert(*obj, Value { ours, theirs });
@@ -181,10 +185,10 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
 
     let (mut texts, mut unknown_texts) = (BTreeMap::new(), Vec::new());
     for (id, held) in &backup.texts {
-        if given.doubtful && given.later.is_none() {
+        let now = current.and_then(|own| own.texts.get(id));
+        if (now.is_none() || given.doubtful) && !whole {
             unknown_texts.push(*id);
         }
-        let now = current.and_then(|own| own.texts.get(id));
         let unseen = given.unseen.as_ref();
         match (now, &given.later) {
             (Some(_), _) if unseen.is_some_and(|own| own.redacted.contains(id)) => {
@@ -199,9 +203,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
             (None, Some(later)) if later.redacted.contains(id) => {
                 texts.insert(*id, Fix::Erase);
             }
-            (None, Some(_)) => {}
-            (None, None) if !given.doubtful => unknown_texts.push(*id),
-            (None, None) => {}
+            (None, _) => {}
         }
     }
 

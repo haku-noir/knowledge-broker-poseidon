@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::after::{After, Done, Kept, Known, Tightened, known, unwritten, use_number};
-use crate::backup::{UNFINISHED, damage, date, problems};
+use crate::backup::{Progress, UNFINISHED, damage, date, problems};
 use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, seen_text, write};
 use crate::changes::position;
 use crate::config::sync_folder;
@@ -110,6 +110,7 @@ struct Side {
     actors: Actors,
     known: Known,
     generation: Ulid,
+    progress: Progress,
     unwritten: Tightened,
     /// 残っている操作。反映していない行があり得るときだけ読む
     done: Done,
@@ -159,6 +160,7 @@ impl Side {
             rows,
             actors: read_actors(conn)?,
             generation: position(conn)?.generation,
+            progress: Progress::read(conn)?,
             unwritten: unwritten(conn)?.unwrap_or_default(),
             known,
             done,
@@ -333,11 +335,11 @@ impl Store {
         if let Some(live) = &live {
             keep_copies(live, &tx)?;
         }
-        // 控えの後に、活動を終えたと分かったことも引き継ぐ
+        // 控えの後に、活動を終えたと分かったことも引き継ぐ。時計が戻っていることもあるので、時刻によらない
         for own in own.current.iter().flat_map(|own| own.actors.all.values()) {
             if let Some((standing, at)) = own.seen {
                 let sql = "UPDATE actors SET standing = ?2, checked_at = ?3
-                           WHERE id = ?1 AND checked_at < ?3";
+                           WHERE id = ?1 AND (?2 <> 'active' OR checked_at < ?3)";
                 tx.execute(sql, (own.id.to_string(), standing.name(), millis(at)?))?;
             }
         }
@@ -569,9 +571,11 @@ impl Store {
                     .keys()
                     .all(|obj| now.ledger.value(obj).is_some())
                     && then.texts.keys().all(|id| now.texts.contains_key(id)));
+            // 始め直した記録には、前の行がない。手元に残る控えからも、古いことに気づける
+            let outrun = all.iter().any(|new| new.progress.outruns(&own.progress));
             let note = own.known.note.as_ref();
-            let noted = note.map(|note| kept.unseen(note, own.known.gap, &own.done));
-            let (noted, doubtful) = noted.unwrap_or_default();
+            let noted = note.map(|note| kept.unseen(note, own.known.gap, &own.done, outrun));
+            let (noted, doubtful) = noted.unwrap_or((outrun.then(Later::default), outrun));
             (noted.or_else(|| older.then(Later::default)), doubtful)
         });
         let (unseen, doubtful) = seen.unwrap_or_default();
@@ -582,6 +586,8 @@ impl Store {
             backup: held.contents.clone(),
             current: current.as_ref().map(|own| own.contents.clone()),
             later,
+            // 記録を始め直す前の行は、もう分からない
+            partial: held.known.gap == Some(1),
             unseen,
             doubtful,
             unwritten: unwritten.unwrap_or_default(),

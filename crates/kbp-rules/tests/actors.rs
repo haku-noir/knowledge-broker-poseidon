@@ -31,13 +31,18 @@ fn wmh(number: u128) -> Claim {
 
 /// WMHにいて、活動中
 fn is(kind: ActorKind) -> Answer {
-    Ok(Found { kind, active: true })
+    Ok(Found {
+        kind,
+        active: true,
+        before: None,
+    })
 }
 
 fn retired(kind: ActorKind) -> Answer {
     Ok(Found {
         kind,
         active: false,
+        before: None,
     })
 }
 
@@ -459,9 +464,14 @@ fn a_change_follows_what_wmh_says_now_or_said_last() {
     ] {
         let mut actors = world.0.clone();
         match last {
-            Some(own) => actors.all.get_mut(&id(1)).unwrap().seen = Some((own, Time(1))),
+            Some(_) => actors.all.get_mut(&id(1)).unwrap().seen = last.map(|own| (own, Time(1))),
             None => drop(actors.all.remove(&id(1))),
         }
+        let seen = last.map(|own| (own, Time(1)));
+        let now = now.map(|own| Found {
+            before: seen,
+            ..own
+        });
         let request = Request {
             checked: now,
             ..request(Operation::Capture, by(&wmh(1)))

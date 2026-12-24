@@ -347,23 +347,25 @@ impl Store {
 
     /// 覚えているWMHのActorの、状態と日時を新しくする。操作にも変化にも残さず、更新番号も動かさない。
     ///
-    /// `before` は、尋ねる前に覚えていた日時。進んでいれば、間にほかの操作が確かめたので、`active` は書かない。
+    /// `before` は、尋ねる前に覚えていたもの。変わっていれば、間にほかの操作が確かめたので、`active` は書かない。
     /// どちらの答えが新しいかは分からず、書くと、終えたことを忘れるかもしれないため。日時の前後は比べない
     pub fn saw(
         &self,
         id: Ulid,
-        before: Time,
+        before: (Standing, Time),
         standing: Standing,
         at: Time,
     ) -> Result<(), StoreError> {
         let (_lock, conn) = self.hold(false)?;
         let sql = "UPDATE actors SET standing = ?2, checked_at = ?3
-                   WHERE id = ?1 AND home = 'wmh' AND (checked_at = ?4 OR ?2 <> 'active')";
+                   WHERE id = ?1 AND home = 'wmh'
+                     AND (?2 <> 'active' OR (checked_at = ?4 AND standing = ?5))";
         let row = (
             id.to_string(),
             standing.name(),
             millis(at)?,
-            millis(before)?,
+            millis(before.1)?,
+            before.0.name(),
         );
         conn.execute(sql, row)?;
         Ok(())

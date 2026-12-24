@@ -53,6 +53,26 @@ pub struct Backup {
     pub note: Option<Note>,
     /// そのときの、使ってよい番号の上限
     pub limit: u64,
+    /// そのときまでの進み具合
+    pub(crate) progress: Progress,
+}
+
+/// DBの世代、変化の通し番号、最後の操作の行。同じ世代の中では、どちらの番号も減らない。変化の残らない操作も
+/// あるので、両方を見る
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Progress(Position, i64);
+
+impl Progress {
+    pub(crate) fn read(conn: &Connection) -> Result<Self, StoreError> {
+        let sql = "SELECT coalesce(max(rowid), 0) FROM operations";
+        let last = conn.query_row(sql, [], |row| row.get(0))?;
+        Ok(Self(position(conn)?, last))
+    }
+
+    /// `now` のDBより先に進んでいるか。そうなら、`now` は古い写しに替わっている
+    pub(crate) fn outruns(&self, now: &Self) -> bool {
+        self.0.generation == now.0.generation && (self.0.seq > now.0.seq || self.1 > now.1)
+    }
 }
 
 /// 控えの壊れ方
@@ -191,6 +211,13 @@ impl Store {
         }
         all.sort_by_key(|own| (own.at, own.id));
         Ok(all)
+    }
+
+    /// 控えの場所に、`conn` のDBより先に進んだ控えがあるか
+    pub(crate) fn outrun(&self, conn: &Connection) -> Result<bool, StoreError> {
+        let (now, all) = (Progress::read(conn)?, self.backups_in(&self.backups));
+        let all = all.unwrap_or_default();
+        Ok(all.iter().any(|own| own.progress.outruns(&now)))
     }
 
     /// 控えが壊れていないかを確かめる。鍵は取らない
@@ -332,6 +359,7 @@ impl Store {
             objects: count(conn)?,
             note: known.note,
             limit: known.limit,
+            progress: Progress::read(conn)?,
         })
     }
 
@@ -570,7 +598,7 @@ impl Store {
         let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline())?;
         conn.execute_batch("BEGIN")?;
         check_form(&conn, &self.space)?;
-        let position = position(&conn)?;
+        let (position, progress) = (position(&conn)?, Progress::read(&conn)?);
         let sql = "SELECT id, op_id, at, local, maker, by_kind, by_id, objects, note_id, note_n,
                           note_chain, (SELECT note_limit FROM meta),
                           (SELECT body FROM texts JOIN actors ON texts.id = name_text
@@ -607,6 +635,7 @@ impl Store {
                     objects: unsigned(row, 7)?,
                     note,
                     limit: row.get(11)?,
+                    progress,
                 })
             };
             Ok(read())

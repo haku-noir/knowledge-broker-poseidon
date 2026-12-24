@@ -26,7 +26,11 @@ use crate::{ChangeError, Done, GivenAi, Position, Reply};
 
 /// WMHにいて、活動中
 pub fn is(kind: ActorKind) -> Answer {
-    Ok(Found { kind, active: true })
+    Ok(Found {
+        kind,
+        active: true,
+        before: None,
+    })
 }
 
 type Changed = Result<Done, ChangeError>;
@@ -616,6 +620,7 @@ fn a_connected_space_takes_wmh_actors_only() {
     let gone = Ok(Found {
         kind: ActorKind::Agent,
         active: false,
+        before: None,
     });
     for checked in [unknown, gone, Err(Reason::NotFound)] {
         assert_eq!(run(checked), Ok(Done::Replayed(first.clone())));
@@ -638,14 +643,20 @@ fn seeing_an_actor_again_changes_nothing_else() {
     let (before, first) = (rest(), seen().1);
     assert_eq!(seen().0, Standing::Active);
     let [two, three, four] = [1, 2, 3].map(|more| Time(first.0 + more));
+    let (active, gone) = (Standing::Active, Standing::Retired);
     for (since, standing, at, expected) in [
-        (first, Standing::Retired, two, (Standing::Retired, two)),
+        ((active, first), gone, two, (gone, two)),
         // 終えたと分かる前に尋ねた答え
-        (first, Standing::Active, three, (Standing::Retired, two)),
-        (two, Standing::Active, three, (Standing::Active, three)),
+        ((active, first), active, three, (gone, two)),
+        ((gone, two), active, three, (active, three)),
         // 時計が戻っていても、覚える
-        (three, Standing::Active, first, (Standing::Active, first)),
-        (three, Standing::Missing, four, (Standing::Missing, four)),
+        ((active, three), active, first, (active, first)),
+        (
+            (active, three),
+            Standing::Missing,
+            four,
+            (Standing::Missing, four),
+        ),
     ] {
         store.saw(me, since, standing, at).unwrap();
         assert_eq!(seen(), expected);
@@ -655,12 +666,61 @@ fn seeing_an_actor_again_changes_nothing_else() {
     let all = store.actors().unwrap();
     let name = all.named(&name(OWNER)).unwrap();
     for own in [name.id, fresh()] {
-        store.saw(own, first, Standing::Retired, two).unwrap();
+        store.saw(own, (active, first), gone, two).unwrap();
     }
     assert_eq!(store.actors().unwrap(), all);
 }
 
-/// 控えの後に、活動を終えたと分かったことは、戻した後も覚えている。失われる担当には数えない
+/// 尋ねている間に、別の操作が、終えたかいないと確かめていれば、遅れて届いた「活動中」では変更できない。送り直しには
+/// 最初の返事を返す
+#[test]
+fn a_late_answer_does_not_bring_an_actor_back() {
+    let dir = TempDir::new("late");
+    let store = patient(&made(&dir, "root"));
+    applied(first_link(&store, id(OP), owner()));
+    let me = id(OWNER_AT_WMH);
+    let seen = || store.actors().unwrap().all[&me].seen;
+    let capture_with = |op, before| {
+        let found = Found {
+            kind: ActorKind::Person,
+            active: true,
+            before,
+        };
+        let own = Request {
+            op,
+            checked: Ok(found),
+            ..request(Operation::Capture, Some(at_wmh()))
+        };
+        capture(&store, &own, &json!({}))
+    };
+    let sent = id(AGENT_OP);
+    let first = applied(capture_with(sent, seen()));
+    for (standing, reason) in [
+        (Standing::Retired, Reason::ActorRetired),
+        (Standing::Missing, Reason::NotFound),
+    ] {
+        let before = seen().unwrap();
+        // 同じ時刻に確かめても、終えた方が残る
+        store.saw(me, before, standing, before.1).unwrap();
+        assert_eq!(capture_with(fresh(), Some(before)), refused(reason));
+        // まだ覚えていない時に尋ねた答えも同じ
+        assert_eq!(capture_with(fresh(), None), refused(reason));
+        store.saw(me, before, Standing::Active, before.1).unwrap();
+        assert_eq!(seen(), Some((standing, before.1)));
+        assert_eq!(
+            capture_with(sent, Some(before)),
+            Ok(Done::Replayed(first.clone()))
+        );
+        // 終えたと覚えた後で尋ねれば、戻る
+        let now = seen().unwrap();
+        applied(capture_with(fresh(), Some(now)));
+        store.saw(me, now, Standing::Active, now.1).unwrap();
+        assert_eq!(seen(), Some((Standing::Active, now.1)));
+    }
+}
+
+/// 控えの後に、活動を終えたと分かったことは、確かめた時刻が同じか前でも、戻した後も覚えている。失われる担当には
+/// 数えない
 #[test]
 fn a_restore_keeps_what_was_last_seen_of_an_actor() {
     let dir = TempDir::new("seen-restore");
@@ -677,18 +737,18 @@ fn a_restore_keeps_what_was_last_seen_of_an_actor() {
         ..request(operation, Some(at_wmh()))
     };
     let made = store.back_up(&by(Operation::BackupCreate), None).unwrap();
-    let since = store.actors().unwrap().all[&agent].seen.unwrap().1;
-    let at = Time(since.0 + 1);
-    store.saw(agent, since, Standing::Retired, at).unwrap();
-    let (which, asked) = (
-        crate::Which::Id(made.backup.id),
-        by(Operation::BackupRestore),
-    );
-    let shown = store.preview_restore(&asked, which).unwrap();
-    assert_eq!(shown.lost_actors, []);
-    store.restore(&asked, fresh(), which, false).unwrap();
-    let seen = store.actors().unwrap().all[&agent].seen;
-    assert_eq!(seen, Some((Standing::Retired, at)));
+    let first = store.actors().unwrap().all[&agent].seen.unwrap().1;
+    let which = crate::Which::Id(made.backup.id);
+    for at in [first.0 + 1, first.0, first.0 - 1].map(Time) {
+        let since = store.actors().unwrap().all[&agent].seen.unwrap();
+        store.saw(agent, since, Standing::Retired, at).unwrap();
+        let asked = by(Operation::BackupRestore);
+        let shown = store.preview_restore(&asked, which).unwrap();
+        assert_eq!(shown.lost_actors, []);
+        store.restore(&asked, fresh(), which, false).unwrap();
+        let seen = store.actors().unwrap().all[&agent].seen;
+        assert_eq!(seen, Some((Standing::Retired, at)));
+    }
 }
 
 /// KBP-2。足すだけの表は、SQLで直に触っても書き換わらない。書き換えられるのは、消去のときの

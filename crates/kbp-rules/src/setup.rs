@@ -190,6 +190,7 @@ fn connect(outcome: &mut Outcome, request: &Request, actors: &Actors, automation
         let found = Found {
             kind: ActorKind::Automation,
             active: true,
+            before: None,
         };
         outcome.add_actor(request, Actor::from_wmh(automation, found, request));
     }

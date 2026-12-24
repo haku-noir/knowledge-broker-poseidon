@@ -193,11 +193,15 @@ impl Call {
             Err(Reason::CannotReadWmh) => Ok(Found {
                 kind: ActorKind::Automation,
                 active: false,
+                before: seen,
             }),
-            own => own,
+            own => own.map(|own| Found {
+                before: seen,
+                ..own
+            }),
         };
         match (seen, standing(own)) {
-            (Some((_, before)), Some(now)) if !self.args.dry_run() => {
+            (Some(before), Some(now)) if !self.args.dry_run() => {
                 // 覚えられないほどDBが使えなくても、控えから戻す操作は続けられる。ほかの変更は、この後で断られる
                 let saved = self.store()?.saw(id, before, now, at);
                 if let Err(error @ StoreError::Busy) = saved {
@@ -285,6 +289,7 @@ impl Call {
                         "retired" => false,
                         _ => return None,
                     },
+                    before: None,
                 }),
                 "not_found" => Err(Reason::NotFound),
                 _ => return None,

@@ -140,6 +140,8 @@ pub struct Found {
     pub kind: ActorKind,
     /// 活動を終えていないか
     pub active: bool,
+    /// 尋ねる前に覚えていた状態
+    pub before: Option<(Standing, Time)>,
 }
 
 /// WMHのActorについて尋ねた答え。答えがないか、尋ねていなければ [`Reason::KindUnknown`]、WMHにいなければ
@@ -275,7 +277,11 @@ impl Actors {
         let doubt = match by {
             By::Wmh(id) if self.connected() => {
                 let seen = self.all.get(&id).and_then(|own| own.seen);
-                match standing(checked).or(seen.map(|own| own.0)) {
+                let last = seen.map(|own| own.0);
+                // 尋ねている間に、ほかの操作が、終えたかいないと確かめた。どちらの答えが新しいかは分からない
+                let late = last.is_some_and(|own| own != Standing::Active)
+                    && checked.is_ok_and(|own| own.before != seen);
+                match standing(checked).filter(|_| !late).or(last) {
                     Some(Standing::Active) => None,
                     Some(Standing::Retired) => Some(Reason::ActorRetired),
                     Some(Standing::Missing) => Some(Reason::NotFound),
@@ -333,6 +339,7 @@ impl Actors {
             let found = Found {
                 kind: caller.kind,
                 active: true,
+                before: None,
             };
             outcome.add_actor(request, Actor::from_wmh(id, found, request));
         }
