@@ -1,7 +1,8 @@
 //! 変更案の採否を、実際のコマンドで決める。決める人の細かい決まりは `kbp-rules`、途中の停止は `kbp-store` の試験で
 //! 確かめる。
 //!
-//! 流さない約束の例：`proposal-accept.proxy-loosen`（訳は `scope.rs`。`proposal-accept.restore` は、そこで比べる）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
+//! `proposal-accept.restore`、`proposal-accept.withheld`、`proposal-accept.proxy-loosen` は `scope.rs` で比べる。
+//! 流さない約束の例：`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
 //! 相手の製品の値を読み直すことが、まだない。値の分からないものは、変更案を出すときに `unsupported` で断る）。
 //! `links.thread` は `knowledge.rs` で比べる。
 

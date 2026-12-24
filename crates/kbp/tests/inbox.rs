@@ -3,7 +3,9 @@
 mod common;
 
 use common::example::{example, replaced, same};
-use common::world::{self, ADMIN, AGENT, OTHER, add, draft, knows, plan, propose, version, write};
+use common::world::{
+    self, ADMIN, AGENT, OTHER, add, deny_codex, draft, knows, plan, propose, version, write,
+};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Draft, Impact};
 use kbp_rules::visibility::{Ai, Permit};
@@ -87,7 +89,23 @@ fn the_inbox_matches_the_example() {
         "ファイルの更新日を使わない、と加える",
     );
     record(&author, &p7, ADMIN, TURNS[0]);
-    // 廃止の題は、対象の題になる
+    // 緩める変更案と、廃止の題は、対象の題になる
+    let normal = Draft {
+        title: "預かった写真は、別の場所で試す".into(),
+        impact: Some(Impact::Normal),
+        ..draft("元")
+    };
+    let k5 = knows(
+        &place,
+        None,
+        &write(&normal, Ai::new(Permit::Allow, []), &[]),
+    );
+    deny_codex(&place, ADMIN, &k5);
+    let more = json!({
+        "target": k5, "about": "codex にも送れるようにする", "ai": {"all": "allow", "except": {}},
+        "reason": "預かった写真の名前を、知識から除いたため",
+    });
+    let p5 = propose(&author, "scope", "", more);
     let k3 = titled(&place, "元の写真ファイルを書き換えない");
     let more = json!({
         "target": k3, "about": "写真ファイルの扱いを変えたので、廃止する",
@@ -103,6 +121,8 @@ fn the_inbox_matches_the_example() {
     let p4 = hidden["data"]["items"][1]["ref"].as_str().unwrap();
     let own = example("inbox.person");
     let ids = [
+        ("01QAP76GZ0B3BKJWNZQ4Q4XSH7", bare(&p5)),
+        ("01QAP6SPT0GGHTZ1X9J5EK0YYZ", bare(&k5)),
         ("01QAP8CZE0CQCG8T4KDM7D87J7", bare(&p2)),
         ("01QAP5WDA0RTFV0V8ZCQZMGR7F", bare(&k3)),
         ("01QAP8ET10X1EY15PYQ9FPT0B1", bare(p4)),

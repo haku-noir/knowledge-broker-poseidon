@@ -133,6 +133,7 @@ fn reviews_match_the_examples() {
         }
     };
     run(&place, "review.agent");
+    run(&place, "review.by-proxy");
     let done = run(&place, "review.confirm");
     assert_eq!(run(&place, "review.confirm"), done);
     assert_eq!(decisions(&author, &made)[0]["proxy"], "confirmed");

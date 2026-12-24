@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::example::{example, replaced, same};
+use common::example::{example, replaced, same, same_with_file};
 use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, propose, prove, version};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Impact, Proof};
@@ -59,12 +59,9 @@ fn accept(place: &Place, plan: &str, rev: &str) -> Value {
     place.with(&[]).call("proposal accept", &args, None)
 }
 
-/// 約束の例。採用は人の番。
-///
-/// 例 `proposal-accept.proxy-loosen` は、まだ流さない。送れない変更案に、対象の知識の参照を返していて、KBP-11と食い違う。
-/// 直した例のある束 `0.9-r9` を写したら、`proposal-accept.withheld` と一緒に流す。それまでは、次の試験で確かめる
+/// 約束の例。採用は人の番で、代わりには記録できない。送れない変更案では、対象の知識を示さない
 #[test]
-fn accepting_matches_the_example() {
+fn accepting_matches_the_examples() {
     let place = place();
     let k = version(&place, None, "位置", Impact::High);
     for role in [Proof::Origin, Proof::Case] {
@@ -79,6 +76,17 @@ fn accepting_matches_the_example() {
         ("01QAP8ET10X1EY15PYQ9FPT0B1", bare(&plan)),
         ("01QAP602G011MTP3EAJV5HZZJR", bare(&k)),
     ];
+    let withheld = replaced(&example("proposal-accept.withheld"), &ids[..1]);
+    same_with_file(&person, &withheld);
+    let open = version(&place, None, "預かり", Impact::Normal);
+    deny_codex(&place, ADMIN, &open);
+    let loosen = wide(&own, &open, except("allow", &[]));
+    let open = [
+        ("01QAP76GZ0B3BKJWNZQ4Q4XSH7", bare(&loosen)),
+        ("01QAP6SPT0GGHTZ1X9J5EK0YYZ", bare(&open)),
+    ];
+    let refused = replaced(&example("proposal-accept.proxy-loosen"), &open);
+    same_with_file(&person, &refused);
     let done = same(
         &person,
         &replaced(&example("proposal-accept.restore"), &ids),

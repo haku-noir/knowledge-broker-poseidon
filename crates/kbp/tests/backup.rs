@@ -7,8 +7,9 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 
 use common::example::{example, replaced, same};
-use common::world::{ADMIN, connected, deny_codex, knowledge, ruin};
+use common::world::{self, ADMIN, connected, deny_codex, knowledge, ruin};
 use common::{Caller, OWNER, Place};
+use kbp_rules::knowledge::Impact;
 use serde_json::{Value, json};
 
 const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
@@ -66,6 +67,37 @@ fn reading_and_making_match_the_examples() {
     let copied = same(&own, &replaced(&example("backup-create.to-by-person"), &to));
     let copied = copied["data"]["backup"]["place"].as_str().unwrap();
     assert!(copied.starts_with(&outside) && fs::exists(copied).unwrap());
+}
+
+/// 例の件数は、例の世界にある、知識8、変更案12、投入2、資料4の合計。同じだけ作ると、控えも書き出しも、同じ数になる。版は分けて
+/// 数えない
+#[test]
+fn counts_match_the_examples() {
+    let place = Place::new();
+    connected(&place);
+    let own = place.with(&HUMAN);
+    let who = ["--as", ADMIN];
+    let all = [(); 8].map(|()| world::version(&place, None, "元", Impact::Normal));
+    world::version(&place, Some(&all[0]), "次", Impact::Normal);
+    let new = world::plan("new", "案", json!({}));
+    (0..12).for_each(|_| drop(world::add(&own, &who, &new)));
+    for body in ["一つ目", "二つ目"] {
+        own.ok("capture", &[&who[..], &["--body", body]].concat(), None);
+    }
+    let tool = json!({"class": "tool", "title": "道具", "summary": "用途", "place": "tool"});
+    (0..4).for_each(|_| drop(own.ok("source add", &who, Some(&tool.to_string()))));
+    let wanted = |name: &str, at: &str| example(name)["stdout"]["data"].pointer(at).cloned();
+    let at = "/backup/objects";
+    let made = own.ok("backup create", &who, None);
+    let made = made["data"].pointer(at).cloned();
+    assert_eq!(made, wanted("backup-create.ok", at));
+    assert_eq!(made, wanted("backup-create.to-by-person", at));
+    let to = place.path("all.jsonl");
+    let done = own.ok("export", &[&who[..], &["--to", &to]].concat(), None);
+    assert_eq!(
+        Some(done["data"]["objects"].clone()),
+        wanted("export.ok", "/objects")
+    );
 }
 
 /// 大きさと照合値は、書いたファイルのもの。人が頼んでも、今あるファイルには触れない
