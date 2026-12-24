@@ -7,12 +7,12 @@ use kbp_rules::change::State;
 use kbp_rules::decision::Held;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{
-    Current, Evidence, Impact, Knowledge, Proof, Relation, Sort, Support, Work,
+    Current, Depth, Evidence, Impact, Kept, Knowledge, Proof, Relation, Sort, Support, Work,
 };
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::Target;
 use kbp_rules::reason::{Reason, Reject};
-use kbp_rules::refs::Ref;
+use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::visibility::Scope;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
@@ -86,6 +86,33 @@ pub(crate) fn evidence(
         let to = cited(conn, &row.get::<_, String>(1)?)?;
         let role = Proof::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?;
         all.push((id(row, 0)?, to.map(|own| own.body), role));
+    }
+    Ok(all)
+}
+
+/// 取り消していない根拠の中身を、足した順に。読む相手によらず、全部を入れる
+pub(crate) fn kept(conn: &Connection, own: Ulid) -> Result<Vec<Kept>, StoreError> {
+    let sql = "SELECT ref, role, depth, excerpt, note FROM evidence
+               WHERE knowledge = ?1 AND cancelled IS NULL ORDER BY id";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([own.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let text = |at| -> Result<Option<Worded>, StoreError> {
+            let own = id_or_none(row, at)?;
+            own.map(|id| {
+                let body = words(conn, id)?;
+                Ok(Worded { id, body })
+            })
+            .transpose()
+        };
+        all.push(Kept {
+            to: cited(conn, &row.get::<_, String>(0)?)?.map(|own| own.body),
+            role: Proof::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?,
+            depth: Depth::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?,
+            excerpt: text(3)?,
+            note: text(4)?,
+        });
     }
     Ok(all)
 }

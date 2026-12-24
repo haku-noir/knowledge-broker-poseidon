@@ -1776,14 +1776,15 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         let known = "SELECT 'kbp:knowledge/' || id || '@' || max(version) FROM knowledge
                      JOIN knowledge_versions USING (id) WHERE state = 'current' GROUP BY id";
         let known = rows(store, known);
-        let known = known
-            .last()
-            .filter(|_| !old)
-            .map(|own| Obj::parse(own).unwrap());
+        let known: Vec<Obj> = known.iter().map(|own| Obj::parse(own).unwrap()).collect();
+        let near = &known[known.len().saturating_sub(2)..];
+        let known = known.last().copied().filter(|_| !old);
         let target = known.filter(|_| roll(3) > 0);
         let mut made = draft_of(mark, target, &[basis], &[proof]);
         match target {
-            None => made.replaces.extend(known.filter(|_| roll(2) == 0)),
+            // 二つまでを統合する
+            None if known.is_some_and(|_| roll(2) == 0) => made.replaces = near.into(),
+            None => {}
             // 根拠を足すだけの変更
             Some(_) if roll(3) == 0 => {
                 (made.action, made.draft, made.basis) = (Action::Link, Draft::default(), vec![]);
@@ -1855,7 +1856,44 @@ fn adopted(store: &Store, own: Obj) -> bool {
             "{made} {proof}"
         );
     }
+    if made.part() == Some(1) {
+        merged(store, made, own);
+    }
     true
+}
+
+/// 新規の採用では、案の根拠と、置き換えた知識の取り消していない根拠が、重ならずに全部ある。写した文章は、元の文章と
+/// 同じ中身と値を持つ
+fn merged(store: &Store, made: Obj, own: Obj) {
+    let made = made.id();
+    let active = "SELECT ref || ' ' || role FROM evidence WHERE cancelled IS NULL AND knowledge";
+    let found = rows(store, &format!("{active} = '{made}' ORDER BY 1"));
+    let mut expected = rows(
+        store,
+        &format!(
+            "{active} IN (SELECT other FROM relations
+                          WHERE knowledge = '{made}' AND kind = 'supersedes')"
+        ),
+    );
+    expected.extend(rows(
+        store,
+        &format!(
+            "SELECT ref || ' ' || role FROM proposal_evidence WHERE id = '{}' AND version = {}",
+            own.id(),
+            own.part().unwrap()
+        ),
+    ));
+    let expected: Vec<String> = BTreeSet::from_iter(expected).into_iter().collect();
+    assert_eq!(found, expected);
+    let differ = format!(
+        "SELECT b.item FROM evidence AS e
+         JOIN basis AS b ON b.item IN (excerpt_own, note_own) AND b.source GLOB 'kbp:text/*'
+         JOIN scopes AS new ON new.key = b.item JOIN scopes AS old ON old.key = b.source
+         JOIN texts AS copy ON copy.id = new.text JOIN texts AS first ON first.id = old.text
+         WHERE knowledge = '{made}' AND (new.ai, new.external, copy.body)
+                                        <> (old.ai, old.external, first.body)"
+    );
+    assert_eq!(rows(store, &differ), [""; 0]);
 }
 
 /// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか

@@ -10,9 +10,9 @@ mod common;
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, deny_codex, draft, knows, prove, write};
 use common::{Caller, Place};
-use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, relate};
+use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, cancel_evidence, relate};
 use kbp_rules::objects::Obj;
-use kbp_rules::visibility::{Ai, Permit};
+use kbp_rules::visibility::{Ai, Conversation, Permit};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -472,4 +472,108 @@ fn kbp_8_adopted_knowledge_follows_what_the_proposal_showed() {
         show(&author, known)["ai"]["except"],
         json!({"codex": "deny"})
     );
+}
+
+/// 統合。置き換える知識の、取り消していない根拠は、案を出した後に足されたものも、採用する人に送れないものも、すべて
+/// 引き継ぐ。参照と役割が同じものは1つだけで、案が挙げたものを先に使う。送れないものがあることは、採用する人に示さない
+#[test]
+fn kbp_11_a_merge_takes_over_every_piece_of_evidence() {
+    const HIDDEN: &str = "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE@1";
+    let place = place();
+    world::read_from_peer(&place, "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE", Some("codex"));
+    let author = agent(&place, AGENT, "ai:claude");
+    let [one, two] = ["甲", "乙"].map(|mark| known(&place, mark));
+    let doc = format!("{DOC}@1");
+    prove(
+        &place,
+        &one,
+        &[(REPORT, Proof::Origin, "甲の抜粋", Some("甲の補足"))],
+    );
+    prove(&place, &one, &[(&doc, Proof::Case, "落ちる方の抜粋", None)]);
+    prove(
+        &place,
+        &two,
+        &[(REPORT, Proof::Origin, "重なる方の、長い抜粋", None)],
+    );
+    let gone = [(TURN, Proof::Case, "取り消す", None)];
+    prove(&place, &two, &gone);
+    world::adopt(&place, |now, asked| {
+        let own = now.knowledge(Obj::parse(&two).unwrap().id())?.unwrap();
+        let mut next = 1 << 70;
+        let mut ids = || {
+            next += 1;
+            kbp_rules::ids::Ulid::from_bits(next)
+        };
+        let id = own.evidence[1].0;
+        let talk = Some(Conversation::NoFile);
+        Ok(cancel_evidence(&mut ids, asked, &own, id, "誤り", talk)?)
+    });
+    let proof = json!([{"ref": doc, "role": "事例", "depth": "summary", "excerpt": "案の"}]);
+    let more = json!({"replaces": [one, two], "evidence": proof});
+    let plan = propose(&author, "new", "統合", more);
+    // 案を出した後に足す
+    prove(&place, &one, &[(REPORT, Proof::Support, "後から", None)]);
+    prove(
+        &place,
+        &two,
+        &[(HIDDEN, Proof::Counter, "隠れた抜粋", Some("隠れた補足"))],
+    );
+
+    let codex = agent(&place, OTHER, "ai:codex").set("KBP_AI", "@run/thread-K/ai.jsonl");
+    let narrow = json!({"all": "deny", "except": {"codex": "allow"}});
+    write_ai_file(&codex, &[json!({"ai": narrow})]);
+    let done = accept(&codex, &plan);
+    assert_eq!(
+        (&done["warnings"], &done["more"]["withheld"]),
+        (&json!([]), &json!(0))
+    );
+    let made = items(&done)[1].0.clone();
+    assert_eq!(items(&done).len(), 4);
+    assert_eq!(
+        done["data"]["items"][1]["ai"],
+        json!({"all": "allow", "except": {}})
+    );
+    // 役割と、抜粋の大きさ
+    let rows = |own: &Caller, asked: &str| -> Vec<(String, u64)> {
+        let got = own.ok("links", &[asked, "--show-restricted"], None);
+        let all = got["data"]["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter();
+        let all = all.filter(|own| own["ref"] == *made);
+        all.map(|own| {
+            (
+                own["role"].as_str().unwrap().into(),
+                own["excerpt_bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+    };
+    let row = |role: &str, excerpt: &str| (role.to_owned(), excerpt.len() as u64);
+    let report = [row("origin", "甲の抜粋"), row("support", "後から")];
+    // 採用した人の会話の値は付かないので、claude にも抜粋が見える
+    assert_eq!(rows(&author, REPORT), report);
+    assert_eq!(rows(&author, &doc), [row("case", "案の")]);
+    assert_eq!(rows(&author, TURN), []);
+    assert_eq!(rows(&author, HIDDEN), [row("counter", "隠れた抜粋")]);
+    let plain = agent(&place, OTHER, "ai:codex");
+    assert_eq!(rows(&plain, HIDDEN), []);
+    let counts = |own: &Caller| show(own, &made)["detail"]["evidence_counts"].clone();
+    let all = json!({"origin": 1, "support": 1, "case": 1, "counter": 1});
+    assert_eq!(counts(&author), all);
+    assert_eq!(
+        counts(&plain),
+        json!({"origin": 1, "support": 1, "case": 1})
+    );
+
+    // 元の資料が厳しくなり、また可に戻っても、写した抜粋は不可のまま。元の抜粋と同じになる
+    for denied in [Some("codex"), None] {
+        world::read_from_peer(&place, REPORT, denied);
+    }
+    assert_eq!(
+        rows(&plain, REPORT),
+        [row("origin", ""), row("support", "")]
+    );
+    assert_eq!(rows(&author, REPORT), report);
+    assert_eq!(show(&plain, &made)["status"], "ok");
 }

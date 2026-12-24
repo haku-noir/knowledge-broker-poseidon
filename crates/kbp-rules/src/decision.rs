@@ -1,6 +1,6 @@
 //! 変更案の採否（`docs/detail.md` の4章「誰が決めるか」「採否の操作」）。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -8,8 +8,8 @@ use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Field, Item, Outcome, Request, State};
 use crate::ids::Ulid;
 use crate::knowledge::{
-    self, Depth, Evidence, Impact, Knowledge, Relation, Work, Write, create, first, relate, revise,
-    set_state,
+    self, Depth, Evidence, Impact, Kept, Knowledge, Relation, Work, Write, copy_evidence, create,
+    first, relate, revise, set_state,
 };
 use crate::names::names;
 use crate::objects::{Kind, Obj};
@@ -72,6 +72,8 @@ pub struct Adoption {
     pub saved: Version,
     pub seen: Seen,
     pub around: Around,
+    /// 置き換える知識の、取り消していない根拠。読む相手に送れないものも入る
+    pub kept: Vec<Kept>,
 }
 
 /// `decisions` の行。`reason` は、文章のID
@@ -514,6 +516,14 @@ fn adopt(
             ..own.clone()
         })
     }));
+    // 置き換える知識の根拠は、案を出した後に足されたものも含めて、すべて引き継ぐ。送れないものがあっても、示さない
+    let given = own.evidence.iter();
+    let mut given: BTreeSet<_> = given.map(|own| (own.to.to_string(), own.role)).collect();
+    for own in &read.kept {
+        if given.insert((own.to.to_string(), own.role)) {
+            changes.extend(copy_evidence(ids, to, own));
+        }
+    }
     changes.extend(relate(ids, to, None, &own.relations)?);
     let replaces = own.replaces.iter().map(|own| (Relation::Supersedes, *own));
     changes.extend(relate(ids, to, None, &replaces.collect::<Vec<_>>())?);

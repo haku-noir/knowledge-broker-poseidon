@@ -95,6 +95,11 @@ impl Obj {
         Self::whole(Kind::Entry, id)
     }
 
+    /// 別の値を持つ文章
+    pub fn text(id: Ulid) -> Self {
+        Self::whole(Kind::Text, id)
+    }
+
     /// 版かTurnごとに分かれない種類のもの
     fn whole(kind: Kind, id: Ulid) -> Self {
         let part = None;

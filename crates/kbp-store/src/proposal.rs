@@ -364,10 +364,15 @@ pub(crate) fn adoption(view: &View, own: Ulid) -> Result<Option<Adoption>, Store
         return Ok(None);
     };
     let saved = version(view.tx, object(own, now.version)?)?;
+    let mut kept = Vec::new();
+    for own in &saved.own.replaces {
+        kept.extend(knowledge::kept(view.tx, own.id())?);
+    }
     Ok(Some(Adoption {
         now,
         seen: view.look(&saved.own, true)?,
         around: around(view.tx, &saved.own)?,
+        kept,
         saved,
     }))
 }

@@ -508,12 +508,65 @@ pub(crate) fn first() -> Scope {
 }
 
 /// 別の値を持つ文章。その文章だけを伏せられる
-fn apart(id: Ulid, field: Field, body: String, new: New) -> Option<[Change; 2]> {
-    let obj = Obj::new(Kind::Text, id, None)?;
-    Some([
+fn apart(id: Ulid, field: Field, body: String, new: New) -> [Change; 2] {
+    let obj = Obj::text(id);
+    [
         text(id, obj, field, body),
         Change::Create([(obj, new)].into()),
-    ])
+    ]
+}
+
+/// 別の値を持つ文章を、値とつながりごと、新しい文章に写す。元の文章の今の値になり、元が後から厳しくなれば伝わる。
+/// 写すだけで何も書いていないので、会話の値は合わせない
+pub fn copy_text(
+    ids: &mut dyn FnMut() -> Ulid,
+    field: Field,
+    from: &Worded,
+) -> (Ulid, [Change; 2]) {
+    let new = New {
+        own: Scope::OPEN,
+        conversation: Conversation::NoFile,
+        basis: [Basis::one(Obj::text(from.id))].into(),
+    };
+    let id = ids();
+    (id, apart(id, field, from.body.clone(), new))
+}
+
+/// もうある根拠の中身。抜粋と補足は、元の文章のIDと一緒に持つ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub to: Ref,
+    pub role: Proof,
+    pub depth: Depth,
+    pub excerpt: Option<Worded>,
+    pub note: Option<Worded>,
+}
+
+/// もうある根拠を、新しいIDで、知識 `of` の根拠として写す
+pub fn copy_evidence(ids: &mut dyn FnMut() -> Ulid, of: Obj, own: &Kept) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let mut copy = |field, own: &Option<Worded>| {
+        own.as_ref().map(|own| {
+            let (id, more) = copy_text(ids, field, own);
+            changes.extend(more);
+            id
+        })
+    };
+    let excerpt = copy(Field::Excerpt, &own.excerpt);
+    let note = copy(Field::Note, &own.note);
+    let to = worded(ids, &own.to);
+    let words = to.words().into_iter();
+    changes.extend(words.map(|own| text(own.id, of, Field::Reference, own.body)));
+    changes.push(Change::Evidence(Evidence {
+        id: ids(),
+        knowledge: of.id(),
+        to,
+        role: own.role,
+        depth: own.depth,
+        excerpt,
+        note,
+    }));
+    changes
 }
 
 /// 根拠を足す。`of` は、知識の今の版。`now` は、新しく作る知識なら `None`。知識の値は変わらない
@@ -578,7 +631,7 @@ pub(crate) fn evidence(
         let mut put = |field, body: &String, new| -> Result<Ulid, Reject> {
             let body = check(secret_checked, Place::Part(field, at), body.clone())?;
             let id = ids();
-            changes.extend(apart(id, field, body, new).into_iter().flatten());
+            changes.extend(apart(id, field, body, new));
             Ok(id)
         };
         let new = |basis, conversation| New {
@@ -648,8 +701,7 @@ pub(crate) fn reason(
         basis: Vec::new(),
     };
     let id = ids();
-    let own = apart(id, Field::Reason, body, new);
-    Ok((id, own.into_iter().flatten().collect()))
+    Ok((id, apart(id, Field::Reason, body, new).into()))
 }
 
 /// 足す関係の誤りのすべて。`of` は、関係を持つ知識。`held` は、今ある関係
