@@ -1,5 +1,5 @@
-//! 約束の例（`contracts/kbp-io/examples/`）を、そのまま呼んで比べる。WMHの要る `init.ok` は、
-//! `stand_in.rs` で比べる。
+//! 約束の例（`contracts/kbp-io/examples/`）を、そのまま呼んで比べる。WMHの要る `init.ok`、`init.admin-unknown`、
+//! `init.automation-is-agent` は、`stand_in.rs` で比べる。
 
 mod common;
 

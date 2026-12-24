@@ -11,14 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use common::example::{example, replaced, same};
-use common::world::{ADMIN, AGENT, AUTOMATION};
+use common::example::{example, replaced, same, same_with_file};
+use common::world::{ADMIN, AGENT, AUTOMATION, read_from_peer};
 use common::{Caller, OWNER, Place};
 use serde_json::{Value, json};
 
 /// 代役も知らない
 const UNKNOWN: &str = "wmh:actor/01QAP34GT0EBFWZC64E2P2AQ6Y";
 const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
+const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
 /// 代役の返事のどこかに入れる、断る文に出てはいけない文字
 const SECRET: &str = "代役の中身";
 
@@ -31,10 +32,11 @@ fn main() -> ExitCode {
     if std::env::args().any(|own| own == "--list") {
         return ExitCode::SUCCESS;
     }
-    let tests: [fn(); 9] = [
+    let tests: [fn(); 10] = [
         a_change_asks_for_the_actor_as_it_is_now,
         without_wmh_only_remembered_actors_change_anything,
         init_matches_the_example,
+        actors_wmh_does_not_confirm_match_the_examples,
         an_actor_wmh_will_not_accept_is_told_from_no_answer,
         a_wmh_actor_is_added_only_when_the_kind_is_known,
         names_are_linked_one_to_one,
@@ -305,15 +307,37 @@ fn init_matches_the_example() {
     assert_eq!(same(&place.with(&[]), &own), first);
 }
 
+/// 約束の例。WMHにいない担当、終えた担当、尋ねられない間の担当
+fn actors_wmh_does_not_confirm_match_the_examples() {
+    let place = Place::new();
+    let own = with_stand_in(&place, "");
+    let ours = place.path("ours").replace('\\', "/");
+    for name in ["init.admin-unknown", "init.automation-is-agent"] {
+        same(&own, &replaced(&example(name), &[("D:/cosmos", &ours)]));
+        assert!(!place.dir.join("ours").exists());
+    }
+    own.ok("init", &INIT, None);
+    read_from_peer(&place, TURN, None);
+    // 担当を覚えてから、尋ねられなくする
+    capturing(&own, AGENT).ok("capture", &[], Some(BODY));
+    set_mode(&place, "refused");
+    let got = same_with_file(&own, &example("capture.actor-remembered"));
+    assert_eq!(got["warnings"][0]["code"], "stale_source");
+    same(&own, &example("capture.actor-unverified"));
+    set_mode(&place, "");
+    same(&own, &example("capture.actor-unknown"));
+    set_mode(&place, &format!("retired {AGENT}"));
+    same(&own, &example("capture.actor-retired"));
+}
+
 fn set_mode(place: &Place, mode: &str) {
     fs::write(place.dir.join("bin/mode"), mode).unwrap();
 }
 
 /// 例の投入を、担当 `actor` のエージェントが行う呼び出し
 fn capturing<'a>(own: &Caller<'a>, actor: &str) -> Caller<'a> {
-    let turn = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
     let own = own.clone().set("KBP_ACTOR", actor);
-    own.set("KBP_FOR", "ai:claude").set("KBP_SOURCE", turn)
+    own.set("KBP_FOR", "ai:claude").set("KBP_SOURCE", TURN)
 }
 
 const BODY: &str = r#"{"body": "回転した写真で、日付が読めないことがある。"}"#;
