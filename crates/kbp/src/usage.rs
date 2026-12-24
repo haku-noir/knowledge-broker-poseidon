@@ -112,6 +112,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "proposal" => ("変更案", ""),
         "entries" => ("投入", ""),
         "marked" => ("知識", ""),
+        "changed" => ("投入か資料か知識か変更案", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通
         "json" => ("", "標準出力に、JSONを一つだけ返す"),

@@ -23,6 +23,7 @@ pub mod reason;
 pub mod refs;
 pub mod restore;
 pub mod review;
+pub mod scope;
 mod secrets;
 pub mod setup;
 pub mod visibility;

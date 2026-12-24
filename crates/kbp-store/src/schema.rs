@@ -679,7 +679,7 @@ CREATE TABLE scope_changes(
   their_before TEXT,
   their_after  TEXT,
   cause        TEXT NOT NULL CHECK (cause IN
-               ('reread', 'resync', 'tighten', 'derived', 'restore')),
+               ('reread', 'resync', 'tighten', 'derived', 'restore', 'loosen')),
   root         TEXT REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   reason       TEXT REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (op_id, key)

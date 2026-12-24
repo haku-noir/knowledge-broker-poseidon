@@ -10,6 +10,7 @@ mod proposal;
 mod read;
 mod review;
 mod source;
+mod visibility;
 mod written;
 
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
@@ -273,6 +274,15 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(mark::clear),
         texts: &["kind", "reason"],
         target: Some(mark::MARKED),
+        ..PLAIN
+    },
+    Operation {
+        name: "visibility",
+        about: "公開範囲を厳しくする。元にしたものへも伝わる。知識の版を省くと、すべての版に効く。知識のほかは、人なら緩められる",
+        run: Run::Change(visibility::visibility),
+        texts: &["ai", "external", "reason"],
+        target: Some(visibility::CHANGED),
+        many: true,
         ..PLAIN
     },
     Operation {

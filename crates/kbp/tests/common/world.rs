@@ -248,6 +248,12 @@ pub fn deny_codex(place: &Place, by: &str, own: &str) {
     change(place, by, Change::Tighten { to, reason: None });
 }
 
+/// 人が、すべてのAIに送れるように緩める
+pub fn loosen(place: &Place, own: &str) {
+    let to = [(Obj::parse(own).unwrap(), Scope::OPEN)].into();
+    change(place, ADMIN, Change::Loosen { to, reason: None });
+}
+
 /// 相手の記録の値を、読んだものとして覚える。`denied` には送れない
 pub fn read_from_peer(place: &Place, obj: &str, denied: Option<&str>) {
     let (store, obj) = (store(place), Obj::parse(obj).unwrap());

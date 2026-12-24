@@ -140,12 +140,11 @@ pub fn rows_of(conn: &Connection, sql: &str) -> Vec<String> {
     rows.map(Result::unwrap).collect()
 }
 
-/// 人が緩めた形。緩める操作は、まだない
+/// 人が緩める
 pub fn loosen(root: &Path, obj: Obj, to: &Scope) {
-    let sql = "UPDATE scopes SET ai = ?2, external = ?3 WHERE key = ?1";
-    let ai = crate::value::ai_text(&to.ai);
-    let row = (obj.to_string(), ai, to.external.name());
-    assert_eq!(raw(root).execute(sql, row), Ok(1));
+    let (to, reason) = ([(obj, to.clone())].into(), None);
+    let loosen = Change::Loosen { to, reason };
+    applied(change(&patient(root), fresh(), vec![loosen]));
 }
 
 /// 報告Rと文書Dから知識K、Kから変更案Pを書いた。Kは先にclaudeが不可で、Pは人が緩めてある
@@ -185,7 +184,7 @@ fn kbp_10_a_denial_passes_an_already_denied_item() {
     assert_eq!(now(&store, p), Some(deny(&["claude"])));
     assert_eq!(now(&store, k), Some(deny(&["claude"])));
     let kept = "SELECT concat_ws(' ', key, cause, root, before, after, their_before, their_after)
-                FROM scope_changes ORDER BY key";
+                FROM scope_changes WHERE cause <> 'loosen' ORDER BY key";
     let [was, is] = [&[][..], &["claude"]].map(|names| crate::value::scope_text(&deny(names)));
     let expected = [
         format!("{p} derived {r} {was} {is}"),
@@ -971,7 +970,8 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
             4 if !own.is_empty() => {
                 let obj = own[roll(own.len() as u32) as usize];
                 loosen(root, obj, &deny(&[]));
-                world.items.get_mut(&obj).unwrap().0 = deny(&[]);
+                let was = std::mem::replace(&mut world.items.get_mut(&obj).unwrap().0, deny(&[]));
+                changed.extend((was != deny(&[])).then_some(obj));
             }
             kind => {
                 let peer = kind < 8 || own.is_empty();

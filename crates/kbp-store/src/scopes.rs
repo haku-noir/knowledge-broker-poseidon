@@ -317,6 +317,16 @@ impl<'a> Values<'a> {
         changed.map(|(obj, _)| *obj).collect()
     }
 
+    /// 変わったものの、操作の前の値
+    pub(crate) fn before(&self, own: Obj) -> Option<&Scope> {
+        self.touched.get(&own).map(|(before, _)| &before.value)
+    }
+
+    /// 伝わったのではなく、直に変えたか
+    pub(crate) fn is_direct(&self, own: Obj) -> bool {
+        self.causes.contains_key(&own)
+    }
+
     /// KBPのものを、値と元を付けて作る
     pub(crate) fn create(&mut self, new: &BTreeMap<Obj, New>) -> Result<(), ChangeError> {
         for (obj, own) in values(self.tx, new)? {
@@ -355,6 +365,29 @@ impl<'a> Values<'a> {
             all,
             items.map(|(obj, own)| (obj, Saved::own(own))).collect(),
         )
+    }
+
+    /// KBPのものを、人が決めた値に緩める。値を緩めるのは、ここと、相手の側で緩んだ記録の読み直しだけ。元にしたものへも、控えの
+    /// 後の記録へも、伝えない
+    pub(crate) fn loosen(
+        &mut self,
+        to: &BTreeMap<Obj, Scope>,
+        reason: Option<Ulid>,
+    ) -> Result<(), StoreError> {
+        let (mut all, mut after) = (BTreeMap::new(), BTreeMap::new());
+        for (obj, to) in to {
+            let now = row(self.tx, *obj)?.filter(|own| own.peer.is_none());
+            let now = now.ok_or_else(|| internal("KBPのものではない対象"))?;
+            let to = now.value.loosened_by_person(to.clone());
+            let to = to.map_err(|_| internal("今より厳しい所のある値に、緩めようとした"))?;
+            if to != now.value {
+                let reason = reason.map(|id| id.to_string());
+                self.causes.insert(*obj, ("loosen", reason));
+            }
+            after.insert(*obj, Saved::own(to));
+            all.insert(*obj, now);
+        }
+        self.save(all, after)
     }
 
     /// 読んだ値を取り込み、元にしたすべてへ伝える。尋ね直す対象を返す

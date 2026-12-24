@@ -41,6 +41,7 @@ names! {
         Review = "review",
         MarkAdd = "mark add",
         MarkClear = "mark clear",
+        Visibility = "visibility",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -174,6 +175,11 @@ pub enum Change {
     /// KBPのものを厳しくし、元にしたすべてへ伝える。渡した値を、今の値に合わせる。伝える範囲は、
     /// 保存の側が決める。`reason` は、文章のID。相手の記録の読み直しは、ここには混ぜられない
     Tighten {
+        to: BTreeMap<Obj, Scope>,
+        reason: Option<Ulid>,
+    },
+    /// KBPのものを、人が決めた値に緩める。元にしたものへは伝えない
+    Loosen {
         to: BTreeMap<Obj, Scope>,
         reason: Option<Ulid>,
     },

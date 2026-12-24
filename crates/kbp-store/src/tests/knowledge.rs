@@ -326,7 +326,7 @@ fn kbp_10_a_denial_reaches_versions_entries_and_excerpts() {
     let agy = tighten([(one, deny(&["agy"]))]);
     applied(super::scopes::change(&store, fresh(), agy));
     assert_eq!(now(&store, two), Some(deny(&["agy", "codex"])));
-    assert_eq!(rev(&root, one), 4);
+    assert_eq!(rev(&root, one), 5);
 }
 
 /// 一つの操作で、版、根拠、関係、有効性をまとめて変えても、番号は1つだけ上がる

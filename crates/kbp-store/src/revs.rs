@@ -89,25 +89,7 @@ impl Revised {
                 self.changed(obj.kind(), obj.id());
                 continue;
             }
-            let sql = "SELECT knowledge, NULL, NULL FROM evidence
-                         WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-                       UNION SELECT knowledge, NULL, NULL FROM review_marks
-                         WHERE reason = ?1 OR cleared_reason = ?1
-                       UNION SELECT NULL, id, NULL FROM proposal_evidence
-                         WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-                       UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1
-                       UNION SELECT NULL, proposal, NULL FROM decision_reviews AS r
-                         JOIN decisions ON decisions.id = decision WHERE r.reason = ?1
-                       UNION SELECT NULL, NULL, entry FROM entry_results WHERE reason = ?1";
-            let mut found = tx.prepare_cached(sql)?;
-            let mut rows = found.query([obj.id().to_string()])?;
-            while let Some(row) = rows.next()? {
-                let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Entry];
-                for (at, kind) in kinds.into_iter().enumerate() {
-                    self.changed
-                        .extend(id_or_none(row, at)?.map(|id| (kind, id)));
-                }
-            }
+            self.changed.extend(holders(tx, obj.id())?);
         }
         for (own @ (kind, id), end) in &self.states {
             let before = match kind {
@@ -165,6 +147,30 @@ impl Revised {
         }
         Ok(())
     }
+}
+
+/// 別の値を持つ文章（抜粋、補足、理由）を持つ対象
+pub(crate) fn holders(conn: &Connection, text: Ulid) -> Result<Vec<(Kind, Ulid)>, StoreError> {
+    let sql = "SELECT knowledge, NULL, NULL FROM evidence
+                 WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+               UNION SELECT knowledge, NULL, NULL FROM review_marks
+                 WHERE reason = ?1 OR cleared_reason = ?1
+               UNION SELECT NULL, id, NULL FROM proposal_evidence
+                 WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+               UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1
+               UNION SELECT NULL, proposal, NULL FROM decision_reviews AS r
+                 JOIN decisions ON decisions.id = decision WHERE r.reason = ?1
+               UNION SELECT NULL, NULL, entry FROM entry_results WHERE reason = ?1";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([text.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Entry];
+        for (at, kind) in kinds.into_iter().enumerate() {
+            all.extend(id_or_none(row, at)?.map(|id| (kind, id)));
+        }
+    }
+    Ok(all)
 }
 
 /// 対象の今の更新番号

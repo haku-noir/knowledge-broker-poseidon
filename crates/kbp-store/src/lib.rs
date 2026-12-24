@@ -27,6 +27,7 @@ mod scopes;
 mod store;
 mod value;
 mod view;
+mod visible;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]

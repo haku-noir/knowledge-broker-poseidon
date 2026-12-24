@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin, Standing};
 use kbp_rules::change::{
-    Change, Channel, EventKind, Field, Item, NewText, Outcome, Request, Source, State, Stricter,
+    Change, Channel, EventKind, Field, Item, NewText, Operation, Outcome, Request, Source, State,
+    Stricter,
 };
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Proof, Relation};
@@ -26,7 +27,7 @@ use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError, knowledge, mark, proposal};
+use crate::{CosmosFile, Shown, StoreError, knowledge, mark, proposal, visible};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,7 +39,7 @@ pub struct Reply {
     pub left: Vec<(Obj, Vec<Left>)>,
     /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
     pub cited: Vec<Option<Shown>>,
-    /// 読む相手に送れないので、`items` から省いた投入の件数。残さない
+    /// 読む相手に送れないので、`items` から省いた件数。残すのは `visibility` だけで、ほかでは、返すたびに数える
     pub withheld: usize,
     /// `init` が、`cosmos.toml` にしたこと
     pub settings: Option<CosmosFile>,
@@ -317,6 +318,7 @@ pub(crate) fn apply(
                 Ok(())
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),
+            Change::Loosen { to, reason } => values.loosen(to, *reason),
             Change::Text(own) => write_words(tx, own, request.op),
             Change::Entry { id, body } => {
                 revised.made(Kind::Entry, *id);
@@ -480,6 +482,10 @@ pub(crate) fn apply(
     let changed = marked.iter().copied();
     changed.for_each(|own| revised.changed(Kind::Knowledge, own));
     revised.settle(tx, &op, values.own())?;
+    if request.operation == Operation::Visibility {
+        let reader = request.given.named()?.reader;
+        visible::complete(tx, &reader, &values, &mut reply)?;
+    }
     // 印だけが付いた知識も、変わったものとして返す
     for own in marked {
         if !reply.items.iter().any(|item| item.obj.id() == own) {
@@ -636,7 +642,7 @@ pub(crate) fn reply_text(reply: &Reply) -> String {
         json!([obj.to_string(), all])
     });
     json!({"items": items, "left": left.collect::<Vec<_>>(), "settings": reply.settings.map(settings_name),
-           "stricter": stricter.collect::<Vec<_>>()})
+           "stricter": stricter.collect::<Vec<_>>(), "withheld": reply.withheld})
     .to_string()
 }
 
@@ -682,6 +688,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         stricter: all.map(stricter).collect::<Option<_>>()?,
         left: lefts.collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
+        withheld: value["withheld"].as_u64().unwrap_or(0).try_into().ok()?,
         ..Reply::default()
     })
 }

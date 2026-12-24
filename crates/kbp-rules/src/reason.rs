@@ -60,8 +60,12 @@ reasons! {
     NoMaterial,
     /// 見ていた版が、今の版ではない
     MaterialChanged,
-    /// 前の版より緩い値で改訂できるのは、人だけ
+    /// 緩い値で資料を改訂するか、知識のほかを緩められるのは、人だけ
     LoosenNeedsPerson,
+    /// 同じく、知識を緩めようとした。変更案なら出せる
+    AskToLoosen,
+    /// 人が、変更案によらずに知識を緩めようとした
+    LoosenKnowledge,
     /// 知識の必須の項目がない。どれかは [`Reject::missing`]
     Lacking,
     /// 知識か根拠の文章が空か、長すぎるか、1行ではない
@@ -258,7 +262,17 @@ impl Reason {
             Self::LoosenNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "前の版より公開範囲を緩められるのは、人が本人として行うときだけ",
+                "公開範囲を緩められるのは、人が本人として行うときだけ",
+            ),
+            Self::AskToLoosen => (
+                NeedsPerson,
+                Some(7),
+                "公開範囲を緩められるのは、人が本人として行うときだけ。変更案で尋ねる",
+            ),
+            Self::LoosenKnowledge => (
+                Blocked,
+                Some(7),
+                "知識の公開範囲を緩めるときは、変更案で理由を残す",
             ),
             Self::Lacking => (InvalidInput, None, "必須の項目がない"),
             Self::BadKnowledge => (

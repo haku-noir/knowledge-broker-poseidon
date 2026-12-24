@@ -1,0 +1,125 @@
+//! `visibility` の、指した対象を読む所と、返事に並べるもの。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kbp_rules::change::{Item, State};
+use kbp_rules::ids::Ulid;
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::scope::Pointed;
+use kbp_rules::visibility::Reader;
+use rusqlite::Connection;
+
+use crate::change::broken;
+use crate::scopes::{self, Values};
+use crate::{Reply, StoreError, entry, knowledge, mark, material, proposal, revs};
+
+/// 今の版。版のない種類なら、そのもの。なければ `None`
+fn current(conn: &Connection, kind: Kind, id: Ulid) -> Result<Option<Obj>, StoreError> {
+    let newest = match kind {
+        Kind::Knowledge => knowledge::newest(conn, id)?,
+        Kind::Proposal => proposal::newest(conn, id)?,
+        Kind::Source => material::newest(conn, id)?,
+        _ => None,
+    };
+    Ok(Obj::new(kind, id, newest))
+}
+
+/// 返事に出す状態。操作の行がまだないこともあるので、状態だけを読む
+fn state(conn: &Connection, own: Obj) -> Result<Option<State>, StoreError> {
+    match own.kind() {
+        Kind::Knowledge => mark::beside(conn, own.id()).map(|own| own.state),
+        Kind::Proposal => proposal::state(conn, own.id()),
+        Kind::Entry => entry::state(conn, own.id()),
+        Kind::Source => Ok(Some(State::Available)),
+        _ => Ok(None),
+    }
+}
+
+/// 指した対象の、今の値。知識の版を省けば、すべての版。ないか、失われていれば `None`
+pub(crate) fn pointed(
+    conn: &Connection,
+    kind: Kind,
+    id: Ulid,
+    version: Option<u64>,
+) -> Result<Option<Pointed>, StoreError> {
+    let head = match version {
+        Some(_) => Obj::new(kind, id, version),
+        None => current(conn, kind, id)?,
+    };
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let all: BTreeMap<_, _> = match (kind, version) {
+        (Kind::Knowledge, None) => {
+            let all = scopes::values_of(conn, &format!("{}/{id}", kind.name()))?;
+            all.into_iter().collect()
+        }
+        _ => {
+            let own = scopes::value(conn, head)?;
+            own.into_iter().map(|own| (head, own)).collect()
+        }
+    };
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let state = state(conn, head)?.ok_or_else(broken)?;
+    Ok(Some(Pointed { head, state, all }))
+}
+
+/// 指した対象の後に、値の変わったものを、参照の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
+/// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
+///
+/// 送れるかは、変わる前の値で決め、送れないものは件数にする。返事と一緒に残すので、送り直しでも同じになる
+pub(crate) fn complete(
+    conn: &Connection,
+    reader: &Reader,
+    values: &Values,
+    reply: &mut Reply,
+) -> Result<(), StoreError> {
+    let heads: BTreeSet<Obj> = reply.items.iter().map(|own| own.obj).collect();
+    let whole = |all: &BTreeSet<Obj>, own: Obj| {
+        let mut all = all.iter();
+        all.any(|one| (one.kind(), one.id()) == (own.kind(), own.id()))
+    };
+    let (texts, changed): (Vec<_>, Vec<_>) = values
+        .own()
+        .into_iter()
+        .partition(|own| own.kind() == Kind::Text);
+    let mut more = BTreeSet::new();
+    for own in changed {
+        let within = own.kind() == Kind::Knowledge && values.is_direct(own) && whole(&heads, own);
+        if own.kind() == Kind::Proposal {
+            more.extend(current(conn, own.kind(), own.id())?);
+        } else if !within {
+            more.insert(own);
+        }
+    }
+    for text in texts {
+        for (kind, id) in revs::holders(conn, text.id())? {
+            let own = current(conn, kind, id)?.ok_or_else(broken)?;
+            if !whole(&heads, own) && !whole(&more, own) {
+                more.insert(own);
+            }
+        }
+    }
+    for own in &mut reply.items {
+        own.ai = scopes::value(conn, own.obj)?.map(|own| own.ai);
+        own.rev = revs::rev(conn, own.obj)?;
+    }
+    for obj in more.difference(&heads) {
+        let now = scopes::value(conn, *obj)?.ok_or_else(broken)?;
+        if !values.before(*obj).unwrap_or(&now).ai.readable_by(reader) {
+            reply.withheld += 1;
+            continue;
+        }
+        reply.items.push(Item {
+            obj: *obj,
+            state: state(conn, *obj)?,
+            rev: revs::rev(conn, *obj)?,
+            made: false,
+            ai: Some(now.ai),
+            restored_from: None,
+        });
+    }
+    Ok(())
+}

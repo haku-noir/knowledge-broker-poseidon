@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{EventKind, Outcome, Request, State};
+use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
@@ -19,6 +19,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Edge};
 use kbp_rules::reason::Reason;
 use kbp_rules::review::Recorded;
+use kbp_rules::scope::Pointed;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
 use kbp_rules::written::{Basis, New, Written};
@@ -100,6 +101,16 @@ impl Now<'_> {
     /// 印を付けるか消す知識。なければ `None`
     pub fn marked(&self, id: Ulid) -> Result<Option<Marked>, StoreError> {
         self.view().marked(id)
+    }
+
+    /// 公開範囲を変える対象。ないか、失われていれば `None`
+    pub fn pointed(
+        &self,
+        kind: Kind,
+        id: Ulid,
+        version: Option<u64>,
+    ) -> Result<Option<Pointed>, StoreError> {
+        crate::visible::pointed(self.tx, kind, id, version)
     }
 
     /// 今ある前提、一般化、置き換え
@@ -247,7 +258,9 @@ impl Store {
                 reader: &reader,
             };
             if let Some(mut reply) = seen(tx, request.op, &key)? {
-                view.cite(&mut reply)?;
+                if request.operation != Operation::Visibility {
+                    view.cite(&mut reply)?;
+                }
                 return Ok((Done::Replayed(reply), Tightened::new()));
             }
             let mut outcome = actors.begin(&caller, request)?;
@@ -260,7 +273,10 @@ impl Store {
             #[cfg(test)]
             crate::stop::at("change:decided");
             let (mut reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
-            view.cite(&mut reply)?;
+            // 送れるかは、変わる前の値で、もう決めてある
+            if request.operation != Operation::Visibility {
+                view.cite(&mut reply)?;
+            }
             Ok((Done::Applied(reply), tightened))
         };
         let (done, warnings) = match request.dry_run {

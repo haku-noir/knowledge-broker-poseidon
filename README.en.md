@@ -31,6 +31,7 @@ kbp evidence add <knowledge@current version> --ref <reference> --role support --
 kbp inbox --as "name:<your name>" --for human
 kbp mark add <knowledge> --reason "<why>" --as "name:<your name>"
 kbp mark clear <knowledge> --reason "<why>" --as "name:<your name>"
+kbp visibility <entry, source, knowledge or proposal>... --ai allow,codex=deny --reason "<why>" --as "name:<your name>" --for human
 kbp show <entry, source, knowledge or proposal>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -60,6 +61,8 @@ The person checks these records with `review --input <file>`, where the file hol
 `inbox` lists what waits for you: proposals only a person can accept, and decisions recorded in your name that you have not checked. Each item is at most 2 KB, so long text is cut with "…"; `proposal show` has all of it.
 
 Review marks show that knowledge needs another look. Adding counter-evidence (`counter`) or a conflict between two pieces of knowledge (`conflict`) marks it automatically, and `mark add` lets anyone mark it with a reason (`manual`). `show` lists the kinds in `marks`, and the reason, who and when in `mark_notes`. `mark clear` removes them, all or one `--kind`; revising the knowledge does not.
+
+`visibility` makes `--ai` (which AI providers may read it) and `--external` stricter. Anyone can do this, and the reason is optional. The change also reaches everything written from it, and the reply lists what changed. Without a version, it covers every version of the knowledge. A person (`--for human`) can loosen an entry, a source or a proposal; only the one named becomes looser.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`) and proposals (`kbp:proposal/<id>`); without a version, the current one. `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 
