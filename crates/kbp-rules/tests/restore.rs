@@ -130,8 +130,6 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
     given.later = None;
     let own = plan(&given).unwrap();
     assert_eq!((own.unknown.len(), own.floor), (4, 2_592_000));
-    given.limit = u32::MAX - 1;
-    assert_eq!(plan(&given), Err(Reason::NumbersRunOut));
 
     // 今のDBにすべてあれば、記録がなくても足りる
     given.current = Some(contents(deny(&["agy"]), &items, 7));
@@ -168,8 +166,8 @@ fn nothing_left(limit: u32, made: u64, now: u64) -> Given {
     }
 }
 
-/// KBP-33。番号の始まりは、2026年からの時刻で決まり、引き継いだ上限と、約束の「上限から、日数に1を足した数の10万倍」を
-/// 下回らない。時計が控えか2026年より前なら決められない。今のDBか記録で確かめられれば、時計によらない
+/// KBP-33。番号の始まりは、引き継いだ上限と、2026年からの経過秒の10倍の、大きい方。時計が控えか2026年より前なら
+/// 決められない。今のDBか記録で確かめられれば、時計によらない
 #[test]
 fn kbp_33_the_start_comes_from_the_clock() {
     let start = |limit, passed| {
@@ -177,11 +175,13 @@ fn kbp_33_the_start_comes_from_the_clock() {
         plan(&given).map(|own| own.floor)
     };
     for (limit, passed, expected) in [
-        (1000, 0, 101_000),
+        (1000, 0, 1000),
+        (1000, 100_099, 1000),
+        (1000, 100_100, 1001),
         (1000, DAY - 1, 863_999),
         (1000, DAY, 864_000),
         (1000, 400 * DAY, 345_600_000),
-        (400_000_000, 400 * DAY, 440_100_000),
+        (400_000_000, 400 * DAY, 400_000_000),
     ] {
         assert_eq!(start(limit, passed), Ok(expected), "{limit} {passed}");
     }
@@ -209,34 +209,36 @@ fn use_one(floor: u32, limit: u32, now: u64, used: &mut Vec<u32>) -> Copied {
 }
 
 /// KBP-33。日時の違う二つの写しと、手元の控えから、3回まで戻すすべての順で、同じ番号を二度使わない。手元の
-/// 上限が残るときと、残らないときがある
+/// 上限が残るときと、残らないときがある。続けて短い間に戻す場合も同じ
 #[test]
 fn kbp_33_no_order_of_restores_uses_a_number_twice() {
     let old = START + 100 * DAY;
     let copies: [Copied; 2] = [(1000, old), (1400, old + 9 * DAY)];
-    let run = |step: u64, start: &dyn Fn(u32, u64, u64) -> u32| {
-        for order in 0..6_u32.pow(3) {
+    // `choices` は、下の `choice` のうち、試すもの
+    let run = |step: u64, choices: &[usize]| {
+        let count = choices.len();
+        for order in 0..count.pow(3) {
             let (mut used, mut now) = (vec![], old + 10 * DAY);
             let mut ours = use_one(700, 1400, now, &mut used);
             for at in 0..3 {
                 now += step;
                 // どれから戻すかと、手元の上限が残るか
-                let choice = order / 6_u32.pow(at) % 6;
-                let (limit, made) = *copies.get(choice as usize / 2).unwrap_or(&ours);
+                let choice = choices[order / count.pow(at) % count];
+                let (limit, made) = *copies.get(choice / 2).unwrap_or(&ours);
                 let left = if choice % 2 == 1 { ours.0 } else { 0 };
-                let floor = start(limit.max(left), made, now);
+                let given = nothing_left(limit.max(left), made, now);
+                let floor = plan(&given).unwrap().floor;
                 ours = use_one(floor, limit.max(left), now, &mut used);
             }
             assert!(used.is_sorted_by(|a, b| a < b), "{order} {used:?}");
         }
     };
-    // 約束の式を使う間は、一度に「日数に1を足した数の10万倍」まで進む。時刻の分が追いつくのは、控えを作って
-    // から19日までなら、3日より前
-    let promised = |limit, made, now| plan(&nothing_left(limit, made, now)).unwrap().floor;
-    run(3 * DAY, &promised);
-    // 約束の式が変われば、上限が1000ずつ進む分だけでよい
-    let clock = |limit, _, now| u32::try_from(by_clock(limit, Time(now)).unwrap()).unwrap();
-    run(200_000, &clock);
+    // 手元の上限が残れば、戻すたびに1000進む。時刻の分がそれに追いつくのは、100秒の後
+    for step in [101_000, 3 * DAY] {
+        run(step, &[0, 1, 2, 3, 4, 5]);
+    }
+    // 写しのほかに何も残らなければ、もっと短くてよい
+    run(1000, &[0, 2]);
 }
 
 /// KBP-34。今のDBが古く、その後の行が分からなければ、今のDBにあるものも確かめられない
@@ -249,7 +251,7 @@ fn kbp_34_a_doubtful_database_confirms_nothing() {
     let own = plan(&given).unwrap();
     assert_eq!(
         (own.unknown.len(), own.carried, own.floor),
-        (2, false, 101_000)
+        (2, false, 1000)
     );
     assert_eq!(own.values[&knowledge(1)].ours, deny(&["codex"]));
     // 控えの後の行がすべてあれば、足りる

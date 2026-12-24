@@ -282,8 +282,6 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    /// 写しのほかをすべて失った後に、確かめられないまま戻した回数
-    skips: u64,
     counts: [usize; 13],
 }
 
@@ -427,6 +425,8 @@ impl Truth {
         late: bool,
         why: &str,
     ) {
+        // 番号が進むのは、平均で1秒に10まで。一度戻すと、途中で落ちた分も入れて、上限が2000まで進む
+        LATER.set(LATER.get() + 210_000);
         let (store, op) = (patient(root), fresh());
         let readable = store.position().is_ok() && dump_or_none(&store).is_some();
         // 読めないDBのファイルは、開いたままだと移せない
@@ -573,7 +573,6 @@ impl Truth {
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
-            self.skips += 1;
         }
         self.counts[2 + usize::from(readable)] += 1;
         // 読めないまま、使える記録もなければ、新しく始まる
@@ -1195,7 +1194,7 @@ fn kbp_33_copies_made_at_different_times_share_one_scale() {
     let mut last = 0;
     for (at, own) in [0, 1, 0].into_iter().enumerate() {
         let _ = fs::remove_dir_all(folder(&place));
-        let time = start + at as u64 * 4 * 3_600_000;
+        let time = start + at as u64 * 1000;
         restore_at(&store, time, Which::File(&copies[own].path), true).unwrap();
         let now = revised_knowledge(&store, k, &written).items[0].obj;
         assert!(now.part().unwrap() > last, "{at}: {now} {last}");
@@ -1728,7 +1727,6 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
         stale: false,
         doubtful: false,
         swapped: false,
-        skips: 0,
         counts: [0; 13],
     };
     let mut writable = true;
@@ -1927,10 +1925,6 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                 // DBも、控えの場所のものも失い、どれかの写しから戻す
                 held = None;
                 fs::remove_dir_all(folder(root)).unwrap();
-                // 約束の式を使う間は、確かめられないまま戻すたびに「日数に1を足した数の10万倍」まで進む。時刻の
-                // 分が追いつくまでの時間を空ける
-                let days = LATER.get() / 86_400_000 + 2;
-                LATER.set(LATER.get() + 60_000 + truth.skips * days * 3 * 3_600_000);
                 truth.epoch += 1;
                 truth.old = None;
                 truth
@@ -1938,7 +1932,6 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                     .retain(|own| !own.own.path.starts_with(folder(root)));
                 let at = roll(truth.shots.len() as u32) as usize;
                 truth.restore(root, at, None, false, &why);
-                truth.skips = 1;
                 // 前に戻した後の番号とも重ならない
                 for number in 1..4 {
                     let made =

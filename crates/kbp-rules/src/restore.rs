@@ -123,21 +123,13 @@ pub struct Plan {
     pub unknown_texts: Vec<Ulid>,
 }
 
-/// 引き継いだ上限と、時刻から決まる番号の、大きい方。控えを作った日時からの差で決めると、日時の違う控えを
-/// 順に使ったときに、番号が前へ戻る（KBP-33）
-pub fn by_clock(limit: u32, now: Time) -> Option<u64> {
-    let passed = now.0.checked_sub(START)?;
-    Some(u64::from(limit).max(passed / (1000 / PER_SECOND)))
-}
-
-/// 記録で確かめられないときの、番号の始まり
+/// 記録で確かめられないときの、番号の始まり。引き継いだ上限と、時刻から決まる番号の、大きい方。控えを作った
+/// 日時からの差で決めると、日時の違う控えを順に使ったときに、番号が前へ戻る（KBP-33）
 fn started(limit: u32, made: Time, now: Time) -> Result<u32, Reason> {
-    let own = by_clock(limit, now).filter(|_| now >= made);
-    let own = own.ok_or(Reason::ClockBehind)?;
-    // 今の約束（COMMON-CONTRACT.md 5章の「日数に1を足した数の10万倍」）も下回らない。短い間に続けて戻すと、
-    // かえって番号が重なり得る。約束の式が `by_clock` の形に変わったら、次の1行を消す
-    let own = own.max(u64::from(limit) + ((now.0 - made.0) / 86_400_000 + 1) * 100_000);
-    own.try_into().map_err(|_| Reason::NumbersRunOut)
+    let passed = now.0.checked_sub(START).filter(|_| now >= made);
+    let own = passed.ok_or(Reason::ClockBehind)? / (1000 / PER_SECOND);
+    let own = u32::try_from(own).map_err(|_| Reason::NumbersRunOut)?;
+    Ok(own.max(limit))
 }
 
 /// 何をどこから直すかを決める。断るのは、番号が足りなくなるときと、時計が戻っていて番号を決められないときだけ
