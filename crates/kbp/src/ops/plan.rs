@@ -234,6 +234,16 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
             put("replaced_by", Value::Null, json!(next.to_string()));
         }
     }
+    if let Some((now, then)) = &own.scope {
+        if now.ai != then.ai {
+            put("ai", ai_json(&now.ai), ai_json(&then.ai));
+        }
+        if now.external != then.external {
+            let names = [now, then].map(|own| json!(own.external.name()));
+            let [now, then] = names;
+            put("external", now, then);
+        }
+    }
     for change in &mut all {
         if let (Some(old), Some(new)) = (change["before"].as_str(), change["after"].as_str())
             && (old.contains('\n') || new.contains('\n'))

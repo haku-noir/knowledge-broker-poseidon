@@ -252,6 +252,7 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
             (own.draft, own.basis, own.evidence) = (Draft::default(), vec![], vec![]);
             own.replaced_by = next.filter(|_| roll(2) == 0);
         }
+        Action::Scope => unreachable!(),
         Action::Revise | Action::Link => {
             if action == Action::Link {
                 (own.draft, own.basis) = (Draft::default(), vec![]);

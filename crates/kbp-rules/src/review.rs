@@ -184,7 +184,7 @@ impl Since {
                 let same = (self.state, self.replaced_by) == (State::Retired, self.next);
                 put(!same, Left::Validity);
             }
-            Action::New => {}
+            Action::New | Action::Scope => {}
             Action::Revise | Action::Link => {
                 put(self.evidence.contains(&None), Left::EvidenceGone);
                 let gone = self.relations.iter().any(|own| own.0.is_none());
@@ -237,6 +237,8 @@ impl Since {
                 items.push(item(self.now, State::Current));
             }
             Action::Link => items.push(item(self.now, self.state)),
+            // 代わりには記録できない
+            Action::Scope => return Err(Reason::NoRecord.into()),
             Action::Revise => {
                 let back = self.back.as_ref().ok_or(Reason::NoKnowledge)?;
                 let (made, new) = restore(ids, back)?;

@@ -416,6 +416,7 @@ pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
         own: Target {
             now: current(conn, obj.id())?.ok_or_else(broken)?,
             own: load(conn, obj)?.try_map(|_, id| words(conn, id))?,
+            value: scopes::value(conn, obj)?.ok_or_else(broken)?,
             basis,
         },
         opposed: exists(opposed, &[&id])?,

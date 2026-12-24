@@ -13,7 +13,8 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::{Conversation, Reader, Scope};
+use kbp_rules::scope::{Loosening, Wanted};
+use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Reader, Scope};
 use kbp_rules::written::Basis;
 
 const DOC: &str = "wmh:doc/01QAP30VM0NM418HTA2QJPQM4A@1";
@@ -82,7 +83,7 @@ fn good(action: Action) -> Proposal {
     match action {
         Action::New => {}
         Action::Revise => draft.title = "新しい題".into(),
-        Action::Link | Action::Retire => draft = Draft::default(),
+        Action::Link | Action::Retire | Action::Scope => draft = Draft::default(),
     }
     Proposal {
         action,
@@ -99,10 +100,32 @@ fn good(action: Action) -> Proposal {
         remove: some(ties, id(30)),
         show: some(new, "出る作業".into()),
         hide: some(new, "出ない作業".into()),
+        scope: match action {
+            Action::Scope => loosening(&[], None),
+            _ => Default::default(),
+        },
     }
 }
 
-/// 知識9の第2版には、根拠20と、知識8への関係30（前提）と31（置き換え）がある
+/// `denied` だけが不可で、外部には出せない値
+fn denying(denied: &[&str]) -> Scope {
+    let except = denied
+        .iter()
+        .map(|own| (Provider::new(own).unwrap(), Permit::Deny));
+    Scope {
+        ai: Ai::new(Permit::Allow, except),
+        external: External::None,
+    }
+}
+
+fn loosening(to: &[&str], written: Option<&[&str]>) -> Loosening {
+    let ai = Some(denying(to).ai);
+    let wanted = Wanted { ai, external: None };
+    let written = written.map(denying);
+    Loosening { wanted, written }
+}
+
+/// 知識9の第2版には、codex に送れない値と、根拠20と、知識8への関係30（前提）と31（置き換え）がある
 fn seen() -> Seen {
     let state = State::Current;
     Seen {
@@ -119,6 +142,7 @@ fn seen() -> Seen {
                 ],
             },
             own: draft().checked(&request()).unwrap(),
+            value: denying(&["codex"]),
             basis: [DOC.to_owned()].into(),
         }),
         newest: [(id(9), (2, state)), (id(8), (1, state))].into(),
@@ -214,6 +238,13 @@ fn each_check_fails_alone() {
         (Link, |_, seen| seen.edges.push((Relation::General, id(7), id(9))), Cycle, Reason::Cycle, "relations の1番目"),
         (Retire, |own, _| own.replaced_by = Some(known(9, 2)), Fields, Reason::BadState, "replaced_by"),
         (Retire, |own, _| own.target = None, Fields, Reason::Lacking, ""),
+        (Scope, |own, _| own.scope = Default::default(), Fields, Reason::Lacking, ""),
+        (Scope, |own, _| own.scope = loosening(&["codex"], None), Fields, Reason::NoChange, ""),
+        (Scope, |own, _| own.scope = loosening(&["agy"], None), Fields, Reason::NotLooser, ""),
+        // 書いた後に、もう緩められていた
+        (Scope, |own, _| own.scope = loosening(&["codex"], Some(&["codex", "agy"])), Base, Reason::NothingToLoosen, ""),
+        (Scope, |_, seen| newest(seen, 9, 3, State::Current), Base, Reason::KnowledgeChanged, "target"),
+        (Scope, |_, seen| newest(seen, 9, 2, State::Retired), Base, Reason::NotCurrent, "target"),
         (Retire, |_, seen| newest(seen, 8, 1, State::Retired), Base, Reason::NotCurrent, "replaced_by"),
         (Retire, |_, seen| seen.edges.push((Relation::Supersedes, id(9), id(8))), Cycle, Reason::Cycle, "replaced_by"),
     ];
@@ -696,12 +727,17 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         own.saved.own.evidence.clear();
         own.saved.own.remove = vec![id(40)];
     };
+    let scope: Edit = |own| {
+        let now = Some(&["codex"][..]);
+        (own.saved.own, own.now.action) = (good(Action::Scope), Action::Scope);
+        own.saved.own.scope = loosening(&[], now);
+    };
     let hidden: Edit = |own| {
         let closed = (Place::Named("target"), RefWithheld, None);
         (own.seen.closed, own.now.state) = (vec![closed], State::Accepted);
     };
     #[rustfmt::skip]
-    let cases: [(u128, Reader, Edit, Answer); 13] = [
+    let cases: [(u128, Reader, Edit, Answer); 18] = [
         // 根拠を足すだけなら、作成者も決められる
         (60, ai(), |_| {}, Ok(())),
         (61, ai(), |_| {}, Ok(())),
@@ -715,6 +751,12 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), refused(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], refused(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
+        // 緩めるのは、人が本人として行うときだけ。代わりには、読めない変更案でも、決められないことを示す
+        (61, ai(), scope, refused(ScopeNeedsPerson)),
+        (70, ai(), scope, refused(JudgeAsPerson)),
+        (70, Reader::Human, scope, Ok(())),
+        (0, ai(), scope, refused(ScopeNeedsPerson)),
+        (0, ai(), |own| (own.saved.own.action, own.now.readable) = (Action::Scope, false), refused(ScopeNeedsPerson)),
         // 鍵の形の文字列は、書き手が確かめているので、採用では見ない
         (61, ai(), |own| own.saved.own.reason = key(), Ok(())),
     ];
@@ -1016,6 +1058,7 @@ fn kbp_7_who_decides_agrees_with_a_plain_reading() {
                     prove(&mut own, roll(4));
                 }
             }
+            Action::Scope => unreachable!(),
             Action::Link => match roll(5) {
                 0 => {
                     prove(&mut own, roll(4));

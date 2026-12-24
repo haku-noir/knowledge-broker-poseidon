@@ -206,6 +206,21 @@ impl Scope {
         Tightening::between(before, self).0
     }
 
+    /// `from` から `to` へ緩む分だけを、今の値に当てた値。`from` で不可で、`to` で可のプロバイダだけを可にする。ほかは今のままで、
+    /// `external` も、今より厳しくはならない。`from` より厳しくなっていれば、`external` は変えない
+    #[must_use]
+    pub fn with_loosened(&self, from: &Self, to: &Self) -> Self {
+        let external = match self.external < from.external {
+            true => self.external,
+            false => self.external.max(to.external),
+        };
+        let ai = Ai::each([&self.ai, &from.ai, &to.ai], |own| match own {
+            [_, Permit::Deny, Permit::Allow] => Permit::Allow,
+            [now, ..] => now,
+        });
+        Self { ai, external }
+    }
+
     /// 人が本人として緩める。自動の処理から呼ばない。今より厳しい所のある値は断る
     pub fn loosened_by_person(&self, to: Self) -> Result<Self, Rejected> {
         if self.combine(&to) == *self {

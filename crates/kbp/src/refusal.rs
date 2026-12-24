@@ -113,6 +113,7 @@ fn proposal_hint(field: &str) -> &'static str {
         "impact" => "大か通常",
         "target" => "対象の知識と、見ていた版。kbp:knowledge/<ID>@<版>",
         "about" => "何を変えるか",
+        "ai" => "緩めた後の値。ai か external",
         "ref" => "根拠の指す先",
         "role" => "由来、裏付け、反例、事例、適用結果 のどれか",
         "depth" => "原文と照合、二次資料、要約だけ、未照合 のどれか",
@@ -137,7 +138,10 @@ impl From<Reason> for Refusal {
             Reason::KnowledgeMoved => vec!["proposal revise".into()],
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
-            Reason::ImpactNeedsPerson | Reason::ConflictNeedsPerson => vec!["inbox".into()],
+            Reason::ImpactNeedsPerson | Reason::ConflictNeedsPerson | Reason::ScopeNeedsPerson => {
+                vec!["inbox".into()]
+            }
+            Reason::NotLooser => vec!["visibility".into()],
             Reason::AskToLoosen | Reason::LoosenKnowledge => vec!["proposal add".into()],
             _ => Vec::new(),
         };

@@ -16,6 +16,7 @@ use kbp_rules::quote::{Original, Words};
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::review::{Act, Review};
+use kbp_rules::scope::{Loosening, Wanted};
 use kbp_rules::visibility::{Ai, Permit, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -23,6 +24,7 @@ use crate::change::{
     broken, by_kind, cited, id, id_or_none, internal, read_by, source, words, write,
 };
 use crate::changes::unsigned;
+use crate::value::{read_scope, scope_text};
 use crate::{Found, Proposed, Shown, StoreError, View, entry, knowledge, material, scopes};
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -194,13 +196,16 @@ pub(crate) fn save(
             (&id, version, act, at, kind, other, part, relation),
         )?;
     }
+    let was = own.scope.written.as_ref();
+    let wanted = was.map(|was| own.scope.wanted.on(was));
     let works: Vec<&str> = own.draft.works.iter().map(|own| own.name()).collect();
     write(
         tx,
         "INSERT INTO proposal_versions(id, version, target, base, next, next_version, kind,
                                        support, impact, works, cited, author_kind, author_id,
-                                       op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                       op_id, was, wanted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16)",
         params![
             id,
             version,
@@ -215,7 +220,9 @@ pub(crate) fn save(
             own.basis.len() as u64,
             by_kind(new.author),
             text(&new.author.id()),
-            op
+            op,
+            was.map(scope_text),
+            wanted.as_ref().map(scope_text)
         ],
     )
 }
@@ -337,7 +344,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
     }
 
     let sql = "SELECT action, v.target, base, next, next_version, kind, support, impact, works,
-                      author_kind, author_id, cited
+                      author_kind, author_id, cited, was, wanted
                FROM proposal_versions AS v JOIN proposals USING (id) WHERE id = ?1 AND version = ?2";
     let read = |row: &Row| -> Result<Version, StoreError> {
         let known = |at: usize| -> Result<Option<Obj>, StoreError> {
@@ -345,6 +352,15 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
             own.map(|own| knowledge::object(own, row.get(at + 1)?))
                 .transpose()
         };
+        let scope = |at: usize| -> Result<Option<Scope>, StoreError> {
+            name(row, at)?
+                .map(|own| read_scope(&own).ok_or_else(broken))
+                .transpose()
+        };
+        let wanted = scope(13)?.map(|own| Wanted {
+            ai: Some(own.ai),
+            external: Some(own.external),
+        });
         let works: String = row.get(8)?;
         let works = works.split_whitespace();
         let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = 'basis' ORDER BY n LIMIT ?2";
@@ -389,6 +405,10 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                 remove,
                 show: many(Field::Show)?,
                 hide: many(Field::Hide)?,
+                scope: Loosening {
+                    wanted: wanted.unwrap_or_default(),
+                    written: scope(12)?,
+                },
             },
             texts: texts.clone(),
             evidence,
@@ -452,6 +472,8 @@ pub struct Plan {
     pub base: Option<(Knowledge, Vec<Shown>)>,
     /// 対象の今の版
     pub current: Option<u64>,
+    /// 公開範囲を緩める変更案の、今の値と、採用した後の値。終わったものと、対象を今は送れないものでは、書いたときの値で示す
+    pub scope: Option<(Scope, Scope)>,
     pub needed: Needed,
     pub why: Option<Why>,
     /// 今の版を送れない知識があるので、要る判断を、見ていた版だけで決めたか
@@ -595,6 +617,13 @@ impl View<'_> {
                 base = Some((known.own, self.refs(target, Role::Basis)?));
             }
         }
+        let mut scope = None;
+        if let (Some(written), Some(target)) = (&own.scope.written, own.target) {
+            let now = scopes::value(self.tx, target)?.filter(|now| self.readable(now));
+            let now = now.filter(|_| examined.is_some());
+            let now = now.unwrap_or_else(|| written.clone());
+            scope = Some((now.clone(), own.scope.on(&now)));
+        }
         let mut authors = Vec::new();
         for by in self::current(self, obj.id())?.ok_or_else(broken)?.authors {
             if !authors.contains(&by) {
@@ -615,6 +644,7 @@ impl View<'_> {
             authors,
             base,
             current,
+            scope,
             needed,
             why,
             masked: masked && adopted.is_none(),
@@ -785,10 +815,12 @@ impl View<'_> {
             now.evidence = kept;
             let obj = knowledge::object(target, now.version)?;
             let own = knowledge::load(self.tx, obj)?;
+            let value = scopes::value(self.tx, obj)?.ok_or_else(broken)?;
             let basis = self.refs(obj, Role::Basis)?;
             seen.target = Some(Target {
                 now,
                 own: own.try_map(|_, id| words(self.tx, id))?,
+                value,
                 basis: basis.iter().map(ToString::to_string).collect(),
             });
         }

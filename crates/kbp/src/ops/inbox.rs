@@ -36,6 +36,7 @@ pub fn inbox(call: &Call) -> Result<Reply, Refusal> {
 fn proposal(own: Awaited, actors: &Actors) -> Value {
     let action = own.plan.head.action;
     let why = match (own.plan.why, action) {
+        (Some(Why::Loosen), _) => "公開範囲を緩めるため",
         (Some(Why::Conflict), _) => "矛盾を、新しい根拠なしに決着させるため",
         (_, Action::Retire) => "影響が「大」の知識を廃止するため",
         (_, Action::New) => "影響が「大」の知識を置き換えるため",
@@ -84,11 +85,23 @@ fn side(changes: &[Value], name: &str) -> Option<String> {
     Some(all.collect::<Vec<_>>().join("\n")).filter(|own| !own.is_empty())
 }
 
-/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で書く
+/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で、公開範囲はJSONで書く
 fn words(own: &Value) -> Option<String> {
     let text = match own {
         Value::String(own) => own.clone(),
         Value::Array(all) => all.iter().filter_map(words).collect::<Vec<_>>().join("、"),
+        // 公開範囲の値は、約束の例と同じ書き方にする
+        Value::Object(own) if own.contains_key("all") => {
+            let except = own["except"].as_object().into_iter().flatten();
+            let except: Vec<_> = except
+                .map(|(name, own)| format!("\"{name}\": {own}"))
+                .collect();
+            format!(
+                "{{\"all\": {}, \"except\": {{{}}}}}",
+                own["all"],
+                except.join(", ")
+            )
+        }
         Value::Object(own) => {
             let all = ["role", "kind", "ref"]
                 .iter()

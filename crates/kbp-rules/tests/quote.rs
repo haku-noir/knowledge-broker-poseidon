@@ -9,6 +9,7 @@ use kbp_rules::proposal::{Check, Proposal, Seen};
 use kbp_rules::quote::*;
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::Ref;
+use kbp_rules::visibility::Scope;
 use proptest::prelude::*;
 
 const ENTRY: &str = "kbp:entry/01QAP30VM0NM418HTA2QJPQM4A";
@@ -177,6 +178,7 @@ fn revision(base: Option<&str>, body: &str, basis: &[&str]) -> (Proposal, Seen) 
                 relations: vec![],
             },
             own: finding(base).draft.content().unwrap(),
+            value: Scope::OPEN,
             basis: Default::default(),
         });
     }
@@ -209,6 +211,7 @@ fn finding(body: &str) -> Proposal {
         remove: vec![],
         show: vec![],
         hide: vec![],
+        scope: Default::default(),
     }
 }
 

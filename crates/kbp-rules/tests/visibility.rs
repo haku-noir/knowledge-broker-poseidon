@@ -76,6 +76,10 @@ fn read(scope: &Scope) -> Table {
     [a, b, c, d, ok(NEWCOMER), external[0], external[1]]
 }
 
+fn external(own: Table) -> usize {
+    usize::from(own[5]) + usize::from(own[6])
+}
+
 fn and(a: Table, b: Table) -> Table {
     std::array::from_fn(|i| a[i] && b[i])
 }
@@ -259,6 +263,21 @@ proptest! {
         let mut builder = LedgerBuilder::default();
         builder.insert_record(0, write(theirs), &write(ours)).expect("空");
         prop_assert_eq!(builder.build().value(&0).map(read), Some(and(theirs, ours)));
+    }
+
+    /// 緩める変更案は、書いたときに不可で、渡した値では可の所だけを緩める。後から不可になった所は保ち、今より厳しくもしない
+    #[test]
+    fn kbp_7_only_the_seen_difference_is_loosened(now in any_table(), from in any_table(), to in any_table()) {
+        let to = std::array::from_fn(|i| from[i] || to[i]);
+        let got = read(&write(now).with_loosened(&write(from), &write(to)));
+        let stricter = external(now) < external(from);
+        let want: Table = std::array::from_fn(|i| match i {
+            0..=ALL => now[i] || (!from[i] && to[i]),
+            _ => now[i] || (!stricter && to[i]),
+        });
+        prop_assert_eq!(got, want);
+        // 変わっていなければ、渡した値になる
+        prop_assert_eq!(write(from).with_loosened(&write(from), &write(to)), write(to));
     }
 
     #[test]

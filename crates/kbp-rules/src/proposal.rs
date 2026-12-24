@@ -18,6 +18,7 @@ use crate::objects::{Kind, Obj};
 use crate::quote::{Match, Original, Quote, quotes};
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role};
+use crate::scope::{Loosening, Wanted};
 use crate::secrets;
 use crate::visibility::{Ai, Conversation, Scope};
 use crate::written::{Basis, New, stricter, written};
@@ -30,6 +31,8 @@ names! {
         /// 根拠と関係を、足すか取り消す
         Link = "link",
         Retire = "retire",
+        /// 一つの版の公開範囲を緩める
+        Scope = "scope",
     }
     /// 機械検査。断るときは、この並びで、初めに外れたものを示す
     Check {
@@ -65,6 +68,8 @@ pub struct Proposal {
     /// 照合例。出るべき作業と、出るべきでない作業
     pub show: Vec<String>,
     pub hide: Vec<String>,
+    /// `scope` だけにある
+    pub scope: Loosening,
 }
 
 /// 循環を見る関係：種類、持つ知識、相手
@@ -100,6 +105,8 @@ pub struct Target {
     /// 送れない相手を指す根拠は、入れない
     pub now: knowledge::Current,
     pub own: Knowledge,
+    /// 公開範囲の値
+    pub value: Scope,
     /// 本文の元。返すときと同じに、送れない文字を除いたもの
     pub basis: BTreeSet<String>,
 }
@@ -248,15 +255,17 @@ impl Proposal {
 
     fn missing(&self) -> Vec<&'static str> {
         let mut all = self.draft.missing();
-        if matches!(self.action, Action::Link | Action::Retire) {
+        if matches!(self.action, Action::Link | Action::Retire | Action::Scope) {
             all.clear();
         }
         let new = self.action == Action::New;
         let method = new && self.draft.sort == Some(Sort::Method);
+        let scope = self.action == Action::Scope;
         let blank = |own: &str| own.trim().is_empty();
         let more = [
             ("target", !new && self.target.is_none()),
-            ("about", !new && blank(&self.about)),
+            ("about", !new && !scope && blank(&self.about)),
+            ("ai", scope && self.scope.wanted == Wanted::default()),
             ("reason", blank(&self.reason)),
             ("show", method && self.show.is_empty()),
             ("hide", method && self.hide.is_empty()),
@@ -410,6 +419,14 @@ impl Proposal {
             }
             if self.is_same(seen.target.as_ref()) {
                 fail(Check::Fields, Reason::NoChange.into());
+            }
+            let now = seen.target.as_ref().filter(|now| {
+                let same = self.target.and_then(|own| own.part()) == Some(now.now.version);
+                let given = self.scope.wanted != Wanted::default();
+                same && given && self.action == Action::Scope
+            });
+            if let Some((check, reason)) = now.and_then(|own| self.scope.fault(&own.value)) {
+                fail(check, reason.into());
             }
             self.cycles(seen, &mut fail);
         }
@@ -595,7 +612,11 @@ pub fn write<E: From<Reject>>(
     if let Some(own) = failed {
         return Err(own.into());
     }
-    let own = &own.with_excerpts(seen);
+    let mut own = own.with_excerpts(seen);
+    if own.action == Action::Scope {
+        own.scope.written = seen.target.as_ref().map(|own| own.value.clone());
+    }
+    let own = &own;
     let conversation = conversation.ok_or(Reject::from(Reason::ConversationUnreadable))?;
 
     let mut changes = Vec::new();
@@ -603,7 +624,11 @@ pub fn write<E: From<Reject>>(
     let title = seen.target.as_ref().map(|own| &*own.own.title);
     let title = title.filter(|_| own.draft.title.is_empty());
     let title = title.map(|own| (Place::Item(Field::Title), own));
-    let about = (Place::Item(Field::About), &*own.draft.summary);
+    let about = match own.action {
+        Action::Scope => "公開範囲を緩める",
+        _ => &*own.draft.summary,
+    };
+    let about = (Place::Item(Field::About), about);
     let about = own.about.trim().is_empty().then_some(about);
     for (place, body) in title.into_iter().chain(about).chain(own.texts()) {
         let (field, n) = match place {

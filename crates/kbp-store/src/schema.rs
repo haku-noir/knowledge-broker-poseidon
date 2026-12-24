@@ -422,7 +422,7 @@ CREATE INDEX evidence_copied ON evidence(copied_from) WHERE copied_from IS NOT N
 -- 変更案の、版によらない所。第1版と一緒に作る。種類と対象の知識は変えられない
 CREATE TABLE proposals(
   id      TEXT PRIMARY KEY CHECK (length(id) = 26),
-  action  TEXT NOT NULL CHECK (action IN ('new', 'revise', 'link', 'retire')),
+  action  TEXT NOT NULL CHECK (action IN ('new', 'revise', 'link', 'retire', 'scope')),
   target  TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   state   TEXT NOT NULL
           CHECK (state IN ('open', 'returned', 'accepted', 'rejected', 'withdrawn')),
@@ -444,6 +444,9 @@ CREATE TABLE proposal_versions(
   base      INTEGER,
   next      TEXT,
   next_version INTEGER,
+  -- 公開範囲を緩める変更案の、書いたときの対象の値と、緩めた後の値
+  was       TEXT,
+  wanted    TEXT,
   kind      TEXT CHECK (kind IN ('finding', 'method')),
   support   TEXT CHECK (support IN ('hypothesis', 'confirmed', 'refuted')),
   impact    TEXT CHECK (impact IN ('high', 'normal')),
@@ -459,6 +462,7 @@ CREATE TABLE proposal_versions(
   own       TEXT AS ('kbp:proposal/' || id || '@' || version)
             REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (id, version),
+  CHECK ((was IS NULL) = (wanted IS NULL)),
   CHECK ((target IS NULL) = (base IS NULL) AND (next IS NULL) = (next_version IS NULL)),
   FOREIGN KEY (target, base) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (next, next_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
@@ -539,7 +543,7 @@ CREATE TABLE decisions(
   decided_id TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- 採用だけにある：要った判断、人が決める訳、変えた知識、作った版、採用の前の版
   needed   TEXT CHECK (needed IN ('author', 'other', 'person')),
-  why      TEXT CHECK (why IN ('high_impact', 'conflict')),
+  why      TEXT CHECK (why IN ('high_impact', 'conflict', 'loosen')),
   knowledge TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   made     INTEGER,
   before   INTEGER,

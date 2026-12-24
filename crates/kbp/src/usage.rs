@@ -172,7 +172,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "show_restricted" => ("", "会話の今の値を厳しくするものも、題を出す"),
         "same_version" => ("", "同じ版に結んだものだけを返す"),
         "target" => ("知識@版", "対象の知識"),
-        "action" => ("種類", "new、revise、link、retire のどれか"),
+        "action" => ("種類", "new、revise、link、retire、scope のどれか"),
         "state" => ("状態", "この状態のものだけを返す"),
         "file" => ("ファイル", "変更案を書いたMarkdown"),
         "reason" => ("文", "理由"),

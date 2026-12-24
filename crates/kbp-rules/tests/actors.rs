@@ -548,6 +548,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
     let blocked: Vec<_> = blocked.map(|own| (*own, own.rule())).collect();
     let expected = [
         (Reason::LoosenKnowledge, 7),
+        (Reason::NothingToLoosen, 7),
         (Reason::EntryHandled, 3),
         (Reason::NotCurrent, 3),
         (Reason::Cycle, 16),

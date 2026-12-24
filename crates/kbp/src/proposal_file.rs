@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::refusal::Refusal;
 
 /// 見出しの部分に書ける項目。書き出すときも、この並び
-const SINGLES: [&str; 11] = [
+const SINGLES: [&str; 13] = [
     "action",
     "target",
     "kind",
@@ -18,6 +18,8 @@ const SINGLES: [&str; 11] = [
     "impact",
     "env_note",
     "replaced_by",
+    "ai",
+    "external",
 ];
 /// 同じく、並びで書くもの
 const LISTS: [&str; 11] = [

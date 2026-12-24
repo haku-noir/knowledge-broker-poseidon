@@ -12,7 +12,8 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Check, Examined, Proposal, Revised};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Target};
-use kbp_rules::visibility::Reader;
+use kbp_rules::scope::{Loosening, Wanted};
+use kbp_rules::visibility::{External, Reader};
 use kbp_rules::written::Basis;
 use kbp_store::{ChangeError, Done, Found, Now, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
@@ -33,12 +34,13 @@ pub const REVISED: &str = "revised";
 
 /// その種類で使える項目か。知らない項目は、ここでは断らない
 fn usable(action: Action, name: &str) -> bool {
-    use Action::{Link, New, Retire, Revise};
+    use Action::{Link, New, Retire, Revise, Scope};
     match name {
         "target" => action != New,
         "replaces" | "show" | "hide" => action == New,
         "replaced_by" => action == Retire,
-        "evidence" | "relations" => action != Retire,
+        "ai" | "external" => action == Scope,
+        "evidence" | "relations" => !matches!(action, Retire | Scope),
         "cancel_evidence" | "remove_relations" => matches!(action, Revise | Link),
         "action" | "about" | "reason" => true,
         _ => matches!(action, New | Revise),
@@ -56,8 +58,8 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
     let own = &mut fields;
     let action = match &*text(own, "action")? {
         "" => return Err(Refusal::lacking("action", "変更案の種類がない")),
-        "scope" | "words" => {
-            let message = "公開範囲と語の変更案は、この版では扱えない";
+        "words" => {
+            let message = "語の変更案は、この版では扱えない";
             return Err(Refusal::new("unsupported", message));
         }
         name => Action::from_name(name).ok_or_else(|| Refusal::invalid("知らない種類"))?,
@@ -110,6 +112,17 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
         remove: many(own, "remove_relations", |own| Ulid::parse(own.as_str()?))?,
         show: many(own, "show", word)?,
         hide: many(own, "hide", word)?,
+        scope: Loosening {
+            wanted: Wanted {
+                ai: optional(own, "ai", |own| match own.as_str() {
+                    // Markdownでは、引数と同じ形で書く
+                    Some(own) => input::ai(&input::ai_argument(own)?),
+                    None => input::ai(own),
+                })?,
+                external: named(own, "external", External::from_name)?,
+            },
+            written: None,
+        },
     };
     fields.finish()?;
     Ok((input, proposal))
@@ -139,9 +152,17 @@ fn named<T>(
     name: &'static str,
     read: impl Fn(&str) -> Option<T>,
 ) -> Result<Option<T>, Refusal> {
-    let read = |own: &Value| match own.as_str()? {
-        "" => Some(None),
-        _ => label(name, own, &read).map(Some),
+    optional(own, name, |own| label(name, own, &read))
+}
+
+fn optional<T>(
+    own: &mut Fields,
+    name: &'static str,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Result<Option<T>, Refusal> {
+    let read = |own: &Value| match own == "" {
+        true => Some(None),
+        false => read(own).map(Some),
     };
     Ok(own.read(name, read)?.flatten())
 }
@@ -313,6 +334,10 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
             return Err(Refusal::new("unavailable", message));
         }
         own.insert("target".into(), name.into());
+        if action == Action::Scope {
+            own.insert("ai".into(), input::ai_words(ai).into());
+            own.insert("external".into(), found.value.external.name().into());
+        }
         if action == Action::Revise {
             let basis: Vec<_> = basis.iter().map(Shown::to_string).collect();
             fill(&mut own, found.own, &basis);
@@ -419,6 +444,7 @@ pub fn prove(call: &Call) -> Result<Reply, Refusal> {
         cancel: Vec::new(),
         relations: Vec::new(),
         remove: Vec::new(),
+        scope: Loosening::default(),
         show: Vec::new(),
         hide: Vec::new(),
     };

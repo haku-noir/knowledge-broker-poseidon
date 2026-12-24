@@ -97,6 +97,13 @@ pub fn ai_argument(text: &str) -> Option<Value> {
     ai(&own).map(|_| own)
 }
 
+/// [`ai_argument`] で読める形
+pub fn ai_words(own: &Ai) -> String {
+    let except = own.except();
+    let except = except.map(|(name, own)| format!(",{}={}", name.as_str(), own.name()));
+    own.all().name().to_owned() + &except.collect::<String>()
+}
+
 /// 参照の並び。`name` は、断る文に出す、渡した所の名前
 pub fn refs(name: &str, all: &[String]) -> Result<Vec<Ref>, Refusal> {
     let read = |(own, at): (&String, usize)| {

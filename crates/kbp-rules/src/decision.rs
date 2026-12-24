@@ -35,6 +35,8 @@ names! {
         HighImpact = "high_impact",
         /// 新しい根拠のない、矛盾の決着
         Conflict = "conflict",
+        /// 公開範囲を緩める
+        Loosen = "loosen",
     }
 }
 
@@ -189,6 +191,13 @@ fn is_digit(own: &char) -> bool {
 pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     use Action::{Link, New, Retire, Revise};
     let target = around.target.iter();
+    if own.action == Action::Scope {
+        return Judgment {
+            needed: Needed::Person,
+            why: Some(Why::Loosen),
+            of: target.map(|own| own.obj).collect(),
+        };
+    }
     let all = || target.clone().chain(&around.replaces);
     let known = |to: &Ref| {
         let mut all = all().flat_map(|own| &own.own.now.evidence);
@@ -202,13 +211,13 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
         let weakened = match own.action {
             New | Retire => true,
             Revise => held.weakened_by(own),
-            Link => false,
+            Link | Action::Scope => false,
         };
         weakened && held.own.own.impact == Impact::High
     });
     let settled = all().filter(|held| match own.action {
         New | Retire => held.conflicts(),
-        Revise | Link => {
+        Revise | Link | Action::Scope => {
             let mut all = held.own.now.relations.iter();
             all.any(|tie| tie.1 == Relation::Conflict && own.remove.contains(&tie.0))
         }
@@ -362,6 +371,12 @@ pub fn turn_down(
 }
 
 impl Adoption {
+    /// 公開範囲を緩める変更案なら、採用した後の、対象の値
+    fn loosened(&self) -> Option<Scope> {
+        let own = Some(&self.saved.own).filter(|own| own.action == Action::Scope)?;
+        Some(own.scope.on(&self.seen.target.as_ref()?.value))
+    }
+
     /// 変更案を出した後に外れた検査を、断る理由にする。保存のときは通っていたので、根拠、関係、版の食い違いは、知識が変わったため。
     /// 鍵の形の文字列は、書き手が、保存するときに確かめている
     fn refuse(&self, (check, own): (Check, Reject)) -> Reject {
@@ -404,6 +419,12 @@ pub fn accept<E: From<Reject>>(
     let read = read.ok_or(Reject::from(Reason::NoProposal))?;
     let now = Some(read.now.clone());
     let last = Revised { id, seen, now };
+    // 代わりには決められないことを、送れない変更案でも示す。約束の例 `proposal-accept.proxy-loosen` に合わせる
+    let loosens = read.saved.own.action == Action::Scope;
+    let target = || read.saved.own.target.into_iter().collect();
+    if loosens && caller.behalf().is_some() {
+        return Err(refused(Reason::ScopeNeedsPerson, target()).into());
+    }
     // 挙げたものに送れないものがあれば、中身を比べた答えを、何も返さない（KBP-11）
     let failed = read.saved.own.examine(true, &read.seen).into_iter().next();
     let withheld = |own: &(Check, Reject)| own.1.reason == Reason::RefWithheld;
@@ -412,6 +433,10 @@ pub fn accept<E: From<Reject>>(
     }
     let to = State::Accepted;
     let (of, now, by_author) = judged(actors, caller, &last, expect, to)?;
+    // 値を緩めるのは、ここを通った、人が本人として行うものだけ（KBP-7）
+    if loosens && !caller.is_person_itself() {
+        return Err(refused(Reason::ScopeNeedsPerson, target()).into());
+    }
     let own = &read.saved.own;
     let judgment = needed(own, &read.around);
     let alone = caller.kind == ActorKind::Agent && caller.behalf().is_none();
@@ -420,6 +445,7 @@ pub fn accept<E: From<Reject>>(
             _ if by_author => (Some(Reason::OwnProposal), [of].into()),
             Some(Why::Conflict) => (Some(Reason::ConflictNeedsPerson), judgment.of),
             Some(Why::HighImpact) => (Some(Reason::ImpactNeedsPerson), judgment.of),
+            Some(Why::Loosen) => (Some(Reason::ScopeNeedsPerson), judgment.of),
             None => (None, judgment.of),
         };
         if let Some(reason) = reason {
@@ -450,9 +476,10 @@ pub fn accept<E: From<Reject>>(
     });
     let value = new.map(|own| written(own, known)).transpose()?;
     let value = value.and_then(|mut own| own.remove(&target));
+    let value = value.map(|own| own.value).or(read.loosened());
     items.push(Item {
         made: own.action == Action::New,
-        ai: value.map(|own| own.value.ai),
+        ai: value.map(|own| own.ai),
         ..item(target, state)
     });
     let replaced = own.replaces.iter();
@@ -622,6 +649,10 @@ fn adopt(
     changes.extend(relate(ids, to, None, &replaces.collect::<Vec<_>>())?);
     for old in &own.replaces {
         changes.extend(set_state(old.id(), State::Superseded, Some(to.id()))?);
+    }
+    if let Some(value) = read.loosened() {
+        let (to, reason) = ([(to, value)].into(), None);
+        changes.push(Change::Loosen { to, reason });
     }
     if own.action == Action::Retire {
         let next = own.replaced_by.map(|own| own.id());

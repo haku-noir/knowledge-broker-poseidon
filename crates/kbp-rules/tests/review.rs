@@ -279,7 +279,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
             New => vec![(own.now, State::Retired), (known(8, 1), State::Current)],
             Revise => vec![(known(9, 3), State::Current)],
             Link => vec![(own.now, own.state)],
-            Retire => vec![(own.now, State::Current)],
+            Retire | Scope => vec![(own.now, State::Current)],
         };
         let kept = own.replaced.iter().filter(|own| own.1).count() + 1;
         let now = now.into_iter().take(if *action == New { kept } else { 1 });

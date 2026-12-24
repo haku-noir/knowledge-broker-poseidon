@@ -66,6 +66,12 @@ reasons! {
     AskToLoosen,
     /// 人が、変更案によらずに知識を緩めようとした
     LoosenKnowledge,
+    /// 緩める変更案の値に、今より厳しい所がある
+    NotLooser,
+    /// 緩める変更案の、緩む所が、もうない
+    NothingToLoosen,
+    /// 緩める変更案を、本人でない担当が採用するか、代わりに記録しようとした
+    ScopeNeedsPerson,
     /// 知識の必須の項目がない。どれかは [`Reject::missing`]
     Lacking,
     /// 知識か根拠の文章が空か、長すぎるか、1行ではない
@@ -274,6 +280,21 @@ impl Reason {
                 Some(7),
                 "知識の公開範囲を緩めるときは、変更案で理由を残す",
             ),
+            Self::NotLooser => (
+                InvalidInput,
+                None,
+                "今より厳しい所のある値は、変更案にできない。厳しくするのは visibility で行う",
+            ),
+            Self::NothingToLoosen => (
+                Blocked,
+                Some(7),
+                "緩む所が、もうない。書いたときに不可だったものは、もう可になっている",
+            ),
+            Self::ScopeNeedsPerson => (
+                NeedsPerson,
+                Some(7),
+                "公開範囲を緩める変更は、利用者が画面かコマンドで決める。代わりには記録できない",
+            ),
             Self::Lacking => (InvalidInput, None, "必須の項目がない"),
             Self::BadKnowledge => (
                 InvalidInput,
@@ -320,7 +341,7 @@ impl Reason {
             Self::NotCurrent => (
                 Blocked,
                 Some(3),
-                "有効な知識ではないので、改訂、廃止、置き換えはできない",
+                "有効な知識ではないので、改訂、廃止、置き換え、公開範囲の変更はできない",
             ),
             Self::NoChange => (InvalidInput, None, "変わる所がない"),
             Self::HeadingInText => (

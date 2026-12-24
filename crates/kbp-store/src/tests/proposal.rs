@@ -48,6 +48,7 @@ pub fn draft_of(
         remove: vec![],
         show: new.then(|| text("の例")).into_iter().collect(),
         hide: new.then(|| text("の外")).into_iter().collect(),
+        scope: Default::default(),
     }
 }
 
