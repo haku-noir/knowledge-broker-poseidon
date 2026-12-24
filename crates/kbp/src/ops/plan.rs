@@ -79,7 +79,7 @@ pub fn read(
     let found = view.plan(id, version)?;
     let near = match &found {
         // 終わった変更案では探さない。採用でできた知識そのものが、似たものになる
-        Found::Shown(own) if own.examined.is_some() => similar(view, &own.own)?,
+        Found::Shown(own) if own.examined.is_some() => similar(view, &own.own, &[])?,
         _ => None,
     };
     let near = near.unwrap_or_default();

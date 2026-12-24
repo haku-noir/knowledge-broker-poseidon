@@ -345,7 +345,7 @@ pub(crate) fn apply(
                 revised.state(Kind::Knowledge, *id, *state, *to);
                 Ok(())
             }
-            Change::Proposal(own) => {
+            Change::Proposal { own, state } => {
                 let id = own.obj.id();
                 match own.obj.part() {
                     Some(1) => revised.made(Kind::Proposal, id),
@@ -354,7 +354,7 @@ pub(crate) fn apply(
                         revised.state(Kind::Proposal, id, State::Open, None);
                     }
                 }
-                proposal::save(tx, own, &op)
+                proposal::save(tx, own, *state, &op)
             }
             Change::Decide(own) => {
                 revised.state(Kind::Proposal, own.of.id(), own.to, None);

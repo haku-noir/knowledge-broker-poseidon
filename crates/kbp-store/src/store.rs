@@ -88,6 +88,15 @@ impl Now<'_> {
         crate::proposal::adoption(&self.view(), id)
     }
 
+    /// [`Self::adoption`] と同じ。変更案は、同じ操作でこれから保存するもの
+    pub fn adopting(
+        &self,
+        now: proposal::Current,
+        saved: proposal::Version,
+    ) -> Result<Adoption, StoreError> {
+        crate::proposal::adopting(&self.view(), now, saved)
+    }
+
     /// 変更案の次の版の番号
     pub fn next_proposal(&self, id: Ulid) -> Result<u64, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Proposal, id))

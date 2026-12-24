@@ -469,6 +469,79 @@ pub fn accept<E: From<Reject>>(
     })
 }
 
+/// これから保存する変更案の、版と、保存した直後の状態。`made` は、[`crate::proposal::write`] の結果
+pub fn unsaved(made: &Outcome, request: &Request, caller: &Caller) -> Option<(Current, Version)> {
+    let mut changes = made.changes.iter();
+    let saved = changes.find_map(|own| match own {
+        Change::Proposal { own, .. } => Some(Version::clone(own)),
+        _ => None,
+    })?;
+    let ai = made.items.first()?.ai.as_ref()?;
+    let now = Current {
+        version: saved.obj.part()?,
+        rev: 1,
+        state: State::Open,
+        action: saved.own.action,
+        target: saved.own.target.map(|own| own.id()),
+        authors: [saved.author].into(),
+        source: request.source.clone(),
+        readable: ai.readable_by(&caller.named.reader),
+    };
+    Some((now, saved))
+}
+
+/// 新しい変更案を、作るのと一緒に採用する。`made` は、作る変更。採用できなければ、作りもしない
+#[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
+pub fn accept_new<E: From<Reject>>(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    actors: &Actors,
+    caller: &Caller,
+    mut made: Outcome,
+    read: &Adoption,
+    next: Option<u64>,
+    mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
+) -> Result<Outcome, E> {
+    // まだ保存していない変更案の値
+    let mut new = BTreeMap::new();
+    for own in &made.changes {
+        if let Change::Create(own) = own {
+            new.extend(written(own, &mut known)?);
+        }
+    }
+    let of = read.saved.obj;
+    let known = |own: &Basis| match new.get(&own.first()) {
+        Some(value) => Ok([(own.first(), value.value.clone())].into()),
+        None => known(own),
+    };
+    let at = (of.id(), read.now.version, read.now.rev);
+    let done = accept(
+        ids,
+        request,
+        actors,
+        caller,
+        at,
+        Some(read),
+        next,
+        "",
+        None,
+        known,
+    )?;
+    for own in &mut made.changes {
+        if let Change::Proposal { state, .. } = own {
+            *state = State::Accepted;
+        }
+    }
+    made.changes.extend(done.changes);
+    // 変更案は、作ったものとして、一度だけ返す
+    made.items
+        .iter_mut()
+        .for_each(|own| own.state = Some(State::Accepted));
+    made.items
+        .extend(done.items.into_iter().filter(|own| own.obj != of));
+    Ok(made)
+}
+
 /// 知識に当てる変更と、作った版。根拠は、案のIDと文章をそのまま引き継ぐ
 fn adopt(
     ids: &mut dyn FnMut() -> Ulid,

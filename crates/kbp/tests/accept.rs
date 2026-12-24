@@ -265,6 +265,126 @@ fn kbp_6_an_author_decides_only_small_changes() {
     assert_eq!(items(&done)[1].0, k.replace("@1", "@3"));
 }
 
+/// KBP-4〜7。作るのと一緒に採用すれば、分けて採用したのと同じ知識になる。採用できなければ、変更案も残らない。送り直しには
+/// 同じ結果を返し、`--dry-run` では何も残さない
+#[test]
+fn kbp_4_adding_and_accepting_is_one_operation() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    let count = || {
+        let all = ["open", "accepted"].map(|state| {
+            let args = [&PERSON[..], &["--state", state]].concat();
+            let got = person.ok("proposal list", &args, None);
+            got["data"]["items"].as_array().unwrap().len()
+        });
+        all[0] + all[1]
+    };
+    let once = |own: &Caller, more: &[&str], input: &Value| {
+        let args = [&["--accept"], more].concat();
+        own.call("proposal add", &args, Some(&input.to_string()))
+    };
+    let k = known(&place, "元");
+    let new = plan("new", "新しい", json!({"basis": [REPORT]}));
+    let target = json!({"target": k});
+    for (own, more, input, code) in [
+        (&author, &[][..], &new, "not_permitted"),
+        (&author, &[], &plan("retire", "", target), "not_permitted"),
+        (&person, &PERSON[..2], &new, "needs_person"),
+        (&person, &["--as", world::AUTOMATION], &new, "not_permitted"),
+    ] {
+        let error = once(own, more, input)["error"].clone();
+        assert_eq!((&error["code"], &error["refs"]), (&json!(code), &json!([])));
+        let next = match more {
+            [] => json!(["proposal add"]),
+            _ => json!([]),
+        };
+        assert_eq!(error["next"], next);
+    }
+    let dry = [&PERSON[..], &["--dry-run"]].concat();
+    assert_eq!(items(&once(&person, &dry, &new)).len(), 2);
+    assert_eq!(count(), 0);
+
+    // 会話の値も、分けたときと同じに引き継ぐ
+    let file = |own: &Caller| {
+        let own = own.clone().set("KBP_AI", "@run/thread-K/ai.jsonl");
+        let ai = json!({"all": "deny", "except": {"claude": "allow", "agy": "allow"}});
+        write_ai_file(&own, &[json!({"ai": ai})]);
+    };
+    file(&author);
+    let author = author.set("KBP_AI", "@run/thread-K/ai.jsonl");
+    let slip = |k: &str| plan("revise", "元", json!({"target": k, "title": "元の台"}));
+    let other = known(&place, "元");
+    let split = accept(&author, &add(&author, &[], &slip(&other)));
+    const OP: [&str; 2] = ["--op", "01QAP8QZ00YYPN7BZNJT28ZW04"];
+    let done = once(&author, &OP, &slip(&k));
+    assert_eq!(once(&author, &OP, &slip(&k)), done);
+    let input = slip(&k).to_string();
+    author.refused("proposal add", &OP, Some(&input), "op_mismatch");
+    let (made, was) = (items(&done), items(&split));
+    assert_eq!((&*made[0].1, made[0].2), ("accepted", 1));
+    assert_eq!((&made[1].0, &was[1].0), (&next(&k), &next(&other)));
+    let [made, was] = [&next(&k), &next(&other)].map(|own| {
+        let mut own = show(&author, own);
+        (own["ref"], own["updated_at"]) = Default::default();
+        own["detail"]["created_at"] = Value::Null;
+        own
+    });
+    assert_eq!(made, was);
+    assert_eq!(made["ai"]["all"], "deny");
+
+    let done = once(&person, &PERSON, &new);
+    assert_eq!(items(&done)[1].1, "current");
+    // 似た知識に、いま作ったものは出ない
+    assert!(!done["data"]["similar"].to_string().contains("新しい"));
+    assert_eq!(count(), 3);
+}
+
+/// 根拠を足すだけなら、作成者がその場で決められる。行を指せば、抜粋を写す。版が古ければ、何も残さずに断る
+#[test]
+fn evidence_is_added_in_one_step() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let k = known(&place, "目印");
+    let entry = author.ok("capture", &["--body", "一行目\n二行目"], None);
+    let entry = entry["data"]["items"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let line = format!("{entry}#line=2");
+    let error = author.refused("evidence add", &[&k, "--ref", &line], None, "invalid_input");
+    let missing = error["missing"].as_array().unwrap().iter();
+    let missing: Vec<&Value> = missing.map(|own| &own["field"]).collect();
+    assert_eq!(missing, ["role", "depth"]);
+    let run = |k: &str, role: &str| {
+        let args = [k, "--ref", &line, "--role", role, "--depth", "checked"];
+        author.call("evidence add", &args, None)
+    };
+    let done = items(&run(&k, "事例"));
+    assert_eq!(
+        (&*done[0].1, &done[1]),
+        ("accepted", &(k.clone(), "current".into(), 2))
+    );
+    let plan = author.ok("proposal show", &[&done[0].0], None)["data"].clone();
+    assert_eq!(plan["evidence"][0]["excerpt"], "二行目");
+    assert!(
+        [&plan["summary"], &plan["reason"]]
+            .iter()
+            .all(|own| **own != "")
+    );
+    assert_eq!(run(&k, "事例")["error"]["code"], "invalid_input");
+    version(&place, Some(&k), "目印", Impact::Normal);
+    assert_eq!(run(&k, "由来")["error"]["code"], "conflict");
+    assert_eq!(
+        run(&k.replace("@1", ""), "由来")["error"]["code"],
+        "invalid_input"
+    );
+    let input = json!({"ref": REPORT, "role": "support", "depth": "summary", "reason": "訳", "note": "補足"});
+    author.ok("evidence add", &[&next(&k)], Some(&input.to_string()));
+    let got = author.ok("proposal list", &["--state", "accepted"], None);
+    assert_eq!(got["data"]["items"].as_array().unwrap().len(), 2);
+}
+
 /// 版を上げない採用は、足すものがぶつからなければ、どちらも通る。見ていた更新番号は変更案のものなので変わらず、知識の
 /// 番号は、採用ごとに1つ上がる。ぶつかれば、直し方を示して断る
 #[test]

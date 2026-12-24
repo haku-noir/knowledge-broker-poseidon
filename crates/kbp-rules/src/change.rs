@@ -31,6 +31,7 @@ names! {
         ProposalRevise = "proposal revise",
         ProposalWithdraw = "proposal withdraw",
         ProposalAccept = "proposal accept",
+        EvidenceAdd = "evidence add",
         ProposalReturn = "proposal return",
         ProposalReject = "proposal reject",
         BackupCreate = "backup create",
@@ -205,9 +206,11 @@ pub enum Change {
         state: State,
         to: Option<Ulid>,
     },
-    /// 変更案の、一つの版。第1版なら、変更案の行も作る。状態は確認待ちになる。文章は、先に [`Self::Text`]
-    /// で置く
-    Proposal(Box<Version>),
+    /// 変更案の、一つの版。第1版なら、変更案の行も `state` で作る。文章は、先に [`Self::Text`] で置く
+    Proposal {
+        own: Box<Version>,
+        state: State,
+    },
     /// 変更案の判断。状態も、これで変わる
     Decide(Decision),
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く

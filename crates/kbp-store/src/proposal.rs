@@ -36,17 +36,27 @@ pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreE
 }
 
 /// 変更案の行
-pub(crate) struct Whole {
+struct Whole {
     action: Action,
     target: Option<Ulid>,
-    pub(crate) state: State,
+    state: State,
     rev: u64,
     /// 最後に変えた操作の日時
     at: u64,
 }
 
 /// ない変更案なら `None`
-pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Option<Whole>, StoreError> {
+pub(crate) fn state(conn: &Connection, own: Ulid) -> Result<Option<State>, StoreError> {
+    let mut found = conn.prepare_cached("SELECT state FROM proposals WHERE id = ?1")?;
+    let found = found.query_row([own.to_string()], |row| row.get::<_, String>(0));
+    let found = found.optional()?;
+    found
+        .map(|own| State::from_name(&own).ok_or_else(broken))
+        .transpose()
+}
+
+/// ない変更案なら `None`
+fn whole(conn: &Connection, own: Ulid) -> Result<Option<Whole>, StoreError> {
     let sql = "SELECT action, target, state, rev, at FROM proposals
                JOIN operations ON operations.op_id = changed WHERE id = ?1";
     let read = |row: &Row| {
@@ -123,7 +133,12 @@ pub(crate) fn load(conn: &Connection, obj: Obj, value: Scope) -> Result<Proposed
 }
 
 /// 版を書く。文章は、先に書いておく。版の行は最後に書く。先に書くと、DBが、子の行を断る
-pub(crate) fn save(tx: &Transaction, new: &Version, op: &str) -> Result<(), StoreError> {
+pub(crate) fn save(
+    tx: &Transaction,
+    new: &Version,
+    state: State,
+    op: &str,
+) -> Result<(), StoreError> {
     let own = &new.own;
     let version = new.obj.part().ok_or_else(|| internal("版のない変更案"))?;
     let id = new.obj.id().to_string();
@@ -131,8 +146,8 @@ pub(crate) fn save(tx: &Transaction, new: &Version, op: &str) -> Result<(), Stor
     let [target, next] = [own.target, own.replaced_by].map(|own| own.map(|own| text(&own.id())));
     if version == 1 {
         let sql = "INSERT INTO proposals(id, action, target, state, rev, changed, op_id)
-                   VALUES (?1, ?2, ?3, 'open', 1, ?4, ?4)";
-        write(tx, sql, (&id, own.action.name(), &target, op))?;
+                   VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)";
+        write(tx, sql, (&id, own.action.name(), &target, state.name(), op))?;
     }
     for (field, at, body) in &new.texts {
         let sql = "INSERT INTO proposal_texts(id, version, field, n, body)
@@ -369,17 +384,22 @@ pub(crate) fn adoption(view: &View, own: Ulid) -> Result<Option<Adoption>, Store
         return Ok(None);
     };
     let saved = version(view.tx, object(own, now.version)?)?;
+    adopting(view, now, saved).map(Some)
+}
+
+/// 採用を決めるときに読むもののうち、変更案のほか。変更案は、まだ保存していなくてもよい
+pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adoption, StoreError> {
     let mut kept = Vec::new();
     for own in &saved.own.replaces {
         kept.extend(knowledge::kept(view.tx, own.id())?);
     }
-    Ok(Some(Adoption {
+    Ok(Adoption {
         now,
         seen: view.look(&saved.own, true)?,
         around: view.around(&saved.own, false)?.0,
         kept,
         saved,
-    }))
+    })
 }
 
 /// 別の値を持つ文章と、その値。書かれていなければ `None`、送れなければ `Some(None)`

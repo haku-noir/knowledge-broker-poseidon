@@ -17,7 +17,7 @@ pub const OPERATIONS: &[&str] = &[
 ];
 
 /// 約束にあるが、まだ扱えない指定。使い方には出さない
-pub const OPTIONS: &[&str] = &["decided_by", "accept"];
+pub const OPTIONS: &[&str] = &["decided_by"];
 
 /// まだ扱えない指定が、使われているか
 pub fn option(args: &Args) -> Result<(), Refusal> {
@@ -53,7 +53,7 @@ mod tests {
     use super::*;
     use crate::ops;
 
-    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当と台帳、変更案を書く操作は、KBPだけが持つ
+    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当と台帳、根拠、変更案を書く操作は、KBPだけが持つ
     #[test]
     fn every_operation_is_listed_once() {
         let all = include_str!("../../../contracts/kbp-io/ops.json");
@@ -64,7 +64,7 @@ mod tests {
         let ours = ours.filter(|name| {
             let write = "template list check add revise withdraw".split(' ');
             let write = write.map(|own| format!("proposal {own}"));
-            let mut ours = ["actor ", "source "]
+            let mut ours = ["actor ", "source ", "evidence "]
                 .map(String::from)
                 .into_iter()
                 .chain(write);

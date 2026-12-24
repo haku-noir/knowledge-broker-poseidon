@@ -220,6 +220,14 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "evidence add",
+        about: "知識に根拠を1件足す。変更案を作り、その場で採用する",
+        run: Run::Change(proposal::prove),
+        texts: &["ref", "role", "depth", "excerpt", "note", "reason"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
         name: "resolve",
         about: "参照の、題と今の状態を返す",
         run: Run::Read(read::resolve),

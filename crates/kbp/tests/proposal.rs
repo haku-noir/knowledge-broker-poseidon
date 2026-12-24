@@ -412,11 +412,21 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
                 fs::write(place.dir.join("a.json"), &input).unwrap();
                 let got = codex.call("proposal check", &["--input", "a.json"], None);
                 let more = codex.call("proposal add", &[], Some(&input));
-                let got = format!("{name} {input}\n  {got}\n  {more}");
+                let mut got = format!("{name} {input}\n  {got}\n  {more}");
+                // 作るのと一緒に採用しても、断る訳から分かることは増えない
+                if input.contains("\"action\":\"link\"") {
+                    let once = codex.call("proposal add", &["--accept"], Some(&input));
+                    got += &format!("\n  {once}");
+                }
                 all.push(ulid.replace_all(&got, "U").into_owned());
             }
-            let got = codex.call("proposal template", &["--target", k], None);
-            all.push(ulid.replace_all(&got.to_string(), "U").into_owned());
+            let args = [k, "--ref", REPORT, "--role", "case", "--depth", "checked"];
+            for got in [
+                codex.call("proposal template", &["--target", k], None),
+                codex.call("evidence add", &args, None),
+            ] {
+                all.push(ulid.replace_all(&got.to_string(), "U").into_owned());
+            }
         }
         all
     };
@@ -425,7 +435,7 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
         let [one, two] = [false, true].map(|other| scope.spawn(move || replies(other)));
         (one.join().unwrap(), two.join().unwrap())
     });
-    assert_eq!(one.len(), 57);
+    assert_eq!(one.len(), 60);
     for (one, two) in one.iter().zip(&two) {
         assert_eq!(one, two);
     }

@@ -128,6 +128,25 @@ pub fn accept(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
     })
 }
 
+/// `k` に根拠を足す変更案を、作るのと一緒に採用する
+pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
+    let proofs = [evidence(obj(Kind::WmhReport, 1), "目印", Proof::Case)];
+    let mut own = draft_of("目印", Some(k), &[], &proofs);
+    (own.action, own.draft) = (Action::Link, Draft::default());
+    let asked = Request {
+        op,
+        ..request(Operation::ProposalAdd, Some(owner()))
+    };
+    judge(store, asked, |now, asked| {
+        let (seen, caller, ids) = (now.view().seen(&own)?, &now.caller, &mut fresh);
+        let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
+        let made = proposal::write(ids, asked, caller.by, &own, None, &seen, talk(), known)?;
+        let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
+        let (read, actors) = (now.adopting(state, saved)?, &now.actors);
+        decision::accept_new(ids, asked, actors, caller, made, &read, None, known)
+    })
+}
+
 /// 差し戻すか、却下する
 pub fn turn_down(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
     let asked = request(Operation::ProposalReturn, Some(owner()));
@@ -173,7 +192,32 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
     let dir = TempDir::new("accept-stop");
     let base = super::made(&dir, "base");
     let own = whole(&patient(&base));
-    let before = dump(&patient(&base));
+    // 知識の版、文章、根拠、関係、判断、状態、変化、値のどれを書く前でも止めた
+    let last = stopped_anywhere(&dir, &base, ("accept", own), accept, "2 1 1 2accepted 1 1");
+    assert!(last > 35);
+}
+
+/// KBP-4、KBP-5。作るのと一緒に採用するときは、変更案だけが残ることもない
+#[test]
+fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
+    let dir = TempDir::new("once-stop");
+    let base = super::made(&dir, "base");
+    let store = patient(&base);
+    reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[]));
+    let k = made(&store, &write("元", deny(&[]), &[]));
+    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1");
+    assert!(last > 15);
+}
+
+/// `task` を、途中のすべての所で止め、送り直す。`expected` は、送り直した後の状態。止めた所の数を返す
+fn stopped_anywhere(
+    dir: &TempDir,
+    base: &Path,
+    (task, own): (&str, Obj),
+    run: fn(&Store, Obj, Ulid) -> Result<Done, ChangeError>,
+    expected: &str,
+) -> u32 {
+    let before = dump(&patient(base));
     let state = "SELECT concat_ws(' ', (SELECT max(version) FROM knowledge_versions),
                    (SELECT count(*) FROM decisions), (SELECT count(*) FROM relations),
                    (SELECT group_concat(rev || state) FROM proposals),
@@ -189,21 +233,22 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
                     let part = format!("change:part:{}", (at + 1).saturating_sub(named.len()));
                     let point = named.get(at).unwrap_or(&part);
                     let root = dir.join(point.replace(':', "-"));
-                    copy_to(&base, &root);
+                    copy_to(base, &root);
                     let value = own.to_string();
-                    let mut child = Process::start(&root, Some(point), Some(("accept", &value)));
+                    let mut child = Process::start(&root, Some(point), Some((task, &value)));
                     let stopped = child.reaches(REACHED);
                     child.kill();
                     let store = patient(&root);
                     let saved = !stopped || point == "change:committed";
                     assert_eq!(dump(&store) == before, !saved, "{point}");
-                    let again = accept(&store, own, id(OP)).unwrap();
+                    let again = run(&store, own, id(OP)).unwrap();
                     assert_eq!(matches!(again, Done::Replayed(_)), saved, "{point}");
                     let items = applied_or_replayed(again).items;
-                    let numbers: Vec<_> =
-                        items.iter().map(|own| (own.obj.part(), own.rev)).collect();
-                    assert_eq!(numbers, [(Some(1), Some(2)), (Some(2), Some(3))]);
-                    assert_eq!(rows(&store, state), ["2 1 1 2accepted 1 1"], "{point}");
+                    let first = items[0].rev.unwrap();
+                    assert!(expected.contains(&format!(" {first}accepted")) && items.len() == 2);
+                    let made = expected.starts_with(&items[1].obj.part().unwrap().to_string());
+                    assert!(made && items[1].rev > Some(1));
+                    assert_eq!(rows(&store, state), [expected], "{point}");
                     if !stopped {
                         last.fetch_max(at as u32, Ordering::Relaxed);
                         return;
@@ -212,8 +257,7 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
             });
         }
     });
-    // 知識の版、文章、根拠、関係、判断、状態、変化、値のどれを書く前でも止めた
-    assert!(last.into_inner() > 35);
+    last.into_inner()
 }
 
 fn applied_or_replayed(own: Done) -> crate::Reply {

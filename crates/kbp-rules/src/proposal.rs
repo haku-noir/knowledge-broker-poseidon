@@ -650,14 +650,17 @@ pub fn write<E: From<Reject>>(
         role: Role::Source,
         all: request.source.iter().cloned().collect(),
     });
-    changes.push(Change::Proposal(Box::new(Version {
-        obj,
-        own: own.clone(),
-        texts,
-        evidence,
-        cancel,
-        author,
-    })));
+    changes.push(Change::Proposal {
+        own: Box::new(Version {
+            obj,
+            own: own.clone(),
+            texts,
+            evidence,
+            cancel,
+            author,
+        }),
+        state: State::Open,
+    });
     // 値の行があれば、元と参照は、もう足せない
     changes.push(Change::Create(new));
     if before.is_some() {

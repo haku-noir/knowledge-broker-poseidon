@@ -25,6 +25,7 @@ kbp proposal show <proposal>
 kbp proposal accept <proposal@current version> --expect <rev> --as "name:<your name>" --for human
 kbp proposal return <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp proposal reject <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
+kbp evidence add <knowledge@current version> --ref <reference> --role support --depth checked --as "name:<your name>" --for human
 kbp show <entry, source, knowledge or proposal>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -39,11 +40,11 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 
-`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title, state and `rev` of one.
+`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. The checks include whether each `[Quote] 「…」（reference）` in the body, and each excerpt, is really in the original; those that cannot be compared yet are listed in `not_checked_at`. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title, state and `rev` of one.
 
 `proposal show` returns a whole proposal: each changed field before and after, the reason, the evidence, the mechanical checks, similar knowledge, whose decision it needs (`needed`), and who decided what, when and why (`decisions`). It also opens proposals that are already decided, and older versions (`<proposal>@1`). Parts the reader may not see are left empty, and their names are listed in `hidden`.
 
-`proposal accept` applies a proposal to the knowledge; `proposal return` and `proposal reject` need a reason. `--expect` is the `rev` of the proposal you looked at, and the operation is refused if the proposal or its knowledge has changed since. An agent cannot accept its own proposal, except for a small typo fix or a change that only adds evidence. Only a person (`--for human`) can weaken knowledge with high impact, or settle a conflict without new evidence.
+`proposal accept` applies a proposal to the knowledge; `proposal return` and `proposal reject` need a reason. `--expect` is the `rev` of the proposal you looked at, and the operation is refused if the proposal or its knowledge has changed since. `proposal add --accept` writes and accepts a proposal in one operation, and leaves nothing if it cannot be accepted; `evidence add` does the same for one piece of evidence. An agent cannot accept its own proposal, except for a small typo fix or a change that only adds evidence. Only a person (`--for human`) can weaken knowledge with high impact, or settle a conflict without new evidence.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`) and proposals (`kbp:proposal/<id>`); without a version, the current one. `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 

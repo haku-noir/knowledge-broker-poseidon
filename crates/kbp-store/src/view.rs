@@ -401,7 +401,7 @@ impl View<'_> {
         &self,
         topics: &[String],
         text: &str,
-        but: Option<Ulid>,
+        but: &[Ulid],
     ) -> Result<Vec<Similar>, StoreError> {
         let sql = "SELECT 'kbp:knowledge/' || id || '@' || max(version)
                    FROM knowledge JOIN knowledge_versions USING (id)
@@ -411,7 +411,7 @@ impl View<'_> {
         let mut all = Vec::new();
         while let Some(row) = rows.next()? {
             let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
-            if but == Some(obj.id()) {
+            if but.contains(&obj.id()) {
                 continue;
             }
             let own = self.pass(obj, |value| {

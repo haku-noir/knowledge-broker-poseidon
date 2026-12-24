@@ -105,9 +105,10 @@ impl Revised {
         }
         for (own @ (kind, id), end) in &self.states {
             let before = match kind {
+                // この操作で作ったものは、操作の行がまだないので、状態だけを読む
                 Kind::Proposal => {
-                    let own = proposal::whole(tx, *id)?.ok_or(Reason::NoProposal)?;
-                    (own.state, None)
+                    let own = proposal::state(tx, *id)?;
+                    (own.ok_or(Reason::NoProposal)?, None)
                 }
                 _ => {
                     let own = knowledge::whole(tx, *id)?.ok_or(Reason::NoKnowledge)?;

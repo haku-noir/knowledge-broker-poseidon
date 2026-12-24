@@ -165,6 +165,11 @@ fn child_process() {
                 proposal::accept(&patient(root), own, change::id(change::OP))
             );
         }
+        "once" => {
+            let own = Obj::parse(&value).unwrap();
+            let done = proposal::once(&patient(root), own, change::id(change::OP));
+            println!("{done:?}");
+        }
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
     }

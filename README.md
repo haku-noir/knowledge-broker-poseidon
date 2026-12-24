@@ -27,6 +27,7 @@ kbp proposal show <変更案>
 kbp proposal accept <変更案@今の版> --expect <更新番号> --as "name:<自分の名前>" --for human
 kbp proposal return <変更案@今の版> --expect <更新番号> --reason "<理由>" --as "name:<自分の名前>" --for human
 kbp proposal reject <変更案@今の版> --expect <更新番号> --reason "<理由>" --as "name:<自分の名前>" --for human
+kbp evidence add <知識@今の版> --ref <根拠の参照> --role 裏付け --depth 原文と照合 --as "name:<自分の名前>" --for human
 kbp show <投入か資料か知識か変更案>...
 kbp resolve <参照>...
 kbp links <参照>...
@@ -57,6 +58,7 @@ kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対
 - `proposal list` は、確認待ちと差し戻しの変更案を、新しい順に10件ずつ返します。`--state` と `--action` で絞り、続きは `--after` で取ります。
 - `proposal show` は、変更案の全体を返します。変わる項目の前と後、理由、根拠、機械検査の結果、似た知識、要る判断（`needed`）、だれがいつなぜ決めたか（`decisions`）が分かります。採否が決まった後も、前の版（`<変更案>@1`）も開けます。読む相手に送れない項目は伏せ、その名前を `hidden` に並べます。題、状態、更新番号（`rev`）だけなら、`resolve` でも分かります。
 - `proposal accept` は変更案を採用し、知識を作るか変えます。`proposal return` は差し戻し、`proposal reject` は却下で、どちらも理由が要ります。`--expect` には、見ていた変更案の更新番号を渡します。変更案か対象の知識が、先に変わっていれば断ります。
+- `proposal add --accept` は、変更案を出すのと同時に採用します。採用できなければ、変更案も残しません。`evidence add` は、根拠を1件足す変更案を、同じように出して採用します。指す先を `#line=3-5` のように行で示し、抜粋（`--excerpt`）を省くと、その行を写します。
 - エージェントは、自分が書いた変更案を採用できません。小さな誤字の直しと、根拠を足すだけの変更は除きます。影響が「大」の知識を弱める変更と、新しい根拠のない矛盾の決着は、人だけが採用できます。人が決めるときは、`--for human` を付けます。詳しくは[詳細設計の4章](docs/detail.md#誰が決めるか)にあります。
 - 鍵の形をした文字列があれば、場所だけを知らせて断ります。秘密でなければ、`--secret-checked` を付けて送り直します。
 - `show` は投入、資料、知識、変更案の全体を、`resolve` は題と今の状態を、50件まで返します。知識（`kbp:knowledge/<ID>`）では、有効性、置き換え先、関係、役割ごとの根拠の件数も分かります。版を省くと、今の版を開きます。

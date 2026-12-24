@@ -12,7 +12,8 @@ use kbp_rules::proposal::{self, Action, Check, Examined, Proposal, Revised};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::Reader;
-use kbp_store::{ChangeError, Found, Now, Shown, Similar, StoreError, View};
+use kbp_rules::written::Basis;
+use kbp_store::{ChangeError, Done, Found, Now, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::{Call, read_input};
@@ -199,7 +200,7 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
         warnings: home_path(&own).into_iter().collect(),
         ..Reply::new(checks(Some(&examined)))
     };
-    let near = store.view(&reader, |view| similar(view, &own))?;
+    let near = store.view(&reader, |view| similar(view, &own, &[]))?;
     with_similar(call, &mut reply, &reader, near);
     Ok(reply)
 }
@@ -241,14 +242,19 @@ pub fn checks(own: Option<&Examined>) -> Value {
     json!({"checks": checks, "not_checked": not_checked, "not_checked_at": places})
 }
 
-/// 似た知識。知識の中身を書かない種類では `None`
-pub fn similar(view: &View, own: &Proposal) -> Result<Option<Vec<Similar>>, StoreError> {
+/// 似た知識。知識の中身を書かない種類では `None`。`made` は、対象のほかに除く知識
+pub fn similar(
+    view: &View,
+    own: &Proposal,
+    made: &[Ulid],
+) -> Result<Option<Vec<Similar>>, StoreError> {
     if !matches!(own.action, Action::New | Action::Revise) {
         return Ok(None);
     }
     let text = format!("{}\n{}", own.draft.title, own.draft.summary);
-    let but = own.target.map(|own| own.id());
-    view.similar(&own.draft.topics, &text, but).map(Some)
+    let but = own.target.iter().map(|own| own.id());
+    let but: Vec<Ulid> = but.chain(made.iter().copied()).collect();
+    view.similar(&own.draft.topics, &text, &but).map(Some)
 }
 
 /// 返事に、似た知識を添える。会話の今の値を厳しくするものは、題を出さずに分ける
@@ -359,17 +365,81 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
 }
 
 pub fn add(call: &Call) -> Result<Reply, Refusal> {
-    save(call, None)
+    let (mut input, own) = given(call)?;
+    let accept = call.args.has("accept");
+    if accept {
+        input = json!({"accept": true, "to": input});
+    }
+    save(call, &input, &own, None, accept)
+}
+
+/// 根拠を1件足す変更案を、作って採用する
+pub fn prove(call: &Call) -> Result<Reply, Refusal> {
+    let target = match named_target(call)?.pop() {
+        Some(Ref::Object {
+            kind: Target::KbpKnowledge,
+            id,
+            version: Some(version),
+            spot: None,
+        }) => Obj::new(Kind::Knowledge, id, Some(version)),
+        _ => None,
+    };
+    let message = "知識は、kbp:knowledge/<ID>@<今の版> で指す";
+    let target = target.ok_or_else(|| Refusal::invalid(message))?;
+    let mut fields = call.fields()?;
+    let input = json!({"target": target.to_string(), "to": fields.value()});
+    let mut row = input["to"].clone();
+    let missing = ["ref", "role", "depth"].into_iter();
+    let missing: Vec<_> = missing.filter(|name| row.get(name).is_none()).collect();
+    if !missing.is_empty() {
+        return Err(Refusal::from(Reject {
+            missing,
+            ..Reason::Lacking.into()
+        }));
+    }
+    let reason = text(&mut fields, "reason")?;
+    if let Some(row) = row.as_object_mut() {
+        row.remove("reason");
+    }
+    let bad = "根拠の項目の形が違う。ref、role、depth、excerpt、note を見直す";
+    let own = Proposal {
+        action: Action::Link,
+        draft: Draft::default(),
+        about: "根拠を足す".into(),
+        reason: match &*reason {
+            "" => "知識の根拠を足すため".into(),
+            _ => reason,
+        },
+        target: Some(target),
+        replaces: Vec::new(),
+        replaced_by: None,
+        basis: Vec::new(),
+        evidence: vec![evidence(&row).ok_or_else(|| Refusal::invalid(bad))?],
+        cancel: Vec::new(),
+        relations: Vec::new(),
+        remove: Vec::new(),
+        show: Vec::new(),
+        hide: Vec::new(),
+    };
+    save(call, &input, &own, None, true)
 }
 
 pub fn revise(call: &Call) -> Result<Reply, Refusal> {
-    save(call, Some(revised(call)?))
+    let (id, seen) = revised(call)?;
+    let (input, own) = given(call)?;
+    let input = json!({"revised": format!("{id}@{seen}"), "to": input});
+    save(call, &input, &own, Some((id, seen)), false)
+}
+
+/// 名前を付けずに渡された対象
+fn named_target(call: &Call) -> Result<Vec<Ref>, Refusal> {
+    let given = call.args.value(REVISED).unwrap_or_default();
+    input::refs("引数", &[given.into()])
 }
 
 /// 引数の、変更案と、見ていた版
 fn revised(call: &Call) -> Result<(Ulid, u64), Refusal> {
-    let given = call.args.value(REVISED).unwrap_or_default();
-    match input::refs("引数", &[given.into()])?.pop() {
+    match named_target(call)?.pop() {
         Some(Ref::Object {
             kind: Target::KbpProposal,
             id,
@@ -388,36 +458,74 @@ fn looked(now: &Now, (id, seen): (Ulid, u64)) -> Result<Revised, ChangeError> {
     Ok(Revised { id, seen, now })
 }
 
-fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
-    let (mut input, own) = given(call)?;
-    if let Some((id, seen)) = revised {
-        input = json!({"revised": format!("{id}@{seen}"), "to": input});
-    }
+/// 採用で作る、次の版の番号。改訂のほかでは要らない
+fn next_version(now: &Now, own: &Proposal) -> Result<Option<u64>, StoreError> {
+    let target = own.target.filter(|_| own.action == Action::Revise);
+    target.map(|own| now.next_version(own.id())).transpose()
+}
+
+/// 変更案を作るか、直す。`accept` なら、作るのと一緒に採用する
+fn save(
+    call: &Call,
+    input: &Value,
+    own: &Proposal,
+    revised: Option<(Ulid, u64)>,
+    accept: bool,
+) -> Result<Reply, Refusal> {
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
     let mut ids = NewIds::new(request.at)?;
     let mut near = None;
-    let done = store.change(&request, &input, |now: &Now| {
-        near = Some((similar(&now.view(), &own)?, now.caller.named.reader.clone()));
+    let done = store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
+        let view = now.view();
+        near = Some((similar(&view, own, &[])?, now.caller.named.reader.clone()));
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
         let last = revised.map(|own| looked(now, own)).transpose()?;
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
-        let seen = now.view().seen(&own)?;
-        let (by, ids) = (now.caller.by, &mut || ids.next());
-        proposal::write(ids, &request, by, &own, last, &seen, talk, |own| {
-            now.known(own).map_err(ChangeError::from)
+        let seen = view.seen(own)?;
+        let (caller, ids) = (&now.caller, &mut || ids.next());
+        let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
+        let made = proposal::write(ids, &request, caller.by, own, last, &seen, talk, known)?;
+        let new = decision::unsaved(&made, &request, caller).filter(|_| accept);
+        let Some((state, saved)) = new else {
+            return Ok(made);
+        };
+        let of = saved.obj;
+        let read = now.adopting(state, saved)?;
+        let next = next_version(now, own)?;
+        let actors = &now.actors;
+        let done = decision::accept_new(ids, &request, actors, caller, made, &read, next, known);
+        done.map_err(|mut error| {
+            // 保存しなかった変更案は、後から開けない
+            if let ChangeError::Refused(own) = &mut error {
+                own.refs.retain(|own| *own != of);
+            }
+            error
         })
+    });
+    let done = done.map_err(|own| {
+        let mut own = Refusal::from(own);
+        if accept && own.reason == Some(Reason::OwnProposal) {
+            own.message += "。--accept を付けずに出して、別の人に決めてもらう";
+            own.next = vec!["proposal add".into()];
+        }
+        own
     })?;
+    let (Done::Applied(saved) | Done::Replayed(saved)) = &done;
+    let made: Vec<Ulid> = saved.items.iter().map(|own| own.obj.id()).collect();
     let mut reply = written(done, |_, _, _| false);
-    reply.warnings.extend(home_path(&own));
+    reply.warnings.extend(home_path(own));
     // 送り直しでは、書いていないので、今のものを探す
     let (near, reader) = match near {
         Some(own) => own,
         None => {
             let reader = call.reader(&store.actors()?)?;
-            (store.view(&reader, |view| similar(view, &own))?, reader)
+            (
+                store.view(&reader, |view| similar(view, own, &made))?,
+                reader,
+            )
         }
     };
     with_similar(call, &mut reply, &reader, near);
@@ -488,9 +596,7 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
         }
         let read = now.adoption(id)?;
         let own = read.as_ref().map(|own| &own.saved.own);
-        let revised = own.filter(|own| own.action == Action::Revise);
-        let target = revised.and_then(|own| own.target);
-        let next = target.map(|own| now.next_version(own.id())).transpose()?;
+        let next = own.map(|own| next_version(now, own)).transpose()?.flatten();
         let (read, asked) = (read.as_ref(), (id, seen, expect));
         decision::accept(
             ids,
