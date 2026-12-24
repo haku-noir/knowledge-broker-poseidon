@@ -6,7 +6,6 @@ use alloc::string::String;
 use crate::change::{Change, Operation, Outcome, Request, Source};
 use crate::ids::{Time, Ulid};
 use crate::names::names;
-use crate::objects::Kind;
 use crate::reason::{Place, Reason, Reject};
 use crate::secrets;
 use crate::visibility::Reader;
@@ -274,6 +273,14 @@ impl Actors {
         settled(a) == settled(b)
     }
 
+    /// 判断した人として挙げられたのが、操作する人自身か。そうなら、代理ではなく、本人の判断とする。知らない担当は、書き方が
+    /// 同じときだけ、同じ人とみなす
+    pub fn is_itself(&self, caller: &Claim, decided: &Claim) -> bool {
+        let by = |own| self.claimed(own).map(|own| own.0);
+        caller == decided
+            || matches!((by(caller), by(decided)), (Ok(a), Ok(b)) if self.same_person(a, b))
+    }
+
     /// 名乗りか、挙げられた担当と、覚えている種別。会話は、エージェントとみなす
     fn claimed(&self, own: &Claim) -> Result<(By, Option<ActorKind>), Reason> {
         Ok(match own {
@@ -318,7 +325,7 @@ impl Actors {
     }
 
     /// 人の判断を、エージェントが代わりに記録する（KBP-31）。`decided` は判断した人で、`checked` は、その人についての
-    /// WMHの答え。記録する担当と、初めて知った人を足す変更を返す。[`Self::begin`] の後に行う
+    /// WMHの答え。操作する人自身（[`Self::is_itself`]）なら、呼ばない。記録する担当と、初めて知った人を足す変更を返す。[`Self::begin`] の後に行う
     pub fn on_behalf(
         &self,
         caller: &Caller,
@@ -339,11 +346,8 @@ impl Actors {
         if let Some(reason) = self.doubt(by, checked) {
             return Err(reason.into());
         }
-        let turn = request.source.as_ref().is_some_and(|own| {
-            let own = own.clone().map(|own| own.body).basis();
-            matches!(own, Ok(Some(own)) if own.first().kind() == Kind::Turn)
-        });
-        if !turn {
+        // 発端は、どの参照でもよい。開けるかは確かめない
+        if request.source.is_none() {
             return Err(Reason::ProxyWithoutSource.into());
         }
         let mut outcome = Outcome::default();

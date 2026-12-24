@@ -418,6 +418,56 @@ fn a_copy_left_in_a_merged_knowledge_is_told() {
     }
 }
 
+/// KBP-7、31、34、37。本人だけが行う操作は、代わりには記録できない。自分を書いても同じ。判断を伴わない操作には、判断した人を付けられない
+#[test]
+fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
+    let place = place();
+    let k = known(&place, "元");
+    deny_codex(&place, ADMIN, &k);
+    let own = agent(&place, AGENT, "ai:claude");
+    let made = own.ok("capture", &["--body", "話", "--ai", "deny"], None);
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let new = place.path("新しい");
+    let confirm = asked(&["01QAP89A800HNWAYHQNJND7EWF"], "confirm");
+    let decided = json!({"decided_by": ADMIN}).to_string();
+    let none = Value::Null;
+    #[rustfmt::skip]
+    let cases = [
+        ("review", vec![], Some(&*confirm), "needs_person", json!("KBP-31")),
+        ("export", vec!["--to", &new], None, "needs_person", json!("KBP-37")),
+        ("backup create", vec!["--to", &new], None, "needs_person", json!("KBP-37")),
+        ("backup create", vec![], None, "invalid_input", none.clone()),
+        ("backup restore", vec!["--place", &new], None, "needs_person", json!("KBP-34")),
+        ("actor add", vec!["--actor", OTHER], None, "needs_person", none.clone()),
+        ("actor link", vec!["--name", "甲", "--actor", OTHER], None, "needs_person", none.clone()),
+        ("init", vec!["--admin-name", "甲"], None, "needs_person", none.clone()),
+        ("visibility", vec![&k, "--ai", "allow"], None, "needs_person", json!("KBP-7")),
+        ("visibility", vec![&k, "--ai", "deny"], None, "invalid_input", none.clone()),
+        ("visibility", vec![&k, "--ai", "allow,codex=deny"], None, "invalid_input", none.clone()),
+        ("capture", vec!["--body", "話"], None, "invalid_input", none.clone()),
+        ("evidence add", vec![&k, "--ref", REPORT], None, "invalid_input", none.clone()),
+        ("mark add", vec![&k, "--reason", "訳"], None, "invalid_input", none.clone()),
+    ];
+    let person = place.with(&[]);
+    for (op, args, input, code, rule) in cases {
+        for (caller, who) in [(&own, &[][..]), (&person, &PERSON)] {
+            let args = [&args[..], who, &PROXY].concat();
+            let error = caller.refused(op, &args, input, code);
+            assert_eq!(error["rule"], rule, "{op} {args:?}");
+            if op == "review" {
+                let rest = ["refs", "missing", "next"].map(|name| error[name].clone());
+                assert_eq!(rest, [json!([]), json!([]), json!([])]);
+            }
+        }
+    }
+    // 知識のほかも、`--input` で渡したときも、同じ
+    let loosen = [&[entry, "--ai", "allow"][..], &PERSON].concat();
+    person.refused("visibility", &loosen, Some(&decided), "needs_person");
+    person.refused("export", &PERSON, Some(&decided), "needs_person");
+    person.ok("visibility", &loosen, None);
+    assert!(!place.dir.join("新しい").exists());
+}
+
 /// KBP-31。確かめられるのは、本人だけ。一つでも断れば、どれも行わない。本人が決めた判断は、確かめる記録ではない
 #[test]
 fn kbp_31_only_the_person_named_can_review() {
@@ -454,8 +504,9 @@ fn kbp_31_only_the_person_named_can_review() {
     let theirs = ["--as", "name:ほかの人", "--for", "human"];
     for (caller, args, code) in [
         (&agent, &[][..], "needs_person"),
-        (&own, &theirs[..], "needs_person"),
-        // `--for human` がない
+        // ほかの人。`--for human` がなければ、本人でも同じに断る
+        (&own, &theirs[..], "not_permitted"),
+        (&own, &theirs[..2], "needs_person"),
         (&own, &owner[..2], "needs_person"),
     ] {
         let error = caller.refused("review", args, Some(&both), code);

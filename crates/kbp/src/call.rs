@@ -15,7 +15,7 @@ use kbp_rules::visibility::Reader;
 use kbp_store::{Space, Store, StoreError, data_root, settings};
 use serde_json::{Value, json};
 
-use crate::args::{Args, SECRET_CHECKED};
+use crate::args::{Args, DECIDED_BY, SECRET_CHECKED};
 use crate::input::{Fields, ai_argument};
 use crate::ops::{self, Operation, Run};
 use crate::peer::{Peer, Unread};
@@ -352,9 +352,11 @@ impl Call {
             texts,
             lists,
             flags,
+            alone,
             ..
         } = self.args.operation;
-        for name in *texts {
+        let alone = alone.then_some(&DECIDED_BY);
+        for name in texts.iter().chain(alone) {
             let own = match *name {
                 "ai" => self.args.read(name, ai_argument)?,
                 _ => self.args.value(name).map(Into::into),
@@ -383,7 +385,7 @@ impl Call {
     }
 }
 
-fn claim(given: &Given) -> Option<&Claim> {
+pub fn claim(given: &Given) -> Option<&Claim> {
     given.actor_env.as_ref().or(given.actor_arg.as_ref())
 }
 

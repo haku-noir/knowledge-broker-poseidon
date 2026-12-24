@@ -326,9 +326,9 @@ fn kbp_31_only_the_person_who_decided_reviews() {
         (70, human(), one(), None),
         (70, human(), named.clone(), None),
         (70, human(), quiet.clone(), None),
-        (71, human(), one(), Some(ReviewNeedsPerson)),
-        (71, human(), named, Some(ReviewNeedsPerson)),
-        (71, human(), quiet, Some(ReviewNeedsPerson)),
+        (71, human(), one(), Some(ReviewByOther)),
+        (71, human(), named, Some(ReviewByOther)),
+        (71, human(), quiet, Some(ReviewByOther)),
         // 本人でも、`--for human` がなければ受けない
         (70, Reader::AnyAi, one(), Some(ReviewNeedsPerson)),
         (60, Reader::AnyAi, one(), Some(ReviewNeedsPerson)),

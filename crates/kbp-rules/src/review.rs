@@ -285,7 +285,7 @@ fn checked<'a>(
     let found = own.and_then(|own| Some((own, own.decided?)));
     let (own, decided) = found.ok_or(Reason::NoRecord)?;
     let reason = match asked.act {
-        _ if !actors.same_person(decided, caller.by) => Reason::ReviewNeedsPerson,
+        _ if !actors.same_person(decided, caller.by) => Reason::ReviewByOther,
         _ if own.reviewed => Reason::AlreadyReviewed,
         Act::Cancel if asked.reason.trim().is_empty() => {
             let missing = ["reason"].into();

@@ -4,12 +4,14 @@ use std::fmt;
 
 use kbp_rules::actors::Claim;
 use kbp_rules::ids::Ulid;
+use kbp_rules::reason::Reason;
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::Ai;
 use kbp_store::GivenAi;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
+use crate::args::DECIDED_BY;
 use crate::refusal::Refusal;
 
 /// 同じ鍵が二度あるオブジェクトを断って読んだ値
@@ -166,6 +168,19 @@ impl Fields {
 
     pub fn text(&mut self, name: &'static str) -> Result<Option<String>, Refusal> {
         self.read(name, |own| own.as_str().map(Into::into))
+    }
+
+    /// 判断した人が渡されたか
+    pub fn decided(&mut self) -> bool {
+        self.0.remove(DECIDED_BY).is_some()
+    }
+
+    /// 本人だけが行う操作で、判断した人が渡されていれば、`reason` で断る
+    pub fn alone(&mut self, reason: Reason) -> Result<(), Refusal> {
+        match self.decided() {
+            true => Err(Refusal::from(reason).for_someone()),
+            false => Ok(()),
+        }
     }
 
     /// WMHのActor。`wmh:actor/<ID>` だけを受ける

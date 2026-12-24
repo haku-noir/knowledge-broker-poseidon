@@ -146,6 +146,26 @@ pub fn set(
     })
 }
 
+/// 代わりに記録しようとした [`set`] を断る理由。緩めるのは本人だけができ、ほかは判断を伴わない（KBP-7）
+pub fn for_someone(done: Result<Outcome, Reject>) -> Reject {
+    let own = match done {
+        Ok(own) => own,
+        Err(own) if own.reason == Reason::LoosenKnowledge => {
+            let reason = Reason::AskToLoosen;
+            return Reject { reason, ..own };
+        }
+        Err(own) => return own,
+    };
+    let mut changes = own.changes.iter();
+    match changes.any(|own| matches!(own, Change::Loosen { .. })) {
+        true => Reject {
+            refs: own.items.iter().map(|own| own.obj).collect(),
+            ..Reason::LoosenNeedsPerson.into()
+        },
+        false => Reason::NothingDecided.into(),
+    }
+}
+
 /// 値が厳しくなる、有効な知識の今の版
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {

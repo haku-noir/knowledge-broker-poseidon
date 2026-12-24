@@ -1,6 +1,7 @@
 //! 代理の記録を、本人が確かめる。
 
 use kbp_rules::ids::Ulid;
+use kbp_rules::reason::Reason;
 use kbp_rules::review::{self, Act, Asked};
 use kbp_store::{ChangeError, StoreError};
 
@@ -16,6 +17,7 @@ use crate::value_file::ValueFile;
 
 pub fn review(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::ReviewNeedsPerson)?;
     let input = fields.value();
     let all = fields.read("items", |own| {
         let one = |own| {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
+use kbp_rules::reason::Reason;
 use kbp_store::{Origin, Problem, SCHEMA_VERSION, Store, StoreError, Which};
 use serde_json::{Value, json};
 
@@ -18,6 +19,10 @@ pub const ID: &str = "backup-id";
 pub fn create(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
     let to = fields.text("to")?.map(PathBuf::from);
+    fields.alone(match to {
+        Some(_) => Reason::CopyNeedsPerson,
+        None => Reason::NothingDecided,
+    })?;
     fields.finish()?;
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
@@ -30,6 +35,7 @@ pub fn create(call: &Call) -> Result<Reply, Refusal> {
 
 pub fn export(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::ExportNeedsPerson)?;
     let to = fields.text("to")?.map(PathBuf::from);
     fields.finish()?;
     let to = to.ok_or_else(|| Refusal::lacking("to", "書き出す先の指定がない"))?;
@@ -74,6 +80,7 @@ pub fn verify(call: &Call) -> Result<Reply, Refusal> {
 
 pub fn restore(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::RestoreNeedsPerson)?;
     let id = fields.read("backup", |own| Ulid::parse(own.as_str()?))?;
     let place = fields.text("place")?.map(PathBuf::from);
     let accept_loss = fields.read("accept_loss", Value::as_bool)?;

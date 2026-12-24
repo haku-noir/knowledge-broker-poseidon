@@ -19,6 +19,8 @@ const CHANGE: [&str; 7] = ["data", "as", "for", "channel", "source", "op", "inpu
 /// 値を取らない、変更の操作の指定
 const DRY_RUN: &str = "dry-run";
 pub const SECRET_CHECKED: &str = "secret-checked";
+/// 判断した人の、項目の名前
+pub const DECIDED_BY: &str = "decided_by";
 
 /// 解釈した引数
 pub struct Args {
@@ -178,6 +180,10 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
             .iter()
             .map(|name| switch(name).long(long(name))),
     );
+    let alone = operation
+        .alone
+        .then(|| Arg::new(DECIDED_BY).long(long(DECIDED_BY)));
+    let own = own.args(alone);
     own.args(operation.target.map(|name| {
         let most = if operation.many { usize::MAX } else { 1 };
         Arg::new(name).required(true).num_args(1..=most)

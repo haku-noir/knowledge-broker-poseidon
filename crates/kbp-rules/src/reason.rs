@@ -139,10 +139,14 @@ reasons! {
     ProxyByOther,
     /// 人でない担当の判断を、代わりに記録しようとした
     ProxyForAgent,
-    /// 代理の記録に、会話のTurnを指す発端がない
+    /// 代理の記録に、発端がない
     ProxyWithoutSource,
-    /// 判断したとされた本人でない担当が、代理の記録を確かめようとした
+    /// 判断を伴わない操作に、判断した人が渡された
+    NothingDecided,
+    /// 本人として行う人でない担当が、代理の記録を確かめようとした
     ReviewNeedsPerson,
+    /// 判断したとされた人でない人が、同じことをしようとした
+    ReviewByOther,
     /// 代理の記録がない。本人が決めた判断も含む
     NoRecord,
     AlreadyReviewed,
@@ -441,7 +445,17 @@ impl Reason {
             Self::ProxyWithoutSource => (
                 InvalidInput,
                 Some(31),
-                "代わりに記録するときは、判断した人の発言への参照（acz:thread/<ID>#turn=<番号>）が、発端に要る",
+                "代わりに記録するときは、判断した人の発言を示す参照が、発端に要る",
+            ),
+            Self::NothingDecided => (
+                InvalidInput,
+                None,
+                "判断を伴わない操作なので、判断した人（--decided-by）は付けられない",
+            ),
+            Self::ReviewByOther => (
+                NotPermitted,
+                Some(31),
+                "代理の記録を確かめられるのは、判断したとされた本人だけ",
             ),
             Self::ReviewNeedsPerson => (
                 NeedsPerson,

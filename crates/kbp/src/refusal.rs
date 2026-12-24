@@ -55,6 +55,14 @@ impl Refusal {
         }
     }
 
+    /// 本人だけが行う操作を、代わりに記録しようとしたことを、文に足す
+    pub fn for_someone(mut self) -> Self {
+        if self.code == Reason::NeedsPerson.code().name() {
+            self.message += "。判断した人（--decided-by）を付けて、代わりに記録することはできない";
+        }
+        self
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "invalid_input" | "unsupported" => 2,

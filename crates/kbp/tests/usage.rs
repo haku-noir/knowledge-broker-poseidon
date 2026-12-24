@@ -158,6 +158,7 @@ fn help_is_for_people_and_needs_nothing() {
     assert!(help(&["source", "check", "--help"]).contains("まだ扱えない"));
     let accept = help(&["proposal", "accept", "--help"]);
     assert!(accept.contains("--expect") && accept.contains("--decided-by"));
+    assert!(!help(&["review", "--help"]).contains("--decided-by"));
     assert!(help(&["proposal", "add", "--help"]).contains("--accept"));
     let group = help(&["proposal", "--help"]);
     assert!(group.contains("kbp proposal add") && group.contains("proposal accept"));

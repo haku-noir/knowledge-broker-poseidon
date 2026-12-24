@@ -796,7 +796,7 @@ fn proxied(
     Ok((caller, added))
 }
 
-/// KBP-6、31。代わりに記録できるのは、エージェントが、活動中の人の、会話のTurnにある判断を記録するときだけ。自分、ほかの
+/// KBP-6、31。代わりに記録できるのは、エージェントが、活動中の人の、発端を付けて記録するときだけ。発端は、どの参照でもよい。ほかの
 /// エージェント、自動処理、会話、つなぐ前の名前の判断は、記録できない
 #[test]
 fn kbp_31_only_the_word_of_a_person_is_recorded() {
@@ -861,12 +861,11 @@ fn kbp_31_only_the_word_of_a_person_is_recorded() {
         // 人と自動処理は、代わりに記録できない
         (&joined, 70, wmh(70), none, turn, Err(ProxyByOther)),
         (&joined, 80, wmh(70), none, turn, Err(ProxyByOther)),
-        // 会話のTurnでない発端
+        // 発端は要る。形の分からない参照や、旧い参照でもよい
         (&joined, 60, wmh(70), none, None, Err(ProxyWithoutSource)),
-        (&joined, 60, wmh(70), none, Some("acz:thread/01QAP30VM0NM418HTA2QJPQM4A"), Err(ProxyWithoutSource)),
-        (&joined, 60, wmh(70), none, Some("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#line=3"), Err(ProxyWithoutSource)),
-        (&joined, 60, wmh(70), none, Some(DOC), Err(ProxyWithoutSource)),
-        (&joined, 60, wmh(70), none, Some("wp:goal/1"), Err(ProxyWithoutSource)),
+        (&joined, 60, wmh(70), none, Some("git:1111aaaa@2222bbbb:議事.md#sec=決定"), Ok(vec![])),
+        (&joined, 60, wmh(70), none, Some(DOC), Ok(vec![])),
+        (&joined, 60, wmh(70), none, Some("wp:goal/1"), Ok(vec![])),
         // つなぐ前の領域
         (&alone, 60, name("持ち主"), none, turn, Ok(vec![])),
         (&alone, 60, name("代わり"), none, turn, Err(ProxyForAgent)),
@@ -875,6 +874,23 @@ fn kbp_31_only_the_word_of_a_person_is_recorded() {
     for (at, (actors, who, decided, checked, source, expected)) in cases.into_iter().enumerate() {
         let done = proxied(actors, who, &decided, checked, source).map(|own| own.1);
         assert_eq!(done, expected, "{at}");
+    }
+    // 自分を書いたなら、代理ではない。結んだ名前も、同じ人のもの
+    for (by, decided, itself) in [
+        (wmh(70), wmh(70), true),
+        (wmh(70), name("持ち主"), true),
+        (wmh(60), name("代わり"), true),
+        (wmh(99), wmh(99), true),
+        (wmh(60), wmh(70), false),
+        (wmh(60), name("持ち主"), false),
+        (wmh(70), name("いない"), false),
+        (wmh(70), Claim::Thread(id(70)), false),
+    ] {
+        assert_eq!(
+            joined.is_itself(&by, &decided),
+            itself,
+            "{by:?} {decided:?}"
+        );
     }
 }
 

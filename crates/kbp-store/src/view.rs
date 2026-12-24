@@ -573,19 +573,17 @@ impl View<'_> {
                    SELECT 'kbp:proposal/' || id || '@' || version, role, ref, excerpt, 1, n
                    FROM proposal_evidence WHERE target = ?1 AND act = 'add'
                    UNION ALL
-                   -- 変更案と同じ発端なら、重ねない
-                   SELECT 'kbp:proposal/' || proposal || '@' || version AS own, 'source', source,
-                          NULL, 0, min(decisions.rowid) + 1
+                   SELECT 'kbp:proposal/' || proposal || '@' || version, 'source', source, NULL, 0,
+                          decisions.rowid + 1
                    FROM decisions JOIN operations USING (op_id)
                    WHERE decided_id IS NOT NULL
-                     AND substr(source, 1, instr(source, '/') + 26) = ?1
-                     AND NOT EXISTS (SELECT 1 FROM refs WHERE obj = 'kbp:proposal/' || proposal ||
-                                     '@' || version AND role = 'source' AND ref = source)
-                   GROUP BY own, source
+                     AND CASE WHEN source GLOB 'git:*' THEN substr(source, 1, instr(source, '@') - 1)
+                              ELSE substr(source, 1, instr(source, '/') + 26) END = ?1
                    ORDER BY 1, 2, 6";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([asked.target()])?;
         let (mut all, mut withheld) = (Vec::new(), 0);
+        let mut sources = BTreeSet::new();
         while let Some(row) = rows.next()? {
             let [obj, role, column] = [0, 1, 2].map(|at| row.get::<_, String>(at));
             let (obj, role, column) = (Obj::parse(&obj?).ok_or_else(broken)?, role?, column?);
@@ -600,6 +598,10 @@ impl View<'_> {
                 continue;
             }
             let raw = cited(self.tx, &column)?.map(|own| own.body);
+            // 変更案と、代理の記録の発端が同じなら、重ねない。中の文字は、書くたびに別のIDになるので、文字に戻して比べる
+            if role == Role::Source.name() && !sources.insert((obj, raw.to_string())) {
+                continue;
+            }
             // 知識は読めて、根拠だけを送れないこともある
             let pointed = match row.get(4)? {
                 true => self.evidence(&raw)?,

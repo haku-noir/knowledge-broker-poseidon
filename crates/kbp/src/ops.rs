@@ -50,6 +50,8 @@ pub struct Operation {
     pub target: Option<&'static str>,
     /// 対象を、並べて渡せるか
     pub many: bool,
+    /// 本人だけが行うことがあるか。`--decided-by` を、断る理由を示すためだけに受け、`--help` には出さない
+    pub alone: bool,
 }
 
 /// 何も渡せない操作
@@ -62,6 +64,7 @@ const PLAIN: Operation = Operation {
     flags: &[],
     target: None,
     many: false,
+    alone: false,
 };
 
 /// 資料の、引数でも渡せる項目
@@ -87,6 +90,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "init",
         about: "データの置き場所を決め、最初の人を作る",
         run: Run::Change(init),
+        alone: true,
         texts: &["admin", "automation", "admin_name"],
         ..PLAIN
     },
@@ -94,6 +98,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "actor add",
         about: "担当を足す。人だけができる",
         run: Run::Change(actor_add),
+        alone: true,
         texts: &["name", "kind", "actor"],
         ..PLAIN
     },
@@ -101,6 +106,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "actor link",
         about: "名前だけの担当を、同じ人のWMHのActorに結ぶ。人だけができる",
         run: Run::Change(actor_link),
+        alone: true,
         texts: &["name", "actor", "automation"],
         ..PLAIN
     },
@@ -250,6 +256,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "review",
         about: "自分の判断として代わりに記録されたものを、認めるか取り消す。--input に、items（record、action、reason）を渡す",
         run: Run::Change(review::review),
+        alone: true,
         ..PLAIN
     },
     Operation {
@@ -280,6 +287,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "visibility",
         about: "公開範囲を厳しくする。元にしたものへも伝わる。知識の版を省くと、すべての版に効く。影響が「大」の知識を伏せると、元に戻すかを人に尋ねる変更案ができる。知識のほかは、人なら緩められる",
         run: Run::Change(visibility::visibility),
+        alone: true,
         texts: &["ai", "external", "reason"],
         target: Some(visibility::CHANGED),
         many: true,
@@ -314,6 +322,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "export",
         about: "全部の表を、新しいファイルに書き出す。人だけができる",
         run: Run::Change(backup::export),
+        alone: true,
         texts: &["to"],
         ..PLAIN
     },
@@ -321,6 +330,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "backup create",
         about: "控えを作る",
         run: Run::Change(backup::create),
+        alone: true,
         texts: &["to"],
         ..PLAIN
     },
@@ -341,6 +351,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "backup restore",
         about: "控えから戻す。人だけができる",
         run: Run::Restore(backup::restore),
+        alone: true,
         texts: &["backup", "place"],
         flags: &["accept_loss"],
         ..PLAIN
@@ -360,6 +371,7 @@ pub fn version() -> Reply {
 /// 領域と最初の人を作る。断るものは、`cosmos.toml` を書く前に、できるだけ確かめる
 fn init(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::NeedsPerson)?;
     let input = fields.value();
     let (admin, automation) = (fields.actor("admin")?, fields.actor("automation")?);
     let name = fields.text("admin_name")?;
@@ -420,6 +432,7 @@ fn init(call: &Call) -> Result<Reply, Refusal> {
 
 fn actor_add(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::NeedsPerson)?;
     let input = fields.value();
     let (name, id) = (fields.text("name")?, fields.actor("actor")?);
     let kind = fields.read("kind", |own| ActorKind::from_name(own.as_str()?))?;
@@ -450,6 +463,7 @@ fn actor_add(call: &Call) -> Result<Reply, Refusal> {
 
 fn actor_link(call: &Call) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
+    fields.alone(Reason::NeedsPerson)?;
     let input = fields.value();
     let (name, to) = (fields.text("name")?, fields.actor("actor")?);
     let automation = fields.actor("automation")?;

@@ -18,7 +18,7 @@ use kbp_rules::written::Basis;
 use kbp_store::{ChangeError, Done, Found, Now, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
-use crate::call::{Call, read_input};
+use crate::call::{Call, claim, read_input};
 use crate::input::{self, Fields};
 use crate::ops::page;
 use crate::ops::source::homes;
@@ -616,6 +616,9 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
     let (store, whose) = (call.store()?, "判断した人");
     let known = store.actors()?;
     let request = call.request(Some(&known))?;
+    // 自分を書いたなら、代理ではなく、本人の判断とする
+    let itself = |own: &Claim| claim(&request.given).is_some_and(|by| known.is_itself(by, own));
+    let decided = decided.filter(|own| !itself(own));
     let checked = call.now_of(decided.as_ref(), whose, request.at, &known)?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {

@@ -50,6 +50,7 @@ pub fn visibility(call: &Call) -> Result<Reply, Refusal> {
         ai: fields.read("ai", input::ai)?,
         external: fields.read("external", external)?,
     };
+    let proxy = fields.decided();
     let why = tidy(&fields.text("reason")?.unwrap_or_default());
     fields.finish()?;
     if wanted == Wanted::default() {
@@ -63,15 +64,21 @@ pub fn visibility(call: &Call) -> Result<Reply, Refusal> {
         let all = all.iter().map(|own| now.pointed(own.0, own.1, own.2));
         let all = all.collect::<Result<Vec<_>, StoreError>>()?;
         let (ids, caller) = (&mut || ids.next(), &now.caller);
-        let done = scope::set(ids, &request, caller, &all, &wanted, &why, talk)?;
-        Ok(now.with_hidden(ids, done, &why)?)
+        let done = scope::set(ids, &request, caller, &all, &wanted, &why, talk);
+        if proxy {
+            return Err(scope::for_someone(done).into());
+        }
+        Ok(now.with_hidden(ids, done?, &why)?)
     });
     let done = done.map_err(|own| {
         let mut own = Refusal::from(own);
         if own.reason == Some(Reason::ConversationUnreadable) {
             own.message += "ので、理由を残せない。理由を省けば、厳しくできる";
         }
-        own
+        match proxy {
+            true => own.for_someone(),
+            false => own,
+        }
     })?;
     Ok(written(done, |_, _, _| false))
 }
