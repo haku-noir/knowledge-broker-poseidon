@@ -240,9 +240,14 @@ impl Read {
                 continue;
             }
             let start = !whole && wanted.is_some();
-            let own = Line::read(line)
-                .filter(|own| line.ends_with(b"\n") && own.n == n && (start || own.chain == chain));
+            let own = Line::read(line).filter(|_| line.ends_with(b"\n"));
+            let complete = own.is_some();
+            let own = own.filter(|own| own.n == n && (start || own.chain == chain));
             let Some(own) = own else {
+                if complete {
+                    // 書き終えた行なのに、つながらない。間の行が欠けている
+                    return Ok(None);
+                }
                 torn = true;
                 continue;
             };
@@ -302,7 +307,12 @@ impl Kept {
             lines: Vec::new(),
             limit: 0,
         };
-        let Some(read) = Read::open(&store.backups.join(AFTER), None, true)? else {
+        let path = store.backups.join(AFTER);
+        let Some(read) = Read::open(&path, None, true)? else {
+            // 途中が欠けていても、読める行の上限より前の番号は、使ったかもしれない
+            let text = fs::read(&path).unwrap_or_default();
+            let lines = text.split(|b| *b == b'\n').filter_map(Line::read);
+            own.limit = lines.map(|own| own.limit).max().unwrap_or(0);
             return Ok(own);
         };
         (own.lines, own.limit) = (read.lines(), read.last.limit);

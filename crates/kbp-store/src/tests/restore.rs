@@ -20,7 +20,10 @@ use serde_json::json;
 
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
-use super::knowledge::{adopt, evidence, made as made_knowledge, revs, talk, write};
+use super::knowledge::{
+    adopt, evidence, made as made_knowledge, prove, revised as revised_knowledge, revs, talk, to,
+    write,
+};
 use super::material::{given, made as made_one, put as put_source, status as opened};
 use super::proposal::{draft_of, propose, withdraw};
 use super::scopes::{
@@ -47,7 +50,12 @@ fn asked(op: Ulid) -> Request {
 /// 呼ぶたびに進む時刻。どの控えが最も新しいかが決まるようにする
 fn tick() -> Time {
     static COUNT: AtomicU64 = AtomicU64::new(NOW);
-    Time(COUNT.fetch_add(1, Ordering::Relaxed))
+    Time(COUNT.fetch_add(1, Ordering::Relaxed) + LATER.get())
+}
+
+thread_local! {
+    /// 進めた時計。無作為の履歴は、一つずつ別のスレッドで流れる
+    static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn restore(store: &Store, op: Ulid, which: Which, accept: bool) -> Result<Restored, ChangeError> {
@@ -272,7 +280,9 @@ struct Truth {
     stale: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 12],
+    /// 写しのほかをすべて失った後に、確かめられないまま戻した回数
+    skips: u64,
+    counts: [usize; 13],
 }
 
 /// DBの本体と、そのときの内容
@@ -305,6 +315,12 @@ impl Truth {
             });
         }
         self.shots.push(shot);
+    }
+
+    /// ほかの場所へ写した、最も古い控え
+    fn copied(&self, root: &Path) -> Option<usize> {
+        let own = |own: &Shot| !own.own.path.starts_with(folder(root));
+        self.shots.iter().position(own)
     }
 
     /// 承知の上か、記録が失われて、戻ってきた文章は、消したものから外す
@@ -554,6 +570,7 @@ impl Truth {
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
+            self.skips += 1;
         }
         self.counts[2 + usize::from(readable)] += 1;
         // 読めないまま、使える記録もなければ、新しく始まる
@@ -1085,6 +1102,195 @@ fn kbp_34_an_older_database_does_not_undo_what_was_noted() {
     assert!(!again(&store, &own).carried);
 }
 
+fn restore_at(store: &Store, at: u64, which: Which, accept: bool) -> Result<Restored, ChangeError> {
+    let own = Request {
+        at: Time(at),
+        ..asked(fresh())
+    };
+    store.restore(&own, fresh(), which, accept)
+}
+
+/// KBP-33。写した控えだけから戻し、改訂し、同じ日のうちに、DBも記録も失って、同じ写しからもう一度戻しても、
+/// 同じ番号は別の内容に付かない。時計が控えより前なら、番号を決められないので、何も変えない
+#[test]
+fn kbp_33_a_second_restore_from_the_same_copy_uses_new_numbers() {
+    let dir = TempDir::new("second");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let report = obj(Kind::WmhReport, 1);
+    super::scopes::reread(&store, 1, report, deny(&[]));
+    let written = write("元", deny(&[]), &[report]);
+    let k = made_knowledge(&store, &written);
+    let s = made_one(put_source(&store, None, &given("元", &deny(&[]))));
+    let p = applied(propose(&store, &draft_of("元", None, &[report], &[]), None));
+    let p = p.items[0].obj;
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    let own = back_up(&store, Some(&out));
+    let which = Which::File(&own.path);
+
+    let place = dir.join("fresh");
+    let store = patient(&place);
+    let early = restore_at(&store, own.at.0 - 1, which, true);
+    assert_eq!(early, Err(Reason::ClockBehind.into()));
+    assert_eq!(store.position(), Err(StoreError::Missing));
+    let mut used: BTreeMap<String, u32> = BTreeMap::new();
+    for minute in [1, 2, 3] {
+        // DBも、控えの場所の記録と控えも、すべて失う
+        let _ = fs::remove_dir_all(folder(&place));
+        restore_at(&store, own.at.0 + minute * 60_000, which, true).unwrap();
+        revised_knowledge(&store, k, &written);
+        made_one(put_source(&store, Some(s), &given("次", &deny(&[]))));
+        applied(propose(
+            &store,
+            &draft_of("次", None, &[report], &[]),
+            Some(p),
+        ));
+        let now = numbers_of(rows(&store, NUMBERS));
+        for own in [k, s, p].map(key) {
+            // 版と、資料のほかは更新番号も
+            for key in [own.clone(), own.trim_end_matches('@').into()] {
+                let Some(last) = now.get(&key) else {
+                    assert!(key.starts_with("kbp:source"), "{key}");
+                    continue;
+                };
+                let before = used.insert(key.clone(), *last);
+                assert!(
+                    before.is_none_or(|own| own < *last),
+                    "{key} {before:?} {last}"
+                );
+            }
+        }
+    }
+    assert_eq!(used.len(), 5);
+}
+
+/// KBP-10。控えから戻ってきた、次の版、抜粋、変更案、投入にも、今のDBに残る元の不可が伝わる。戻すときに厳しく
+/// した分は記録に残り、その後に今のDBを読めなくても緩まない。記録がなくても、今のDBで分かる分は伝える
+#[test]
+fn kbp_10_what_comes_back_takes_the_denial_of_its_source() {
+    let dir = TempDir::new("revived");
+    for noted in [true, false] {
+        let root = made(&dir, &format!("noted-{noted}"));
+        let store = patient(&root);
+        let source = made_knowledge(&store, &write("元", deny(&[]), &[]));
+        let old = back_up(&store, None);
+        let next = revised_knowledge(&store, source, &write("次", deny(&[]), &[]));
+        let quoting = made_knowledge(&store, &write("別", deny(&[]), &[]));
+        applied(prove(
+            &store,
+            quoting,
+            &[evidence(source, "一", Proof::Case)],
+        ));
+        let plan = draft_of("案", None, &[source], &[]);
+        let plan = applied(propose(&store, &plan, None)).items[0].obj;
+        let entry = applied(super::entry::put_on(&store, &[to(plan)])).items[0].obj;
+        let newer = back_up(&store, None);
+        let codex = deny(&["codex"]);
+        applied(change(&store, fresh(), tighten([(source, codex.clone())])));
+        again(&store, &old);
+        if !noted {
+            fs::remove_file(file(&root)).unwrap();
+            applied(change(&store, fresh(), vec![]));
+        }
+        let back = |accept| {
+            restore(&store, fresh(), Which::Id(newer.id), accept).unwrap();
+            for own in [source, next.items[0].obj, plan, entry] {
+                assert_eq!(now(&store, own).unwrap().ai, codex.ai, "{noted} {own}");
+            }
+            let sql = "SELECT ai FROM scopes JOIN evidence ON text = excerpt";
+            assert!(rows(&store, sql)[0].contains("codex"), "{noted}");
+        };
+        back(!noted);
+        if noted {
+            ruin(&root, 1);
+            back(false);
+        }
+    }
+}
+
+/// 二か所を別々に消した文章は、控えをどう行き来しても、どちらも戻らない
+#[test]
+fn kbp_34_text_erased_twice_never_comes_back() {
+    let dir = TempDir::new("erased-twice");
+    for broken in [false, true] {
+        let (store, root) = small(&dir, &format!("erased-{broken}"));
+        let mut all = vec![back_up(&store, None)];
+        for part in ["甲", "乙"] {
+            assert!(redact(&store, id(OP), part));
+            all.push(back_up(&store, None));
+        }
+        for at in [0, 2, 1, 0] {
+            if broken && at != 0 {
+                ruin(&root, 1);
+            }
+            again(&store, &all[at]);
+            let body = bodies(&store).remove(0);
+            assert!(!body.contains('甲') && !body.contains('乙'), "{at} {body}");
+        }
+    }
+}
+
+/// 途中の行が欠けた記録では、上限の行も欠けているかもしれない。今のDBが読めなければ、使わずに断り、承知で
+/// 続けるときも、使ったことのある番号より先から始める
+#[test]
+fn kbp_33_a_record_with_a_missing_line_is_not_a_limit() {
+    let dir = TempDir::new("missing-line");
+    for readable in [true, false] {
+        let (store, root) = small(&dir, &format!("line-{readable}"));
+        let own = back_up(&store, None);
+        for version in [2, 900, 2600] {
+            let new = Change::Create([(knowledge(1, version), new(deny(&[]), &[]))].into());
+            applied(change(&store, fresh(), vec![new]));
+        }
+        let text = fs::read_to_string(file(&root)).unwrap();
+        let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+        assert!(lines.len() > 3);
+        lines.remove(lines.len() - 2);
+        fs::write(file(&root), lines.concat()).unwrap();
+        if !readable {
+            ruin(&root, 1);
+            let refused = restore(&store, fresh(), Which::Id(own.id), false);
+            assert!(
+                matches!(refused, Err(ChangeError::Refused(own)) if own.reason == Reason::CannotReapply)
+            );
+        }
+        let done = restore(&store, fresh(), Which::Id(own.id), !readable).unwrap();
+        assert_eq!(done.carried, readable);
+        let last = numbers_of(rows(&store, NUMBERS))[&key(knowledge(1, 1))];
+        assert!(if readable { last == 2600 } else { last > 2600 }, "{last}");
+    }
+}
+
+/// 入れ替えの途中で止まった後、次の戻す操作が断られても、`init` は空のDBを作らない
+#[test]
+fn kbp_34_a_refused_restore_does_not_clear_the_way_for_init() {
+    let dir = TempDir::new("refused-after");
+    for point in ["restore:aside", "restore:cleared"] {
+        let (store, root) = small(&dir, &point.replace(':', "-"));
+        let own = back_up(&store, None);
+        ruin(&root, 1);
+        assert!(crash_at(point, || drop(restore(
+            &store,
+            fresh(),
+            Which::Id(own.id),
+            false
+        ))));
+        let mut agent = asked(fresh());
+        agent.given.reader_env = Some(Reader::parse("ai:claude").unwrap());
+        for (asked, which) in [
+            (asked(fresh()), Which::Id(fresh())),
+            (agent, Which::Id(own.id)),
+        ] {
+            assert!(store.restore(&asked, fresh(), which, true).is_err());
+            // 本体だけを移した所なら、残っているWALのために断る
+            assert!(init_with(&store, OTHER_GENERATION, fresh()).is_err());
+            assert!(store.position().is_err(), "{point}");
+        }
+        again(&store, &own);
+    }
+}
+
 /// 本体が古いことは、戻す途中で止まっても、別の操作を挟んでも、記録が新しく始まっても忘れない。
 /// 確定の前に落ちた操作は、送り直して済んでいれば、古いことにはならない
 #[test]
@@ -1255,7 +1461,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
 }
 
 /// KBP-33、34。作る、資料を登録して改訂する、変更案を書いて直し、取り下げる、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
-/// 記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
+/// 写しのほかをすべて失う、記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
     let dir = TempDir::new("histories");
@@ -1277,7 +1483,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 12, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 13, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1379,8 +1585,9 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
-/// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 12] {
+/// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
+/// 写しのほかをすべて失った、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 13] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -1402,7 +1609,8 @@ fn history(dir: &TempDir, round: u32) -> [usize; 12] {
         gapped: false,
         stale: false,
         swapped: false,
-        counts: [0; 12],
+        skips: 0,
+        counts: [0; 13],
     };
     let mut writable = true;
     for step in 0..40 {
@@ -1594,6 +1802,32 @@ fn history(dir: &TempDir, round: u32) -> [usize; 12] {
                     (truth.gapped, truth.stale, truth.swapped) = (true, true, true);
                     truth.counts[8] += 1;
                 }
+            }
+            19 | 20 if writable && truth.copied(root).is_some() => {
+                // DBも、控えの場所のものも失い、いつも同じ写しから戻す
+                held = None;
+                fs::remove_dir_all(folder(root)).unwrap();
+                // 間に別の写しか控えから、確かめられないまま戻していれば、そのたびに10万より多く飛ばしている。
+                // 時間がその分より経っていなければ、番号は前に戻る（今の式の限界）
+                let hours = 3 * std::mem::take(&mut truth.skips);
+                LATER.set(LATER.get() + 60_000 + hours * 60 * 60 * 1000);
+                truth.epoch += 1;
+                let at = truth.copied(root).unwrap();
+                let copies = truth.shots.split_off(at);
+                truth.shots = copies
+                    .into_iter()
+                    .filter(|own| !own.own.path.starts_with(folder(root)))
+                    .collect();
+                truth.old = None;
+                truth.restore(root, 0, None, false, &why);
+                truth.skips = 0;
+                // 前に戻した後の番号とも重ならない
+                for number in 1..4 {
+                    let made =
+                        with_text(truth.next(&store, number), scope(roll), &[], fresh(), "甲");
+                    applied(change(&store, fresh(), made));
+                }
+                truth.counts[12] += 1;
             }
             19.. if !truth.shots.is_empty() => {
                 let at = roll(truth.shots.len() as u32) as usize;

@@ -14,9 +14,9 @@ use crate::objects::Obj;
 use crate::reason::{Reason, Reject};
 use crate::visibility::{Ledger, Scope};
 
-/// 続けて使ってきた記録がないときに、1日あたりに飛ばす番号
-const PER_DAY: u64 = 100_000;
-const DAY: u64 = 24 * 60 * 60 * 1000;
+/// 続けて使ってきた記録がないときに飛ばす番号。いつも飛ばす分と、控えを作ってからの1秒ごとの分
+const ALWAYS: u64 = 100_000;
+const PER_SECOND: u64 = 10;
 
 /// 文章の、消した回数と、今の中身の照合値
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,17 @@ pub struct Plan {
     pub unknown_texts: Vec<Ulid>,
 }
 
-/// 何をどこから直すかを決める。断るのは、番号が足りなくなるときだけ
+/// 記録で確かめられないときの、番号の始まり。後から戻した方が、必ず先の番号になる。同じ日に、同じ写しから二度
+/// 戻しても重ならない。1日ごとに飛ばすと、二度とも同じ番号から始まる（KBP-33）
+fn skipped(limit: u32, made: Time, now: Time) -> Result<u32, Reason> {
+    let passed = now.0.checked_sub(made.0).ok_or(Reason::ClockBehind)?;
+    let more = ALWAYS + passed / (1000 / PER_SECOND);
+    let floor = u64::from(limit).checked_add(more);
+    let floor = floor.and_then(|own| own.try_into().ok());
+    floor.ok_or(Reason::NumbersRunOut)
+}
+
+/// 何をどこから直すかを決める。断るのは、番号が足りなくなるときと、時計が戻っていて番号を決められないときだけ
 pub fn plan(given: &Given) -> Result<Plan, Reason> {
     let mut current = given.current.clone();
     if let (Some(current), Some(unseen)) = (&mut current, &given.unseen) {
@@ -132,6 +142,13 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         ledger.replay(&later.tightened, &later.alone);
     }
     let before = |obj: &Obj| current?.ledger.value(obj);
+    if given.later.is_none() {
+        // 記録がなくても、今のDBで元が厳しくなっていれば、控えから戻ってくるものへ伝える
+        let since = |obj: &Obj| Some((*obj, before(obj)?.denied_since(backup.ledger.value(obj)?)));
+        let since = backup.ledger.keys().filter_map(since);
+        let since = since.filter(|(_, own)| *own != Scope::OPEN).collect();
+        ledger.replay(&since, &BTreeMap::new());
+    }
     let (mut values, mut alone, mut unknown) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
     for obj in backup.ledger.keys() {
         let (Some(held), Some(noted)) = (backup.ledger.value(obj), ledger.value(obj)) else {
@@ -186,15 +203,10 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         theirs.for_each(|own| *own = Scope::OPEN);
     }
     let floor = match current {
-        Some(current) if sure && !behind => Some(current.number.max(backup.number)),
-        _ if sure => Some(given.limit),
-        _ => {
-            let days = given.now.0.saturating_sub(given.made.0) / DAY + 1;
-            let floor = u64::from(given.limit).checked_add(days.saturating_mul(PER_DAY));
-            floor.and_then(|own| own.try_into().ok())
-        }
+        Some(current) if sure && !behind => current.number.max(backup.number),
+        _ if sure => given.limit,
+        _ => skipped(given.limit, given.made, given.now)?,
     };
-    let floor = floor.ok_or(Reason::NumbersRunOut)?;
     let carried = current.is_some() && sure && !behind;
     let mut numbers = backup.numbers.clone();
     let now = current.map(|own| &own.numbers);

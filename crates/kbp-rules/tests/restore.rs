@@ -122,10 +122,10 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
     assert_eq!(own.values[&report()].theirs, Some(Scope::OPEN));
     assert_eq!((own.floor, own.carried), (2000, false));
 
-    // 記録も使えなければ、どれも補えない。番号は、日数に1を足した数の10万倍を飛ばす
+    // 記録も使えなければ、どれも補えない。番号は、経過秒の10倍と10万を飛ばす
     given.later = None;
     let own = plan(&given).unwrap();
-    assert_eq!((own.unknown.len(), own.floor), (4, 402_000));
+    assert_eq!((own.unknown.len(), own.floor), (4, 2_694_000));
     given.limit = u32::MAX - 1;
     assert_eq!(plan(&given), Err(Reason::NumbersRunOut));
 
@@ -146,6 +146,50 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
         theirs: Some(Scope::OPEN),
     };
     assert_eq!(own.values[&report()], expected);
+}
+
+/// KBP-33。飛ばす先は、約束の「日数に1を足した数の10万倍」を、日の境目でも下回らず、後から戻すほど大きい。時計が
+/// 控えより前なら決められない。今のDBか記録で確かめられれば、時計によらない
+#[test]
+fn kbp_33_the_later_restore_starts_further_on() {
+    let items = [(knowledge(1), deny(&[]), report())];
+    let mut given = Given {
+        backup: contents(deny(&[]), &items, 2),
+        current: None,
+        later: None,
+        unseen: None,
+        limit: 1000,
+        made: Time(5 * DAY),
+        now: Time(0),
+    };
+    let mut last = 0;
+    for passed in [
+        0,
+        1000,
+        60_000,
+        DAY - 1,
+        DAY,
+        DAY + 1000,
+        2 * DAY - 1,
+        2 * DAY,
+        400 * DAY,
+    ] {
+        given.now = Time(given.made.0 + passed);
+        let floor = plan(&given).unwrap().floor;
+        let promised = (passed / DAY + 1) * 100_000;
+        assert!(
+            u64::from(floor - 1000) >= promised && floor > last,
+            "{passed}"
+        );
+        last = floor;
+    }
+    given.now = Time(given.made.0 - 1);
+    assert_eq!(plan(&given), Err(Reason::ClockBehind));
+    given.later = Some(Later::default());
+    assert_eq!(plan(&given).unwrap().floor, 1000);
+    given.later = None;
+    given.current = Some(given.backup.clone());
+    assert!(plan(&given).unwrap().carried);
 }
 
 /// 文章は、今のDBにあれば今の内容、なければ記録で消す。別々に消していれば、全体を消す

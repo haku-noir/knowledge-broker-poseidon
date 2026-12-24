@@ -148,6 +148,8 @@ reasons! {
     BackupBroken,
     /// 控えの後に厳しくしたことと消したことを、当て直せない
     CannotReapply,
+    /// PCの時刻が、控えを作った時刻より前
+    ClockBehind,
     /// 控えの後の記録に書けない
     RestoreNotNoted,
     /// この操作で前に戻し終え、その後に別の操作をしたかもしれない
@@ -384,6 +386,11 @@ impl Reason {
                 Blocked,
                 Some(34),
                 "控えの後に厳しくした公開範囲と消した本文を、当て直せない対象がある。元に戻ることを承知の上なら続けられる",
+            ),
+            Self::ClockBehind => (
+                Unavailable,
+                Some(33),
+                "PCの時刻が、控えを作った時刻より前なので、使ってよい番号を決められず、戻さない。PCの時計を確かめてから送り直す",
             ),
             Self::RestoreNotNoted => (
                 Unavailable,
