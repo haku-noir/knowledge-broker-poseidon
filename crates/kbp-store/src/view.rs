@@ -117,6 +117,8 @@ pub struct Known {
     pub by: By,
     pub created: Time,
     pub relations: Vec<(Relation, Obj)>,
+    /// 相手の側から、矛盾の関係で結ばれているか
+    pub opposed: bool,
     /// 取り消していない根拠の、役割ごとの件数。指す先を送れないものは入れない
     pub proofs: BTreeMap<Proof, usize>,
     /// 消していない、見直しの印
@@ -294,6 +296,7 @@ impl View<'_> {
                     at: Time(whole.at),
                     by,
                     created: Time(created),
+                    opposed: knowledge::opposed(self.tx, id)?,
                     relations: relations.map(|(_, kind, to)| (kind, to)).collect(),
                     proofs,
                     marks: self.notes(id)?,

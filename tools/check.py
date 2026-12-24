@@ -301,6 +301,7 @@ def run(make_steps, limit):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    os.environ["PYTHON"] = sys.executable  # 試験の中で使うPythonも、同じものにする
     unknown = [a for a in sys.argv[1:] if a not in GUARD_FLAGS]
     if unknown:
         sys.exit("使い方: python -I -B tools/check.py [--without-words] [--without-identity]")

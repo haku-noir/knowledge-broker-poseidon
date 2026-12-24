@@ -43,6 +43,12 @@ pub fn split(file: &ValueFile, all: Vec<(Obj, &Ai, Value)>, whole: bool) -> Spli
     }
 }
 
+/// `--limit` の件数
+pub fn limit(call: &Call) -> Result<usize, Refusal> {
+    let count = |own: &str| own.parse().ok().filter(|own| (1..=PAGE.1).contains(own));
+    Ok(call.args.read("limit", count)?.unwrap_or(PAGE.0))
+}
+
 /// `--after` と `--limit` のとおりに読み、一覧の返事にする。`item` は、対象、値、返す項目
 pub fn list<T>(
     call: &Call,
@@ -50,8 +56,7 @@ pub fn list<T>(
     item: impl Fn(&T) -> (Obj, &Ai, Value),
 ) -> Result<Reply, Refusal> {
     let after = call.args.read("after", Ulid::parse)?;
-    let count = |own: &str| own.parse().ok().filter(|own| (1..=PAGE.1).contains(own));
-    let limit = call.args.read("limit", count)?.unwrap_or(PAGE.0);
+    let limit = limit(call)?;
     let (store, _, reader) = call.opened()?;
     let page = store.view(&reader, |view| read(view, after, limit))?;
     let all: Vec<_> = page.items.iter().map(item).collect();

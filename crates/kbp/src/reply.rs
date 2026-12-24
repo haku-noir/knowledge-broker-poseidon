@@ -23,6 +23,8 @@ pub struct Reply {
     pub limited: usize,
     /// 参照を出さなかった対象の件数
     pub withheld: usize,
+    /// 送れないものがあることを、件数でも示さない操作か
+    pub uncounted: bool,
     /// 続きを読むときに `--after` に渡す値
     pub next: Option<String>,
     /// 人向けの文を、`data` から作らずに決めるとき
@@ -36,16 +38,18 @@ impl Reply {
             warnings: Vec::new(),
             limited: 0,
             withheld: 0,
+            uncounted: false,
             next: None,
             text: None,
         }
     }
 
     pub fn json(&self, op: Option<Ulid>) -> Value {
+        let withheld = (!self.uncounted).then_some(self.withheld);
         json!({
             "contract": CONTRACT, "ok": true, "space": SPACE, "op": op.map(|op| op.to_string()),
             "data": self.data, "warnings": self.warnings,
-            "more": {"limited": self.limited, "withheld": self.withheld, "next": self.next},
+            "more": {"limited": self.limited, "withheld": withheld, "next": self.next},
         })
     }
 
@@ -62,6 +66,8 @@ impl Reply {
         }
         if let Some(next) = &self.next {
             let _ = writeln!(out, "続き: あと{}件（--after {next}）", self.limited);
+        } else if self.limited > 0 {
+            let _ = writeln!(out, "ほかに{}件（--limit で増やせる）", self.limited);
         }
         if self.withheld > 0 {
             let _ = writeln!(out, "参照を示していない対象の件数: {}", self.withheld);
@@ -144,12 +150,17 @@ pub fn ai_json(ai: &Ai) -> Value {
 
 /// 送れない相手を、文の続きの形で書く
 pub fn cannot(ai: &Ai) -> String {
+    whom(ai) + "送れない"
+}
+
+/// 送れない相手。文の始めの形
+pub fn whom(ai: &Ai) -> String {
     let names: Vec<&str> = ai.except().map(|(name, _)| name.as_str()).collect();
     let names = names.join("、");
     match (ai.all(), &*names) {
-        (Permit::Allow, _) => format!("{names} に送れない"),
-        (Permit::Deny, "") => "どのAIにも送れない".into(),
-        (Permit::Deny, _) => format!("{names} のほかには送れない"),
+        (Permit::Allow, _) => format!("{names} に"),
+        (Permit::Deny, "") => "どのAIにも".into(),
+        (Permit::Deny, _) => format!("{names} のほかには"),
     }
 }
 

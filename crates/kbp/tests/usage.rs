@@ -180,6 +180,8 @@ fn every_other_operation_of_the_contract_is_unsupported() {
             "resolve",
             "show",
             "links",
+            "match",
+            "kinds",
             "export",
             "review",
             "inbox",

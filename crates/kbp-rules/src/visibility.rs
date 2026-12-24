@@ -102,6 +102,12 @@ pub struct Ai {
 }
 
 impl Ai {
+    /// すべて可
+    pub const OPEN: Self = Self {
+        all: Permit::Allow,
+        opposite: BTreeSet::new(),
+    };
+
     /// 同じプロバイダに可と不可の両方があれば、不可にする
     pub fn new(all: Permit, except: impl IntoIterator<Item = (Provider, Permit)>) -> Self {
         let mut table = BTreeMap::new();
@@ -160,6 +166,21 @@ impl Ai {
     pub fn combine(&self, other: &Self) -> Self {
         Self::each([self, other], |[a, b]| a.min(b))
     }
+
+    /// `other` を合わせると、新しく不可になる所の多さ。一括の値が不可になるものは、後から増えるプロバイダも含むので、
+    /// ほかのどれよりも多い
+    pub fn lost_by(&self, other: &Self) -> (bool, isize) {
+        let both = self.combine(other);
+        let all = self.all > both.all;
+        let named = self.opposite.union(&other.opposite);
+        let count = named.map(|own| match (all, self.of(own) > both.of(own)) {
+            // 一括の値で不可になる中で、可のまま残るもの
+            (true, false) if both.of(own) == Permit::Allow => -1,
+            (false, true) => 1,
+            _ => 0,
+        });
+        (all, count.sum())
+    }
 }
 
 /// 公開範囲の値
@@ -172,10 +193,7 @@ pub struct Scope {
 impl Scope {
     /// すべて可。ほかの値に合わせても、何も変えない
     pub const OPEN: Self = Self {
-        ai: Ai {
-            all: Permit::Allow,
-            opposite: BTreeSet::new(),
-        },
+        ai: Ai::OPEN,
         external: External::Public,
     };
 
@@ -598,11 +616,15 @@ impl Conversation {
 
     /// その値のものを読むと、会話の今の値より厳しくなるか。渡されていなければ、分からないので偽
     pub fn would_tighten(&self, ai: &Ai) -> bool {
+        self.now().is_some_and(|now| now.combine(ai) != now)
+    }
+
+    /// 会話の今の値。渡されていなければ `None`
+    pub fn now(&self) -> Option<Ai> {
         match self {
-            Self::NoFile => false,
+            Self::NoFile => None,
             Self::Lines(first, rest) => {
-                let now = rest.iter().fold(first.clone(), |sum, own| sum.combine(own));
-                now.combine(ai) != now
+                Some(rest.iter().fold(first.clone(), |sum, own| sum.combine(own)))
             }
         }
     }

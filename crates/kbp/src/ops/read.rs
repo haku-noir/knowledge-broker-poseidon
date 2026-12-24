@@ -268,16 +268,13 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         let proofs = found.proofs.iter();
         let proofs = proofs.map(|(role, count)| (role.name().to_owned(), (*count).into()));
         let text = |own: &Option<String>| own.clone().unwrap_or_default();
-        // 種類は、重ねずに並べる
-        let marks: BTreeSet<_> = found.marks.iter().map(|own| own.kind).collect();
-        let marks: Vec<_> = marks.into_iter().map(|own| own.name()).collect();
         item["detail"] = json!({
             "kind": own.sort.name(), "applies_when": text(&own.applies_when),
             "not_when": text(&own.not_when), "env_note": text(&own.env_note),
             "exceptions": own.exceptions, "checked_scope": own.checked_scope, "body": own.body,
             "works": own.works.iter().map(|own| own.name()).collect::<Vec<_>>(),
             "topics": own.topics, "cues": own.cues, "support": own.support.name(),
-            "impact": own.impact.name(), "marks": marks, "relations": relations.collect::<Vec<_>>(),
+            "impact": own.impact.name(), "marks": marks(found), "relations": relations.collect::<Vec<_>>(),
             "evidence_counts": Value::Object(proofs.collect()),
             "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
         });
@@ -300,6 +297,12 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         item,
         plan: None,
     }
+}
+
+/// 消していない印の種類を、重ねずに
+pub fn marks(found: &Known) -> Vec<&'static str> {
+    let all: BTreeSet<_> = found.marks.iter().map(|own| own.kind).collect();
+    all.into_iter().map(|own| own.name()).collect()
 }
 
 fn proposal(given: &str, told: &Ref, own: &Proposed) -> Open {

@@ -356,7 +356,11 @@ impl Call {
             ..
         } = self.args.operation;
         let alone = alone.then_some(&DECIDED_BY);
-        for name in texts.iter().chain(alone) {
+        // 読み方の指定で、項目ではない
+        let texts = texts
+            .iter()
+            .filter(|own| !["input", "limit"].contains(*own));
+        for name in texts.chain(alone) {
             let own = match *name {
                 "ai" => self.args.read(name, ai_argument)?,
                 _ => self.args.value(name).map(Into::into),

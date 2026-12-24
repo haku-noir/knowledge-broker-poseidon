@@ -4,7 +4,7 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, create and change knowledge by accepting proposals, and make, check and restore backups. It cannot search knowledge yet.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, create and change knowledge by accepting proposals, show the knowledge that applies to a task, and make, check and restore backups. It cannot search by words yet.**
 
 ```sh
 kbp version
@@ -32,6 +32,8 @@ kbp inbox --as "name:<your name>" --for human
 kbp mark add <knowledge> --reason "<why>" --as "name:<your name>"
 kbp mark clear <knowledge> --reason "<why>" --as "name:<your name>"
 kbp visibility <entry, source, knowledge or proposal>... --ai allow,codex=deny --reason "<why>" --as "name:<your name>" --for human
+kbp match --title "<title of the task>" --purpose "<purpose>" --scope "<scope>"
+kbp kinds
 kbp show <entry, source, knowledge or proposal>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -63,6 +65,8 @@ The person checks these records with `review --input <file>`, where the file hol
 Review marks show that knowledge needs another look. Adding counter-evidence (`counter`) or a conflict between two pieces of knowledge (`conflict`), or a stricter value on something it was written from (`scope`), marks it automatically, and `mark add` lets anyone mark it with a reason (`manual`). `show` lists the kinds in `marks`, and the reason, who and when in `mark_notes`. `mark clear` removes them, all or one `--kind`; revising the knowledge does not.
 
 `visibility` makes `--ai` (which AI providers may read it) and `--external` stricter. Anyone can do this, and the reason is optional. The change also reaches everything written from it, and the reply lists what changed. The `restore_proposed` warning says that a person will be asked whether to restore knowledge with high impact; the same happens whenever knowledge ends up narrower than what a person agreed to, whether by an adoption, a replacement or a cancellation. What a person hides directly, narrows by accepting a proposal, or declines to restore, with `--for human`, counts as agreed and is not asked about again. Without a version, it covers every version of the knowledge. A person (`--for human`) can loosen an entry, a source or a proposal; only the one named becomes looser. To loosen knowledge, write a proposal with `action: scope`; only a person can accept it. Accepting applies just the difference from the value at the time of writing, so a provider denied since then stays denied.
+
+`match` picks words from the title, purpose and scope of a task, and returns up to ten headings of knowledge that applies, with the reasons. `match` means that a topic and the kind of work both fit; `check` means that something does not fit or is not known. You can also name the kinds of work (`--works`, listed by `kinds`) and the topics (`--topics`). It never says that there is knowledge the reader may not see. Instead of setting restricted knowledge apart, it warns with `conversation_stricter` when the conversation can no longer be sent to some provider.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`) and proposals (`kbp:proposal/<id>`); without a version, the current one. `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 

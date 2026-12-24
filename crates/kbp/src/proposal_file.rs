@@ -1,6 +1,7 @@
 //! 変更案の書き方（`docs/detail.md` の4章「書き方」）。Markdownを、`--input` のJSONと同じ項目に読み、
 //! 同じ形に書く。YAMLのうち、設計書にある書き方だけを読み、ほかは、行の番号を示して断る。
 
+use kbp_rules::matching::KINDS;
 use serde_json::{Map, Value, json};
 
 use crate::refusal::Refusal;
@@ -45,13 +46,8 @@ const SECTIONS: [(&str, &str); 5] = [
 ];
 
 /// 項目ごとの、日本語の名前と記号
-const LABELS: [(&str, &str); 7] = [
+const LABELS: [(&str, &str); 6] = [
     ("kind", "知見=finding 方法=method"),
-    (
-        "works",
-        "調査=research 設計=design 実装=build 修正=fix 改良=improve 試験=test 計測=measure \
-         レビュー=review 移行=migrate 設定=configure 公開=release 運用=operate 執筆=write 制作=produce",
-    ),
     (
         "support",
         "仮説=hypothesis 確認済み=confirmed 反証あり=refuted",
@@ -72,10 +68,12 @@ const LABELS: [(&str, &str); 7] = [
 ];
 
 /// 日本語の名前と記号の組
-fn labels(field: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+fn labels(field: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     let all = LABELS.iter().find(|(name, _)| *name == field);
     let all = all.map_or("", |own| own.1).split(' ');
-    all.filter_map(|pair| pair.split_once('='))
+    let works = KINDS.iter().filter(move |_| field == "works");
+    let works = works.map(|own| (own.label, own.work.name()));
+    all.filter_map(|pair| pair.split_once('=')).chain(works)
 }
 
 /// 日本語の名前なら、記号にする

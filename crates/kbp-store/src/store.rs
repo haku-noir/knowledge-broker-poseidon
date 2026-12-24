@@ -541,6 +541,7 @@ impl Store {
             "INSERT INTO meta(one, space, schema_version, generation) VALUES (1, ?1, ?2, ?3)",
             (self.space.name(), SCHEMA_VERSION, generation),
         )?;
+        crate::matching::fill(&tx)?;
         let filled = fill(&tx)?;
         #[cfg(test)]
         crate::stop::at("init:written");

@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 29] = [
+const KEPT: [(&str, &str); 30] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -30,6 +30,7 @@ const KEPT: [(&str, &str); 29] = [
     ("decisions", "id"),
     ("decision_reviews", "decision"),
     ("review_marks", "(knowledge, n)"),
+    ("work_words", "(work, n)"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -67,7 +68,7 @@ const PARTS: [(&str, &str); 8] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 18] = [
+const FIXED: [&str; 19] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -82,6 +83,7 @@ const FIXED: [&str; 18] = [
     "proposal_relations",
     "decisions",
     "decision_reviews",
+    "work_words",
     "basis",
     "refs",
     "scope_changes",
@@ -616,6 +618,14 @@ WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL
   OR (NEW.knowledge, NEW.n, NEW.kind, NEW.op_id) <> (OLD.knowledge, OLD.n, OLD.kind, OLD.op_id)
   OR NEW.cause IS NOT OLD.cause OR NEW.reason IS NOT OLD.reason
 BEGIN SELECT RAISE(ABORT, '一度だけ、消せる'); END;
+
+-- 作業の種類ごとの、文から拾う語。初めの語は、製品が持つ決まったものなので、`texts` に置かず、値も持たない
+CREATE TABLE work_words(
+  work TEXT NOT NULL CHECK (length(work) > 0 AND work NOT GLOB '*[^a-z]*'),
+  n    INTEGER NOT NULL CHECK (n >= 1),
+  word TEXT NOT NULL CHECK (length(word) > 0),
+  PRIMARY KEY (work, n)
+) STRICT, WITHOUT ROWID;
 
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない

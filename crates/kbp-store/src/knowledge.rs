@@ -399,13 +399,17 @@ pub(crate) fn basis(conn: &Connection, obj: Obj) -> Result<Vec<Ref>, StoreError>
     Ok(all)
 }
 
+/// 相手の側から、矛盾の関係で結ばれているか
+pub(crate) fn opposed(conn: &Connection, own: Ulid) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM relations WHERE other = ?1 AND kind = 'conflict' AND removed IS NULL";
+    Ok(conn.prepare_cached(sql)?.exists([own.to_string()])?)
+}
+
 /// 版の中身と、版によらない今の状態。読む相手によらず、全部を入れる
 pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
     let exists = |sql: &str, given: &[&dyn ToSql]| conn.prepare_cached(sql)?.exists(given);
     let id = obj.id().to_string();
     let basis = basis(conn, obj)?.iter().map(Ref::to_string).collect();
-    let opposed = "SELECT 1 FROM relations WHERE other = ?1 AND kind = 'conflict'
-                                             AND removed IS NULL";
     // 取り消しで戻した版は、中身を写した元の版と同じに見る
     let slip = format!(
         "{SAME} SELECT 1 FROM decisions JOIN same ON made = same.version
@@ -419,7 +423,7 @@ pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
             value: scopes::value(conn, obj)?.ok_or_else(broken)?,
             basis,
         },
-        opposed: exists(opposed, &[&id])?,
+        opposed: opposed(conn, obj.id())?,
         slip: exists(&slip, &[&id, &obj.part()])?,
     })
 }

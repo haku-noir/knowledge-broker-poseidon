@@ -4,6 +4,7 @@ mod backup;
 mod capture;
 mod inbox;
 mod mark;
+mod matching;
 mod page;
 mod plan;
 mod proposal;
@@ -245,6 +246,22 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(proposal::reject),
         texts: &["expect", "reason", "decided_by"],
         target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "match",
+        about: "題や目的の文に当てはまる知識を、理由を付けて並べる",
+        run: Run::Read(matching::find),
+        texts: &[
+            "input", "title", "purpose", "scope", "text", "project", "limit",
+        ],
+        lists: &["works", "topics", "env"],
+        ..PLAIN
+    },
+    Operation {
+        name: "kinds",
+        about: "作業の種類の一覧を返す",
+        run: Run::Read(matching::kinds),
         ..PLAIN
     },
     Operation {
