@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::example::{example, replaced, same, same_with_file};
+use common::example::{example, replaced, same};
 use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, propose, prove, version};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Impact, Proof};
@@ -12,6 +12,12 @@ use serde_json::{Value, json};
 
 const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+const PROXY: [&str; 4] = [
+    "--decided-by",
+    ADMIN,
+    "--source",
+    "acz:thread/01QAP30VM0P3WHJWZ8S2GTZJ0Y#turn=21",
+];
 
 fn place() -> Place {
     let place = Place::new();
@@ -53,9 +59,12 @@ fn accept(place: &Place, plan: &str, rev: &str) -> Value {
     place.with(&[]).call("proposal accept", &args, None)
 }
 
-/// 約束の例。採用は人の番で、代わりには記録できない
+/// 約束の例。採用は人の番。
+///
+/// 例 `proposal-accept.proxy-loosen` は、まだ流さない。送れない変更案に、対象の知識の参照を返していて、KBP-11と食い違う。
+/// 直した例のある束 `0.9-r9` を写したら、`proposal-accept.withheld` と一緒に流す。それまでは、次の試験で確かめる
 #[test]
-fn accepting_matches_the_examples() {
+fn accepting_matches_the_example() {
     let place = place();
     let k = version(&place, None, "位置", Impact::High);
     for role in [Proof::Origin, Proof::Case] {
@@ -70,14 +79,6 @@ fn accepting_matches_the_examples() {
         ("01QAP8ET10X1EY15PYQ9FPT0B1", bare(&plan)),
         ("01QAP602G011MTP3EAJV5HZZJR", bare(&k)),
     ];
-    same_with_file(
-        &person,
-        &replaced(&example("proposal-accept.proxy-loosen"), &ids[1..])
-            .to_string()
-            .replace(ids[0].0, ids[0].1)
-            .parse()
-            .unwrap(),
-    );
     let done = same(
         &person,
         &replaced(&example("proposal-accept.restore"), &ids),
@@ -89,6 +90,51 @@ fn accepting_matches_the_examples() {
         ),
         done
     );
+}
+
+/// KBP-7、11。緩める変更案の採用は、代わりには記録できない。送れるかを先に見て、送れない変更案では、何の変更案かも、対象の知識も示さない
+#[test]
+fn kbp_7_a_loosening_is_never_accepted_for_someone() {
+    let place = place();
+    let (own, person) = (agent(&place, OTHER), place.with(&[]));
+    let plan = |ai: &str| {
+        let k = version(&place, None, "位置", Impact::High);
+        let done = person.ok(
+            "visibility",
+            &[&[&k, "--ai", ai][..], &PERSON].concat(),
+            None,
+        );
+        assert_eq!(done["data"]["items"].as_array().unwrap().len(), 1);
+        let new = json!({"action": "scope", "target": k, "ai": {"all": "allow", "except": {}}, "reason": "戻す"});
+        (add(&person, &PERSON, &new), k)
+    };
+    let refused = |plan: &str, rev: &str, code: &str| {
+        let args = [&[plan, "--expect", rev], &PROXY[..]].concat();
+        own.refused("proposal accept", &args, None, code)
+    };
+    let (closed, k) = plan("deny");
+    for rev in ["1", "9"] {
+        let error = refused(&closed, rev, "withheld");
+        assert_eq!(
+            (&error["rule"], &error["refs"], &error["next"]),
+            (&json!("KBP-11"), &json!([closed]), &json!([]))
+        );
+        assert!(!error.to_string().contains(bare(&k)));
+    }
+    // 人が変更案だけを緩めても、対象の知識は示さない
+    let args = [&[&*closed, "--ai", "allow"][..], &PERSON].concat();
+    person.ok("visibility", &args, None);
+    let error = refused(&closed, "2", "withheld");
+    assert!(!error.to_string().contains(bare(&k)));
+
+    let (open, k) = plan("allow,codex=deny");
+    refused(&open, "9", "conflict");
+    let error = refused(&open, "1", "needs_person");
+    assert_eq!(
+        (&error["rule"], &error["refs"], &error["next"]),
+        (&json!("KBP-7"), &json!([k]), &json!(["inbox"]))
+    );
+    assert_eq!(accept(&place, &open, "1")["ok"], true);
 }
 
 /// ひな形に今の値が入り、直して出すと、前と後が、見るときの今の値で出る。緩むのは、その版だけ
@@ -436,6 +482,7 @@ fn whether_to_ask_depends_on_who_and_what_was_hidden() {
         (None, false)
     );
     assert_eq!(done["more"]["withheld"], 3);
+    assert!(!done.to_string().contains(bare(k)));
     let args = [&["--ai", "allow,gpt-5=deny"][..], &PERSON].concat();
     assert!(hide(&person, entry, &args).1.is_some());
 }

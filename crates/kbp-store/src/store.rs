@@ -297,14 +297,15 @@ impl Store {
             }
             let mut outcome = actors.begin(&caller, request)?;
             let now = Now { actors, caller, tx };
-            let decided = decide(&now).map_err(Into::into)?;
+            let decided = decide(&now).map_err(|own| view.told(own.into(), input))?;
             outcome.changes.extend(decided.changes);
             outcome.items.extend(decided.items);
             outcome.stricter.extend(decided.stricter);
             outcome.left.extend(decided.left);
             #[cfg(test)]
             crate::stop::at("change:decided");
-            let (mut reply, tightened) = apply(tx, request, &key, by, outcome, None)?;
+            let done = apply(tx, request, &key, by, outcome, None);
+            let (mut reply, tightened) = done.map_err(|own| view.told(own, input))?;
             // 送れるかは、変わる前の値で、もう決めてある
             if request.operation != Operation::Visibility {
                 view.cite(&mut reply)?;

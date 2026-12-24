@@ -2,7 +2,7 @@
 //!
 //! 一つの時点の内容を読み、**読む相手で絞ってから返す**（KBP-11）。返すものは、必ず [`View::pass`] を通る。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use kbp_rules::actors::By;
@@ -16,11 +16,15 @@ use kbp_rules::proposal::{Action, likeness};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
+use serde_json::Value;
 
 use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
-use crate::{Apart, Noted, Reply, Store, StoreError, entry, knowledge, material, proposal, scopes};
+use crate::{
+    Apart, ChangeError, Noted, Reply, Store, StoreError, entry, knowledge, material, proposal,
+    scopes,
+};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -179,6 +183,19 @@ impl Store {
     }
 }
 
+/// 渡された項目の中の、参照が指す対象
+fn named(input: &Value, all: &mut BTreeSet<Obj>) {
+    match input {
+        Value::String(own) => {
+            let own = Ref::parse(own).and_then(|own| own.basis().ok().flatten());
+            all.extend(own.map(|own| own.first()));
+        }
+        Value::Array(own) => own.iter().for_each(|own| named(own, all)),
+        Value::Object(own) => own.values().for_each(|own| named(own, all)),
+        _ => {}
+    }
+}
+
 impl View<'_> {
     /// 送れなければ、`load` を呼ばない
     pub(crate) fn pass<T>(
@@ -191,6 +208,22 @@ impl View<'_> {
             Some(own) if !self.readable(&own) => Ok(Found::Withheld),
             Some(own) => load(own).map(Found::Shown),
         }
+    }
+
+    /// 断る理由に、返事に示してよい対象を入れる：操作する人が `input` で渡したものと、読む相手に送れるもの（KBP-11）。
+    /// ここを通さなければ、件数だけになる
+    pub(crate) fn told(&self, error: ChangeError, input: &Value) -> ChangeError {
+        let ChangeError::Refused(mut own) = error else {
+            return error;
+        };
+        let mut given = BTreeSet::new();
+        named(input, &mut given);
+        let sent = |obj: &Obj| matches!(self.pass(*obj, |_| Ok(())), Ok(Found::Shown(())));
+        let person = *self.reader == Reader::Human;
+        let shown = own.refs.iter().copied();
+        let shown = shown.filter(|own| person || given.contains(own) || sent(own));
+        own.shown = shown.collect();
+        ChangeError::Refused(own)
     }
 
     pub(crate) fn readable(&self, own: &Scope) -> bool {

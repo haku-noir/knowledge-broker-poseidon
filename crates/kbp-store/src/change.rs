@@ -481,17 +481,20 @@ pub(crate) fn apply(
     for own in proven {
         knowledge::check_evidence(tx, own)?;
     }
-    let changed = marked.iter().copied();
-    changed.for_each(|own| revised.changed(Kind::Knowledge, own));
+    for own in &marked {
+        revised.changed(Kind::Knowledge, *own);
+    }
     revised.settle(tx, &op, values.own())?;
     if request.operation == Operation::Visibility {
         let reader = request.given.named()?.reader;
-        visible::complete(tx, &reader, &values, &outcome.changes, &mut reply)?;
-    }
-    // 印だけが付いた知識も、変わったものとして返す
-    for own in marked {
-        if !reply.items.iter().any(|item| item.obj.id() == own) {
-            reply.items.push(mark::beside(tx, own)?);
+        let changes = &outcome.changes;
+        visible::complete(tx, &reader, &values, &marked, changes, &mut reply)?;
+    } else {
+        // 印だけが付いた知識も、変わったものとして返す。送れるかは、この後の `cite` で見る
+        for own in marked {
+            if !reply.items.iter().any(|item| item.obj.id() == own) {
+                reply.items.push(mark::beside(tx, own)?);
+            }
         }
     }
     for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {

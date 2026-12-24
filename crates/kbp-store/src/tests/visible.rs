@@ -206,7 +206,8 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32) -> [usize; 5] {
             _ => match roll(8) {
                 0..3 => {
                     let (obj, to, agent) = (pick(roll, &own), any_scope(roll), roll(2) == 0);
-                    match set(&store, obj, &to, agent, fresh()) {
+                    let op = fresh();
+                    match set(&store, obj, &to, agent, op) {
                         Err(ChangeError::Refused(own)) => {
                             let reasons = [
                                 Reason::RefWithheld,
@@ -218,7 +219,23 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32) -> [usize; 5] {
                             counts[2] += 1;
                         }
                         done => {
-                            applied(done);
+                            let reply = applied(done);
+                            let marked = format!(
+                                "SELECT 'kbp:knowledge/' || knowledge || '@' || max(version)
+                                 FROM review_marks JOIN knowledge_versions ON id = knowledge
+                                 WHERE review_marks.op_id = '{op}' GROUP BY knowledge"
+                            );
+                            let marked = rows_of(&reader, &marked);
+                            let marked = marked.iter().map(|own| Obj::parse(own).unwrap());
+                            // KBP-11。印の付いた知識は、送れれば1件だけ並び、送れなければ件数にだけ入る
+                            let closed = marked.filter(|own| {
+                                // エージェントは claude
+                                let sent = !agent || was[own][2] == 1;
+                                let items = reply.items.iter().filter(|item| item.obj == *own);
+                                assert_eq!(items.count(), usize::from(sent), "{own}");
+                                !sent
+                            });
+                            assert!(closed.count() <= reply.withheld);
                             direct = Some(obj);
                             itself =
                                 Some(obj).filter(|own| !agent && own.kind() == Kind::Knowledge);
@@ -246,7 +263,9 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32) -> [usize; 5] {
                     match decide(&store, own, state, fresh(), proxy) {
                         Err(ChangeError::Refused(own)) => {
                             let reasons = [Reason::ScopeNeedsPerson, Reason::NothingToLoosen];
-                            assert!(reasons.contains(&own.reason), "{own:?}");
+                            // 代理では、送れるかを先に見る
+                            let closed = to == 2 && own.reason == Reason::RefWithheld;
+                            assert!(closed || reasons.contains(&own.reason), "{own:?}");
                             counts[2] += 1;
                         }
                         done => {

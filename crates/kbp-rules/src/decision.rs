@@ -249,11 +249,9 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     }
 }
 
-/// `refs` の、どれも読む相手に送れると確かめた後に断る
 fn refused(reason: Reason, refs: Vec<Obj>) -> Reject {
     Reject {
         refs,
-        readable: true,
         ..reason.into()
     }
 }
@@ -269,13 +267,10 @@ fn judged<'a>(
 ) -> Result<(Obj, &'a Current, bool), Reject> {
     let now = last.now.as_ref().ok_or(Reason::NoProposal)?;
     let of = Obj::new(Kind::Proposal, last.id, Some(now.version)).ok_or(Reason::NoProposal)?;
-    let of_it = || Vec::from([of]);
     if !now.readable {
-        let refs = of_it();
-        return Err(Reject {
-            refs,
-            ..Reason::RefWithheld.into()
-        });
+        // 今の版の番号も示さない
+        let given = Obj::new(Kind::Proposal, last.id, Some(last.seen));
+        return Err(refused(Reason::RefWithheld, given.into_iter().collect()));
     }
     let reason = match now.state {
         _ if (now.version, now.rev) != (last.seen, expect) => Some(Reason::ProposalChanged),
@@ -306,7 +301,7 @@ fn judged<'a>(
         ActorKind::Agent => None,
     });
     match reason {
-        Some(reason) => Err(refused(reason, of_it())),
+        Some(reason) => Err(refused(reason, [of].into())),
         None => Ok((of, now, by_author)),
     }
 }
@@ -404,7 +399,6 @@ impl Adoption {
         Reject {
             reason: if moved { KnowledgeMoved } else { own.reason },
             refs,
-            readable: true,
             ..own
         }
     }
@@ -427,12 +421,6 @@ pub fn accept<E: From<Reject>>(
     let read = read.ok_or(Reject::from(Reason::NoProposal))?;
     let now = Some(read.now.clone());
     let last = Revised { id, seen, now };
-    // 代わりには決められないことを、送れない変更案でも示す。約束の例 `proposal-accept.proxy-loosen` に合わせる
-    let loosens = read.saved.own.action == Action::Scope;
-    let target = || read.saved.own.target.into_iter().collect();
-    if loosens && caller.behalf().is_some() {
-        return Err(refused(Reason::ScopeNeedsPerson, target()).into());
-    }
     // 挙げたものに送れないものがあれば、中身を比べた答えを、何も返さない（KBP-11）
     let failed = read.saved.own.examine(true, &read.seen).into_iter().next();
     let withheld = |own: &(Check, Reject)| own.1.reason == Reason::RefWithheld;
@@ -441,11 +429,12 @@ pub fn accept<E: From<Reject>>(
     }
     let to = State::Accepted;
     let (of, now, by_author) = judged(actors, caller, &last, expect, to)?;
-    // 値を緩めるのは、ここを通った、人が本人として行うものだけ（KBP-7）
-    if loosens && !caller.is_person_itself() {
-        return Err(refused(Reason::ScopeNeedsPerson, target()).into());
-    }
     let own = &read.saved.own;
+    // 値を緩めるのは、ここを通った、人が本人として行うものだけ。代わりにもできない（KBP-7）
+    if own.action == Action::Scope && !caller.is_person_itself() {
+        let target = own.target.into_iter().collect();
+        return Err(refused(Reason::ScopeNeedsPerson, target).into());
+    }
     let judgment = needed(own, &read.around);
     let alone = caller.kind == ActorKind::Agent && caller.behalf().is_none();
     if alone && judgment.needed != Needed::Author {

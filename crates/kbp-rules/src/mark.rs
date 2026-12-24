@@ -78,9 +78,10 @@ pub fn mark(
         }
     };
     if let Some(reason) = reason {
+        // 送れなければ、渡された版で示す。今の版の番号も示さない
+        let given = Obj::new(now.obj.kind(), now.obj.id(), seen).filter(|_| !now.readable);
         return Err(Reject {
-            refs: [now.obj].into(),
-            readable: now.readable,
+            refs: [given.unwrap_or(now.obj)].into(),
             ..reason.into()
         });
     }

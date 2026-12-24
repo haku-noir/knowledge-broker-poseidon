@@ -191,7 +191,6 @@ pub fn drop(
         if !refs.is_empty() {
             return Err(Reject {
                 refs,
-                readable: reason == Reason::EntryHandled,
                 ..reason.into()
             });
         }

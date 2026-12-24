@@ -749,7 +749,7 @@ fn kbp_8_an_unknown_source_is_refused() {
             missing: vec![],
             reason: Reason::unknown_source(unknown.kind().name()),
             refs: vec![unknown],
-            readable: false,
+            shown: vec![],
             place: None,
         };
         assert_eq!(refused, Err(ChangeError::Refused(reject)));

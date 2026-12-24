@@ -730,8 +730,8 @@ pub struct Reject {
     pub reason: Reason,
     /// 断る原因になった対象
     pub refs: Vec<Obj>,
-    /// `refs` のどれも、読む相手に送れると確かめたか
-    pub readable: bool,
+    /// `refs` のうち、返事に示してよいもの。渡されたものか、読む相手に送れるものかを、保存の側が確かめて入れる（KBP-11）
+    pub shown: Vec<Obj>,
     pub place: Option<Place>,
     /// 足りない項目の名前のすべて
     pub missing: Vec<&'static str>,
@@ -742,7 +742,7 @@ impl From<Reason> for Reject {
         Self {
             reason,
             refs: Vec::new(),
-            readable: false,
+            shown: Vec::new(),
             place: None,
             missing: Vec::new(),
         }

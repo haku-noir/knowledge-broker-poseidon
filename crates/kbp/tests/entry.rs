@@ -204,8 +204,9 @@ fn kbp_11_a_reason_and_an_entry_are_hidden_apart() {
     );
     let refused = all.iter().map(|own| {
         let error = codex.refused("entry drop", &[own, "--reason", "訳"], None, "withheld");
-        assert_eq!(error["refs"], json!([]));
-        error
+        // 渡された参照だけを返す
+        assert_eq!(error["refs"], json!([own]));
+        error["message"].clone()
     });
     let refused: Vec<Value> = refused.collect();
     assert!(refused.iter().all(|own| *own == refused[0]));

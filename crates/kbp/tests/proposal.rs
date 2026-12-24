@@ -162,7 +162,9 @@ fn kbp_11_a_proposal_follows_what_its_writer_may_read() {
     let codex = agent(&place, "ai:codex");
     for target in [&first, &k] {
         let error = codex.refused("proposal add", &[], Some(&retire(target)), "withheld");
-        assert!(!error.to_string().contains(['目', '2']), "{error}");
+        assert_eq!(error["refs"], json!([target]));
+        let told = error.to_string();
+        assert!(!told.contains('目') && (*target == k || !told.contains("@2")));
         fs::write(place.dir.join("a.json"), retire(target)).unwrap();
         let got = codex.ok("proposal check", &["--input", "a.json"], None);
         assert_eq!(failed(&got), ["refs"]);

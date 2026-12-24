@@ -86,16 +86,15 @@ pub fn set(
     conversation: Option<Conversation>,
 ) -> Result<Outcome, Reject> {
     let shown = |now: &Scope| now.ai.readable_by(&caller.named.reader);
-    let refused = |reason: Reason, refs: BTreeSet<Obj>, readable| Reject {
+    let refused = |reason: Reason, refs: BTreeSet<Obj>| Reject {
         refs: refs.into_iter().collect(),
-        readable,
         ..reason.into()
     };
     let known = || all.iter().flatten();
     let closed = known().filter(|own| !own.all.get(&own.head).is_some_and(shown));
     let closed: BTreeSet<Obj> = closed.map(|own| own.head).collect();
     if !closed.is_empty() {
-        return Err(refused(Reason::RefWithheld, closed, false));
+        return Err(refused(Reason::RefWithheld, closed));
     }
     if all.contains(&None) {
         return Err(Reason::RefMissing.into());
@@ -119,7 +118,7 @@ pub fn set(
             (false, true) => Some((Reason::LoosenNeedsPerson, others)),
         };
         if let Some((reason, refs)) = reason {
-            return Err(refused(reason, refs, true));
+            return Err(refused(reason, refs));
         }
     }
 

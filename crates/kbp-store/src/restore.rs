@@ -15,6 +15,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::restore::{Contents, Fix, Given, Later, Plan, Text, plan, restorer};
+use kbp_rules::visibility::Reader;
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::types::Value as Cell;
 use rusqlite::{
@@ -257,8 +258,10 @@ impl Store {
             ..
         } = &own.plan;
         if !accept_loss && !(unknown.is_empty() && unknown_texts.is_empty()) {
+            let person = named.reader == Reader::Human;
             return Err(Reject {
                 refs: unknown.clone(),
+                shown: unknown.iter().filter(|_| person).copied().collect(),
                 ..Reason::CannotReapply.into()
             }
             .into());

@@ -97,10 +97,7 @@ impl Call {
                 }
                 _ => {}
             }
-            match own.refs.is_empty() || own.readable || self.for_human() {
-                true => own,
-                false => own.without_refs(),
-            }
+            own
         })
     }
 

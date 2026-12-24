@@ -643,32 +643,31 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         let (ids, asked, talk) = (&mut ids(), request(), Some(Conversation::NoFile));
         let done = turn_down(ids, &asked, &actors, &caller, &last, rev, to, "理由", talk);
         done.map(|own| assert_eq!(own.items[0].state, Some(to)))
-            .map_err(|own| (own.reason, own.readable))
+            .map_err(|own| own.reason)
     };
-    let refused = |reason| Err((reason, true));
     #[rustfmt::skip]
     let cases = [
-        (turned(60, ai(), false, 9, Accepted, Returned), Err((RefWithheld, false))),
-        (turned(60, ai(), true, 9, Accepted, Returned), refused(ProposalChanged)),
-        (turned(60, ai(), true, 4, Accepted, Returned), refused(ProposalFinished)),
-        (turned(60, ai(), true, 4, Returned, Returned), refused(ProposalReturned)),
-        (turned(60, ai(), true, 4, Open, Returned), refused(OwnJudged)),
-        (turned(80, ai(), true, 4, Open, Returned), refused(AutomationJudges)),
-        (turned(70, ai(), true, 4, Open, Returned), refused(JudgeAsPerson)),
-        (turned(61, ai(), true, 4, Open, Rejected), refused(PersonsProposal)),
+        (turned(60, ai(), false, 9, Accepted, Returned), Err(RefWithheld)),
+        (turned(60, ai(), true, 9, Accepted, Returned), Err(ProposalChanged)),
+        (turned(60, ai(), true, 4, Accepted, Returned), Err(ProposalFinished)),
+        (turned(60, ai(), true, 4, Returned, Returned), Err(ProposalReturned)),
+        (turned(60, ai(), true, 4, Open, Returned), Err(OwnJudged)),
+        (turned(80, ai(), true, 4, Open, Returned), Err(AutomationJudges)),
+        (turned(70, ai(), true, 4, Open, Returned), Err(JudgeAsPerson)),
+        (turned(61, ai(), true, 4, Open, Rejected), Err(PersonsProposal)),
         (turned(61, ai(), true, 4, Open, Returned), Ok(())),
         (turned(70, Reader::Human, true, 4, Returned, Rejected), Ok(())),
         // 代わりに記録するなら、自分の案でも決められる。読めるかは、記録する担当で見る
         (turned(0, ai(), true, 4, Open, Rejected), Ok(())),
-        (turned(0, ai(), false, 4, Open, Rejected), Err((RefWithheld, false))),
-        (turned(0, ai(), true, 4, Accepted, Rejected), refused(ProposalFinished)),
+        (turned(0, ai(), false, 4, Open, Rejected), Err(RefWithheld)),
+        (turned(0, ai(), true, 4, Accepted, Rejected), Err(ProposalFinished)),
     ];
     for (at, (found, expected)) in cases.into_iter().enumerate() {
         assert_eq!(found, expected, "{at}");
     }
 
     type Edit = fn(&mut Adoption);
-    type Answer = Result<(), (Reason, bool)>;
+    type Answer = Result<(), Reason>;
     let accepted = |who, reader, edit: Edit| {
         let own = plain(Action::Link);
         let now = last(Open, true).now.unwrap();
@@ -725,7 +724,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             let author = proxy || who == 60;
             assert_eq!(decided, Some((author, proxy.then(|| By::Wmh(id(70))))));
         })
-        .map_err(|own| (own.reason, own.readable))
+        .map_err(|own| own.reason)
     };
     let untie: Edit = |own| {
         conflict(own.around.target.as_mut().unwrap());
@@ -747,22 +746,22 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         // 根拠を足すだけなら、作成者も決められる
         (60, ai(), |_| {}, Ok(())),
         (61, ai(), |_| {}, Ok(())),
-        (60, ai(), hidden, Err((RefWithheld, false))),
-        (60, ai(), untie, refused(OwnProposal)),
-        (61, ai(), untie, refused(ConflictNeedsPerson)),
+        (60, ai(), hidden, Err(RefWithheld)),
+        (60, ai(), untie, Err(OwnProposal)),
+        (61, ai(), untie, Err(ConflictNeedsPerson)),
         (70, Reader::Human, untie, Ok(())),
         (0, ai(), untie, Ok(())),
-        (0, ai(), hidden, Err((RefWithheld, false))),
-        (0, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
-        (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), refused(KnowledgeMoved)),
-        (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], refused(KnowledgeMoved)),
-        (61, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
-        // 緩めるのは、人が本人として行うときだけ。代わりには、読めない変更案でも、決められないことを示す
-        (61, ai(), scope, refused(ScopeNeedsPerson)),
-        (70, ai(), scope, refused(JudgeAsPerson)),
+        (0, ai(), hidden, Err(RefWithheld)),
+        (0, ai(), |own| own.saved.own.remove = vec![id(99)], Err(KnowledgeMoved)),
+        (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), Err(KnowledgeMoved)),
+        (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], Err(KnowledgeMoved)),
+        (61, ai(), |own| own.saved.own.remove = vec![id(99)], Err(KnowledgeMoved)),
+        // 緩めるのは、人が本人として行うときだけ。代わりでも、送れるかを先に見る
+        (61, ai(), scope, Err(ScopeNeedsPerson)),
+        (70, ai(), scope, Err(JudgeAsPerson)),
         (70, Reader::Human, scope, Ok(())),
-        (0, ai(), scope, refused(ScopeNeedsPerson)),
-        (0, ai(), |own| (own.saved.own.action, own.now.readable) = (Action::Scope, false), refused(ScopeNeedsPerson)),
+        (0, ai(), scope, Err(ScopeNeedsPerson)),
+        (0, ai(), |own| (own.saved.own.action, own.now.readable) = (Action::Scope, false), Err(RefWithheld)),
         // 鍵の形の文字列は、書き手が確かめているので、採用では見ない
         (61, ai(), |own| own.saved.own.reason = key(), Ok(())),
     ];

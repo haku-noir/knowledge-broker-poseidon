@@ -104,6 +104,8 @@ pub(crate) fn hits(
 /// 指した対象の後に、値の変わったものを、参照の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
 /// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
 ///
+/// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。
+///
 /// 終わりに、作った「元に戻す」変更案を並べる。送れるかは、その知識で見る。
 ///
 /// 送れるかは、変わる前の値で決め、送れないものは件数にする。返事と一緒に残すので、送り直しでも同じになる
@@ -111,6 +113,7 @@ pub(crate) fn complete(
     conn: &Connection,
     reader: &Reader,
     values: &Values,
+    marked: &[Ulid],
     changes: &[Change],
     reply: &mut Reply,
 ) -> Result<(), StoreError> {
@@ -128,7 +131,8 @@ pub(crate) fn complete(
         .own()
         .into_iter()
         .partition(|own| own.kind() == Kind::Text);
-    let mut more = BTreeSet::new();
+    let marked = marked.iter().map(|own| mark::object(conn, *own));
+    let mut more: BTreeSet<Obj> = marked.collect::<Result<_, _>>()?;
     for own in changed {
         let within = own.kind() == Kind::Knowledge && values.is_direct(own) && whole(&heads, own);
         if own.kind() == Kind::Proposal {

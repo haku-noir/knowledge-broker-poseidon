@@ -202,7 +202,7 @@ fn an_agent_can_hide_from_itself_and_still_gets_the_reply() {
     assert_eq!(own.ok("visibility", &sent, None), done);
 }
 
-/// KBP-11。送れない対象は断り、参照も示さない。送れない前の版だけが緩くなる値なら、何も変わらないときと同じに答える
+/// KBP-11。送れない対象は断り、渡された参照のほかは示さない。送れない前の版だけが緩くなる値なら、何も変わらないときと同じに答える
 #[test]
 fn kbp_11_a_hidden_version_does_not_change_the_answer() {
     let place = place();
@@ -214,8 +214,12 @@ fn kbp_11_a_hidden_version_does_not_change_the_answer() {
         place.with(&[]).ok("visibility", &args, None);
     };
     hide(&k);
-    let error = codex.refused("visibility", &[&k, "--ai", "deny"], None, "withheld");
-    assert_eq!(error["refs"], json!([]));
+    for (given, shown) in [(&*k, json!([k])), (bare(&k), json!([]))] {
+        let error = codex.refused("visibility", &[given, "--ai", "deny"], None, "withheld");
+        assert_eq!(error["refs"], shown);
+        let told = error["message"].as_str().unwrap();
+        assert_eq!(told.contains("示していない対象は1件"), shown == json!([]));
+    }
     codex.refused(
         "visibility",
         &[&k.replace("@2", "@7"), "--ai", "deny"],
@@ -241,6 +245,64 @@ fn kbp_11_a_hidden_version_does_not_change_the_answer() {
         (refs(&tight), &tight["more"]["withheld"]),
         (vec![&*k], &json!(0))
     );
+}
+
+/// KBP-11。印が付いて変わった知識は、送れれば1件だけ並び、送れなければ件数に1だけ入る。どちらにも入らないことも、両方に入ることもない。
+/// 送り直しでも同じ
+#[test]
+fn kbp_11_a_marked_knowledge_is_listed_or_counted_once() {
+    let place = place();
+    let writer = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    let made = writer.ok("capture", &["--body", "話"], None);
+    let entry = refs(&made)[0].to_owned();
+    let known = |mark: &str| {
+        let plan = propose(&writer, "new", mark, json!({"basis": [entry]}));
+        let args = [&[&*plan, "--expect", "1"], &PERSON[..]].concat();
+        let done = person.ok("proposal accept", &args, None);
+        refs(&done)[1].to_owned()
+    };
+    let (hidden, open) = (known("隠"), known("見"));
+    writer.ok("visibility", &[&hidden, "--ai", CODEX], None);
+    let marks = |own: &str| {
+        let got = person.ok("show", &[&[own][..], &PERSON].concat(), None);
+        got["data"]["items"][0]["detail"]["marks"].clone()
+    };
+    assert_eq!([marks(&hidden), marks(&open)], [json!([]), json!([])]);
+    let run = |who: &str, reader: &str| {
+        let copy = Place::new();
+        copy_folder(&place.dir, &copy.dir);
+        let own = match reader {
+            "human" => copy.with(&[]),
+            _ => agent(&copy, who, reader),
+        };
+        let mut args = vec![&*entry, "--ai", "allow,agy=deny"];
+        args.extend(["--op", "01QAP8QZ00YYPN7BZNJT28ZW04"]);
+        if reader == "human" {
+            args.extend(PERSON);
+        }
+        let done = own.ok("visibility", &args, None);
+        assert_eq!(own.ok("visibility", &args, None), done);
+        let shown = copy.with(&[]);
+        for k in [&hidden, &open] {
+            let got = shown.ok("show", &[&[&**k][..], &PERSON].concat(), None);
+            assert_eq!(got["data"]["items"][0]["detail"]["marks"], json!(["scope"]));
+        }
+        done
+    };
+    // 投入、二つの変更案、二つの知識
+    let all = |own: &Value| {
+        let listed = refs(own);
+        let count = |k: &str| listed.iter().filter(|own| **own == k).count();
+        let withheld = own["more"]["withheld"].as_u64().unwrap();
+        ([count(&hidden), count(&open)], listed.len(), withheld)
+    };
+    let codex = run(OTHER, "ai:codex");
+    assert_eq!(all(&codex), ([0, 1], 4, 1));
+    assert!(!codex.to_string().contains(bare(&hidden)));
+    for (who, reader) in [(OTHER, "ai:claude"), (ADMIN, "human")] {
+        assert_eq!(all(&run(who, reader)), ([1, 1], 5, 0), "{reader}");
+    }
 }
 
 /// KBP-7、9。知識のほかは、人が本人としてだけ緩められる。そのものだけが緩み、先へは伝わらない。厳しい所のある値は、緩い所を

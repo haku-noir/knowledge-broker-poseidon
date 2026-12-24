@@ -26,16 +26,18 @@ pub fn clear(call: &Call) -> Result<Reply, Refusal> {
     run(call, true)
 }
 
-/// 引数の、知識と、書かれていれば、見ていた版
-fn target(call: &Call) -> Result<(Ulid, Option<u64>), Refusal> {
+/// 引数の、参照と、その知識と、書かれていれば、見ていた版
+fn target(call: &Call) -> Result<(Ref, Ulid, Option<u64>), Refusal> {
     let given = call.args.value(MARKED).unwrap_or_default();
     match input::refs("引数", &[given.into()])?.pop() {
-        Some(Ref::Object {
-            kind: Target::KbpKnowledge,
-            id,
-            version,
-            spot: None,
-        }) => Ok((id, version)),
+        Some(
+            own @ Ref::Object {
+                kind: Target::KbpKnowledge,
+                id,
+                version,
+                spot: None,
+            },
+        ) => Ok((own, id, version)),
         _ => Err(Refusal::invalid(
             "知識は、kbp:knowledge/<ID> か kbp:knowledge/<ID>@<今の版> で指す",
         )),
@@ -43,9 +45,9 @@ fn target(call: &Call) -> Result<(Ulid, Option<u64>), Refusal> {
 }
 
 fn run(call: &Call, clears: bool) -> Result<Reply, Refusal> {
-    let (id, seen) = target(call)?;
+    let (given, id, seen) = target(call)?;
     let mut fields = call.fields()?;
-    let input = json!({"knowledge": id.to_string(), "seen": seen, "to": fields.value()});
+    let input = json!({"marked": given.to_string(), "to": fields.value()});
     let act = match clears {
         true => Act::Clear(fields.read("kind", |own| Mark::from_name(own.as_str()?))?),
         false => Act::Add,

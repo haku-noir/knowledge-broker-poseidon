@@ -454,7 +454,7 @@ pub fn prove(call: &Call) -> Result<Reply, Refusal> {
 pub fn revise(call: &Call) -> Result<Reply, Refusal> {
     let (id, seen) = revised(call)?;
     let (input, own) = given(call)?;
-    let input = json!({"revised": format!("{id}@{seen}"), "to": input});
+    let input = json!({"revised": plan_ref((id, seen)), "to": input});
     save(call, &input, &own, Some((id, seen)), false)
 }
 
@@ -477,6 +477,11 @@ fn revised(call: &Call) -> Result<(Ulid, u64), Refusal> {
             "変更案は、kbp:proposal/<ID>@<今の版> で指す",
         )),
     }
+}
+
+/// 操作の内容として残す、渡された変更案の参照
+fn plan_ref((id, seen): (Ulid, u64)) -> String {
+    format!("{}/{id}@{seen}", Kind::Proposal.name())
 }
 
 /// 直すか取り下げる変更案の、今の状態
@@ -562,7 +567,7 @@ fn save(
 pub fn withdraw(call: &Call) -> Result<Reply, Refusal> {
     let own = revised(call)?;
     let mut fields = call.fields()?;
-    let input = json!({"revised": format!("{}@{}", own.0, own.1), "to": fields.value()});
+    let input = json!({"revised": plan_ref(own), "to": fields.value()});
     let reason = tidy(&fields.text("reason")?.unwrap_or_default());
     fields.finish()?;
     let store = call.store()?;
@@ -594,7 +599,7 @@ pub fn reject(call: &Call) -> Result<Reply, Refusal> {
 fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> {
     let (id, seen) = revised(call)?;
     let mut fields = call.fields()?;
-    let input = json!({"revised": format!("{id}@{seen}"), "to": fields.value()});
+    let input = json!({"revised": plan_ref((id, seen)), "to": fields.value()});
     let number = |own: &Value| own.as_str()?.parse::<u64>().ok();
     let expect = fields.read("expect", number)?;
     let expect = expect.ok_or_else(|| Refusal::lacking("expect", "見ていた更新番号がない"))?;

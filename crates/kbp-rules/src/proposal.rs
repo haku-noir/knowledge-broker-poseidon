@@ -609,7 +609,6 @@ pub fn write<E: From<Reject>>(
             if now.restores && !caller.is_person_itself() {
                 return Err(Reject {
                     refs: [before].into(),
-                    readable: true,
                     ..Reason::RestoringNeedsPerson.into()
                 }
                 .into());
@@ -748,7 +747,6 @@ pub fn withdraw(
     if now.restores {
         return Err(Reject {
             refs: [of].into(),
-            readable: now.readable,
             ..Reason::RestoringStays.into()
         });
     }

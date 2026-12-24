@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use kbp_rules::change::State;
 use kbp_rules::entry::{self, Capture};
+use kbp_rules::objects::Obj;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
 use kbp_store::{ChangeError, StoreError};
@@ -81,7 +82,7 @@ pub fn drop(call: &Call) -> Result<Reply, Refusal> {
         return Err(Refusal::invalid("投入は、一度に50件まで"));
     }
     let mut fields = call.fields()?;
-    let names: Vec<String> = all.iter().map(ToString::to_string).collect();
+    let names: Vec<String> = all.iter().map(|own| Obj::entry(*own).to_string()).collect();
     let input = json!({"entries": names, "to": fields.value()});
     let reason = tidy(&fields.text("reason")?.unwrap_or_default());
     fields.finish()?;

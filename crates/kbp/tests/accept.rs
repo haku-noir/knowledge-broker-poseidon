@@ -1,7 +1,7 @@
 //! 変更案の採否を、実際のコマンドで決める。決める人の細かい決まりは `kbp-rules`、途中の停止は `kbp-store` の試験で
 //! 確かめる。
 //!
-//! 流さない約束の例：`proposal-accept.proxy-loosen`、`proposal-accept.restore`（公開範囲を緩める変更案が、まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
+//! 流さない約束の例：`proposal-accept.proxy-loosen`（訳は `scope.rs`。`proposal-accept.restore` は、そこで比べる）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
 //! 相手の製品の値を読み直すことが、まだない。値の分からないものは、変更案を出すときに `unsupported` で断る）。
 //! `links.thread` は `knowledge.rs` で比べる。
 
@@ -810,4 +810,68 @@ fn kbp_11_a_merge_takes_over_every_piece_of_evidence() {
     );
     assert_eq!(rows(&author, REPORT), report);
     assert_eq!(show(&plain, &made)["status"], "ok");
+}
+
+/// KBP-11。断る返事には、渡された参照と、送れる対象の参照だけを出す。送れない対象は、件数だけにする。人には、全部を出す
+#[test]
+fn kbp_11_a_refusal_names_only_what_was_given_or_can_be_sent() {
+    let place = place();
+    let writer = agent(&place, AGENT, "ai:claude");
+    let codex = agent(&place, OTHER, "ai:codex");
+    let person = place.with(&[]);
+    let hide = |own: &str| {
+        let args = [&[own, "--ai", "allow,codex=deny"][..], &PERSON].concat();
+        person.ok("visibility", &args, None);
+    };
+    let whole = |own: &str| own.split('@').next().unwrap().to_owned();
+    // 初めの版は送れて、今の版は送れない
+    let k = known(&place, "元");
+    version(&place, Some(&k), "次", Impact::Normal);
+    hide(&next(&k));
+    let open = known(&place, "見える");
+    version(&place, Some(&open), "次", Impact::Normal);
+    let plan_of = |own: &str| propose(&writer, "new", own, json!({}));
+    let [p, moved] = ["一つ目", "二つ目"].map(plan_of);
+    let again = |own: &str| plan("new", own, json!({})).to_string();
+    for own in [&p, &moved] {
+        writer.ok("proposal revise", &[own], Some(&again("直し")));
+    }
+    hide(&next(&p));
+    let tool = |title: &str| {
+        json!({"class": "tool", "title": title, "summary": "用途", "place": "tool"}).to_string()
+    };
+    let made = writer.ok("source add", &[], Some(&tool("道具")));
+    let s = made["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+    writer.ok("source version", &[&s], Some(&tool("直した道具")));
+    hide(&next(&s));
+    let replaces = plan("new", "まとめ", json!({"replaces": [next(&k)]})).to_string();
+    let cited = || vec![p.clone()];
+    // 操作、引数、入力、記号、出す参照、件数だけにする数
+    #[rustfmt::skip]
+    let cases = [
+        ("mark add", format!("{k} --reason 訳"), None, "withheld", vec![k.clone()], 0),
+        ("mark add", format!("{} --reason 訳", whole(&k)), None, "withheld", vec![], 1),
+        ("mark add", format!("{open} --reason 訳"), None, "conflict", vec![next(&open)], 0),
+        ("proposal accept", format!("{p} --expect 1"), None, "withheld", cited(), 0),
+        ("proposal accept", format!("{p} --expect 1 {}", PROXY.join(" ")), None, "withheld", cited(), 0),
+        ("proposal return", format!("{p} --expect 1 --reason 訳"), None, "withheld", cited(), 0),
+        ("proposal accept", format!("{moved} --expect 1"), None, "conflict", vec![next(&moved)], 0),
+        ("proposal revise", p.clone(), Some(again("別")), "withheld", cited(), 0),
+        ("proposal withdraw", p.clone(), None, "withheld", cited(), 0),
+        ("proposal add", "--show-restricted".into(), Some(replaces), "withheld", vec![next(&k)], 0),
+        ("visibility", format!("{} --ai deny", whole(&k)), None, "withheld", vec![], 1),
+        ("source version", s.clone(), Some(tool("別")), "conflict", vec![], 1),
+    ];
+    for (op, args, input, code, shown, hidden) in cases {
+        let args: Vec<&str> = args.split(' ').collect();
+        let error = codex.refused(op, &args, input.as_deref(), code);
+        assert_eq!(error["refs"], json!(shown), "{op} {args:?}");
+        let told = error["message"].as_str().unwrap();
+        let count = format!("（示していない対象は{hidden}件）");
+        assert_eq!(told.contains(&count), hidden > 0, "{op} {args:?} {told}");
+        assert!(hidden > 0 || !told.contains("示していない"), "{told}");
+    }
+    let args = [&[&*s], &PERSON[..]].concat();
+    let error = person.refused("source version", &args, Some(&tool("別")), "conflict");
+    assert_eq!(error["refs"], json!([next(&s)]));
 }

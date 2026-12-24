@@ -15,10 +15,8 @@ pub struct Refusal {
     /// 足りない項目の名前と、説明
     pub missing: Vec<(&'static str, &'static str)>,
     pub next: Vec<String>,
-    /// 断る原因になった対象。読む相手が人のときだけ、返事に出す
+    /// 断る原因になった対象のうち、返事に示してよいもの
     pub refs: Vec<String>,
-    /// `refs` のどれも、読む相手に送れると確かめてあり、人のほかにも出すか
-    pub readable: bool,
     /// 領域が決まる前に断ったか。返事の `space` を `null` にする
     pub before_space: bool,
 }
@@ -33,7 +31,6 @@ impl Refusal {
             missing: Vec::new(),
             next: Vec::new(),
             refs: Vec::new(),
-            readable: false,
             before_space: false,
         }
     }
@@ -56,13 +53,6 @@ impl Refusal {
             missing: vec![(field, hint(field))],
             ..Self::invalid(message)
         }
-    }
-
-    /// 対象の参照を、件数に替える
-    pub fn without_refs(mut self) -> Self {
-        let count = std::mem::take(&mut self.refs).len();
-        self.message += &format!("（対象は{count}件）");
-        self
     }
 
     pub fn exit_code(&self) -> u8 {
@@ -168,10 +158,15 @@ impl From<Reject> for Refusal {
         let missing = reject.missing.iter();
         let mut missing: Vec<_> = missing.map(|name| (*name, proposal_hint(name))).collect();
         missing.extend(own.missing);
+        let refs: Vec<_> = reject.shown.iter().filter_map(reference).collect();
+        let hidden = reject.refs.iter().filter_map(reference).count() - refs.len();
+        let message = match hidden {
+            0 => message,
+            _ => format!("{message}（示していない対象は{hidden}件）"),
+        };
         Self {
             missing,
-            readable: reject.readable,
-            refs: reject.refs.iter().filter_map(reference).collect(),
+            refs,
             message,
             ..own
         }
