@@ -21,7 +21,7 @@ use super::review::{cancel, join, record_at, recorder};
 use super::scopes::{deny, dice, levels, now, obj, reread, rows, rows_of, scope as any_scope};
 use super::*;
 use crate::value::read_scope;
-use crate::{ChangeError, Done};
+use crate::{ChangeError, Done, Found};
 
 /// 持ち主が本人として（`agent` なら、エージェントが）、公開範囲を変える。知識は、版を省いて指す
 pub fn set(
@@ -353,6 +353,45 @@ fn follow(
     narrowed
 }
 
+/// 人が、変更案ごとに、その更新番号のときに初めに見た、公開範囲の動く所。採用なら狭まる所、「元に戻す」変更案の却下なら、戻さない所
+#[derive(Default)]
+struct Looked(BTreeMap<Ulid, (u64, [bool; 5])>);
+
+impl Looked {
+    /// 確認待ちのものを見る。更新番号が同じなら、今決めても、前に見た所のほかは動かない
+    fn look(&mut self, store: &Store, plans: &[Obj]) {
+        for own in plans {
+            let found = store.view(&Reader::Human, |view| view.plan(own.id(), None));
+            let Found::Shown(plan) = found.unwrap() else {
+                panic!("{own}")
+            };
+            let sides = plan.scope.map(|(a, b)| (levels(&a), levels(&b)));
+            let (a, b) = sides.unwrap_or_default();
+            let now = (plan.head.rev, std::array::from_fn(|at| a[at] != b[at]));
+            let old = self.0.entry(own.id()).or_insert(now);
+            if old.0 != now.0 {
+                *old = now;
+            }
+            let more = now.1.iter().zip(old.1).any(|(now, old)| *now && !old);
+            assert!(!more, "{own} {old:?} {now:?}");
+        }
+    }
+
+    /// 本人が `plan` を決めて、認めた範囲から外れた分は、見た所だけ。外れたら真。置き換えでは、元の知識の、認めた範囲と比べる
+    fn covers(&self, plan: Obj, said: &Said, was: &Known, is: &Known) -> bool {
+        let (to, olds) = match said {
+            Said::Adopted(made, olds) => (made.id(), olds.iter().map(Obj::id).collect()),
+            Said::Refused(id) | Said::Hid(id) => (*id, vec![*id]),
+        };
+        let now = levels(&is[&to].2);
+        let lost = |at: usize| olds.iter().any(|old| levels(&was[old].2)[at] > now[at]);
+        let (lost, shown) = (std::array::from_fn::<_, 5, _>(lost), self.0[&plan.id()].1);
+        let more = lost.iter().zip(shown).any(|(lost, shown)| *lost && !shown);
+        assert!(!more, "{plan} {lost:?} {shown:?}");
+        lost.contains(&true)
+    }
+}
+
 /// 操作の前と後で、緩んだもの
 fn loosened(was: &Values, is: &Values) -> Vec<Obj> {
     let looser = |(obj, now): (&Obj, &[u8; 5])| {
@@ -367,7 +406,8 @@ fn loosened(was: &Values, is: &Values) -> Vec<Obj> {
 
 /// KBP-7、9、10、39。公開範囲を変える、緩める変更案を出して決める、読み直す、を、人、エージェント、代理が無作為に続ける。緩むのは、
 /// 人が本人として指したものと、人が採用した緩める変更案の対象だけで、書いたときからの差だけが緩む。伝わった知識には印が付く。どの操作の
-/// 後でも、[`unsettled`] が空で、認めた範囲は、[`follow`] で進めたものと同じ
+/// 後でも、[`unsettled`] が空で、認めた範囲は、[`follow`] で進めたものと同じ。本人の採用と却下で、認めた範囲から外れるのは、本人が、同じ
+/// 更新番号のときに見た前と後に出ていた分だけ
 #[test]
 fn kbp_9_only_the_person_loosens_in_any_history() {
     // 人が直に緩めた、採用で緩んだ、断られた、印が付いた、尋ねた、直した、取り下げた、人が却下した
@@ -385,6 +425,100 @@ fn kbp_7_nothing_important_is_hidden_unasked_in_any_history() {
 #[test]
 fn kbp_7_nothing_important_is_hidden_unasked_in_other_histories() {
     adopting(8);
+}
+
+/// KBP-7。一つの知識を、伏せる、一部か全部を戻す、改訂か置き換える案を出す、本人が決める、を無作為に続ける。本人が、見たときの更新番号で
+/// 決めても、認めた範囲から外れるのは、見た分だけ
+#[test]
+fn kbp_7_a_person_confirms_only_what_was_shown_in_any_history() {
+    let dir = TempDir::new("confirming");
+    let counts = std::thread::scope(|scope| {
+        let rounds = (0..4).map(|round| {
+            let root = super::made(&dir, &round.to_string());
+            scope.spawn(move || confirming(&root, &mut dice(round)))
+        });
+        let rounds: Vec<_> = rounds.collect();
+        let rounds = rounds.into_iter().map(|own| own.join().unwrap());
+        rounds.collect::<Vec<_>>()
+    });
+    // 却下と採用のどちらでも、外れた
+    let sums = [0, 1].map(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+    assert!(sums.iter().all(|sum| *sum > 1), "{sums:?}");
+}
+
+fn confirming(root: &Path, roll: &mut impl FnMut(u32) -> u32) -> [usize; 2] {
+    let (store, reader) = (patient(root), reader(root));
+    join(&store);
+    made(&store, &write("元", deny(&[]), &[]));
+    let (mut looked, mut counts) = (Looked::default(), [0; 2]);
+    for step in 0..30 {
+        let was = known(&reader);
+        let k = was.values().find(|own| own.1.is_some()).unwrap().0;
+        let plans = "SELECT 'kbp:proposal/' || id || '@' || max(version) FROM proposals
+                     JOIN proposal_versions USING (id) WHERE state = 'open' GROUP BY id
+                     ORDER BY restores, proposals.rowid";
+        let plans = rows_of(&reader, plans);
+        let plans: Vec<Obj> = plans.iter().filter_map(|own| Obj::parse(own)).collect();
+        looked.look(&store, &plans);
+        let name = ["codex", "agy"][roll(2) as usize];
+        match roll(7) {
+            0 | 1 => {
+                let names = [name, "codex", "agy"];
+                // 二つを一度に伏せることが多い。後で、片方だけを戻せる
+                let names = &names[if roll(3) > 0 { 1..3 } else { 0..1 }];
+                let to = deny(names).combine(&now(&store, k).unwrap());
+                // 前の版の方が厳しく、伏せる所がなければ、断られる
+                if let Err(ChangeError::Refused(own)) = set(&store, k, &to, true, fresh()) {
+                    assert_eq!(own.reason, Reason::AskToLoosen);
+                }
+            }
+            2 | 3 => {
+                let mut new = widening(k);
+                // 片方だけを戻すことが多い。戻すことにならなければ、断られる
+                new.scope.wanted.ai = Some(deny(&[name][..usize::from(roll(4) > 0)]).ai);
+                match propose(&store, &new, None) {
+                    Err(ChangeError::Refused(_)) => {}
+                    done => drop(accept(&store, applied(done).items[0].obj, fresh())),
+                }
+            }
+            4 if plans.len() < 4 => {
+                let mut new = draft_of("次", Some(k), &[], &[]);
+                if roll(2) == 0 {
+                    new = draft_of("次", None, &[], &[]);
+                    new.replaces = vec![k];
+                }
+                applied(propose(&store, &new, None));
+            }
+            // 「元に戻す」変更案は、終わりに並ぶ
+            _ if !plans.is_empty() => {
+                let plan = match roll(3) {
+                    0 => pick(roll, &plans),
+                    _ => *plans.last().unwrap(),
+                };
+                let restores = format!(
+                    "SELECT restores || '' FROM proposals WHERE id = '{}'",
+                    plan.id()
+                );
+                let restores = rows_of(&reader, &restores)[0] == "1";
+                if restores && roll(2) == 0 {
+                    applied(turn_down(&store, plan, State::Rejected));
+                    let said = Said::Refused(k.id());
+                    counts[0] += usize::from(looked.covers(plan, &said, &was, &known(&reader)));
+                } else if let Err(ChangeError::Refused(own)) = accept(&store, plan, fresh()) {
+                    assert!(STALE.contains(&own.reason), "{own:?}");
+                    applied(turn_down(&store, plan, State::Rejected));
+                } else if !restores {
+                    let is = known(&reader);
+                    let made = is.values().find(|own| own.1.is_some()).unwrap().0;
+                    let said = Said::Adopted(made, vec![k]);
+                    counts[1] += usize::from(looked.covers(plan, &said, &was, &is));
+                }
+            }
+            _ => {}
+        }
+        check(&reader, &step.to_string());
+    }
+    counts
 }
 
 fn adopting(from: u32) {
@@ -431,6 +565,7 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
     // 確かめていない代理の採用と、それで変わった知識
     let mut records: Vec<(Obj, Option<Obj>)> = vec![];
     let mut book = BTreeMap::new();
+    let mut looked = Looked::default();
     for step in 0..if adopts { 50 } else { 45_u32 } {
         let read = || values_of(&rows_of(&reader, VALUES));
         let (was, before) = (read(), revs(&reader));
@@ -465,6 +600,8 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
             let all = rows_of(&reader, sql);
             all.iter().filter_map(|own| Obj::parse(own)).collect()
         });
+        looked.look(&store, &[&open[..], &plans].concat());
+        let mut decided = None;
         match step {
             _ if own.len() < 2 || step % 14 == 0 => {
                 drop(applied(super::entry::put_on(
@@ -517,6 +654,7 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                             records.push((plan, gone.first().copied()));
                         } else {
                             said = Some(Said::Adopted(made, gone));
+                            decided = Some(plan);
                         }
                     }
                 }
@@ -654,6 +792,7 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                                 counts[1] += 1;
                             } else if restores == "1" {
                                 said = Some(Said::Refused(target));
+                                decided = Some(own);
                                 counts[7] += 1;
                             }
                         }
@@ -740,6 +879,9 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
         let agreed = known_is.iter().map(|(id, own)| (*id, levels(&own.2)));
         assert_eq!(agreed.collect::<BTreeMap<_, _>>(), book, "{step}");
         counts[10] += usize::from(narrowed);
+        if let (Some(plan), Some(said)) = (decided, said) {
+            looked.covers(plan, &said, &known_was, &known_is);
+        }
     }
     for (at, sql) in [
         (4, "version = 1"),

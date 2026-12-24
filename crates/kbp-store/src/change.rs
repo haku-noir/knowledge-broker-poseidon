@@ -533,6 +533,12 @@ impl<'a> Work<'a> {
         for own in &self.marked {
             self.revised.changed(Kind::Knowledge, *own);
         }
+        // 緩んだ知識を見て決める変更案は、狭まる所が増え得るので、見直してもらう
+        for own in self.values.loosened() {
+            for id in proposal::watching(tx, own.id())? {
+                self.revised.changed(Kind::Proposal, id);
+            }
+        }
         let revised = std::mem::take(&mut self.revised);
         revised.settle(tx, &self.op, self.values.own())?;
         for change in &later {

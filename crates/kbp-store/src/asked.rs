@@ -162,6 +162,8 @@ pub(crate) fn settling(
                         .is_some_and(|old| old.impact != Impact::High),
                 }
             }
+            // 知識を直に緩めるのは、`scope` の変更案の採用だけ
+            (None, Some((of, _)), _) if values.is_direct(obj) => Why::Loosened(of),
             (.., Some(of)) => Why::Returned(of),
             _ => Why::Other,
         };

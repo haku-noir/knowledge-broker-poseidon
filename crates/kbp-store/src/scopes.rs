@@ -317,6 +317,16 @@ impl<'a> Values<'a> {
         changed.map(|(obj, _)| *obj).collect()
     }
 
+    /// 値の緩んだ、KBPのもの
+    pub(crate) fn loosened(&self) -> Vec<Obj> {
+        let mut all = self.own();
+        all.retain(|own| {
+            let (before, after) = &self.touched[own];
+            before.value.combine(&after.value) != after.value
+        });
+        all
+    }
+
     /// 変わったものの、操作の前の値
     pub(crate) fn before(&self, own: Obj) -> Option<&Scope> {
         self.touched.get(&own).map(|(before, _)| &before.value)

@@ -259,6 +259,9 @@ fn only_what_the_person_saw_is_loosened() {
         let rev = own.ok("resolve", &[&plan], None)["data"]["items"][0]["rev"].to_string();
         assert_eq!(accept(&place, &plan, &rev)["ok"], true);
         assert_eq!(&values(&place, &k).0, want, "{start} {late}");
+        // 知識が緩んだので、もう一つの変更案も、見直してから決める
+        assert_eq!(accept(&place, &twin, &rev)["error"]["code"], "conflict");
+        let rev = own.ok("resolve", &[&twin], None)["data"]["items"][0]["rev"].to_string();
         let error = accept(&place, &twin, &rev)["error"].take();
         assert_eq!(
             (&error["code"], &error["rule"]),
@@ -304,10 +307,11 @@ fn a_loosening_must_loosen() {
         Some(&limited),
     );
     assert_eq!(values(&place, &k).1, "limited");
+    // 知識が緩んだときと、直したときに、更新番号が上がる
     own.ok("proposal revise", &[plan], Some(&public));
     // 後から厳しくなっていれば、そのことを示して断る
     own.ok("visibility", &[&k, "--external", "none"], None);
-    let error = accept(&place, &plan.replace("@1", "@2"), "2")["error"].take();
+    let error = accept(&place, &plan.replace("@1", "@2"), "3")["error"].take();
     assert!(
         error["message"]
             .as_str()
@@ -321,7 +325,7 @@ fn a_loosening_must_loosen() {
         &[&plan.replace("@1", "@2")],
         Some(&public),
     );
-    assert_eq!(accept(&place, &plan.replace("@1", "@3"), "3")["ok"], true);
+    assert_eq!(accept(&place, &plan.replace("@1", "@3"), "4")["ok"], true);
     assert_eq!(values(&place, &k).1, "public");
 }
 
@@ -539,12 +543,13 @@ fn kbp_7_a_question_that_no_longer_applies_is_withdrawn() {
     let open = except("allow", &[]);
     let k = version(&place, None, "元", Impact::High);
     let first = hide(&own, &k, &codex).1.unwrap();
-    // 一部だけを、別の変更案で戻す間は、残りを尋ね続ける
+    // 一部だけを、別の変更案で戻す間は、残りを、今の値に合わせて尋ね続ける
     let second = hide(&own, &k, &agy).1.unwrap();
     assert_eq!(second, first.replace("@1", "@2"));
     let part = wide(&own, &k, except("allow", &[("agy", "deny")]));
     let done = accept(&place, &part, "1");
-    assert_eq!(done["data"]["items"].as_array().unwrap().len(), 2);
+    let second = second.replace("@2", "@3");
+    assert_eq!(asked(&done), Some(second.clone()));
     assert_eq!(waiting(&place), [(second.clone(), k.clone())]);
     let rest = wide(&own, &k, open.clone());
     withdrawn(&place, &accept(&place, &rest, "1"), &second, "戻す所");
@@ -985,4 +990,114 @@ fn kbp_11_a_reason_naming_a_closed_proposal_is_closed_too() {
     assert!(shown["data"]["reason"].as_str().unwrap().contains(&*plan));
     codex.refused("proposal show", &[&next], None, "withheld");
     codex.ok("show", &[&k], None);
+}
+
+/// 人が、変更案を見る。更新番号と、`ai` の前と後
+fn seen(place: &Place, plan: &str) -> (String, Option<(Value, Value)>) {
+    let args = [&[plan][..], &PERSON].concat();
+    let shown = place.with(&[]).ok("proposal show", &args, None)["data"].take();
+    let mut all = shown["changes"].as_array().unwrap().iter();
+    let ai = all.find(|own| own["field"] == "ai");
+    let ai = ai.map(|own| (own["before"].clone(), own["after"].clone()));
+    (shown["rev"].to_string(), ai)
+}
+
+fn reject(place: &Place, plan: &str, rev: &str) -> Value {
+    let args = [&[plan, "--expect", rev, "--reason", "不要"][..], &PERSON].concat();
+    place.with(&[]).call("proposal reject", &args, None)
+}
+
+/// KBP-7。一部だけが戻った後に、また伏せられたら、見たときの更新番号では却下できない。却下で認めた範囲から外れるのは、見た分だけ
+#[test]
+fn kbp_7_a_rejection_covers_only_what_the_person_saw() {
+    let place = place();
+    let own = agent(&place, AGENT);
+    let [open, gemini, both] = [
+        &[][..],
+        &[("gemini", "deny")],
+        &[("codex", "deny"), ("gemini", "deny")],
+    ]
+    .map(|own| except("allow", own));
+    let k = version(&place, None, "元", Impact::High);
+    let hidden = ["--ai", "allow,codex=deny,gemini=deny"];
+    let first = hide(&own, &k, &hidden).1.unwrap();
+    let part = wide(&own, &k, gemini.clone());
+    let second = asked(&accept(&place, &part, "1")).unwrap();
+    assert_eq!(second, first.replace("@1", "@2"));
+    let (rev, ai) = seen(&place, &second);
+    assert_eq!(ai, Some((gemini, open.clone())));
+    let shown = own.ok("proposal show", &[&second], None);
+    let why = format!("別の変更案の採用で、一部だけが元に戻った（{part}）");
+    assert!(shown["data"]["reason"].as_str().unwrap().starts_with(&why));
+
+    let third = hide(&own, &k, &CODEX).1.unwrap();
+    assert_eq!(reject(&place, &second, &rev)["error"]["code"], "conflict");
+    assert_eq!(waiting(&place), [(third.clone(), k.clone())]);
+    let (rev, ai) = seen(&place, &third);
+    assert_eq!(ai, Some((both.clone(), open)));
+    // 見直して却下すれば、両方とも、もう尋ねない
+    assert_eq!(reject(&place, &third, &rev)["ok"], true);
+    assert_eq!(hide(&own, &k, &["--external", "none"]).1, None);
+    let agy = hide(&own, &k, &["--ai", "allow,agy=deny"]).1.unwrap();
+    assert_eq!(seen(&place, &agy).1.unwrap().1, both);
+}
+
+/// KBP-7。見た後に知識が緩んだら、それを対象に挙げた変更案は、見たときの更新番号では採用できない。見直すと、狭まることが出る
+#[test]
+fn kbp_7_an_adoption_covers_only_what_the_person_saw() {
+    adoption_after_a_look("revise", |k| json!({"target": k, "impact": "大"}));
+}
+
+/// 置き換える知識に挙げた変更案も同じ
+#[test]
+fn kbp_7_a_replacement_covers_only_what_the_person_saw() {
+    adoption_after_a_look("new", |k| json!({"replaces": [k], "impact": "大"}));
+}
+
+fn adoption_after_a_look(way: &str, more: impl Fn(&str) -> Value) {
+    let place = place();
+    let own = agent(&place, AGENT);
+    let [open, codex] = [except("allow", &[]), except("allow", &[("codex", "deny")])];
+    let k = version(&place, None, "元", Impact::High);
+    let ask = hide(&own, &k, &CODEX).1.unwrap();
+    let [next, back, gone] = ["次", "戻", "却"].map(|mark| propose(&own, way, mark, more(&k)));
+    let args = [&*back, "--expect", "1", "--reason", "直す"];
+    let args = [&args[..], &PERSON].concat();
+    place.with(&[]).ok("proposal return", &args, None);
+    assert_eq!(reject(&place, &gone, "1")["ok"], true);
+    assert_eq!(seen(&place, &next), ("1".into(), None));
+
+    assert_eq!(accept(&place, &ask, "1")["ok"], true);
+    assert_eq!(accept(&place, &next, "1")["error"]["code"], "conflict");
+    // 差し戻しも上がり、終わったものは上がらない
+    let revs = own.ok("resolve", &[&back, &gone], None)["data"]["items"].take();
+    assert_eq!([&revs[0]["rev"], &revs[1]["rev"]], [3, 2]);
+    assert_eq!(seen(&place, &next), ("2".into(), Some((open, codex))));
+    // 見て採用したので、もう尋ねない
+    assert_eq!(asked(&accept(&place, &next, "2")), None);
+    assert_eq!(waiting(&place), []);
+}
+
+/// KBP-11。取り下げた訳は、それで分かる新しい版を送れない相手には示さない
+#[test]
+fn kbp_11_a_withdrawal_does_not_tell_of_a_closed_version() {
+    let place = place();
+    let own = agent(&place, AGENT);
+    let args = ["--body", "話", "--ai", "allow,codex=deny"];
+    let made = own.ok("capture", &args, None);
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let k = version(&place, None, "元", Impact::High);
+    let ask = hide(&own, &k, &["--ai", "allow,agy=deny"]).1.unwrap();
+    let low = propose(&own, "revise", "元", json!({"target": k, "basis": [entry]}));
+    let done = record(&own, &low);
+    withdrawn(&place, &done, &ask, "「通常」に下がった");
+    let codex = own.clone().set("KBP_FOR", "ai:codex");
+    let shown = codex.ok("proposal show", &[&ask], None)["data"].take();
+    let last = &shown["decisions"][0];
+    assert_eq!(
+        (&last["result"], &last["reason"]),
+        (&json!("withdrawn"), &Value::Null)
+    );
+    let hidden = shown["hidden"].as_array().unwrap();
+    assert!(hidden.contains(&json!("decisions.0.reason")), "{shown}");
 }

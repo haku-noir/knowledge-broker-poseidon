@@ -188,6 +188,8 @@ pub enum Why {
     },
     /// 採用の取り消しで、有効に戻ったか、前の版の中身で版ができた
     Returned(Obj),
+    /// ほかの `scope` の変更案の採用で緩んだ
+    Loosened(Obj),
     Other,
 }
 
@@ -255,7 +257,11 @@ pub fn settle(
     // `external` だけが狭まったときは、尋ねない
     let hidden = own.value.denied_since(&agreed).ai != Scope::OPEN.ai;
     let asks = own.live && own.impact == Impact::High && hidden;
-    let fits = |old: &Asked| old.target == own.obj && old.scope.on(&own.value) == agreed;
+    // 書いたときの値が今の値と違えば、却下で、人が見ていない分まで認めたことになる
+    let fits = |old: &Asked| {
+        let same = old.scope.written.as_ref() == Some(&own.value);
+        old.target == own.obj && same && old.scope.on(&own.value) == agreed
+    };
     match &own.asked {
         None if !asks => {}
         Some(old) if asks && fits(old) => {}
@@ -276,7 +282,8 @@ fn withdraw(ids: &mut dyn FnMut() -> Ulid, own: &Settling, old: &Asked, outcome:
     let new = New {
         own: first(),
         conversation: Conversation::NoFile,
-        basis: Vec::new(),
+        // 訳からは、今の版の有効性と影響が分かる（KBP-11）
+        basis: [Basis::one(own.obj)].into(),
     };
     let text = apart(reason, Field::Reason, why.into(), new);
     outcome.changes.extend(text);
@@ -332,6 +339,9 @@ fn told(own: &Settling, given: &str) -> String {
         }
         Why::Returned(of) => {
             return format!("採用の取り消しで元に戻したが、AIに送らない設定が残っていた（{of}）");
+        }
+        Why::Loosened(of) => {
+            return format!("別の変更案の採用で、一部だけが元に戻った（{of}）");
         }
         Why::Other => return "人が認めた範囲より、送れるAIが少ない".into(),
         Why::Derived(roots) => roots,
@@ -435,7 +445,7 @@ fn ask(
     // 理由に参照を書くので、変更案の値にも合わせる（KBP-11）
     let causes = match &own.why {
         Why::Derived(roots) => roots.clone(),
-        Why::Adopted { of, .. } | Why::Returned(of) => [*of].into(),
+        Why::Adopted { of, .. } | Why::Returned(of) | Why::Loosened(of) => [*of].into(),
         Why::Direct | Why::Other => Vec::new(),
     };
     let basis = [own.obj].into_iter().chain(causes);

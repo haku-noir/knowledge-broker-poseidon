@@ -40,6 +40,22 @@ pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreE
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)
 }
 
+/// 知識を、今の版で、対象か置き換える知識に挙げた、終わっていない変更案
+pub(crate) fn watching(conn: &Connection, known: Ulid) -> Result<Vec<Ulid>, StoreError> {
+    let sql = "SELECT id FROM proposals AS p WHERE state IN ('open', 'returned')
+                 AND (target = ?1 OR EXISTS (
+                   SELECT 1 FROM proposal_relations AS r
+                   WHERE r.id = p.id AND act = 'replace' AND other = ?1 AND version =
+                     (SELECT max(version) FROM proposal_versions AS v WHERE v.id = p.id)))";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([known.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        all.push(id(row, 0)?);
+    }
+    Ok(all)
+}
+
 /// 変更案の行
 struct Whole {
     action: Action,
