@@ -119,7 +119,7 @@ pub(crate) fn asked(changes: &[Change], made: Obj) -> Option<Obj> {
 ///
 /// 終わりに、作った「元に戻す」変更案を並べる。送れるかは、その知識で見る。
 ///
-/// 送れるかは、変わる前の値で決め、送れないものは件数にする。返事と一緒に残すので、送り直しでも同じになる
+/// 送れるかは、変わる前の値で決め、送れないものは件数にする。文章だけが変わった持ち主は、変わった文章のどれかも送れるときだけ並べる。返事と一緒に残すので、送り直しでも同じになる
 pub(crate) fn complete(
     conn: &Connection,
     reader: &Reader,
@@ -152,14 +152,19 @@ pub(crate) fn complete(
             more.insert(own);
         }
     }
+    // 文章だけが変わった持ち主。どの文章も送れなければ、送れない資料とつながっていることを示さない
+    let mut holders: BTreeMap<Obj, bool> = BTreeMap::new();
     for text in texts {
+        let known = values.before(text);
+        let known = known.is_some_and(|was| was.ai.readable_by(reader));
         for (kind, id) in revs::holders(conn, text.id())? {
             let own = current(conn, kind, id)?.ok_or_else(broken)?;
             if !whole(&heads, own) && !whole(&more, own) {
-                more.insert(own);
+                *holders.entry(own).or_default() |= known;
             }
         }
     }
+    more.extend(holders.keys());
     for own in &mut reply.items {
         own.ai = scopes::value(conn, own.obj)?.map(|own| own.ai);
         own.rev = revs::rev(conn, own.obj)?;
@@ -170,7 +175,7 @@ pub(crate) fn complete(
     };
     for obj in more.difference(&heads) {
         let now = scopes::value(conn, *obj)?.ok_or_else(broken)?;
-        if !sent(*obj, &now) {
+        if !sent(*obj, &now) || holders.get(obj) == Some(&false) {
             reply.withheld += 1;
             continue;
         }

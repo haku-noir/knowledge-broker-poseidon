@@ -247,6 +247,78 @@ fn kbp_11_a_hidden_version_does_not_change_the_answer() {
     );
 }
 
+/// KBP-11。抜粋だけが変わった知識は、その抜粋を送れるときだけ並べ、ほかは件数にする。送れない資料とのつながりを示さない
+#[test]
+fn kbp_11_a_holder_is_listed_only_with_a_text_that_was_shown() {
+    let place = place();
+    let writer = agent(&place, AGENT, "ai:claude");
+    let made = |args: &[&str]| {
+        let own = writer.ok("capture", &[&["--body", "話"], args].concat(), None);
+        refs(&own)[0].to_owned()
+    };
+    let entry = made(&[]);
+    let closed = made(&["--basis", &entry, "--ai", CODEX]);
+    let [open, hidden, both] = ["見", "隠", "両"].map(|mark| {
+        let k = version(&place, None, mark, Impact::Normal);
+        let all = [("見", &entry), ("隠", &closed)];
+        for (_, to) in all.iter().filter(|own| own.0 == mark || mark == "両") {
+            prove(&place, &k, &[(to, Proof::Case, "話", None)]);
+        }
+        k
+    });
+    let copy = Place::new();
+    copy_folder(&place.dir, &copy.dir);
+    let args = [&*entry, "--ai", "allow,agy=deny"];
+    let done = agent(&place, OTHER, "ai:codex").ok("visibility", &args, None);
+    // 送れない投入と、その抜粋だけを持つ知識
+    assert_eq!(done["more"]["withheld"], 2);
+    assert_eq!(refs(&done).len(), 3);
+    assert!(
+        [&entry, &open, &both]
+            .iter()
+            .all(|own| refs(&done).contains(&&***own))
+    );
+    let done = agent(&copy, OTHER, "ai:claude").ok("visibility", &args, None);
+    assert!(refs(&done).contains(&&*hidden) && done["more"]["withheld"] == 0);
+}
+
+/// KBP-11。会話の値のファイルを読めないか、理由に鍵の形があれば、理由を付けた操作は、送れない前の版だけが変わるときも、何も変わらないときも、同じに断る
+#[test]
+fn kbp_11_a_refused_reason_does_not_tell_what_would_change() {
+    let place = place();
+    let blind = agent(&place, AGENT, "ai:codex").set("KBP_AI", "@ない/ai.jsonl");
+    let secret = format!("sk-{}", "a1B2".repeat(12));
+    let args = ["--ai", "allow,agy=deny"];
+    for changes in [false, true] {
+        let first = version(&place, None, "元", Impact::Normal);
+        let k = version(&place, Some(&first), "次", Impact::Normal);
+        let person = |own: &str, ai: &str| {
+            let args = [&[own, "--ai", ai][..], &PERSON].concat();
+            place.with(&[]).ok("visibility", &args, None);
+        };
+        person(&k, "allow,agy=deny");
+        person(
+            &first,
+            if changes {
+                CODEX
+            } else {
+                "allow,codex=deny,agy=deny"
+            },
+        );
+        world::loosen(&place, &k);
+        person(&k, "allow,agy=deny");
+        for (why, code) in [("訳", "unavailable"), (&*secret, "blocked")] {
+            let who = if code == "blocked" {
+                blind.clone().unset("KBP_AI")
+            } else {
+                blind.clone()
+            };
+            let args = [&[bare(&k)], &args[..], &["--reason", why]].concat();
+            who.refused("visibility", &args, None, code);
+        }
+    }
+}
+
 /// KBP-11。印が付いて変わった知識は、送れれば1件だけ並び、送れなければ件数に1だけ入る。どちらにも入らないことも、両方に入ることもない。
 /// 送り直しでも同じ
 #[test]

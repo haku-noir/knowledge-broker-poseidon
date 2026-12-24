@@ -128,11 +128,13 @@ pub fn set(
         true => true,
         false => rows().any(|own| tightens(own.2)),
     };
+    // 変わる所がなくても、理由を確かめる。送れない版だけが変わることが、断るかどうかから分かるのを防ぐため（KBP-11）
+    let (reason, mut changes) = told(ids, request, Field::Reason, why, conversation)?;
     // 何も変えなければ、理由を残す所がない
-    let (reason, mut changes) = match moved {
-        true => told(ids, request, Field::Reason, why, conversation)?,
-        false => (None, Vec::new()),
-    };
+    let reason = reason.filter(|_| moved);
+    if !moved {
+        changes.clear();
+    }
     changes.push(match loosening {
         true => Change::Loosen { to, reason },
         false => Change::Tighten { to, reason },
