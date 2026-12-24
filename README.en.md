@@ -52,7 +52,7 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 
 When a person answered in a conversation, an agent can record that decision for them: add `--decided-by <person>` and `--source acz:thread/<id>#turn=<n>` to `proposal accept`, `return` or `reject`. `decisions` then shows who decided, who recorded it and where it was said, and `proxy` stays `unreviewed` until the person checks it. Only a person's decision can be recorded this way.
 
-The person checks these records with `review --input <file>`, where the file holds `{"items": [{"record": "<record in decisions>", "action": "cancel", "reason": "<why>"}]}`; `confirm` accepts the record as it is. Cancelling an adoption puts the knowledge back as it was and returns the proposal. If later changes prevent that, nothing is removed, and the `not_restored` warning says what has changed.
+The person checks these records with `review --input <file>`, where the file holds `{"items": [{"record": "<record in decisions>", "action": "cancel", "reason": "<why>"}]}`; `confirm` accepts the record as it is. Up to 50 records can be confirmed at once; a cancellation is sent alone. Cancelling an adoption puts the knowledge back as it was and returns the proposal. If later changes prevent that, nothing is removed, and the `not_restored` warning says what has changed.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`) and proposals (`kbp:proposal/<id>`); without a version, the current one. `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 

@@ -2,7 +2,7 @@
 //!
 //! 元に戻せるかは、取り消す時点の状態で決める。ほかの判断で採用された変更は、消さない（KBP-32）。
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -87,8 +87,8 @@ pub struct Recorded {
     pub source: Option<Source>,
     /// 判断の前の状態。取り消された判断は、なかったものとする
     pub before: State,
-    /// 採用で使った投入と、戻る状態、ほかに使っている採用
-    pub entries: Vec<(Ulid, State, Vec<Ulid>)>,
+    /// 採用で使い、ほかの採用では使っていない投入と、戻る状態
+    pub entries: Vec<(Ulid, State)>,
     /// 採用だけにある
     pub since: Option<Since>,
 }
@@ -121,6 +121,8 @@ pub struct Since {
     pub replaced: Vec<(Obj, bool)>,
     /// 足した根拠の写しを持つ、統合した先の知識の今の版
     pub copies: Vec<Obj>,
+    /// 元に戻すと、前に取り消した根拠の写しが、この知識に戻るか
+    pub copied: bool,
     /// 改訂なら、採用の前の版
     pub back: Option<Back>,
 }
@@ -153,8 +155,8 @@ pub struct Review {
 }
 
 impl Since {
-    /// 循環のほかの、戻せない訳のすべて
-    fn left(&self) -> Vec<Left> {
+    /// 戻せない訳のすべて。`edges` は、今ある前提、一般化、置き換え
+    fn left(&self, edges: &[Edge]) -> Vec<Left> {
         let mut all = Vec::new();
         let mut put = |on: bool, own| all.extend(on.then_some(own));
         let writes = matches!(self.action, Action::New | Action::Revise);
@@ -162,10 +164,8 @@ impl Since {
             let same = self.made.is_some_and(|own| self.same.contains(&own));
             put(self.state != State::Current, Left::NotCurrent);
             put(!same, Left::Revised);
-            put(
-                same && self.changed && self.action == Action::New,
-                Left::Changed,
-            );
+            let changed = self.changed && self.action == Action::New;
+            put(changed, Left::Changed);
         }
         match self.action {
             Action::Retire => {
@@ -179,25 +179,28 @@ impl Since {
                 put(gone, Left::RelationGone);
                 put(self.cancelled.iter().any(|own| own.1), Left::EvidenceBack);
                 put(self.removed.iter().any(|own| own.3), Left::RelationBack);
+                put(self.loops(edges), Left::Cycle);
             }
         }
         all
     }
 
-    /// 戻すときの、循環を見る関係の動き。外すものと足すもの
-    fn edges(&self) -> [Vec<Edge>; 2] {
-        let edge = |(kind, to): (Relation, Obj)| (kind, self.now.id(), to.id());
-        let gone = self.relations.iter().map(|own| edge((own.1, own.2)));
-        let back = self.removed.iter().map(|own| edge((own.1, own.2)));
-        let looped = |own: &Edge| matches!(own.0, Relation::Premise | Relation::General);
-        [gone.collect(), back.filter(looped).collect()]
+    /// 戻すときに外す、今ある関係。作った知識は廃止で残るので、置き換えだけを外す。足し直すのは `removed`
+    fn untied(&self) -> impl Iterator<Item = (Ulid, Relation, Obj)> {
+        let all = self.relations.iter();
+        let all = all.filter(|own| self.action != Action::New || own.1 == Relation::Supersedes);
+        all.filter_map(|(id, kind, to)| Some(((*id)?, *kind, *to)))
     }
 
-    /// 関わる知識：変えた知識、置き換えた知識、足したか外した関係の相手
-    fn touched(&self) -> impl Iterator<Item = Ulid> {
-        let ties = self.relations.iter().map(|own| own.2.id());
-        let ties = ties.chain(self.removed.iter().map(|own| own.2.id()));
-        ties.chain([self.now.id()])
+    /// 戻した後に、足し直した関係で循環するか
+    fn loops(&self, edges: &[Edge]) -> bool {
+        let of = self.now.id();
+        let gone: Vec<Edge> = self.untied().map(|own| (own.1, of, own.2.id())).collect();
+        let kept = edges.iter().copied().filter(|own| !gone.contains(own));
+        let back = self.removed.iter().map(|own| (own.1, of, own.2.id()));
+        let after: Vec<Edge> = kept.chain(back.clone()).collect();
+        let mut back = back.filter(|own| matches!(own.0, Relation::Premise | Relation::General));
+        back.any(|(kind, from, to)| reaches(&after, kind, to, from))
     }
 
     /// 元に戻す変更と、変わった知識。`reason` は、取り消した理由
@@ -210,21 +213,16 @@ impl Since {
         let (mut changes, mut items) = (Vec::new(), Vec::new());
         match self.action {
             Action::New => {
-                let ties = self.relations.iter();
-                let ties = ties.filter(|own| own.1 == Relation::Supersedes);
-                changes.extend(ties.filter_map(|own| own.0).map(Change::Unrelate));
                 changes.extend(set_state(id, State::Retired, None)?);
                 items.push(item(self.now, State::Retired));
                 for (old, _) in self.replaced.iter().filter(|own| own.1) {
                     changes.extend(set_state(old.id(), State::Current, None)?);
                     items.push(item(*old, State::Current));
                 }
-                return Ok((changes, items));
             }
             Action::Retire => {
                 changes.extend(set_state(id, State::Current, None)?);
                 items.push(item(self.now, State::Current));
-                return Ok((changes, items));
             }
             Action::Link => items.push(item(self.now, self.state)),
             Action::Revise => {
@@ -239,13 +237,14 @@ impl Since {
             }
         }
         let of = items[0].obj;
-        for id in self.evidence.iter().flatten() {
+        // 作った知識の根拠は、廃止した後も残す
+        let added = self.evidence.iter().flatten();
+        for id in added.filter(|_| self.action != Action::New) {
             let (reason, text) = copy_text(ids, Field::Reason, reason);
             changes.extend(text);
             changes.push(Change::CancelEvidence { id: *id, reason });
         }
-        let ties = self.relations.iter();
-        changes.extend(ties.filter_map(|own| own.0).map(Change::Unrelate));
+        changes.extend(self.untied().map(|own| Change::Unrelate(own.0)));
         for (own, _) in &self.cancelled {
             changes.extend(copy_evidence(ids, of, own));
         }
@@ -263,12 +262,12 @@ impl Since {
 }
 
 /// 確かめる記録を、本人が確かめてよいか。`None` は、記録がない
-fn checked(
+fn checked<'a>(
     actors: &Actors,
     caller: &Caller,
     asked: &Asked,
-    own: Option<&Recorded>,
-) -> Result<(), Reject> {
+    own: Option<&'a Recorded>,
+) -> Result<&'a Recorded, Reject> {
     let found = own.and_then(|own| Some((own, own.decided?)));
     let (own, decided) = found.ok_or(Reason::NoRecord)?;
     let reason = match asked.act {
@@ -279,7 +278,7 @@ fn checked(
             let own = Reason::Lacking.into();
             return Err(Reject { missing, ..own });
         }
-        _ => return Ok(()),
+        _ => return Ok(own),
     };
     // 人だけに返すので、参照を出してよい
     let refs = [own.of].into();
@@ -289,64 +288,53 @@ fn checked(
     })
 }
 
-/// 同じ知識か変更案に関わる取り消しと、同じ記録を、一緒に出していないか
-fn apart(all: &[(Asked, Option<Recorded>)]) -> bool {
-    let (mut records, mut touched) = (BTreeSet::new(), BTreeSet::new());
-    all.iter().all(|(asked, own)| {
-        let own = own.iter().filter(|_| asked.act == Act::Cancel);
-        let ids = own.flat_map(|own| {
-            let since = own.since.iter().flat_map(Since::touched);
-            since.chain([own.of.id()])
-        });
-        let ids: BTreeSet<Ulid> = ids.collect();
-        records.insert(asked.record) && ids.into_iter().all(|own| touched.insert(own))
-    })
-}
-
-/// 取り消しごとの、戻せない訳。`edges` は、今ある前提、一般化、置き換え。一つずつ戻すときと、一緒に戻すときで、循環するかが
-/// 違えば断る。順によって、結果が変わるため
-fn lefts(all: &[(Asked, Option<Recorded>)], edges: &[Edge]) -> Result<Vec<Vec<Left>>, Reject> {
-    let after = |all: &[&Since]| -> Vec<Edge> {
-        let moved: Vec<_> = all.iter().map(|own| own.edges()).collect();
-        let kept = edges.iter().filter(|own| {
-            let mut gone = moved.iter().flat_map(|own| &own[0]);
-            !gone.any(|edge| edge == *own)
-        });
-        let back = moved.iter().flat_map(|own| &own[1]);
-        kept.chain(back).copied().collect()
-    };
-    let mut found = Vec::new();
-    for (asked, own) in all {
-        let own = own.iter().filter(|_| asked.act == Act::Cancel);
-        found.extend(own.map(|own| match &own.since {
-            Some(since) => (Some(since), since.left()),
+impl Recorded {
+    /// 取り消す。戻せなければ、変更案の状態も変えない。`reason` は、取り消した理由
+    fn cancel(
+        &self,
+        ids: &mut dyn FnMut() -> Ulid,
+        reason: &Worded,
+        edges: &[Edge],
+        outcome: &mut Outcome,
+        done: &mut Review,
+    ) -> Result<(), Reject> {
+        let left = match &self.since {
+            Some(own) => own.left(edges),
             None => {
-                let moved = (own.now, own.state) != (own.of, own.to);
-                (None, moved.then_some(Left::Proposal).into_iter().collect())
+                let moved = (self.now, self.state) != (self.of, self.to);
+                moved.then_some(Left::Proposal).into_iter().collect()
             }
-        }));
-    }
-    let fit = found.iter().filter(|own| own.1.is_empty());
-    let together = after(&fit.filter_map(|own| own.0).collect::<Vec<_>>());
-    for (since, left) in &mut found {
-        let Some(since) = since.filter(|_| left.is_empty()) else {
-            continue;
         };
-        let [_, back] = since.edges();
-        let looped = |edges: &[Edge]| {
-            let mut back = back.iter();
-            back.any(|(kind, from, to)| reaches(edges, *kind, *to, *from))
-        };
-        let alone = looped(&after(&[since]));
-        if alone != looped(&together) {
-            return Err(Reason::ReviewTogether.into());
+        done.to = left.is_empty().then_some(self.before);
+        let state = done.to.unwrap_or(self.state);
+        outcome.items.push(item(self.now, state));
+        // 戻せなくても、代理の記録の取り消しとして知らせる
+        outcome.changes.push(changed(self.now, self.source.clone()));
+        if done.to.is_none() {
+            let of = self.since.as_ref().map_or(self.now, |own| own.now);
+            outcome.left.push((of, left));
+            return Ok(());
         }
-        left.extend(alone.then_some(Left::Cycle));
+        if let Some(since) = &self.since {
+            let (changes, items) = since.undo(ids, reason)?;
+            outcome.changes.extend(changes);
+            let of = &items[0];
+            done.made = of.restored_from.and(of.obj.part());
+            let copies = since.copied.then_some(of.obj);
+            let copies = copies.into_iter().chain(since.copies.iter().copied());
+            let copies = copies.map(|own| (own, [Left::Copies].into()));
+            outcome.left.extend(copies);
+            outcome.items.extend(items);
+        }
+        for (entry, state) in &self.entries {
+            outcome.changes.push(Change::Reopen(*entry));
+            outcome.items.push(item(Obj::entry(*entry), *state));
+        }
+        Ok(())
     }
-    Ok(found.into_iter().map(|own| own.1).collect())
 }
 
-/// 代理の記録を、まとめて認めるか取り消す。一つでも断れば、どれも行わない
+/// 代理の記録を、まとめて認めるか、1件だけ取り消す。一つでも断れば、どれも行わない
 #[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
 pub fn review(
     ids: &mut dyn FnMut() -> Ulid,
@@ -360,72 +348,35 @@ pub fn review(
     if !caller.is_person_itself() {
         return Err(Reason::ReviewNeedsPerson.into());
     }
-    for (asked, own) in all {
-        checked(actors, caller, asked, own.as_ref())?;
+    // 一緒に戻すと、互いの結果が変わる
+    if all.len() > 1 && all.iter().any(|own| own.0.act == Act::Cancel) {
+        return Err(Reason::CancelAlone.into());
     }
-    if !apart(all) {
-        return Err(Reason::ReviewTogether.into());
+    let mut once = BTreeSet::new();
+    if !all.iter().all(|own| once.insert(own.0.record)) {
+        return Err(Reason::RecordRepeated.into());
     }
-    let mut lefts = lefts(all, edges)?.into_iter();
-
     let mut outcome = Outcome::default();
-    let mut proposals: BTreeMap<Obj, State> = BTreeMap::new();
-    let (mut knowledge, mut undone) = (Vec::new(), BTreeSet::new());
     for (asked, own) in all {
-        let own = own.as_ref().ok_or(Reason::NoRecord)?;
-        let talk = conversation.clone();
-        let (reason, text) = told(ids, request, Field::Reason, &asked.reason, talk)?;
+        let own = checked(actors, caller, asked, own.as_ref())?;
+        let (body, talk) = (&asked.reason, conversation.clone());
+        let (reason, text) = told(ids, request, Field::Reason, body, talk)?;
         outcome.changes.extend(text);
-        let (mut to, mut made) = (None, None);
-        if asked.act == Act::Cancel {
-            let left = lefts.next().unwrap_or_default();
-            if let (true, Some(id)) = (left.is_empty(), reason) {
-                undone.insert(asked.record);
-                to = Some(own.before);
-                if let Some(since) = &own.since {
-                    let body = asked.reason.clone();
-                    let (changes, items) = since.undo(ids, &Worded { id, body })?;
-                    outcome.changes.extend(changes);
-                    let new = items.iter().find(|own| own.restored_from.is_some());
-                    made = new.and_then(|own| own.obj.part());
-                    knowledge.extend(items);
-                    let copies = since.copies.iter();
-                    outcome
-                        .left
-                        .extend(copies.map(|own| (*own, [Left::Copies].into())));
-                }
-            } else {
-                let of = own.since.as_ref().map_or(own.now, |own| own.now);
-                outcome.left.push((of, left));
-            }
-            // 戻せなくても、代理の記録の取り消しとして知らせる
-            outcome.changes.push(changed(own.now, own.source.clone()));
-            proposals.insert(own.now, to.unwrap_or(own.state));
-        } else {
-            proposals.entry(own.now).or_insert(own.state);
-        }
-        outcome.changes.push(Change::Review(Review {
+        let mut done = Review {
             record: asked.record,
             act: asked.act,
             reason,
             proposal: own.of.id(),
-            to,
-            made,
-        }));
-    }
-    let used = all.iter().filter(|own| undone.contains(&own.0.record));
-    let used = used.flat_map(|own| own.1.iter().flat_map(|own| &own.entries));
-    let mut entries = BTreeMap::new();
-    for (entry, state, others) in used {
-        if others.iter().all(|own| undone.contains(own)) {
-            entries.insert(*entry, *state);
+            to: None,
+            made: None,
+        };
+        if let (Act::Cancel, Some(id)) = (asked.act, reason) {
+            let body = body.clone();
+            own.cancel(ids, &Worded { id, body }, edges, &mut outcome, &mut done)?;
+        } else if !outcome.items.iter().any(|item| item.obj == own.now) {
+            outcome.items.push(item(own.now, own.state));
         }
+        outcome.changes.push(Change::Review(done));
     }
-    outcome
-        .changes
-        .extend(entries.keys().map(|own| Change::Reopen(*own)));
-    let entries = entries.iter().map(|own| item(Obj::entry(*own.0), *own.1));
-    let proposals = proposals.iter().map(|own| item(*own.0, *own.1));
-    outcome.items = proposals.chain(knowledge).chain(entries).collect();
     Ok(outcome)
 }

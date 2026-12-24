@@ -1,7 +1,5 @@
 //! 代理の記録を確かめる規則。元に戻す条件の一つずつ、確かめてよい人、一緒に出せない取り消し。
 
-use std::collections::BTreeSet;
-
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Caller, Claim, Given, Origin, Standing};
 use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
@@ -142,6 +140,7 @@ fn since(action: Action) -> Since {
             vec![]
         },
         copies: vec![],
+        copied: false,
         back: (action == Action::Revise).then(|| Back {
             from: known(9, 1),
             next: 3,
@@ -216,6 +215,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (New, |own| own.state = State::Superseded, &[Left::NotCurrent]),
         (New, |own| own.state = State::Retired, &[Left::NotCurrent]),
         (New, |own| (own.now, own.same) = (known(9, 2), [2].into()), &[Left::Revised]),
+        (New, |own| (own.same, own.changed) = ([2].into(), true), &[Left::Revised, Left::Changed]),
         (New, |own| own.changed = true, &[Left::Changed]),
         // 改訂を取り消して、中身を戻した版は、作った版と同じに見る
         (New, |own| (own.now, own.same) = (known(9, 3), [3, 1].into()), &[]),
@@ -343,116 +343,84 @@ fn kbp_31_only_the_person_who_decided_reviews() {
     }
 }
 
-/// KBP-16。外した前提を戻すと循環するなら、戻さない。一つずつなら循環しないか、ほかの取り消しで循環が解けるなら、分けて行うように
-/// 断る
+/// KBP-16。外した前提を戻すと循環するなら、戻さない。ほかの訳があっても、循環を知らせる。一緒に外れるのは、実際に外す関係だけ
 #[test]
 fn kbp_16_a_relation_that_would_loop_is_not_restored() {
-    // 知識 `from` が前提とした `to` を外した採用
-    let untied = |record, from, to| {
-        let own = Since {
-            now: known(from, 1),
-            evidence: vec![],
-            relations: vec![],
-            cancelled: vec![],
-            removed: vec![(id(31), Relation::Premise, known(to, 1), false)],
-            ..since(Action::Link)
-        };
-        recorded(record, Some(own))
+    // 知識9は、一般化30（相手は8）を外し、前提31（相手は7）を戻す
+    let edge = |kind, from, to| (kind, id(from), id(to));
+    let around = |kind| [edge(kind, 7, 8), edge(kind, 8, 9)];
+    let left = |edges: &[Edge], ruin: fn(&mut Since)| {
+        let mut own = since(Action::Revise);
+        ruin(&mut own);
+        let done = sent(&[recorded(1, Some(own))], edges).unwrap();
+        done.left
+            .into_iter()
+            .flat_map(|own| own.1)
+            .collect::<Vec<_>>()
     };
-    // 知識 `from` に、前提 `to` を足した採用
-    let tied = |record, from, to| {
-        let own = Since {
-            now: known(from, 1),
-            evidence: vec![],
-            relations: vec![(Some(id(32)), Relation::Premise, known(to, 1))],
-            cancelled: vec![],
-            removed: vec![],
-            ..since(Action::Link)
-        };
-        recorded(record, Some(own))
-    };
-    let edge = |from, to| (Relation::Premise, id(from), id(to));
-    let left = |own: Result<Outcome, Reason>| {
-        own.map(|own| {
-            own.left
-                .into_iter()
-                .flat_map(|own| own.1)
-                .collect::<Vec<_>>()
-        })
-    };
-    let one = || untied(1, 10, 11);
-    assert_eq!(left(sent(&[one()], &[edge(11, 12)])), Ok(vec![]));
-    let around = [edge(11, 12), edge(12, 10)];
-    assert_eq!(left(sent(&[one()], &around)), Ok(vec![Left::Cycle]));
+    let same = |_: &mut Since| {};
+    assert_eq!(left(&around(Relation::Premise)[..1], same), []);
+    assert_eq!(left(&around(Relation::Premise), same), [Left::Cycle]);
     // 種類が違えば、循環ではない
-    let other = around.map(|own| (Relation::General, own.1, own.2));
-    assert_eq!(left(sent(&[one()], &other)), Ok(vec![]));
-    // 10→11、12→13 を一緒に戻すと、11→12、13→10 と合わせて循環する
-    let half = [edge(11, 12), edge(13, 10)];
-    let both = [one(), untied(2, 12, 13)];
-    assert_eq!(left(sent(&both, &half)), Err(Reason::ReviewTogether));
-    assert_eq!(left(sent(&both, &half[..1])), Ok(vec![]));
-    // 12→13 を足した採用を一緒に取り消せば、循環しない
-    let whole = [edge(11, 12), edge(12, 13), edge(13, 10)];
-    let both = [one(), tied(2, 12, 13)];
-    assert_eq!(left(sent(&both, &whole)), Err(Reason::ReviewTogether));
-}
-
-/// 同じ記録、同じ変更案、同じ知識（置き換えたものと、関係の相手も）に関わる取り消しは、一緒に出せない。認めるだけなら出せる
-#[test]
-fn cancellations_that_touch_each_other_are_sent_apart() {
-    let at = |record, action, number| {
-        let mut own = since(action);
-        own.now = known(number, 2);
-        recorded(record, Some(own))
+    assert_eq!(left(&around(Relation::General), same), []);
+    let ruin = |own: &mut Since| (own.same, own.evidence[0]) = ([3].into(), None);
+    let all = [Left::Revised, Left::EvidenceGone, Left::Cycle];
+    assert_eq!(left(&around(Relation::Premise), ruin), all);
+    // 一緒に外す関係を通る循環は、できない。もう外されていて、別の人が足し直したものなら、残る
+    let through = |own: &mut Since| {
+        own.removed[0].1 = Relation::General;
+        own.removed[0].2 = known(9, 1);
+        own.now = known(7, 2);
+        own.relations[0].2 = known(8, 1);
     };
-    let apart = Err(Reason::ReviewTogether);
-    let done = |all: &[(Asked, Option<Recorded>)]| sent(all, &[]).map(|own| own.left.len());
-    let retire = || at(1, Action::Retire, 40);
-    assert_eq!(done(&[retire(), at(2, Action::Retire, 41)]), Ok(0));
-    assert_eq!(done(&[retire(), retire()]), apart);
-    assert_eq!(done(&[retire(), at(2, Action::Retire, 40)]), apart);
-    // 知識9の採用は、知識7と8に関わる
-    for number in [9, 8, 7] {
-        let all = [at(1, Action::Link, 9), at(2, Action::Retire, number)];
-        assert_eq!(done(&all), apart, "{number}");
-    }
-    let all = [at(1, Action::New, 9), at(2, Action::Retire, 8)];
-    assert_eq!(done(&all), apart);
-    let (mut one, two) = (recorded(1, None), recorded(2, None));
-    assert_eq!(done(&[one.clone(), two.clone()]), Ok(0));
-    one.1.as_mut().unwrap().of = two.1.as_ref().unwrap().of;
-    assert_eq!(done(&[one.clone(), two.clone()]), apart);
-    one.0.act = Act::Confirm;
-    assert_eq!(done(&[one, two]), Ok(0));
+    let turned = [edge(Relation::General, 9, 7)];
+    assert_eq!(left(&turned, through), [Left::Cycle]);
+    let swapped =
+        |own: &mut Since| own.removed[0] = (id(31), Relation::General, known(8, 2), false);
+    let own_edge = [edge(Relation::General, 9, 8)];
+    assert_eq!(left(&own_edge, swapped), []);
 }
 
-/// 使った投入は、ほかの採用で使っていなければ、前の状態に戻る。ほかの採用も一緒に取り消すなら、戻る
+/// 取り消しは1件ずつ。認めるのは、同じ記録でなければ、まとめて出せる
 #[test]
-fn an_entry_is_released_by_its_last_adoption() {
-    let used = |record, number, others: &[u128]| {
-        let mut own = since(Action::Retire);
-        own.now = known(number, 2);
-        let mut own = recorded(record, Some(own));
-        let others = others.iter().map(|own| id(*own)).collect();
-        own.1.as_mut().unwrap().entries = vec![(id(90), State::Dropped, others)];
+fn a_cancellation_is_sent_alone() {
+    let [one, two] = [1, 2].map(|at| recorded(at, None));
+    let confirm = |own: &(Asked, Option<Recorded>)| {
+        let mut own = own.clone();
+        own.0.act = Act::Confirm;
         own
     };
-    let entries = |all: &[(Asked, Option<Recorded>)]| -> BTreeSet<(Obj, Option<State>)> {
-        let done = sent(all, &[]).unwrap();
+    let done = |all: &[(Asked, Option<Recorded>)]| sent(all, &[]).map(|own| own.items.len());
+    let alone = Err(Reason::CancelAlone);
+    assert_eq!(done(std::slice::from_ref(&one)), Ok(1));
+    assert_eq!(done(&[one.clone(), two.clone()]), alone);
+    assert_eq!(done(&[confirm(&one), two.clone()]), alone);
+    assert_eq!(done(&[confirm(&one), confirm(&two)]), Ok(2));
+    let again = [confirm(&one), confirm(&one)];
+    assert_eq!(done(&again), Err(Reason::RecordRepeated));
+    // 同じ変更案への二つの記録は、変わった対象としては1件
+    let mut third = confirm(&two);
+    third.1.as_mut().unwrap().now = one.1.as_ref().unwrap().now;
+    assert_eq!(done(&[confirm(&one), third]), Ok(1));
+}
+
+/// ほかで使っていない投入は、前の状態に戻る。戻せなければ、使ったまま
+#[test]
+fn an_entry_is_released_with_its_adoption() {
+    let entry = (Obj::entry(id(90)), Some(State::Dropped));
+    for (next, expected) in [(Some(id(6)), vec![entry]), (None, vec![])] {
+        let mut own = recorded(1, Some(since(Action::Retire)));
+        let read = own.1.as_mut().unwrap();
+        read.entries = vec![(id(90), State::Dropped)];
+        read.since.as_mut().unwrap().replaced_by = next;
+        let done = sent(&[own], &[]).unwrap();
         let all = done
             .items
             .iter()
             .filter(|own| own.obj.kind() == Kind::Entry);
-        all.map(|own| (own.obj, own.state)).collect()
-    };
-    let back = BTreeSet::from([(Obj::entry(id(90)), Some(State::Dropped))]);
-    assert_eq!(entries(&[used(1, 40, &[])]), back);
-    assert_eq!(entries(&[used(1, 40, &[2])]), BTreeSet::new());
-    assert_eq!(entries(&[used(1, 40, &[2]), used(2, 41, &[1])]), back);
-    // 戻せなければ、使ったまま
-    let mut left = used(1, 40, &[]);
-    let since = left.1.as_mut().unwrap().since.as_mut().unwrap();
-    since.replaced_by = None;
-    assert_eq!(entries(&[left]), BTreeSet::new());
+        assert_eq!(
+            all.map(|own| (own.obj, own.state)).collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

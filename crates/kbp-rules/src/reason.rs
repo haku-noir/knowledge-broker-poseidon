@@ -132,8 +132,10 @@ reasons! {
     /// 代理の記録がない。本人が決めた判断も含む
     NoRecord,
     AlreadyReviewed,
-    /// 順によって結果が変わる取り消しか、同じ記録を、一緒に出した
-    ReviewTogether,
+    /// 取り消しを、ほかの記録と一緒に出した
+    CancelAlone,
+    /// 同じ記録を、一緒に出した
+    RecordRepeated,
     NotAuthor,
     /// 種類か対象の知識を変えて直そうとした
     OtherTarget,
@@ -395,11 +397,12 @@ impl Reason {
             ),
             Self::NoRecord => (NotFound, None, "その代理の記録はない"),
             Self::AlreadyReviewed => (Blocked, Some(31), "もう確かめた代理の記録がある"),
-            Self::ReviewTogether => (
+            Self::CancelAlone => (
                 InvalidInput,
                 None,
-                "同じ記録か、同じ知識か変更案に関わる取り消しは、一度に1件だけ。順によって結果が変わるので、分けて行う",
+                "取り消しは1件ずつ行う。認める記録とも、一緒には出せない",
             ),
+            Self::RecordRepeated => (InvalidInput, None, "同じ記録が二度ある"),
             Self::NotAuthor => (
                 NotPermitted,
                 None,

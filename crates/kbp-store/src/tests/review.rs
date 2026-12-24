@@ -7,7 +7,7 @@ use kbp_rules::change::{Operation, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Draft, Proof, Relation};
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::Action;
+use kbp_rules::proposal::{Action, Proposal};
 use kbp_rules::review::{Act, Asked, Left, review as decide_review};
 use kbp_rules::setup::{NewActor, add};
 use kbp_rules::visibility::{Reader, Scope};
@@ -158,12 +158,17 @@ fn reversed(now: &Parts, own: &Past) -> Parts {
     all
 }
 
-/// 前提と一般化が、循環しているか。矢の先のないものを、順に外す
+/// 前提、一般化、置き換えのどれかが、循環しているか。置き換えには、置き換え先も入れる。矢の先のないものを、順に外す
 fn looped(own: &Parts) -> bool {
-    ["premise", "general"].iter().any(|kind| {
-        let edges = own.keys().filter_map(|(id, name)| {
-            let to = name.strip_prefix(&format!("r {kind} "))?;
-            Some((*id, Ulid::parse(to).unwrap()))
+    let id = |own: &str| Ulid::parse(own).unwrap();
+    ["premise", "general", "supersedes"].iter().any(|kind| {
+        let edges = own.iter().filter_map(|((of, name), value)| {
+            if let Some(to) = name.strip_prefix(&format!("r {kind} ")) {
+                return Some((*of, id(to)));
+            }
+            let next = value.trim_start_matches(|own: char| own.is_ascii_lowercase());
+            let next = Some(next).filter(|own| *kind == "supersedes" && !own.is_empty());
+            next.filter(|_| name == "state").map(|own| (id(own), *of))
         });
         let mut left: Vec<_> = edges.collect();
         loop {
@@ -274,6 +279,43 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
     }
 }
 
+/// 写しが残ったと知らせた知識
+fn told(reply: &Reply) -> BTreeSet<Ulid> {
+    reply.left.iter().map(|own| own.0.id()).collect()
+}
+
+/// 控えと文章から決めた、写しが残ったと知らせるはずの知識。`found` は、`at` 番目の採用を取り消した後の姿。同じ文章の根拠は、
+/// 写したもの
+fn copied(found: &Parts, all: &[Past], at: usize) -> BTreeSet<Ulid> {
+    let (own, of) = (&all[at], all[at].knowledge);
+    let proofs = |own: &'_ Past, side: usize| -> BTreeSet<String> {
+        let all = own.moves.iter().filter(|own| own.0.1.starts_with("e "));
+        all.filter_map(|own| own.1[side].clone()).collect()
+    };
+    // 新規の根拠は、置き換えた知識から写したもので、取り消さない
+    let gone = |own: &&Past| own.action != Action::New;
+    let before = all.iter().filter(|own| own.undone).filter(gone);
+    let before: BTreeSet<String> = before.flat_map(|own| proofs(own, 1)).collect();
+    let now = Some(own)
+        .filter(gone)
+        .map(|own| proofs(own, 1))
+        .unwrap_or_default();
+    let back = proofs(own, 0);
+    let live = found.iter().filter(|((id, name), value)| {
+        let ours = match own.action {
+            Action::Retire => true,
+            _ => back.contains(*value),
+        };
+        let left = if *id == of {
+            ours && before.contains(*value)
+        } else {
+            now.contains(*value)
+        };
+        left && name.starts_with("e ") && found[&(*id, "state".into())] != "retired"
+    });
+    live.map(|own| own.0.0).collect()
+}
+
 /// 取り消し、控えと比べる。戻したら真。戻せない訳を `met` に足す
 fn undo(
     store: &Store,
@@ -307,7 +349,7 @@ fn undo(
         assert!(found == was, "{why}");
         return false;
     }
-    let own = &mut all[at];
+    let own = &all[at];
     let action = own.action;
     let restored = reply.items.iter().find_map(|own| own.restored_from);
     assert_eq!(
@@ -315,18 +357,9 @@ fn undo(
         (action == Action::Revise).then_some(own.before),
         "{why}"
     );
-    // 写しが残ったと知らせるのは、足した根拠と同じ文章を持つ、統合した先だけ
-    let mut copied: BTreeSet<Ulid> = BTreeSet::new();
-    for (key, [_, new]) in own.moves.iter().filter(|own| own.0.1.starts_with("e ")) {
-        let same = found
-            .iter()
-            .filter(|own| own.0.0 != key.0 && Some(own.1) == new.as_ref());
-        let live = same.filter(|own| found[&(own.0.0, "state".into())] != "retired");
-        copied.extend(live.map(|own| own.0.0));
-    }
-    let told: BTreeSet<_> = reply.left.iter().map(|own| own.0.id()).collect();
-    // 新規の根拠は、置き換えた知識から写したもので、取り消さない
-    assert!(action == Action::New || told == copied, "{why}");
+    assert_eq!(told(&reply), copied(&found, all, at), "{why}");
+    assert!(!looped(&found), "{why}");
+    let own = &mut all[at];
     // 変えた所だけが戻り、ほかの採用の変更は、そのまま残る（KBP-32）
     assert_eq!(
         moves(&reversed(&was, own), &found),
@@ -533,6 +566,157 @@ trait Values {
 impl Values for Vec<Obj> {
     fn map_values(&self, store: &Store) -> Vec<Scope> {
         self.iter().map(|own| now(store, *own).unwrap()).collect()
+    }
+}
+
+/// 根拠か関係を、足すか外す変更案を、代理が採用する。`edit` は、変更案を直す
+fn linked(store: &Store, of: Obj, edit: impl FnOnce(&mut Proposal)) -> Obj {
+    let mut own = draft_of("変更", Some(of), &[], &[]);
+    (own.action, own.draft) = (Action::Link, Draft::default());
+    edit(&mut own);
+    adopted(store, &own)
+}
+
+fn adopted(store: &Store, own: &Proposal) -> Obj {
+    let own = applied(propose(store, own, None)).items[0].obj;
+    applied(record(store, own, State::Accepted));
+    own
+}
+
+/// 今ある根拠か関係の、最後に足したもの
+fn newest(store: &Store, table: &str, of: Obj) -> Ulid {
+    let end = if table == "evidence" {
+        "cancelled"
+    } else {
+        "removed"
+    };
+    let id = of.id();
+    let sql = format!("SELECT id FROM {table} WHERE knowledge = '{id}' AND {end} IS NULL");
+    Ulid::parse(rows(store, &sql).last().unwrap()).unwrap()
+}
+
+/// 初めの姿を写し、`all` を、すべての順で、1件ずつ取り消す。`check` は、順、それぞれの返事、終わりの領域を受け取る
+fn in_every_order(
+    dir: &TempDir,
+    base: &Path,
+    all: &[Obj],
+    check: impl Fn(&str, Vec<Reply>, &Store) + Sync,
+) {
+    let mut orders: Vec<Vec<usize>> = vec![vec![]];
+    for _ in all {
+        orders = orders
+            .iter()
+            .flat_map(|own| {
+                let left = (0..all.len()).filter(|at| !own.contains(at));
+                left.map(|at| [&own[..], &[at]].concat())
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        for order in &orders {
+            let (why, check) = (format!("{order:?}"), &check);
+            scope.spawn(move || {
+                let name = order.iter().map(ToString::to_string).collect::<Vec<_>>();
+                let root = dir.join(format!("{}-{}", all[0].id(), name.concat()));
+                copy_to(base, &root);
+                let store = patient(&root);
+                let replies = order.iter().map(|at| {
+                    let done = applied(cancel(&store, all[*at], fresh()));
+                    assert!(!looped(&parts(&store)), "{why}");
+                    done
+                });
+                let replies = replies.collect();
+                check(&why, replies, &store);
+            });
+        }
+    });
+}
+
+/// KBP-16。続けて取り消すと循環ができる組を、どの順で1件ずつ取り消しても、循環しない。循環する所は戻さず、そう知らせる
+#[test]
+fn kbp_16_no_order_of_cancelling_makes_a_loop() {
+    let dir = TempDir::new("review-loops");
+    let tie = |to: Obj| vec![(Relation::Premise, to)];
+    let base = |name: &str| {
+        let root = super::made(&dir, name);
+        let store = patient(&root);
+        join(&store);
+        (root, store)
+    };
+    let new = |store: &Store| made(store, &write("元", deny(&[]), &[]));
+    let untie = |store: &Store, of: Obj| {
+        let held = newest(store, "relations", of);
+        linked(store, of, |own| own.remove = vec![held])
+    };
+    let loops = |replies: &[Reply]| {
+        replies
+            .iter()
+            .filter(|own| only(own).contains(&Left::Cycle))
+            .count()
+    };
+
+    // 作った知識Gの前提（G→B）は、Gの採用を取り消しても残る。外したB→AとA→Gを両方戻すと、循環する
+    let (root, store) = base("made");
+    let [a, b] = [(); 2].map(|()| new(&store));
+    linked(&store, b, |own| own.relations = tie(a));
+    let one = untie(&store, b);
+    let mut own = draft_of("作る", None, &[], &[]);
+    own.relations = tie(b);
+    let two = adopted(&store, &own);
+    let g = rows(&store, "SELECT max(id) FROM knowledge").remove(0);
+    let g = Obj::new(Kind::Knowledge, Ulid::parse(&g).unwrap(), Some(1)).unwrap();
+    linked(&store, a, |own| own.relations = tie(g));
+    let three = untie(&store, a);
+    in_every_order(&dir, &root, &[one, two, three], |why, replies, _| {
+        assert_eq!(loops(&replies), 1, "{why}");
+    });
+
+    // Aは、前提をCからBに替えた。その採用は、C→Aが後から足されたので戻せない。残ったA→Bと、戻すB→Dが、D→Aと循環する
+    let (root, store) = base("kept");
+    let [a, b, c, d] = [(); 4].map(|()| new(&store));
+    linked(&store, a, |own| own.relations = tie(c));
+    let held = newest(&store, "relations", a);
+    let one = linked(&store, a, |own| {
+        (own.remove, own.relations) = (vec![held], tie(b))
+    });
+    linked(&store, c, |own| own.relations = tie(a));
+    linked(&store, b, |own| own.relations = tie(d));
+    let two = untie(&store, b);
+    linked(&store, d, |own| own.relations = tie(a));
+    in_every_order(&dir, &root, &[one, two], |why, replies, _| {
+        assert_eq!(loops(&replies), 2, "{why}");
+    });
+}
+
+/// 根拠の追加と、統合した先で写しを外した採用か、写しを持つ知識の廃止を、どの順で取り消しても、終わりに写しが残っていれば、その
+/// 知識を知らせている
+#[test]
+fn a_copy_left_at_the_end_is_told_in_any_order() {
+    let dir = TempDir::new("review-copies");
+    for retires in [false, true] {
+        let root = super::made(&dir, &format!("base-{retires}"));
+        let store = patient(&root);
+        join(&store);
+        let report = obj(Kind::WmhReport, 1);
+        reread(&store, 1, report, deny(&[]));
+        let old = made(&store, &write("元", deny(&[]), &[]));
+        let proofs = vec![evidence(report, "目印", Proof::Case)];
+        let one = linked(&store, old, |own| own.evidence = proofs);
+        let mut own = draft_of("統合", None, &[], &[]);
+        own.replaces = vec![old];
+        let own = applied(propose(&store, &own, None)).items[0].obj;
+        let merged = applied(super::proposal::accept(&store, own, fresh())).items[1].obj;
+        let held = newest(&store, "evidence", merged);
+        let two = linked(&store, merged, |own| match retires {
+            true => own.action = Action::Retire,
+            false => own.cancel = vec![(held, "誤り".into())],
+        });
+        in_every_order(&dir, &root, &[one, two], |why, replies, store| {
+            let left = "SELECT knowledge FROM evidence WHERE cancelled IS NULL";
+            assert_eq!(rows(store, left), [merged.id().to_string()], "{why}");
+            let all: Vec<_> = replies.iter().flat_map(told).collect();
+            assert_eq!(all, [merged.id()], "{retires} {why}");
+        });
     }
 }
 

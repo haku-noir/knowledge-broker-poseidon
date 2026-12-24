@@ -95,12 +95,12 @@ pub(crate) fn recorded(view: &View, record: Ulid) -> Result<Option<Recorded>, St
     }))
 }
 
-/// 採用で使った投入ごとの、不要にしたことがあるかと、ほかに使っている採用
-fn entries(conn: &Connection, record: &str) -> Result<Vec<(Ulid, State, Vec<Ulid>)>, StoreError> {
-    let own = "SELECT entry FROM entry_results WHERE decision = ?1";
+/// 採用で使い、ほかの採用では使っていない投入と、使う前の状態
+fn entries(conn: &Connection, record: &str) -> Result<Vec<(Ulid, State)>, StoreError> {
+    let own = "SELECT entry FROM entry_results AS own WHERE decision = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM entry_results AS e WHERE e.entry = own.entry AND e.decision <> ?1
+                 AND e.decision NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1))";
     let dropped = "SELECT 1 FROM entry_results WHERE entry = ?1 AND act = 'dropped'";
-    let others = "SELECT decision FROM entry_results WHERE entry = ?1 AND decision <> ?2
-                  AND decision NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)";
     let mut all = Vec::new();
     for entry in ids(conn, own, [record])? {
         let key = entry.to_string();
@@ -108,7 +108,7 @@ fn entries(conn: &Connection, record: &str) -> Result<Vec<(Ulid, State, Vec<Ulid
             true => State::Dropped,
             false => State::Unhandled,
         };
-        all.push((entry, state, ids(conn, others, (&key, record))?));
+        all.push((entry, state));
     }
     Ok(all)
 }
@@ -122,6 +122,18 @@ fn live(conn: &Connection, table: &str, end: &str, from: Ulid) -> Result<Option<
          SELECT id FROM line JOIN {table} ON id = own WHERE {end} IS NULL"
     );
     Ok(ids(conn, &sql, [from.to_string()])?.pop())
+}
+
+/// 根拠 `from` が、統合か取り消しで写したもので、写した元をたどると、もう取り消した採用が足したものに着くか
+fn stale(conn: &Connection, from: Ulid) -> Result<bool, StoreError> {
+    let sql = "WITH RECURSIVE line(own) AS (
+                 VALUES (?1) UNION SELECT copied_from FROM line JOIN evidence ON id = own
+                   WHERE copied_from IS NOT NULL)
+               SELECT 1 FROM line JOIN evidence AS e ON e.id = own
+               JOIN decisions AS d ON d.op_id = e.op_id
+               JOIN proposals AS p ON p.id = d.proposal AND action <> 'new'
+               JOIN decision_reviews ON decision = d.id AND restored = 1";
+    Ok(conn.prepare_cached(sql)?.exists([from.to_string()])?)
 }
 
 fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Since, StoreError> {
@@ -163,8 +175,16 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
     let others = now.evidence.iter();
     let others = others.filter(|own| !evidence.contains(&Some(own.0)));
     let others: BTreeSet<_> = others.map(|own| (own.1.to_string(), own.2)).collect();
-    let cancelled = knowledge::kept(conn, target, Some(op))?.into_iter();
-    let cancelled = cancelled.map(|own| {
+    let cancelled = knowledge::kept(conn, target, Some(op))?;
+    // 戻すと、この知識でまた有効になる根拠
+    let mut copied = false;
+    for own in cancelled.iter().filter(|_| now.state != State::Retired) {
+        copied |= stale(conn, own.id)?;
+    }
+    for own in now.evidence.iter().filter(|_| action == Action::Retire) {
+        copied |= stale(conn, own.0)?;
+    }
+    let cancelled = cancelled.into_iter().map(|own| {
         let again = others.contains(&(own.to.to_string(), own.role));
         (own, again)
     });
@@ -223,6 +243,7 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
         removed,
         replaced,
         copies: copies.into_iter().collect(),
+        copied,
         back: back.transpose()?,
     })
 }

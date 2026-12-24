@@ -180,20 +180,20 @@ fn kbp_32_a_cancelled_adoption_leaves_nothing() {
         Ok(vec![])
     });
     let look = || {
-        let all = [&k, &near, &old, &entry].map(|known| {
-            let mut own = show(&own, known.split('@').next().unwrap());
+        let all = [&k, &near, &old, &entry].map(|own| own.split('@').next().unwrap());
+        let mut all = own.ok("show", &all, None)["data"]["items"].take();
+        for own in all.as_array_mut().unwrap() {
             for name in ["rev", "version", "current_version", "updated_at"] {
                 own[name] = Value::Null;
             }
-            own
-        });
+        }
         // 根拠の、役割と抜粋の大きさ。変更案の行は、取り消しても残る
         let mut links = own.ok("links", &[REPORT], None)["data"]["results"][0]["items"].take();
         let ours = |own: &Value| own["ref"].as_str().unwrap().starts_with("kbp:knowledge/");
         links.as_array_mut().unwrap().retain(ours);
         let version = Regex::new("@[0-9]+").unwrap();
         version
-            .replace_all(&format!("{all:?}{links}"), "@N")
+            .replace_all(&format!("{all}{links}"), "@N")
             .into_owned()
     };
     let before = look();
@@ -422,11 +422,17 @@ fn kbp_31_only_the_person_named_can_review() {
     run(&asked(&[one, third], "confirm"), "not_found");
     run(&asked(&[one, one], "confirm"), "invalid_input");
     run(&asked(&[one; 51], "confirm"), "invalid_input");
-    let mute = json!({"items": [{"record": one, "action": "confirm"}, {"record": two, "action": "cancel"}]});
-    assert_eq!(
-        run(&mute.to_string(), "invalid_input")["missing"][0]["field"],
-        "reason"
-    );
+    let mute = json!({"items": [{"record": one, "action": "cancel"}]}).to_string();
+    let error = run(&mute, "invalid_input");
+    assert_eq!(error["missing"][0]["field"], "reason");
+    // 取り消しは、認めるのとも、ほかの取り消しとも、一緒に出せない
+    let mixed = json!({"items": [
+        {"record": one, "action": "confirm"}, {"record": two, "action": "cancel", "reason": "訳"},
+    ]});
+    for input in [&asked(&[one, two], "cancel"), &mixed.to_string()] {
+        let error = run(input, "invalid_input");
+        assert!(error["message"].as_str().unwrap().contains("1件ずつ"));
+    }
     for wrong in [
         r#"{}"#,
         r#"{"items": []}"#,
@@ -442,16 +448,13 @@ fn kbp_31_only_the_person_named_can_review() {
         [json!("unreviewed"), json!("unreviewed")]
     );
 
-    // 認めるのと取り消すのを、一緒に出せる
-    let mixed = json!({"items": [
-        {"record": one, "action": "confirm"}, {"record": two, "action": "cancel", "reason": "訳"},
-    ]});
-    let done = own.ok("review", &owner, Some(&mixed.to_string()));
-    let states: Vec<_> = items(&done).into_iter().map(|own| own.1).collect();
-    assert_eq!(states, ["accepted", "returned", "retired"]);
+    let states =
+        |done: &Value| -> Vec<String> { items(done).into_iter().map(|own| own.1).collect() };
+    let done = own.ok("review", &owner, Some(&both));
+    assert_eq!(states(&done), ["accepted", "accepted"]);
     assert_eq!(
         [state(&made[0]), state(&made[1])],
-        [json!("confirmed"), json!("rejected")]
+        [(); 2].map(|()| json!("confirmed"))
     );
 }
 
