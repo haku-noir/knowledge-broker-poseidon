@@ -278,6 +278,8 @@ struct Truth {
     gapped: bool,
     /// 今のDBに反映していない行がある。戻すと、今のDBの方が古いとみなされる
     stale: bool,
+    /// 今のDBが古く、その後の行のあった記録を失っている。今のDBにあるものも、確かめられない
+    doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
     /// 写しのほかをすべて失った後に、確かめられないまま戻した回数
@@ -317,10 +319,10 @@ impl Truth {
         self.shots.push(shot);
     }
 
-    /// ほかの場所へ写した、最も古い控え
-    fn copied(&self, root: &Path) -> Option<usize> {
-        let own = |own: &Shot| !own.own.path.starts_with(folder(root));
-        self.shots.iter().position(own)
+    /// ほかの場所へ写した控えがあるか
+    fn copied(&self, root: &Path) -> bool {
+        let mut all = self.shots.iter();
+        all.any(|own| !own.own.path.starts_with(folder(root)))
     }
 
     /// 承知の上か、記録が失われて、戻ってきた文章は、消したものから外す
@@ -441,10 +443,11 @@ impl Truth {
         };
         // 最も新しい控えが別の記録を指していれば、記録は使われない
         let known = (shot.epoch == self.epoch && self.newest == self.epoch)
-            || before.as_ref().is_some_and(|(values, texts, _)| {
-                shot.values.keys().all(|obj| values.contains_key(obj))
-                    && shot.texts.is_subset(texts)
-            });
+            || !self.doubtful
+                && before.as_ref().is_some_and(|(values, texts, _)| {
+                    shot.values.keys().all(|obj| values.contains_key(obj))
+                        && shot.texts.is_subset(texts)
+                });
         let shown = store.preview_restore(&asked(op), which).unwrap();
         assert_eq!(
             shown.unknown.is_empty() && shown.unknown_texts.is_empty(),
@@ -588,6 +591,7 @@ impl Truth {
         }
         self.counts[9] += usize::from(readable && self.swapped);
         (self.gapped, self.stale, self.swapped) = (false, false, false);
+        self.doubtful = false;
         self.past.iter_mut().for_each(|own| own.gone = None);
         self.past.extend(more);
     }
@@ -1011,7 +1015,10 @@ fn kbp_34_what_cannot_be_trusted_is_not_used() {
     assert!(own.is_err() && store.position() == Err(StoreError::Missing));
     let own = restore(&store, fresh(), which, true).unwrap();
     assert_eq!((own.previous, own.carried), (None, false));
-    assert_eq!(rows(&store, "SELECT floor || '' FROM meta"), ["101000"]);
+    let floor: u64 = rows(&store, "SELECT floor || '' FROM meta")[0]
+        .parse()
+        .unwrap();
+    assert!(floor >= (NOW - 1_767_225_600_000) / 100, "{floor}");
     applied(change(&store, fresh(), vec![]));
 }
 
@@ -1163,6 +1170,112 @@ fn kbp_33_a_second_restore_from_the_same_copy_uses_new_numbers() {
         }
     }
     assert_eq!(used.len(), 5);
+}
+
+/// KBP-33。作った日時の違う二つの写しを、古い方から順に戻しても、番号は後へ進む。どちらの写しから戻しても、同じ
+/// 基準から始まる
+#[test]
+fn kbp_33_copies_made_at_different_times_share_one_scale() {
+    const DAY: u64 = 86_400_000;
+    let dir = TempDir::new("two-copies");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let written = write("元", deny(&[]), &[]);
+    let k = made_knowledge(&store, &written);
+    let copies = ["old", "newer"].map(|name| {
+        let to = dir.join(name);
+        fs::create_dir(&to).unwrap();
+        let own = back_up(&store, Some(&to));
+        LATER.set(LATER.get() + 9 * DAY);
+        own
+    });
+    let place = dir.join("fresh");
+    let store = patient(&place);
+    let start = copies[1].at.0 + DAY;
+    let mut last = 0;
+    for (at, own) in [0, 1, 0].into_iter().enumerate() {
+        let _ = fs::remove_dir_all(folder(&place));
+        let time = start + at as u64 * 4 * 3_600_000;
+        restore_at(&store, time, Which::File(&copies[own].path), true).unwrap();
+        let now = revised_knowledge(&store, k, &written).items[0].obj;
+        assert!(now.part().unwrap() > last, "{at}: {now} {last}");
+        last = now.part().unwrap();
+    }
+}
+
+/// KBP-33、34。本体が古い写しに替わり、記録の途中も欠けていれば、読める行から古いと分かる。承知しなければ断り、
+/// 承知しても番号を引き継がない。間に別の操作が入っても、戻す途中で止まっても、忘れない
+#[test]
+fn kbp_34_an_older_database_is_noticed_from_a_broken_record() {
+    let dir = TempDir::new("older-broken");
+    for how in ["direct", "changed", "stopped"] {
+        let (store, root) = small(&dir, how);
+        let (own, old) = (back_up(&store, None), body(&root));
+        let k = |version| knowledge(1, version);
+        let new = |own| Change::Create([(own, new(deny(&[]), &[]))].into());
+        applied(change(&store, fresh(), vec![new(k(2))]));
+        for name in ["codex", "agy", "gpt"] {
+            super::scopes::reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[name]));
+        }
+        let text = fs::read_to_string(file(&root)).unwrap();
+        let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+        lines.remove(lines.len() - 2);
+        fs::write(file(&root), lines.concat()).unwrap();
+        put(&root, &old);
+        if how == "changed" {
+            applied(change(&store, fresh(), vec![]));
+        }
+        let which = Which::Id(own.id);
+        let shown = store.preview_restore(&asked(fresh()), which).unwrap();
+        assert!(shown.unknown.contains(&k(1)) && !shown.carried, "{how}");
+        let refused = restore(&store, fresh(), which, false);
+        assert!(
+            matches!(refused, Err(ChangeError::Refused(own)) if own.reason == Reason::CannotReapply),
+            "{how}"
+        );
+        let op = fresh();
+        if how == "stopped" {
+            let run = || drop(restore(&store, op, which, true));
+            assert!(crash_at("restore:kept", run));
+        }
+        let done = restore(&store, op, which, true).unwrap();
+        assert!(!done.carried, "{how}");
+        assert!(change(&store, fresh(), vec![new(k(2))]).is_err(), "{how}");
+        if how == "direct" {
+            // 読める行の不可は、当て直す
+            assert!(now(&store, k(1)).unwrap().ai.except().count() > 0);
+        }
+    }
+}
+
+/// KBP-34。記録に書けなかった不可は、使える記録がなくても、今のDBから、控えから戻ってくるものへ伝える
+#[test]
+fn kbp_34_what_could_not_be_noted_reaches_what_comes_back() {
+    let dir = TempDir::new("unwritten");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let [a, b, c] = [1, 2, 3].map(|number| knowledge(number, 1));
+    let make = |own, value: &Scope, basis: &[Obj]| {
+        let new = Change::Create([(own, new(value.clone(), basis))].into());
+        applied(change(&store, fresh(), vec![new]));
+    };
+    let codex = deny(&["codex"]);
+    make(a, &codex, &[]);
+    let old = back_up(&store, None);
+    make(b, &deny(&[]), &[a]);
+    loosen(&root, b, &deny(&[]));
+    make(c, &deny(&[]), &[b]);
+    let newer = back_up(&store, None);
+    again(&store, &old);
+    loosen(&root, a, &deny(&[]));
+    set_writable(&root, false);
+    applied(change(&store, fresh(), tighten([(a, codex.clone())])));
+    set_writable(&root, true);
+    fs::remove_file(file(&root)).unwrap();
+    restore(&store, fresh(), Which::Id(newer.id), true).unwrap();
+    for own in [a, b, c] {
+        assert_eq!(now(&store, own).unwrap().ai, codex.ai, "{own}");
+    }
 }
 
 /// KBP-10。控えから戻ってきた、次の版、抜粋、変更案、投入にも、今のDBに残る元の不可が伝わる。戻すときに厳しく
@@ -1335,7 +1448,12 @@ fn kbp_34_lines_not_in_the_database_are_remembered() {
                 none(&store);
             }
         }
-        let done = restore(&store, op, from, false).unwrap();
+        // 記録が新しく始まれば、前の行は分からないので、承知しなければ戻さない
+        let lost = how == "restarted";
+        if lost {
+            assert!(restore(&store, fresh(), from, false).is_err());
+        }
+        let done = restore(&store, op, from, lost).unwrap();
         let floor: u32 = rows(&store, "SELECT floor || '' FROM meta")[0]
             .parse()
             .unwrap();
@@ -1608,6 +1726,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
         old: None,
         gapped: false,
         stale: false,
+        doubtful: false,
         swapped: false,
         skips: 0,
         counts: [0; 13],
@@ -1772,6 +1891,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                 truth.epoch += 1;
                 // 前の行はもう当てられない。反映していない行があったことだけが残る
                 truth.stale |= truth.gapped;
+                truth.doubtful |= truth.gapped;
                 truth.past.iter_mut().for_each(|own| own.gone = None);
                 truth.forget_erased(&store);
             }
@@ -1803,24 +1923,22 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                     truth.counts[8] += 1;
                 }
             }
-            19 | 20 if writable && truth.copied(root).is_some() => {
-                // DBも、控えの場所のものも失い、いつも同じ写しから戻す
+            19 | 20 if writable && truth.copied(root) => {
+                // DBも、控えの場所のものも失い、どれかの写しから戻す
                 held = None;
                 fs::remove_dir_all(folder(root)).unwrap();
-                // 間に別の写しか控えから、確かめられないまま戻していれば、そのたびに10万より多く飛ばしている。
-                // 時間がその分より経っていなければ、番号は前に戻る（今の式の限界）
-                let hours = 3 * std::mem::take(&mut truth.skips);
-                LATER.set(LATER.get() + 60_000 + hours * 60 * 60 * 1000);
+                // 約束の式を使う間は、確かめられないまま戻すたびに「日数に1を足した数の10万倍」まで進む。時刻の
+                // 分が追いつくまでの時間を空ける
+                let days = LATER.get() / 86_400_000 + 2;
+                LATER.set(LATER.get() + 60_000 + truth.skips * days * 3 * 3_600_000);
                 truth.epoch += 1;
-                let at = truth.copied(root).unwrap();
-                let copies = truth.shots.split_off(at);
-                truth.shots = copies
-                    .into_iter()
-                    .filter(|own| !own.own.path.starts_with(folder(root)))
-                    .collect();
                 truth.old = None;
-                truth.restore(root, 0, None, false, &why);
-                truth.skips = 0;
+                truth
+                    .shots
+                    .retain(|own| !own.own.path.starts_with(folder(root)));
+                let at = roll(truth.shots.len() as u32) as usize;
+                truth.restore(root, at, None, false, &why);
+                truth.skips = 1;
                 // 前に戻した後の番号とも重ならない
                 for number in 1..4 {
                     let made =

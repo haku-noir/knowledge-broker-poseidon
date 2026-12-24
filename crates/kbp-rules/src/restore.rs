@@ -14,8 +14,9 @@ use crate::objects::Obj;
 use crate::reason::{Reason, Reject};
 use crate::visibility::{Ledger, Scope};
 
-/// 続けて使ってきた記録がないときに飛ばす番号。いつも飛ばす分と、控えを作ってからの1秒ごとの分
-const ALWAYS: u64 = 100_000;
+/// 2026年1月1日0時（UTC）。記録で確かめられないときの番号は、どの控えから戻しても、ここから数える
+const START: u64 = 1_767_225_600_000;
+/// 1秒に進める番号。同じ対象の番号は、平均でこれより速く進まないものとする
 const PER_SECOND: u64 = 10;
 
 /// 文章の、消した回数と、今の中身の照合値
@@ -74,6 +75,10 @@ pub struct Given {
     /// 今のDBが古い写しに替わっていれば、今のDBが指す行より後の行の全部。確定の前に落ちた行でも、
     /// 見分けられないので同じにする
     pub unseen: Option<Later>,
+    /// 今のDBが古く、その後の行のすべては分からないか。今のDBにあるものも、確かめられない
+    pub doubtful: bool,
+    /// 今のDBにだけ残る、記録に書けなかった不可
+    pub unwritten: BTreeMap<Obj, Scope>,
     /// 控えと、残っている記録から分かる、最も大きい、使ってよい番号の上限
     pub limit: u32,
     /// 控えを作った日時と、今
@@ -118,14 +123,21 @@ pub struct Plan {
     pub unknown_texts: Vec<Ulid>,
 }
 
-/// 記録で確かめられないときの、番号の始まり。後から戻した方が、必ず先の番号になる。同じ日に、同じ写しから二度
-/// 戻しても重ならない。1日ごとに飛ばすと、二度とも同じ番号から始まる（KBP-33）
-fn skipped(limit: u32, made: Time, now: Time) -> Result<u32, Reason> {
-    let passed = now.0.checked_sub(made.0).ok_or(Reason::ClockBehind)?;
-    let more = ALWAYS + passed / (1000 / PER_SECOND);
-    let floor = u64::from(limit).checked_add(more);
-    let floor = floor.and_then(|own| own.try_into().ok());
-    floor.ok_or(Reason::NumbersRunOut)
+/// 引き継いだ上限と、時刻から決まる番号の、大きい方。控えを作った日時からの差で決めると、日時の違う控えを
+/// 順に使ったときに、番号が前へ戻る（KBP-33）
+pub fn by_clock(limit: u32, now: Time) -> Option<u64> {
+    let passed = now.0.checked_sub(START)?;
+    Some(u64::from(limit).max(passed / (1000 / PER_SECOND)))
+}
+
+/// 記録で確かめられないときの、番号の始まり
+fn started(limit: u32, made: Time, now: Time) -> Result<u32, Reason> {
+    let own = by_clock(limit, now).filter(|_| now >= made);
+    let own = own.ok_or(Reason::ClockBehind)?;
+    // 今の約束（COMMON-CONTRACT.md 5章の「日数に1を足した数の10万倍」）も下回らない。短い間に続けて戻すと、
+    // かえって番号が重なり得る。約束の式が `by_clock` の形に変わったら、次の1行を消す
+    let own = own.max(u64::from(limit) + ((now.0 - made.0) / 86_400_000 + 1) * 100_000);
+    own.try_into().map_err(|_| Reason::NumbersRunOut)
 }
 
 /// 何をどこから直すかを決める。断るのは、番号が足りなくなるときと、時計が戻っていて番号を決められないときだけ
@@ -141,6 +153,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         // 今のDBにある対象にも当てる。その先に、今のDBにない対象があるかもしれない
         ledger.replay(&later.tightened, &later.alone);
     }
+    ledger.replay(&given.unwritten, &BTreeMap::new());
     let before = |obj: &Obj| current?.ledger.value(obj);
     if given.later.is_none() {
         // 記録がなくても、今のDBで元が厳しくなっていれば、控えから戻ってくるものへ伝える
@@ -167,7 +180,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         if denied != Scope::OPEN {
             alone.insert(*obj, denied);
         }
-        if now.is_none() && given.later.is_none() {
+        if (now.is_none() || given.doubtful) && given.later.is_none() {
             unknown.push(*obj);
         }
         values.insert(*obj, Value { ours, theirs });
@@ -175,6 +188,9 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
 
     let (mut texts, mut unknown_texts) = (BTreeMap::new(), Vec::new());
     for (id, held) in &backup.texts {
+        if given.doubtful && given.later.is_none() {
+            unknown_texts.push(*id);
+        }
         let now = current.and_then(|own| own.texts.get(id));
         let unseen = given.unseen.as_ref();
         match (now, &given.later) {
@@ -191,7 +207,8 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
                 texts.insert(*id, Fix::Erase);
             }
             (None, Some(_)) => {}
-            (None, None) => unknown_texts.push(*id),
+            (None, None) if !given.doubtful => unknown_texts.push(*id),
+            (None, None) => {}
         }
     }
 
@@ -205,7 +222,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     let floor = match current {
         Some(current) if sure && !behind => current.number.max(backup.number),
         _ if sure => given.limit,
-        _ => skipped(given.limit, given.made, given.now)?,
+        _ => started(given.limit, given.made, given.now)?,
     };
     let carried = current.is_some() && sure && !behind;
     let mut numbers = backup.numbers.clone();

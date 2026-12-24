@@ -290,6 +290,8 @@ pub(crate) struct Kept {
     pub(crate) read: Option<Read>,
     id: Option<Ulid>,
     lines: Vec<(Line, String)>,
+    /// 途中が壊れた記録の、読める行。ふつうの記録か、ファイルがなければ `None`
+    broken: Option<Broken>,
     /// 残っている記録の上限。使い続けているものでなくても、番号を飛ばすときに使う
     pub(crate) limit: u32,
 }
@@ -305,14 +307,13 @@ impl Kept {
             read: None,
             id: None,
             lines: Vec::new(),
+            broken: None,
             limit: 0,
         };
         let path = store.backups.join(AFTER);
         let Some(read) = Read::open(&path, None, true)? else {
-            // 途中が欠けていても、読める行の上限より前の番号は、使ったかもしれない
-            let text = fs::read(&path).unwrap_or_default();
-            let lines = text.split(|b| *b == b'\n').filter_map(Line::read);
-            own.limit = lines.map(|own| own.limit).max().unwrap_or(0);
+            own.broken = Broken::read(&path)?;
+            own.limit = own.broken.as_ref().map_or(0, Broken::limit);
             return Ok(own);
         };
         (own.lines, own.limit) = (read.lines(), read.last.limit);
@@ -356,13 +357,20 @@ impl Kept {
     }
 
     /// 今のDBに反映していない行のすべて。なければ `None`。当てても厳しくなるだけなので、使い続けて
-    /// いる記録かは問わない
-    pub(crate) fn unseen(&self, note: &Note, gap: Option<u64>, done: &Done) -> Option<Later> {
-        match self.holds(note) {
-            true => self.missing(note, gap, done),
-            // 行はもう当てられないが、今のDBが古いことは変わらない
-            false => gap.map(|_| Later::default()),
+    /// いる記録かは問わない。二つ目は、ほかにも行があったはずで、すべては分からないか
+    pub(crate) fn unseen(
+        &self,
+        note: &Note,
+        gap: Option<u64>,
+        done: &Done,
+    ) -> (Option<Later>, bool) {
+        if self.holds(note) {
+            // 新しく始めた記録では、始めの行からとしてある。前の記録にあった行は、もう分からない
+            return (self.missing(note, gap, done), gap == Some(1));
         }
+        let broken = self.broken.as_ref().and_then(|own| own.after(note));
+        let old = broken.is_some() || gap.is_some();
+        (old.then(|| broken.unwrap_or_default()), old)
     }
 
     /// `note` の後の行と、`gap` から後で、操作がDBに残っていない行。確定の前に落ちた操作でも、
@@ -384,6 +392,51 @@ impl Kept {
     pub(crate) fn passed(&self, op: Ulid) -> bool {
         let of = |(line, _): &(Line, String)| line.op == Some(op);
         self.lines.iter().any(of) && !self.lines.last().is_some_and(of)
+    }
+}
+
+/// 途中が壊れた記録。つながりによらず、書き終えた行のうち読めるもの
+struct Broken {
+    id: Option<Ulid>,
+    lines: Vec<(Line, String)>,
+}
+
+impl Broken {
+    /// ファイルがなければ `None`
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let text = match fs::read(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            read => read?,
+        };
+        let mut all = text.split_inclusive(|b| *b == b'\n');
+        let head = all.next().map(Head::read).transpose()?.flatten();
+        let all = all.filter(|line| line.ends_with(b"\n"));
+        let lines = all.filter_map(|line| Some((Line::read(line)?, digest(line))));
+        Ok(Some(Self {
+            id: head.map(|own| own.id),
+            lines: lines.collect(),
+        }))
+    }
+
+    /// 途中が欠けていても、読める行の上限より前の番号は、使ったかもしれない
+    fn limit(&self) -> u32 {
+        let all = self.lines.iter().map(|(line, _)| line.limit);
+        all.max().unwrap_or(0)
+    }
+
+    /// `note` を覚えているDBが、この記録より古ければ、読める行のうち、その後のもの。`note` の行が見つからない
+    /// ときも、古いとみなす。見つかり、後ろに何もなければ `None`
+    fn after(&self, note: &Note) -> Option<Later> {
+        let id = self.id.is_none_or(|own| own == note.id);
+        let same = |(line, chain): &(Line, String)| line.n == note.n && *chain == note.chain;
+        let same = id && self.lines.iter().any(same);
+        let lines = self.lines.iter().map(|(line, _)| line);
+        let after: Vec<_> = lines.filter(|line| id && line.n > note.n).collect();
+        let mut all = Later::default();
+        for line in &after {
+            all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
+        }
+        (!same || !after.is_empty()).then_some(all)
     }
 }
 
@@ -493,14 +546,14 @@ impl After {
         let late = unwritten(&tx)?;
         let mut changed = false;
         match own.open(&known, store.space.name(), whole || late.is_some(), op) {
-            Ok((read, started)) => {
+            Ok((read, started, old)) => {
                 let seen = known.note.as_ref().map(|own| own.n);
                 let ahead = seen != Some(read.last.n);
                 own.read = Some(read);
                 // 最後の行まで覚えると、反映していない行があることを忘れるので、始めの位置を残す。
-                // 新しく始めた記録では、始めの行から後とする。前の行はもう当てられないが、番号は飛ばす
+                // 新しく始めた記録では、始めの行から後とする。前の行は、もう分からない
                 let gap = match started {
-                    true => known.gap.map(|_| 1),
+                    true => known.gap.or(old.then_some(1)).map(|_| 1),
                     false => known.gap.or(seen.filter(|_| ahead).map(|n| n + 1)),
                 };
                 if gap != known.gap {
@@ -566,14 +619,14 @@ impl After {
     }
 
     /// 記録を開く。DBが覚えている行がなければ、今あるものをよけて、新しく始める。
-    /// 二つ目は、新しく始めたか
+    /// 二つ目は、新しく始めたか。三つ目は、途中の壊れた記録から、DBの方が古いと分かったか
     fn open(
         &mut self,
         known: &Known,
         space: &str,
         whole: bool,
         op: Ulid,
-    ) -> io::Result<(Read, bool)> {
+    ) -> io::Result<(Read, bool, bool)> {
         let folder = self.path.parent().ok_or(ErrorKind::NotFound)?;
         fs::create_dir_all(folder)?;
         let place = place(folder)?;
@@ -591,8 +644,16 @@ impl After {
                 // 確定しなかった操作の行。届く前に止まったものかもしれない
                 File::options().write(true).open(&self.path)?.sync_all()?;
             }
-            return Ok((own, false));
+            return Ok((own, false, false));
         }
+        let broken = match Read::open(&self.path, None, true)? {
+            Some(_) => None,
+            None => Broken::read(&self.path)?,
+        };
+        let note = known.note.as_ref();
+        let old = broken.as_ref().zip(note);
+        let old = old.is_some_and(|(own, note)| own.after(note).is_some());
+        let left = broken.filter(|_| old).map_or(0, |own| own.limit());
         // 前のどれとも、二組に写して別々に始めたものとも、重ならないようにする
         let from = known.note.as_ref().map_or("", |own| &own.chain);
         let (generation, starts) = (known.generation, known.starts);
@@ -608,7 +669,10 @@ impl After {
             chain: digest(head.id.to_string().as_bytes()),
             op: None,
             at: self.at.0,
-            limit: known.limit.max(known.number.saturating_add(AHEAD)),
+            limit: known
+                .limit
+                .max(known.number.saturating_add(AHEAD))
+                .max(left),
             tightened: Tightened::new(),
             alone: Tightened::new(),
             redacted: BTreeSet::new(),
@@ -628,7 +692,7 @@ impl After {
             chain: digest(line.as_bytes()),
             whole,
         };
-        Ok((read, true))
+        Ok((read, true, old))
     }
 
     /// 記録の、今の最後の行。控えに書いておく

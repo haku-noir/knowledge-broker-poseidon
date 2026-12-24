@@ -542,15 +542,10 @@ impl Store {
 
         let note = current.as_ref().map(|own| own.known.note.as_ref());
         let kept = Kept::find(self, note, all)?;
-        let mut later = backup
-            .note
-            .as_ref()
-            .and_then(|note| kept.later(note, held.known.gap, &held.done));
-        if let (Some(later), Some(own)) = (&mut later, &current) {
-            later.add(&own.unwritten, &Tightened::new(), []);
-        }
+        let later = backup.note.as_ref();
+        let later = later.and_then(|note| kept.later(note, held.known.gap, &held.done));
         // 同じ世代の中では、何も減らない。控えにあるものが今のDBになければ、今のDBの方が古い
-        let unseen = current.as_ref().and_then(|own| {
+        let seen = current.as_ref().map(|own| {
             let (now, then) = (&own.contents, &held.contents);
             let older = own.generation == held.generation
                 && !(then
@@ -558,13 +553,13 @@ impl Store {
                     .keys()
                     .all(|obj| now.ledger.value(obj).is_some())
                     && then.texts.keys().all(|id| now.texts.contains_key(id)));
-            let noted = own
-                .known
-                .note
-                .as_ref()
-                .and_then(|note| kept.unseen(note, own.known.gap, &own.done));
-            noted.or_else(|| older.then(Later::default))
+            let note = own.known.note.as_ref();
+            let noted = note.map(|note| kept.unseen(note, own.known.gap, &own.done));
+            let (noted, doubtful) = noted.unwrap_or_default();
+            (noted.or_else(|| older.then(Later::default)), doubtful)
         });
+        let (unseen, doubtful) = seen.unwrap_or_default();
+        let unwritten = current.as_ref().map(|own| own.unwritten.clone());
         let limits = all.iter().map(|own| own.limit);
         let limits = limits.chain(current.as_ref().map(|own| own.known.limit));
         let given = Given {
@@ -572,6 +567,8 @@ impl Store {
             current: current.as_ref().map(|own| own.contents.clone()),
             later,
             unseen,
+            doubtful,
+            unwritten: unwritten.unwrap_or_default(),
             limit: limits.fold(backup.limit.max(kept.limit), u32::max),
             made: backup.at,
             now: request.at,

@@ -13,6 +13,8 @@ use proptest::test_runner::RngSeed;
 
 const NAMES: [&str; 3] = ["claude", "codex", "agy"];
 const DAY: u64 = 86_400_000;
+/// 2026年1月1日
+const START: u64 = 1_767_225_600_000;
 
 fn deny(names: &[&str]) -> Scope {
     let deny = |own: &&str| (Provider::new(own).unwrap(), Permit::Deny);
@@ -83,9 +85,11 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
             (report(), deny(&["codex"])),
         ])),
         unseen: None,
+        doubtful: false,
+        unwritten: BTreeMap::new(),
         limit: 2000,
-        made: Time(0),
-        now: Time(3 * DAY),
+        made: Time(START),
+        now: Time(START + 3 * DAY),
     };
     let own = plan(&given).unwrap();
     let codex = deny(&["codex"]);
@@ -122,10 +126,10 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
     assert_eq!(own.values[&report()].theirs, Some(Scope::OPEN));
     assert_eq!((own.floor, own.carried), (2000, false));
 
-    // 記録も使えなければ、どれも補えない。番号は、経過秒の10倍と10万を飛ばす
+    // 記録も使えなければ、どれも補えない。番号は、2026年からの経過秒の10倍から始める
     given.later = None;
     let own = plan(&given).unwrap();
-    assert_eq!((own.unknown.len(), own.floor), (4, 2_694_000));
+    assert_eq!((own.unknown.len(), own.floor), (4, 2_592_000));
     given.limit = u32::MAX - 1;
     assert_eq!(plan(&given), Err(Reason::NumbersRunOut));
 
@@ -148,48 +152,109 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
     assert_eq!(own.values[&report()], expected);
 }
 
-/// KBP-33。飛ばす先は、約束の「日数に1を足した数の10万倍」を、日の境目でも下回らず、後から戻すほど大きい。時計が
-/// 控えより前なら決められない。今のDBか記録で確かめられれば、時計によらない
-#[test]
-fn kbp_33_the_later_restore_starts_further_on() {
+/// 今のDBも記録もない場面
+fn nothing_left(limit: u32, made: u64, now: u64) -> Given {
     let items = [(knowledge(1), deny(&[]), report())];
-    let mut given = Given {
+    Given {
         backup: contents(deny(&[]), &items, 2),
         current: None,
         later: None,
         unseen: None,
-        limit: 1000,
-        made: Time(5 * DAY),
-        now: Time(0),
-    };
-    let mut last = 0;
-    for passed in [
-        0,
-        1000,
-        60_000,
-        DAY - 1,
-        DAY,
-        DAY + 1000,
-        2 * DAY - 1,
-        2 * DAY,
-        400 * DAY,
-    ] {
-        given.now = Time(given.made.0 + passed);
-        let floor = plan(&given).unwrap().floor;
-        let promised = (passed / DAY + 1) * 100_000;
-        assert!(
-            u64::from(floor - 1000) >= promised && floor > last,
-            "{passed}"
-        );
-        last = floor;
+        doubtful: false,
+        unwritten: BTreeMap::new(),
+        limit,
+        made: Time(made),
+        now: Time(now),
     }
-    given.now = Time(given.made.0 - 1);
-    assert_eq!(plan(&given), Err(Reason::ClockBehind));
-    given.later = Some(Later::default());
-    assert_eq!(plan(&given).unwrap().floor, 1000);
-    given.later = None;
+}
+
+/// KBP-33。番号の始まりは、2026年からの時刻で決まり、引き継いだ上限と、約束の「上限から、日数に1を足した数の10万倍」を
+/// 下回らない。時計が控えか2026年より前なら決められない。今のDBか記録で確かめられれば、時計によらない
+#[test]
+fn kbp_33_the_start_comes_from_the_clock() {
+    let start = |limit, passed| {
+        let given = nothing_left(limit, START, START + passed);
+        plan(&given).map(|own| own.floor)
+    };
+    for (limit, passed, expected) in [
+        (1000, 0, 101_000),
+        (1000, DAY - 1, 863_999),
+        (1000, DAY, 864_000),
+        (1000, 400 * DAY, 345_600_000),
+        (400_000_000, 400 * DAY, 440_100_000),
+    ] {
+        assert_eq!(start(limit, passed), Ok(expected), "{limit} {passed}");
+    }
+    // 番号が尽きるのは、2039年の途中
+    assert!(start(1000, 13 * 365 * DAY).is_ok());
+    assert_eq!(start(1000, 14 * 365 * DAY), Err(Reason::NumbersRunOut));
+    for (made, now) in [(START - DAY, START - 1), (START + DAY, START + DAY - 1)] {
+        let mut given = nothing_left(1000, made, now);
+        assert_eq!(plan(&given), Err(Reason::ClockBehind));
+        given.later = Some(Later::default());
+        assert_eq!(plan(&given).unwrap().floor, 1000);
+        given.later = None;
+        given.current = Some(given.backup.clone());
+        assert!(plan(&given).unwrap().carried);
+    }
+}
+
+/// 控え：使ってよい番号の上限と、作った日時
+type Copied = (u32, u64);
+
+/// `floor` の次の番号を使い、その後の手元の控えを返す
+fn use_one(floor: u32, limit: u32, now: u64, used: &mut Vec<u32>) -> Copied {
+    used.push(floor + 1);
+    (limit.max(floor + 1000), now)
+}
+
+/// KBP-33。日時の違う二つの写しと、手元の控えから、3回まで戻すすべての順で、同じ番号を二度使わない。手元の
+/// 上限が残るときと、残らないときがある
+#[test]
+fn kbp_33_no_order_of_restores_uses_a_number_twice() {
+    let old = START + 100 * DAY;
+    let copies: [Copied; 2] = [(1000, old), (1400, old + 9 * DAY)];
+    let run = |step: u64, start: &dyn Fn(u32, u64, u64) -> u32| {
+        for order in 0..6_u32.pow(3) {
+            let (mut used, mut now) = (vec![], old + 10 * DAY);
+            let mut ours = use_one(700, 1400, now, &mut used);
+            for at in 0..3 {
+                now += step;
+                // どれから戻すかと、手元の上限が残るか
+                let choice = order / 6_u32.pow(at) % 6;
+                let (limit, made) = *copies.get(choice as usize / 2).unwrap_or(&ours);
+                let left = if choice % 2 == 1 { ours.0 } else { 0 };
+                let floor = start(limit.max(left), made, now);
+                ours = use_one(floor, limit.max(left), now, &mut used);
+            }
+            assert!(used.is_sorted_by(|a, b| a < b), "{order} {used:?}");
+        }
+    };
+    // 約束の式を使う間は、一度に「日数に1を足した数の10万倍」まで進む。時刻の分が追いつくのは、控えを作って
+    // から19日までなら、3日より前
+    let promised = |limit, made, now| plan(&nothing_left(limit, made, now)).unwrap().floor;
+    run(3 * DAY, &promised);
+    // 約束の式が変われば、上限が1000ずつ進む分だけでよい
+    let clock = |limit, _, now| u32::try_from(by_clock(limit, Time(now)).unwrap()).unwrap();
+    run(200_000, &clock);
+}
+
+/// KBP-34。今のDBが古く、その後の行が分からなければ、今のDBにあるものも確かめられない
+#[test]
+fn kbp_34_a_doubtful_database_confirms_nothing() {
+    let mut given = nothing_left(1000, START, START);
     given.current = Some(given.backup.clone());
-    assert!(plan(&given).unwrap().carried);
+    given.unseen = Some(later(&[(report(), deny(&["codex"]))]));
+    given.doubtful = true;
+    let own = plan(&given).unwrap();
+    assert_eq!(
+        (own.unknown.len(), own.carried, own.floor),
+        (2, false, 101_000)
+    );
+    assert_eq!(own.values[&knowledge(1)].ours, deny(&["codex"]));
+    // 控えの後の行がすべてあれば、足りる
+    given.later = Some(Later::default());
+    assert!(plan(&given).unwrap().unknown.is_empty());
 }
 
 /// 文章は、今のDBにあれば今の内容、なければ記録で消す。別々に消していれば、全体を消す
@@ -216,9 +281,11 @@ fn kbp_34_erased_text_stays_erased() {
         current: Some(current),
         later: Some(later),
         unseen: None,
+        doubtful: false,
+        unwritten: BTreeMap::new(),
         limit: 0,
-        made: Time(0),
-        now: Time(0),
+        made: Time(START),
+        now: Time(START),
     };
     let fixes = [
         (id(2), Fix::Current),
@@ -261,9 +328,11 @@ fn kbp_33_numbers_are_carried_for_each_object() {
         current: Some(current),
         later: Some(Later::default()),
         unseen: None,
+        doubtful: false,
+        unwritten: BTreeMap::new(),
         limit: 1000,
-        made: Time(0),
-        now: Time(0),
+        made: Time(START),
+        now: Time(START),
     };
     let run = |given: &Given| {
         let own = plan(given).unwrap();
