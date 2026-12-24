@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fs;
 
 use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, adopt, draft, knows, prove, supersede, write};
@@ -25,12 +26,15 @@ const R2: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
 const R4: &str = "wmh:report/01QAP71160XHZ012TZ9M2W8EJK";
 const N1: &str = "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV";
 const N3: &str = "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE";
+/// 例の投入と、その発端
+const E1: &str = "kbp:entry/01QAP87FN0Q6P07CZBS9Y0ENJE";
+const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
 const AI_FILE: (&str, &str) = ("KBP_AI", "@run/thread-K/ai.jsonl");
 
 fn place() -> Place {
     let place = Place::new();
     world::connected(&place);
-    for own in [R2, R4, N1] {
+    for own in [R2, R4, N1, TURN] {
         world::read_from_peer(&place, own, None);
     }
     world::read_from_peer(&place, N3, Some("codex"));
@@ -165,6 +169,26 @@ fn reading_matches_the_examples() {
     linked["ai_file"]["after"].as_array_mut().unwrap().pop();
     same(&linked, &ids[..1]);
     same(&example("links.other-version"), &ids[..1]);
+
+    // 会話の値のファイルに書き足せない。読めるので、断らずに、制限のあるものだけを返さない
+    let failed = example("show.value-file-failed");
+    let detail = &failed["stdout"]["data"]["items"][0]["detail"];
+    let input = json!({"body": detail["body"], "refs": [TURN], "basis": [TURN]});
+    let writer = agent(&place, "ai:claude").set("KBP_SOURCE", TURN);
+    let made = writer.ok("capture", &[], Some(&input.to_string()));
+    let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let lines = |when: &str| failed["ai_file"][when].as_array().unwrap();
+    write_ai_file(&own, lines("before"));
+    let file = place.dir.join("run/thread-K/ai.jsonl");
+    let read_only = |on| {
+        let mut own = fs::metadata(&file).unwrap().permissions();
+        own.set_readonly(on);
+        fs::set_permissions(&file, own).unwrap();
+    };
+    read_only(true);
+    common::example::same(&own, &replaced(&failed, &[(E1, made), ids[2]]));
+    read_only(false);
+    assert_eq!(&ai_file(&own), lines("after"));
 }
 
 /// `links` の約束の例のうち、会話と、送れない文書で引くもの。投入、知識、変更案を、例のIDと同じ順に作る

@@ -161,21 +161,15 @@ fn agents_are_refused_as_in_the_examples() {
     }
 }
 
-/// 例の `before-restore-…` は、保存の側では、ほかの控えと同じ `kbp-…` になる
 #[test]
 fn restoring_matches_the_examples() {
     let place = Place::new();
     connected(&place);
     let own = place.with(&[]);
     let first = id(&backups(&own)[0]).to_owned();
-    let restored = for_backup("backup-restore.ok", &first);
-    let restored = replaced(&restored, &[("before-restore-", "kbp-")]);
-    same(&own, &restored);
-    // 例は知らせがないが、保存の側は、DBが読めないまま戻したことを必ず知らせる
+    same(&own, &for_backup("backup-restore.ok", &first));
     ruin(&place);
-    let mut broken = for_backup("backup-restore.database-broken", &first);
-    broken["stdout"]["warnings"] = json!([{"code": "restore_may_miss", "message": "文"}]);
-    same(&own, &broken);
+    same(&own, &for_backup("backup-restore.database-broken", &first));
 }
 
 /// 例は `refs` が空だが、当て直せない対象を挙げる

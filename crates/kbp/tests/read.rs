@@ -3,7 +3,6 @@
 //! 取り込み元と、旧い参照の対応表は、まだない。それらの要る例は流さない。
 //! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`、`links.commit`：取り込み元
 //! - `resolve.old-refs`：旧い参照の対応表
-//! - `show.value-file-failed`：Gitの根拠のある知識
 //!
 //! 知識と変更案の要る例は `knowledge.rs` で流す。`resolve.ok` は、投入と、ほかの製品の分だけを残して流す。
 
@@ -67,7 +66,7 @@ fn only(name: &str, keep: &[&str]) -> Value {
 #[test]
 fn reading_matches_the_examples() {
     let place = place();
-    let mut shown = example("show.entry");
+    let shown = example("show.entry");
     let body = shown["stdout"]["data"]["items"][0]["detail"]["body"].clone();
     let writer = agent(&place, "ai:claude").set("KBP_SOURCE", TURN);
     let entry = capture(
@@ -75,8 +74,6 @@ fn reading_matches_the_examples() {
         json!({"body": body, "refs": [TURN], "basis": [TURN]}),
     );
     let entry = [(E1, &*entry)];
-    // 発端は、次の約束の束で形に入る
-    shown["stdout"]["data"]["items"][0]["detail"]["source"] = json!(TURN);
     let own = place.with(&[]);
     same_with_file(&own, &replaced(&shown, &entry));
     let missing = "kbp:knowledge/01QAP32P703NMFZYR0R9TQ9C5T";
