@@ -9,8 +9,8 @@ use crate::actors::{Actors, By, Caller};
 use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Source, State};
 use crate::ids::Ulid;
 use crate::knowledge::{
-    self, Draft, Evidence, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, check, first,
-    relate, secret, sources, text, worded,
+    self, Draft, Evidence, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check, first,
+    secret, sources, text, too_many, worded,
 };
 use crate::names::names;
 use crate::objects::{Kind, Obj};
@@ -113,15 +113,13 @@ pub struct Version {
     pub author: By,
 }
 
-fn at(place: Place, reason: Reason) -> Reject {
-    refused(place, reason, None)
-}
-
 /// `own` は、渡された対象
 fn refused(place: Place, reason: Reason, own: Option<Obj>) -> Reject {
-    let (place, refs) = (Some(place), own.into_iter().collect());
-    let own = reason.into();
-    Reject { place, refs, ..own }
+    let refs = own.into_iter().collect();
+    Reject {
+        refs,
+        ..at(place, reason)
+    }
 }
 
 /// 一つの変更案だけが変わる結果
@@ -170,7 +168,7 @@ impl Proposal {
     }
 
     /// 挙げた参照と、場所
-    fn cited(&self) -> impl Iterator<Item = (Place, &Ref)> {
+    pub fn cited(&self) -> impl Iterator<Item = (Place, &Ref)> {
         let basis = self.basis.iter().zip(1..);
         let evidence = self.evidence.iter().zip(1..);
         basis
@@ -207,7 +205,8 @@ impl Proposal {
         all
     }
 
-    /// 外れた検査のすべて。使えない参照があれば、版と循環は、まだ見られない
+    /// 外れた検査のすべて。送れない参照を初めに、後は検査の順に並べる。使えない参照があれば、版と循環は、まだ
+    /// 見られない
     pub fn examine(&self, secret_checked: bool, seen: &Seen) -> Vec<(Check, Reject)> {
         let mut all: Vec<(Check, Reject)> = Vec::new();
         let mut fail = |check, own: Reject| {
@@ -233,14 +232,22 @@ impl Proposal {
             }
         }
         let knows = matches!(self.action, Action::New | Action::Revise);
-        let draft = self.draft.checked_as(true);
-        if let (Err(own), true) = (&draft, knows && self.draft.missing().is_empty()) {
-            fail(Check::Fields, own.clone());
-        }
-        let cited = self.basis.len().max(self.replaces.len());
-        let ended = self.cancel.len().max(self.remove.len());
-        if cited.max(ended) > MOST || self.show.len().max(self.hide.len()) > PARTS {
-            fail(Check::Fields, Reason::TooManyItems.into());
+        let faults = if knows {
+            self.draft.faults()
+        } else {
+            Vec::new()
+        };
+        faults.into_iter().for_each(|own| fail(Check::Fields, own));
+        for (name, size, most) in [
+            ("basis", self.basis.len(), MOST),
+            ("replaces", self.replaces.len(), MOST),
+            ("cancel_evidence", self.cancel.len(), MOST),
+            ("remove_relations", self.remove.len(), MOST),
+            ("show", self.show.len(), PARTS),
+            ("hide", self.hide.len(), PARTS),
+        ] {
+            let many = too_many(name, size, most);
+            many.into_iter().for_each(|own| fail(Check::Fields, own));
         }
         for (place, reason, own) in &seen.closed {
             fail(Check::Refs, refused(*place, *reason, *own));
@@ -260,7 +267,7 @@ impl Proposal {
                 };
                 fail(Check::Base, refused(place, reason, Some(own)));
             }
-            if self.is_same(seen.target.as_ref(), draft.ok().as_ref()) {
+            if self.is_same(seen.target.as_ref()) {
                 fail(Check::Fields, Reason::NoChange.into());
             }
             self.cycles(seen, &mut fail);
@@ -277,7 +284,7 @@ impl Proposal {
                 }
             }
         }
-        all.sort_by_key(|own| own.0);
+        all.sort_by_key(|own| (own.1.reason != Reason::RefWithheld, own.0));
         all
     }
 
@@ -315,33 +322,33 @@ impl Proposal {
         if ids[0].is_some() && ids[0] == ids[1] {
             bad(Place::Named("replaced_by"), Reason::BadState);
         }
-        // 確かめるだけなので、IDは何でもよい
-        let mut ids = || Ulid::from_bits(0);
-        let Some(of) = self.target.or(Obj::new(Kind::Knowledge, ids(), Some(1))) else {
-            return;
-        };
-        let held = now.as_ref().map_or(&[][..], |own| &own.evidence);
-        let talk = Conversation::NoFile;
-        if let Err(own) = knowledge::evidence(&mut ids, true, of, held, &self.evidence, talk) {
+        let now = now.as_ref();
+        let held = now.map_or(&[][..], |own| &own.evidence);
+        for own in knowledge::evidence_faults(held, &self.evidence) {
             use Reason::{BadBasis, SourceUnknown, WholeCommit};
             let refs = matches!(own.reason, WholeCommit | BadBasis | SourceUnknown);
             fail(if refs { Check::Refs } else { Check::Fields }, own);
         }
-        if let Err(own) = relate(&mut ids, of, now.as_ref(), &self.relations) {
-            fail(Check::Fields, own);
-        }
+        // 新しい知識には、まだIDがない
+        let of = self.target.map_or(Ulid::from_bits(0), |own| own.id());
+        let held = now.map_or(&[][..], |own| &own.relations);
+        let bad = knowledge::relation_faults(of, held, &self.relations);
+        bad.into_iter().for_each(|own| fail(Check::Fields, own));
     }
 
-    fn is_same(&self, target: Option<&Target>, draft: Option<&Knowledge>) -> bool {
+    /// 変わる所がないか。見ていた版が今の版でなければ、比べない
+    fn is_same(&self, target: Option<&Target>) -> bool {
         let parts = self.evidence.len() + self.cancel.len();
         if parts + self.relations.len() + self.remove.len() > 0 {
             return false;
         }
         match (self.action, target) {
             (Action::Link, _) => true,
-            (Action::Revise, Some(now)) => {
+            (Action::Revise, Some(now))
+                if self.target.and_then(|own| own.part()) == Some(now.now.version) =>
+            {
                 let basis: BTreeSet<_> = self.basis.iter().map(Ref::to_string).collect();
-                draft == Some(&now.own) && basis == now.basis
+                self.draft.checked_as(true).as_ref() == Ok(&now.own) && basis == now.basis
             }
             _ => false,
         }
@@ -416,6 +423,11 @@ pub fn write<E: From<Reject>>(
     conversation: Option<Conversation>,
     mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
 ) -> Result<Outcome, E> {
+    // 送れるかは、直す変更案との食い違いや、ほかの誤りより先に示す（KBP-11）
+    let mut closed = seen.closed.iter();
+    if let Some((place, reason, own)) = closed.find(|own| own.1 == Reason::RefWithheld) {
+        return Err(refused(*place, *reason, *own).into());
+    }
     let (id, version, before) = match revised {
         None => (ids(), 1, None),
         Some((last, next)) => {
@@ -474,7 +486,7 @@ pub fn write<E: From<Reject>>(
     }
     let proofs: Vec<Ref> = own.evidence.iter().map(|own| own.to.clone()).collect();
     let place = |at| Place::Part(Field::Reference, at);
-    basis.extend(sources(&proofs, place)?);
+    basis.extend(sources("evidence", &proofs, place)?);
     basis.extend(before.map(Basis::one));
     let new = New {
         own: first(),

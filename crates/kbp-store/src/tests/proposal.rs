@@ -154,3 +154,39 @@ fn kbp_10_a_denial_reaches_every_version_of_a_proposal() {
     }
     assert!(dump(&store) == before);
 }
+
+/// 版の対象は、変更案の対象と、どちらもない場合も含めて、いつも同じ
+#[test]
+fn a_version_cannot_change_the_target_of_a_proposal() {
+    let dir = TempDir::new("proposal-target");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    let [one, other] = [(); 2].map(|()| made(&store, &write("元", deny(&[]), &[])));
+    for (target, others) in [
+        (Some(one), vec![Some(other), None]),
+        (None, vec![Some(other)]),
+    ] {
+        applied(propose(&store, &draft_of("案", target, &[], &[]), None));
+        let conn = raw(&root);
+        conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
+        let put = |target: Option<Obj>| {
+            let sql = "INSERT INTO proposal_versions(id, version, target, base, works, author_kind,
+                                                     author_id, op_id)
+                       SELECT id, 9, ?1, ?2, works, author_kind, author_id, op_id
+                       FROM proposal_versions WHERE version = 1 ORDER BY id DESC LIMIT 1";
+            let row = (
+                target.map(|own| own.id().to_string()),
+                target.and_then(|own| own.part()),
+            );
+            conn.execute(sql, row).map_err(|own| own.to_string())
+        };
+        for other in others {
+            let error = put(other);
+            assert!(
+                error.as_ref().is_err_and(|own| own.contains("対象")),
+                "{error:?}"
+            );
+        }
+        assert_eq!(put(target), Ok(1));
+    }
+}

@@ -5,7 +5,7 @@ use kbp_rules::change::{Change, Channel, Operation, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::*;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::reason::{Reason, Reject};
+use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::{Conversation, Scope};
 
@@ -178,7 +178,14 @@ fn kbp_30_every_text_of_knowledge_is_checked() {
         works: all.into(),
         ..draft()
     };
-    let bad = Err(Reason::BadWorks.into());
+    let refused = |reason: Reason, own| {
+        let place = Some(Place::Named(own));
+        Err(Reject {
+            place,
+            ..reason.into()
+        })
+    };
+    let bad = refused(Reason::BadWorks, "works");
     assert_eq!(works(&[Work::Fix, Work::Fix]).checked(&request()), bad);
     assert_eq!(works(&Work::ALL[..6]).checked(&request()), bad);
     assert!(works(&Work::ALL[..5]).checked(&request()).is_ok());
@@ -186,7 +193,8 @@ fn kbp_30_every_text_of_knowledge_is_checked() {
         cues: vec!["a".into(); 21],
         ..draft()
     };
-    assert_eq!(many.checked(&request()), Err(Reason::TooManyItems.into()));
+    let bad = refused(Reason::TooManyItems, "cues");
+    assert_eq!(many.checked(&request()), bad);
 }
 
 fn write(basis: &[&str], also: &[&str]) -> Write {

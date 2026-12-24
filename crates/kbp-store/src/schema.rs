@@ -599,6 +599,9 @@ CREATE TRIGGER knowledge_fixed BEFORE UPDATE OF id, op_id ON knowledge
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER proposals_fixed BEFORE UPDATE OF id, action, target, op_id ON proposals
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER proposal_versions_target BEFORE INSERT ON proposal_versions
+WHEN NEW.target IS NOT (SELECT target FROM proposals WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, '変更案と違う対象の版は書けない'); END;
 CREATE TRIGGER relations_removed BEFORE UPDATE ON relations
 WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
   OR (NEW.id, NEW.knowledge, NEW.kind, NEW.other, NEW.version, NEW.op_id)

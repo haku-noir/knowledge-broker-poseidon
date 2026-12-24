@@ -203,15 +203,15 @@ impl View<'_> {
         for (basis, at) in own.basis.iter().zip(1..) {
             // 送れないものを元に挙げても、断らずに、値を厳しくする
             let closed = match self.closed(basis)? {
-                None | Some(Reason::RefWithheld) => continue,
-                Some(Reason::BadBasis) => Reason::BadBasis,
-                Some(_) => Reason::SourceUnknown,
+                (_, None) => continue,
+                (_, Some(Reason::BadBasis)) => Reason::BadBasis,
+                (_, Some(_)) => Reason::SourceUnknown,
             };
             seen.closed.push((Place::Basis(at), closed, None));
         }
         for (own, at) in own.evidence.iter().zip(1..) {
             let place = Place::Part(kbp_rules::change::Field::Reference, at);
-            let closed = self.closed(&own.to)?;
+            let closed = self.unusable(&own.to)?;
             seen.closed.extend(closed.map(|own| (place, own, None)));
         }
         for (place, obj) in own.current() {
@@ -264,25 +264,33 @@ impl View<'_> {
 
     fn knows(&self, obj: Obj) -> Result<Option<Reason>, StoreError> {
         let to = Ref::parse(&obj.to_string()).ok_or_else(broken)?;
-        self.closed(&to)
+        self.unusable(&to)
     }
 
-    /// 元か根拠にする参照を、使えない理由。相手の記録とGitは、値が分かるかで決める
-    fn closed(&self, to: &Ref) -> Result<Option<Reason>, StoreError> {
+    /// 根拠にする参照を、使えない理由。送れないことを先に示す
+    fn unusable(&self, to: &Ref) -> Result<Option<Reason>, StoreError> {
+        Ok(match self.closed(to)? {
+            (true, _) => Some(Reason::RefWithheld),
+            (false, reason) => reason,
+        })
+    }
+
+    /// 参照の範囲に送れないものがあるかと、値の分からないものがあるときなどの、使えない理由。範囲の全部を見る。
+    /// 相手の記録とGitは、値が分かるかで決める
+    fn closed(&self, to: &Ref) -> Result<(bool, Option<Reason>), StoreError> {
         let basis = match to.basis() {
-            Err(reason) => return Ok(Some(reason)),
-            Ok(None) => return Ok(Some(Reason::SourceUnknown)),
+            Err(reason) => return Ok((false, Some(reason))),
+            Ok(None) => return Ok((false, Some(Reason::SourceUnknown))),
             Ok(Some(own)) => own,
         };
-        let mut unknown = false;
+        let (mut withheld, mut reason) = (false, None);
         for obj in basis.objects() {
             match scopes::value(self.tx, obj)? {
-                Some(own) if !self.readable(&own) => return Ok(Some(Reason::RefWithheld)),
-                Some(_) => {}
-                None if obj.kind().is_own() => return Ok(Some(Reason::RefMissing)),
-                None => unknown = true,
+                Some(own) => withheld |= !self.readable(&own),
+                None if obj.kind().is_own() => reason = Some(Reason::RefMissing),
+                None => reason = Some(Reason::SourceUnknown),
             }
         }
-        Ok(unknown.then_some(Reason::SourceUnknown))
+        Ok((withheld, reason))
     }
 }

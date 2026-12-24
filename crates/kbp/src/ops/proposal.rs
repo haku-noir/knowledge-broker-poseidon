@@ -7,6 +7,7 @@ use kbp_rules::knowledge::{
 use kbp_rules::material::is_under;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Check, Proposal, Revised};
+use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_store::{ChangeError, Now};
 use serde_json::{Map, Value, json};
@@ -170,12 +171,14 @@ fn evidence(own: &Value) -> Option<NewEvidence> {
     })
 }
 
-/// 利用者のフォルダの絶対パスがあれば、場所を知らせる
+/// 文章か、参照の見出しとパスに、利用者のフォルダの絶対パスがあれば、場所を知らせる
 fn home_path(own: &Proposal) -> Option<Value> {
     let homes = homes();
-    let mut all = own.all_texts();
-    all.retain(|(_, own)| homes.iter().any(|home| is_under(own, home)));
-    let places: Vec<String> = all.iter().map(|own| own.0.to_string()).collect();
+    let texts = own.all_texts().into_iter();
+    let texts = texts.map(|(place, own)| (place, own.to_owned()));
+    let all = texts.chain(own.cited().map(|(place, own)| (place, own.to_string())));
+    let all = all.filter(|(_, own)| homes.iter().any(|home| is_under(own, home)));
+    let places: Vec<String> = all.map(|own| own.0.to_string()).collect();
     let message = format!(
         "このPCの利用者のフォルダの絶対パスがある。<home> に置き換えて書く（{}）",
         places.join("、")
@@ -192,7 +195,15 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let lacking = own.target.is_none() && own.action != Action::New;
     let unread = lacking || !seen.closed.is_empty();
     let (mut checks, mut not_checked) = (Vec::new(), vec!["quote", "examples"]);
-    for check in Check::ALL {
+    let mut order = Check::ALL;
+    // 送れない参照は、初めに示す
+    if failed
+        .first()
+        .is_some_and(|own| own.1.reason == Reason::RefWithheld)
+    {
+        order.sort_by_key(|own| *own != Check::Refs);
+    }
+    for check in order {
         let code = check.name();
         let bad = failed.iter().filter(|own| own.0 == check);
         let bad: Vec<_> = bad.map(|own| Refusal::from(own.1.clone())).collect();

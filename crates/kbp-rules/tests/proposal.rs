@@ -181,8 +181,8 @@ fn each_check_fails_alone() {
         (New, |own, _| own.draft.title = long(121), Fields, Reason::BadKnowledge, "title"),
         (New, |own, _| own.show[0] = long(241), Fields, Reason::BadKnowledge, "show の1番目"),
         (New, |own, _| own.hide.push(String::new()), Fields, Reason::BadKnowledge, "hide の2番目"),
-        (New, |own, _| own.hide = vec!["例".into(); 21], Fields, Reason::TooManyItems, ""),
-        (New, |own, _| own.draft.works = vec![Work::Fix; 2], Fields, Reason::BadWorks, ""),
+        (New, |own, _| own.hide = vec!["例".into(); 21], Fields, Reason::TooManyItems, "hide"),
+        (New, |own, _| own.draft.works = vec![Work::Fix; 2], Fields, Reason::BadWorks, "works"),
         (New, |own, _| own.draft.checked_scope = "一\n## 本文".into(), Fields, Reason::HeadingInText, "checked_scope"),
         (New, |own, _| own.draft.not_when = "## 例外".into(), Fields, Reason::HeadingInText, "not_when"),
         (New, |own, _| own.replaces.push(known(8, 1)), Fields, Reason::BadRelation, "replaces の2番目"),
@@ -280,6 +280,89 @@ fn kbp_11_a_closed_reference_hides_every_comparison() {
     let expected = (Check::Refs, Reason::RefWithheld, "target".to_owned());
     assert_eq!(failed(&own, &hidden), [expected]);
     assert_eq!(own.examine(false, &hidden)[0].1.refs, [known(9, 2)]);
+}
+
+/// 外れた所は、同じ種類の誤りでも、場所ごとに全部を返す
+#[test]
+fn every_place_of_a_failure_is_told() {
+    let mut own = good(Action::Revise);
+    own.about.clear();
+    own.draft.works = vec![Work::Fix; 2];
+    for all in [
+        &mut own.draft.exceptions,
+        &mut own.draft.topics,
+        &mut own.draft.cues,
+    ] {
+        *all = vec!["語".into(); 21];
+    }
+    // 1番目は、取り消した根拠と同じなので足せる
+    own.evidence = vec![proof(REPORT, Proof::Case); 3];
+    own.relations = vec![own.relations[0]; 3];
+    own.basis = vec![to(DOC); 51];
+    own.remove = vec![id(30); 51];
+    let all = failed(&own, &seen());
+    let of = |reason| {
+        let all = all.iter().filter(|own| own.1 == reason);
+        all.map(|own| &*own.2).collect::<Vec<_>>()
+    };
+    assert_eq!(of(Reason::Lacking), [""]);
+    assert_eq!(of(Reason::BadWorks), ["works"]);
+    let many = ["exceptions", "topics", "cues", "basis", "remove_relations"];
+    assert_eq!(of(Reason::TooManyItems), many);
+    let second = ["evidence の2番目の ref", "evidence の3番目の ref"];
+    assert_eq!(of(Reason::EvidenceRepeated), second);
+    let second = ["relations の2番目", "relations の3番目"];
+    assert_eq!(of(Reason::BadRelation), second);
+}
+
+/// KBP-11。送れない参照があれば、ほかの誤りや、直す変更案との食い違いより先に、それを返す
+#[test]
+fn kbp_11_a_withheld_reference_is_told_first() {
+    let mut own = good(Action::Link);
+    own.reason.clear();
+    let evidence = Place::Part(Field::Reference, 1);
+    let seen = Seen {
+        closed: vec![
+            (evidence, Reason::SourceUnknown, None),
+            (Place::Relation(1), Reason::RefWithheld, None),
+        ],
+        ..seen()
+    };
+    let codes: Vec<_> = failed(&own, &seen).into_iter().map(|own| own.1).collect();
+    assert_eq!(
+        codes,
+        [Reason::RefWithheld, Reason::Lacking, Reason::SourceUnknown]
+    );
+    let last = Revised {
+        seen: 1,
+        ..last(State::Withdrawn, true)
+    };
+    for last in [None, Some((&last, 5))] {
+        let talk = Some(Conversation::NoFile);
+        let known = |_| Ok::<_, Reject>(Some(Scope::OPEN));
+        let author = By::Wmh(id(3));
+        let done = write(
+            &mut ids(),
+            &request(),
+            author,
+            &own,
+            last,
+            &seen,
+            talk,
+            known,
+        );
+        assert_eq!(done.unwrap_err().reason, Reason::RefWithheld);
+    }
+}
+
+/// 古い版への改訂は、今の版と同じ内容でも、版の食い違いとして断る
+#[test]
+fn a_stale_revision_is_a_conflict_even_when_nothing_changes() {
+    let mut own = good(Action::Revise);
+    bare(&mut own);
+    (own.draft, own.target) = (draft(), Some(known(9, 1)));
+    let expected = (Check::Base, Reason::KnowledgeChanged, "target".to_owned());
+    assert_eq!(failed(&own, &seen()), [expected]);
 }
 
 /// KBP-16。循環のない関係に足すと循環になるかは、足した後の全体を調べたのと同じ。種類は混ぜない

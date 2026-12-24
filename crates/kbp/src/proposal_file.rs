@@ -77,9 +77,14 @@ pub fn symbol<'a>(field: &str, own: &'a str) -> &'a str {
     all.find(|(name, _)| *name == own).map_or(own, |own| own.1)
 }
 
+/// CRLFとCRを、LFにそろえる
+fn even(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// 改行をLFにそろえ、前後の空行を除く
 pub fn tidy(text: &str) -> String {
-    let text = text.replace("\r\n", "\n");
+    let text = even(text);
     let lines: Vec<&str> = text.split('\n').collect();
     let full = |own: &&str| !own.trim().is_empty();
     let (first, last) = (lines.iter().position(full), lines.iter().rposition(full));
@@ -97,7 +102,7 @@ pub fn read(text: &str) -> Result<Map<String, Value>, Refusal> {
 }
 
 fn parse(text: &str) -> Result<Map<String, Value>, Bad> {
-    let text = text.replace("\r\n", "\n");
+    let text = even(text);
     let mut lines = text.split('\n').zip(1..).peekable();
     let mut all = Map::new();
     let mut put = |line, name: &str, own| match all.insert(name.to_owned(), own) {
@@ -131,7 +136,7 @@ fn parse(text: &str) -> Result<Map<String, Value>, Bad> {
         if !LISTS.contains(&name) {
             return Err((line, "知らない項目"));
         }
-        let mut items = Vec::new();
+        let (mut items, mut first) = (Vec::new(), None);
         if !value.is_empty() {
             items = list(value).map_err(|own| (line, own))?;
             items = split(name, items).ok_or((line, "`|` で区切った項目が足りないか、多い"))?;
@@ -139,7 +144,11 @@ fn parse(text: &str) -> Result<Map<String, Value>, Bad> {
             while let Some((own, line)) =
                 lines.next_if(|(own, _)| own.trim_start().starts_with("- "))
             {
-                let own = own.trim_start()[2..].trim();
+                let depth = own.len() - own.trim_start().len();
+                if *first.get_or_insert(depth) != depth {
+                    return Err((line, "並びの字下げが、途中で変わっている。入れ子は書けない"));
+                }
+                let own = own[depth + 2..].trim();
                 let own = single(own).map_err(|own| (line, own))?;
                 let own = split(name, vec![own.into()]);
                 items.extend(own.ok_or((line, "`|` で区切った項目が足りないか、多い"))?);
@@ -301,6 +310,8 @@ mod tests {
             (file("works: [実装,, 改良]", ""), 2, "空の値"),
             (file("works: [\"実装\" 改良]", ""), 2, "途中で終わ"),
             (file("works: [実装] 改良", ""), 2, "途中で終わ"),
+            (file("cues:\n- 一\n  - 二", ""), 4, "字下げ"),
+            (file("cues:\n  - 一\n- 二", ""), 4, "字下げ"),
             (file("evidence:\n  - \"wp:a | 由来\"", ""), 3, "`|`"),
             (file("relations: [前提]", ""), 2, "`|`"),
             (file(title, "文\n## 本文"), 4, "見出しの前"),
@@ -314,7 +325,7 @@ mod tests {
         }
     }
 
-    /// CRLFでも、同じに読める。`"…"` の中は、JSONと同じ
+    /// CRLFでも、CRだけでも、同じに読める。`"…"` の中は、JSONと同じ
     #[test]
     fn the_same_content_is_read_whatever_the_line_ends() {
         let own = file(
@@ -330,6 +341,9 @@ mod tests {
         assert_eq!(read["basis"], json!(["wp:a#sec=| b"]));
         assert_eq!(read["evidence"][0]["excerpt"], "x | \ny");
         assert_eq!(read["body"], "  字下げ\n\n## 例外\n- 本文のうち");
-        assert_eq!(parse(&own.replace('\n', "\r\n")), Ok(read));
+        for end in ["\r\n", "\r"] {
+            assert_eq!(parse(&own.replace('\n', end)).as_ref(), Ok(&read));
+        }
+        assert_eq!(tidy("\r一\r\r\n二\r三\r"), "一\n\n二\n三");
     }
 }

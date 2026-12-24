@@ -214,6 +214,21 @@ impl Draft {
         items.into_iter().chain(parts).collect()
     }
 
+    /// 作業の種類の重なりと、件数の誤りのすべて
+    pub(crate) fn faults(&self) -> Vec<Reject> {
+        let works: BTreeSet<_> = self.works.iter().collect();
+        let bad = works.len() != self.works.len() || works.len() > WORKS;
+        let bad = bad.then(|| at(Place::Named("works"), Reason::BadWorks));
+        let parts = [
+            ("exceptions", self.exceptions.len()),
+            ("topics", self.topics.len()),
+            ("cues", self.cues.len()),
+        ];
+        let parts = parts.into_iter();
+        let parts = parts.filter_map(|(name, size)| too_many(name, size, PARTS));
+        bad.into_iter().chain(parts).collect()
+    }
+
     /// 中身を確かめる。足りない項目は、全部をまとめて返す
     pub fn checked(&self, request: &Request) -> Result<Knowledge, Reject> {
         self.checked_as(request.secret_checked)
@@ -228,14 +243,7 @@ impl Draft {
                 ..Reason::Lacking.into()
             });
         };
-        let works: BTreeSet<_> = self.works.iter().collect();
-        if works.len() != self.works.len() || works.len() > WORKS {
-            return Err(Reason::BadWorks.into());
-        }
-        let parts = [&self.exceptions, &self.topics, &self.cues];
-        if parts.iter().any(|own| own.len() > PARTS) {
-            return Err(Reason::TooManyItems.into());
-        }
+        first_of(self.faults())?;
         let some = |own: &String| (!own.trim().is_empty()).then(|| own.clone());
         let own = Knowledge {
             sort,
@@ -255,6 +263,22 @@ impl Draft {
         };
         own.try_map(|place, text| check(secret_checked, place, text))
     }
+}
+
+/// 場所の付いた、断った結果
+pub(crate) fn at(place: Place, reason: Reason) -> Reject {
+    let place = Some(place);
+    let own = reason.into();
+    Reject { place, ..own }
+}
+
+pub(crate) fn too_many(name: &'static str, size: usize, most: usize) -> Option<Reject> {
+    (size > most).then(|| at(Place::Named(name), Reason::TooManyItems))
+}
+
+/// 初めの誤りで断る
+fn first_of(all: Vec<Reject>) -> Result<(), Reject> {
+    all.into_iter().next().map_or(Ok(()), Err)
 }
 
 /// 一つの文章の、長さ、改行、秘密らしい文字列
@@ -339,19 +363,30 @@ pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, Reject> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or(Reason::NoKnowledge.into())
 }
 
-/// `place` は、`all` の何番目かから、断る文に出す場所を作る
-pub(crate) fn sources(all: &[Ref], place: fn(usize) -> Place) -> Result<Vec<Basis>, Reject> {
-    if all.len() > MOST {
-        return Err(Reason::TooManyItems.into());
-    }
-    let read = |(own, at): (&Ref, usize)| {
-        let of = |reason: Reason| Reject {
-            place: Some(place(at)),
-            ..reason.into()
-        };
-        own.basis().map_err(of)?.ok_or(of(Reason::SourceUnknown))
-    };
-    all.iter().zip(1..).map(read).collect()
+/// 元か根拠にする参照の、件数の誤りと、使えないもののすべて。`place` は、`all` の何番目かから、断る文に出す場所を
+/// 作る
+fn source_faults<'a>(
+    name: &'static str,
+    all: impl ExactSizeIterator<Item = &'a Ref>,
+    place: fn(usize) -> Place,
+) -> Vec<Reject> {
+    let many = too_many(name, all.len(), MOST);
+    let bad = all.zip(1..).filter_map(|(own, n)| match own.basis() {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(at(place(n), Reason::SourceUnknown)),
+        Err(reason) => Some(at(place(n), reason)),
+    });
+    many.into_iter().chain(bad).collect()
+}
+
+pub(crate) fn sources(
+    name: &'static str,
+    all: &[Ref],
+    place: fn(usize) -> Place,
+) -> Result<Vec<Basis>, Reject> {
+    first_of(source_faults(name, all.iter(), place))?;
+    let read = all.iter().map(|own| own.basis().ok().flatten());
+    Ok(read.flatten().collect())
 }
 
 fn write(
@@ -363,7 +398,7 @@ fn write(
     conversation: Option<Conversation>,
 ) -> Result<(Obj, Vec<Change>), Reject> {
     let content = own.draft.checked(request)?;
-    let mut basis = sources(&own.basis, Place::Basis)?;
+    let mut basis = sources("basis", &own.basis, Place::Basis)?;
     if !request.secret_checked {
         for (own, at) in own.basis.iter().zip(1..) {
             secrets::reference(own, Place::Basis(at))?;
@@ -371,7 +406,7 @@ fn write(
     }
     // 書き手が挙げたとは限らないので、場所は示さない
     let place = None;
-    let also = sources(&own.also, Place::Basis);
+    let also = sources("basis", &own.also, Place::Basis);
     basis.extend(also.map_err(|own| Reject { place, ..own })?);
     basis.extend(from.map(Basis::one));
     let new = New {
@@ -498,6 +533,30 @@ pub fn add_evidence(
     Ok(changes)
 }
 
+/// 挙げられた根拠の誤りのすべて。`held` は、今ある根拠
+pub(crate) fn evidence_faults(held: &[(Ulid, Ref, Proof)], new: &[NewEvidence]) -> Vec<Reject> {
+    let place = |n| Place::Part(Field::Reference, n);
+    let whole = |own: &NewEvidence| {
+        matches!(own.to, Ref::Git { path: None, .. })
+            && (own.depth == Depth::Checked || own.excerpt.is_some())
+    };
+    let held = held.iter();
+    let mut held: BTreeSet<_> = held.map(|(_, to, role)| (to.to_string(), *role)).collect();
+    let (mut wholes, mut again) = (Vec::new(), Vec::new());
+    for (own, n) in new.iter().zip(1..) {
+        if whole(own) {
+            wholes.push(at(place(n), Reason::WholeCommit));
+        }
+        if !held.insert((own.to.to_string(), own.role)) {
+            again.push(at(place(n), Reason::EvidenceRepeated));
+        }
+    }
+    let to = new.iter().map(|own| &own.to);
+    wholes.extend(source_faults("evidence", to, place));
+    wholes.extend(again);
+    wholes
+}
+
 /// 挙げられた根拠を確かめ、中の文章と、根拠の行を作る。`of` は、文章の持ち主
 pub(crate) fn evidence(
     ids: &mut dyn FnMut() -> Ulid,
@@ -507,28 +566,12 @@ pub(crate) fn evidence(
     new: &[NewEvidence],
     conversation: Conversation,
 ) -> Result<(Vec<Change>, Vec<Evidence>), Reject> {
+    first_of(evidence_faults(held, new))?;
     let to: Vec<Ref> = new.iter().map(|own| own.to.clone()).collect();
-    let whole = |own: &NewEvidence| matches!(own.to, Ref::Git { path: None, .. });
-    for (own, at) in new.iter().zip(1..) {
-        if whole(own) && (own.depth == Depth::Checked || own.excerpt.is_some()) {
-            return Err(Reject {
-                place: Some(Place::Part(Field::Reference, at)),
-                ..Reason::WholeCommit.into()
-            });
-        }
-    }
-    let to = sources(&to, |at| Place::Part(Field::Reference, at))?;
-    let held = held.iter();
-    let mut held: BTreeSet<_> = held.map(|(_, to, role)| (to.to_string(), *role)).collect();
+    let to = sources("evidence", &to, |n| Place::Part(Field::Reference, n))?;
     let (mut changes, mut all) = (Vec::new(), Vec::new());
     for ((own, basis), at) in new.iter().zip(to).zip(1..) {
         let place = Place::Part(Field::Reference, at);
-        if !held.insert((own.to.to_string(), own.role)) {
-            return Err(Reject {
-                place: Some(place),
-                ..Reason::EvidenceRepeated.into()
-            });
-        }
         if !secret_checked {
             secrets::reference(&own.to, place)?;
         }
@@ -609,6 +652,22 @@ pub(crate) fn reason(
     Ok((id, own.into_iter().flatten().collect()))
 }
 
+/// 足す関係の誤りのすべて。`of` は、関係を持つ知識。`held` は、今ある関係
+pub(crate) fn relation_faults(
+    of: Ulid,
+    held: &[(Ulid, Relation, Obj)],
+    new: &[(Relation, Obj)],
+) -> Vec<Reject> {
+    let mut held: BTreeSet<_> = held.iter().map(|(_, kind, to)| (*kind, to.id())).collect();
+    let bad = new.iter().zip(1..).filter(|((kind, to), _)| {
+        let own = to.kind() != Kind::Knowledge || to.id() == of;
+        own || !held.insert((*kind, to.id()))
+    });
+    let bad = bad.map(|(_, n)| at(Place::Relation(n), Reason::BadRelation));
+    let many = too_many("relations", new.len(), MOST);
+    many.into_iter().chain(bad).collect()
+}
+
 /// 関係を足す。相手は、版まで決める。`of` と `now` は [`add_evidence`] と同じ
 pub fn relate(
     ids: &mut dyn FnMut() -> Ulid,
@@ -616,20 +675,10 @@ pub fn relate(
     now: Option<&Current>,
     new: &[(Relation, Obj)],
 ) -> Result<Vec<Change>, Reject> {
-    if new.len() > MOST {
-        return Err(Reason::TooManyItems.into());
-    }
-    let held = now.into_iter().flat_map(|own| &own.relations);
-    let mut held: BTreeSet<_> = held.map(|(_, kind, to)| (*kind, to.id())).collect();
+    let held = now.map_or(&[][..], |own| &own.relations);
+    first_of(relation_faults(of.id(), held, new))?;
     let mut changes = Vec::new();
-    for ((kind, to), at) in new.iter().zip(1..) {
-        let own = to.kind() != Kind::Knowledge || to.id() == of.id();
-        if own || !held.insert((*kind, to.id())) {
-            return Err(Reject {
-                place: Some(Place::Relation(at)),
-                ..Reason::BadRelation.into()
-            });
-        }
+    for (kind, to) in new {
         changes.push(Change::Relate {
             id: ids(),
             knowledge: of.id(),
