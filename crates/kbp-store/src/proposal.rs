@@ -84,15 +84,18 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
         return Ok(None);
     };
     let whole = whole(view.tx, own)?.ok_or_else(broken)?;
-    let sql = "SELECT author_kind, author_id, source, restores FROM proposal_versions
+    let sql = "SELECT author_kind, author_id, source, restores, target, base FROM proposal_versions
                JOIN operations USING (op_id) WHERE id = ?1 ORDER BY version";
     let mut found = view.tx.prepare_cached(sql)?;
     let mut rows = found.query([own.to_string()])?;
-    let (mut authors, mut last, mut restores) = (Vec::new(), None, false);
+    let (mut authors, mut last, mut restores) = (Vec::new(), None, None);
     while let Some(row) = rows.next()? {
         authors.push(read_by(&row.get::<_, String>(0)?, id(row, 1)?).ok_or_else(broken)?);
         last = source(view.tx, row, 2)?;
-        restores = row.get(3)?;
+        restores = match row.get(3)? {
+            true => Some(knowledge::object(id(row, 4)?, row.get(5)?)?),
+            false => None,
+        };
     }
     Ok(Some(Current {
         version,

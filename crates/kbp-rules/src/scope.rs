@@ -369,6 +369,11 @@ fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, V
     changes.push(Change::Refs { obj, role, all });
     let basis = [own.obj].into_iter().chain(own.roots.iter().copied());
     let basis = basis.chain(cause.reason.map(|own| Obj::text(own.0)));
+    // 理由に参照を書くので、変更案の値にも合わせる（KBP-11）
+    let basis = basis.chain(match own.how {
+        How::Adopted(of) | How::Returned(of) => Some(of),
+        How::Direct | How::Derived => None,
+    });
     let new = New {
         own: first(),
         conversation: Conversation::NoFile,

@@ -318,7 +318,7 @@ fn judged<'a>(
         ActorKind::Person if !caller.is_person_itself() => Some(Reason::JudgeAsPerson),
         ActorKind::Person => None,
         // 伏せたことに本人が気づかないまま、終わりにできないようにする。代わりにも記録できない
-        ActorKind::Agent if now.restores && to != State::Accepted => {
+        ActorKind::Agent if now.restores.is_some() && to != State::Accepted => {
             Some(Reason::RestoringNeedsPerson)
         }
         // 判断したのは人なので、エージェントの決まりは当てない
@@ -330,6 +330,10 @@ fn judged<'a>(
         ActorKind::Agent => None,
     });
     match reason {
+        // 採用を断るときと同じに、対象の知識を示す
+        Some(reason @ Reason::RestoringNeedsPerson) => {
+            Err(refused(reason, now.restores.into_iter().collect()))
+        }
         Some(reason) => Err(refused(reason, [of].into())),
         None => Ok((of, now, by_author)),
     }
@@ -585,7 +589,7 @@ pub fn unsaved(made: &Outcome, request: &Request, caller: &Caller) -> Option<(Cu
         authors: [saved.author].into(),
         source: request.source.clone(),
         readable: ai.readable_by(&caller.named.reader),
-        restores: false,
+        restores: None,
     };
     Some((now, saved))
 }

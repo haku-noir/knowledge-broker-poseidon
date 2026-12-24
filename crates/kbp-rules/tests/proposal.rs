@@ -494,7 +494,7 @@ fn last(state: State, readable: bool) -> Revised {
         authors: vec![By::Name(id(50)), By::Wmh(id(60))],
         source: None,
         readable,
-        restores: false,
+        restores: None,
     };
     Revised {
         id: id(40),

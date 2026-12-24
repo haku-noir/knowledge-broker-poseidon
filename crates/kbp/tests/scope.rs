@@ -367,22 +367,29 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
     let judge = [&*plan, "--expect", "1", "--reason", "不要"];
     let fix = json!({"action": "scope", "target": k, "reason": "狭める", "external": "public"})
         .to_string();
-    // 利用者の判断としても記録できない
+    // 利用者の判断としても記録できない。断る返事には、採用と同じに、対象の知識を示す
+    let file = place.path("ai.jsonl");
+    let line = "{\"ai\": {\"all\": \"allow\", \"except\": {}}}\n";
+    fs::write(&file, line).unwrap();
+    let hider = hider.set("KBP_AI", &format!("@{file}"));
+    let wanted = json!({"rule": "KBP-7", "refs": [k], "missing": [], "next": ["inbox"]});
+    let told = |error: &Value| {
+        for (name, own) in wanted.as_object().unwrap() {
+            assert_eq!(&error[name], own, "{error}");
+        }
+    };
     for op in ["accept", "return", "reject"].map(|own| format!("proposal {own}")) {
         let given = if op.ends_with("accept") { 3 } else { 5 };
         let args = [&judge[..given], &PROXY].concat();
         let error = hider.refused(&op, &args, None, "needs_person");
-        assert_eq!(
-            (&error["rule"], &error["next"]),
-            (&json!("KBP-7"), &json!(["inbox"]))
-        );
+        told(&error);
     }
+    assert_eq!(fs::read_to_string(&file).unwrap(), line);
     for who in [&hider, &agent(&place, AGENT)] {
         who.refused("proposal accept", &judge[..3], None, "needs_person");
-        let error = who.refused("proposal return", &judge, None, "needs_person");
-        assert_eq!(error["next"], json!(["inbox"]));
-        who.refused("proposal reject", &judge, None, "needs_person");
-        who.refused("proposal revise", &[&plan], Some(&fix), "needs_person");
+        told(&who.refused("proposal return", &judge, None, "needs_person"));
+        told(&who.refused("proposal reject", &judge, None, "needs_person"));
+        told(&who.refused("proposal revise", &[&plan], Some(&fix), "needs_person"));
         who.refused("proposal withdraw", &[&plan], None, "blocked");
     }
     person.refused(
@@ -722,4 +729,42 @@ fn kbp_7_a_cancelled_adoption_asks_about_what_was_hidden_since() {
         let done = accept(&place, &ask, "1");
         assert_eq!(done["data"]["items"][1]["ai"], agy);
     }
+}
+
+/// KBP-11。「元に戻す」変更案の理由には、判断した変更案の参照を書くので、その変更案を送れない相手には、知識を送れても返さない。
+/// 本文の元には、対象の知識だけを示す
+#[test]
+fn kbp_11_a_reason_naming_a_closed_proposal_is_closed_too() {
+    let place = place();
+    let own = agent(&place, AGENT);
+    let k = version(&place, None, "元", Impact::High);
+    let file = place.path("ai.jsonl");
+    let line = "{\"ai\": {\"all\": \"allow\", \"except\": {\"codex\": \"deny\"}}}\n";
+    fs::write(&file, line).unwrap();
+    let talking = own.clone().set("KBP_AI", &format!("@{file}"));
+    let plan = propose(&talking, "retire", "", json!({"target": k}));
+    let args = [&[&*plan, "--expect", "1"][..], &PROXY].concat();
+    own.ok("proposal accept", &args, None);
+    hide(&own, &k, &["--ai", "allow,agy=deny"]);
+    let shown = own.ok("proposal show", &[&plan], None);
+    let record = &shown["data"]["decisions"][0]["record"];
+    let input = json!({"items": [{"record": record, "action": "cancel", "reason": "まだ"}]});
+    let input = input.to_string();
+    let ask = asked(&place.with(&[]).ok("review", &PERSON, Some(&input))).unwrap();
+
+    let codex = own.clone().set("KBP_FOR", "ai:codex");
+    codex.ok("show", &[&k], None);
+    codex.refused("proposal show", &[&ask], None, "withheld");
+    assert!(
+        !codex
+            .ok("links", &[&k], None)
+            .to_string()
+            .contains(bare(&plan))
+    );
+    let shown = own.ok("proposal show", &[&ask], None)["data"].take();
+    assert!(shown["reason"].as_str().unwrap().contains(&*plan));
+    let both = except("allow", &[("agy", "deny"), ("codex", "deny")]);
+    assert_eq!(shown["ai"], both);
+    let basis = shown["basis"].as_array().unwrap();
+    assert_eq!((basis.len(), &basis[0]["ref"]), (1, &json!(k)));
 }
