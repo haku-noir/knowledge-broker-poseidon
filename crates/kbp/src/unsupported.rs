@@ -2,7 +2,7 @@
 
 use crate::refusal::Refusal;
 
-const OPERATIONS: &[&str] = &[
+pub const OPERATIONS: &[&str] = &[
     "search",
     "match",
     "open",

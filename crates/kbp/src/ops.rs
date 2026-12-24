@@ -32,6 +32,8 @@ pub enum Run {
 
 pub struct Operation {
     pub name: &'static str,
+    /// `--help` に出す、1行の説明
+    pub about: &'static str,
     pub run: Run,
     /// `--input` でなく、引数でも渡せる項目。値は文字
     pub texts: &'static [&'static str],
@@ -48,6 +50,7 @@ pub struct Operation {
 /// 何も渡せない操作
 const PLAIN: Operation = Operation {
     name: "",
+    about: "",
     run: Run::Version,
     texts: &[],
     lists: &[],
@@ -72,33 +75,39 @@ const MATERIAL: &[&str] = &[
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         name: "version",
+        about: "KBP、約束、DBの形の版を示す",
         ..PLAIN
     },
     Operation {
         name: "init",
+        about: "データの置き場所を決め、最初の人を作る",
         run: Run::Change(init),
         texts: &["admin", "automation", "admin_name"],
         ..PLAIN
     },
     Operation {
         name: "actor add",
+        about: "担当を足す。人だけができる",
         run: Run::Change(actor_add),
         texts: &["name", "kind", "actor"],
         ..PLAIN
     },
     Operation {
         name: "actor link",
+        about: "名前だけの担当を、同じ人のWMHのActorに結ぶ。人だけができる",
         run: Run::Change(actor_link),
         texts: &["name", "actor", "automation"],
         ..PLAIN
     },
     Operation {
         name: "actor list",
+        about: "担当を並べる",
         run: Run::Read(actor_list),
         ..PLAIN
     },
     Operation {
         name: "capture",
+        about: "気づきを投入する",
         run: Run::Change(capture::capture),
         texts: &["body", "ai", "external"],
         lists: &["refs", "basis"],
@@ -106,6 +115,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "source add",
+        about: "資料、道具、スキルを台帳に載せる",
         run: Run::Change(source::add),
         texts: MATERIAL,
         flags: &["own"],
@@ -113,6 +123,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "source version",
+        about: "資料の、新しい版を作る。項目は、全部を渡し直す",
         run: Run::Change(source::version),
         texts: MATERIAL,
         flags: &["own"],
@@ -121,6 +132,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "source list",
+        about: "台帳の今の版を並べる",
         run: Run::Read(source::list),
         texts: &["class", "limit", "after"],
         flags: &["show_restricted"],
@@ -128,12 +140,14 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal template",
+        about: "変更案のひな形を返す",
         run: Run::Read(proposal::template),
         texts: &["target", "action"],
         ..PLAIN
     },
     Operation {
         name: "proposal list",
+        about: "変更案を並べる。省くと、確認待ちと差し戻し",
         run: Run::Read(proposal::list),
         texts: &["state", "action", "limit", "after"],
         flags: &["show_restricted"],
@@ -141,6 +155,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal check",
+        about: "変更案を検査する。何も保存しない",
         run: Run::Read(proposal::check),
         texts: &["file", "input"],
         flags: &["secret_checked", "show_restricted"],
@@ -148,6 +163,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal add",
+        about: "変更案を出す",
         run: Run::Change(proposal::add),
         texts: &["file"],
         flags: &["show_restricted"],
@@ -155,6 +171,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal revise",
+        about: "変更案を直した、新しい版を作る",
         run: Run::Change(proposal::revise),
         texts: &["file"],
         flags: &["show_restricted"],
@@ -163,6 +180,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal withdraw",
+        about: "変更案を取り下げる",
         run: Run::Change(proposal::withdraw),
         texts: &["reason"],
         target: Some(proposal::REVISED),
@@ -170,6 +188,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "resolve",
+        about: "参照の、題と今の状態を返す",
         run: Run::Read(read::resolve),
         target: Some(read::REFS),
         many: true,
@@ -177,6 +196,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "show",
+        about: "参照の、中身の全体を返す",
         run: Run::Read(read::show),
         target: Some(read::REFS),
         many: true,
@@ -184,6 +204,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "links",
+        about: "参照を、本文の元、発端、根拠にしているものを返す",
         run: Run::Read(read::links),
         flags: &["same_version", "show_restricted"],
         target: Some(read::REFS),
@@ -192,29 +213,34 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "export",
+        about: "全部の表を、新しいファイルに書き出す。人だけができる",
         run: Run::Change(backup::export),
         texts: &["to"],
         ..PLAIN
     },
     Operation {
         name: "backup create",
+        about: "控えを作る",
         run: Run::Change(backup::create),
         texts: &["to"],
         ..PLAIN
     },
     Operation {
         name: "backup list",
+        about: "控えを並べる",
         run: Run::Read(backup::list),
         ..PLAIN
     },
     Operation {
         name: "backup verify",
+        about: "控えが壊れていないかを確かめる",
         run: Run::Read(backup::verify),
         target: Some(backup::ID),
         ..PLAIN
     },
     Operation {
         name: "backup restore",
+        about: "控えから戻す。人だけができる",
         run: Run::Restore(backup::restore),
         texts: &["backup", "place"],
         flags: &["accept_loss"],

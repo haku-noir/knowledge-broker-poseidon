@@ -33,6 +33,7 @@ kbp backup restore --as "name:<自分の名前>" --for human --backup <控えの
 kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対パス>
 ```
 
+- `kbp --help` で操作の一覧を、`kbp <操作> --help` で、その操作の指定を示します。
 - `init` は、データの置き場所を決め、最初の人を作ります。置き場所は、`--data`、環境変数 `KBP_DATA`、設定ファイル `cosmos.toml`、OSごとの決まった場所の順に見ます。`cosmos.toml` がなければ、作って場所を書きます。
 - `--kind` は `person`、`agent`、`automation` のどれかです。
 - `capture` は、本文、挙げる参照（`--refs`）、本文を書く元にした参照（`--basis`）、どのAIに送ってよいか（`--ai allow,codex=deny` の形）を受けます。`--basis` に挙げたものと、環境変数 `KBP_AI` で渡された会話の値より、緩い値にはなりません。元に挙げられるのは、今は、ほかの投入、資料、知識、変更案です。投入のほかは、`kbp:source/<ID>@2` のように、版まで書きます。

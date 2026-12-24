@@ -11,7 +11,7 @@ use crate::reply::SPACE;
 use crate::unsupported;
 
 /// どの操作の前後にも書ける指定
-const GLOBAL: [&str; 2] = ["json", "space"];
+pub const GLOBAL: [&str; 2] = ["json", "space"];
 /// 読む操作の指定
 const READ: [&str; 3] = ["data", "as", "for"];
 /// 値を取る、変更の操作の指定
@@ -139,19 +139,34 @@ fn command() -> Command {
     root
 }
 
+/// 操作によらない指定。どの操作にもあるもの（[`GLOBAL`]）は除く
+pub fn common(operation: &Operation) -> impl Iterator<Item = &'static str> + use<> {
+    let (options, switches): (&[&str], &[&str]) = match operation.run {
+        Run::Version => (&[], &[]),
+        Run::Read(_) => (&READ, &[]),
+        Run::Change(_) | Run::Restore(_) => (&CHANGE, &[DRY_RUN, SECRET_CHECKED]),
+    };
+    options.iter().chain(switches).copied()
+}
+
+/// 値を取らない指定か。`name` は、書かれたままの名前
+pub fn is_switch(name: &str) -> bool {
+    let mut flags = OPERATIONS.iter().flat_map(|own| own.flags);
+    ["json", "help", DRY_RUN, SECRET_CHECKED].contains(&name) || flags.any(|own| long(own) == name)
+}
+
 fn switch(name: &'static str) -> Arg {
     Arg::new(name).long(name).action(ArgAction::SetTrue)
 }
 
 fn leaf(name: &'static str, operation: &Operation) -> Command {
     let own = Command::new(name).disable_help_flag(true);
-    let options: &[&'static str] = match operation.run {
-        Run::Version => return own,
-        Run::Read(_) => &READ,
-        Run::Change(_) | Run::Restore(_) => &CHANGE,
-    };
-    let options = options.iter().chain(operation.texts);
-    let own = own.args(options.map(|name| Arg::new(*name).long(long(name))));
+    let own = own.args(common(operation).map(|name| match is_switch(name) {
+        true => switch(name),
+        false => Arg::new(name).long(name),
+    }));
+    let texts = operation.texts.iter();
+    let own = own.args(texts.map(|name| Arg::new(*name).long(long(name))));
     let lists = operation.lists.iter();
     let own = own.args(lists.map(|name| {
         let own = Arg::new(*name).long(long(name));
@@ -163,18 +178,14 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
             .iter()
             .map(|name| switch(name).long(long(name))),
     );
-    let own = own.args(operation.target.map(|name| {
+    own.args(operation.target.map(|name| {
         let most = if operation.many { usize::MAX } else { 1 };
         Arg::new(name).required(true).num_args(1..=most)
-    }));
-    match operation.run {
-        Run::Change(_) | Run::Restore(_) => own.args([DRY_RUN, SECRET_CHECKED].map(switch)),
-        _ => own,
-    }
+    }))
 }
 
 /// 項目の名前を、指定の名前にする
-fn long(name: &str) -> String {
+pub fn long(name: &str) -> String {
     name.replace('_', "-")
 }
 

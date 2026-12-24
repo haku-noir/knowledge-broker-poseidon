@@ -31,6 +31,8 @@ kbp backup restore --as "name:<your name>" --for human --backup <backup id> --dr
 kbp export --as "name:<your name>" --to <absolute path of a new file>
 ```
 
+`kbp --help` lists the operations, and `kbp <operation> --help` shows the options of one (in Japanese).
+
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 
 `proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title and state of one. Showing its full content, accepting and rejecting are not there yet.

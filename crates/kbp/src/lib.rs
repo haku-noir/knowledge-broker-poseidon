@@ -13,6 +13,7 @@ mod refusal;
 mod reply;
 mod stamp;
 mod unsupported;
+mod usage;
 mod value_file;
 
 use std::ffi::OsString;
@@ -28,6 +29,11 @@ const EXIT_INTERNAL: u8 = 4;
 /// 引数と環境変数のとおりに、一つの操作を行う
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // 領域も `--json` も見ない（約束の1章）
+    if let Some(text) = usage::asked(&args) {
+        let written = writeln!(std::io::stdout(), "{text}");
+        return ExitCode::from(if written.is_ok() { 0 } else { EXIT_INTERNAL });
+    }
     // 引数の解釈に失敗しても、`--json` があれば約束の形で返す
     let as_json = args.iter().any(|a| a == "--json");
     let call = Call::new(&args);

@@ -75,6 +75,94 @@ fn bad_arguments_are_refused_with_the_space_when_it_is_known() {
     other.ok("version", &["--space", "main"], None);
 }
 
+/// 約束1章。位置で渡すものと指定は、どちらが先でも、間に挟んでも、同じに読む
+#[test]
+fn positions_and_options_come_in_any_order() {
+    let place = place();
+    let (own, me) = (place.with(&[]), me());
+    let made = own.ok("backup create", &["--as", &me], None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap();
+    let [a, b] = ["一つ目", "二つ目"].map(|body| {
+        let made = own.ok("capture", &["--as", &me, "--body", body], None);
+        let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+        made.to_owned()
+    });
+    for (op, orders) in [
+        (
+            "resolve",
+            vec![
+                vec![&*a, &b, "--for", "human", "--as", &me],
+                vec!["--for", "human", "--as", &me, &a, &b],
+                vec!["--for", "human", &a, &b, "--as", &me],
+                vec![&a, "--for", "human", &b, "--as", &me],
+            ],
+        ),
+        (
+            "links",
+            vec![vec![&*a, "--same-version"], vec!["--same-version", &a]],
+        ),
+        (
+            "backup verify",
+            vec![vec![backup, "--for", "ai"], vec!["--for", "ai", backup]],
+        ),
+    ] {
+        let all: Vec<_> = orders.iter().map(|args| own.ok(op, args, None)).collect();
+        assert!(all.iter().all(|got| *got == all[0]), "{op}: {all:?}");
+    }
+    let none = "kbp:proposal/01QAP8QZ00YYPN7BZNJT28ZW04@1";
+    for args in [[none, "--as", &me], ["--as", &me, none]] {
+        own.refused("proposal withdraw", &args, None, "not_found");
+    }
+}
+
+/// 約束1章。`--help` は、`--json` があっても、領域もDBもWMHもなくても、人向けの使い方を返す
+#[test]
+fn help_is_for_people_and_needs_nothing() {
+    let place = Place::new();
+    let help = |args: &[&str]| {
+        let out = place.with(&[("KBP_SPACE", "使えない名前")]).run(args, None);
+        assert_eq!((out.code, &*out.stderr), (0, ""), "{args:?}");
+        out.stdout
+    };
+    let whole = help(&["--help"]);
+    for part in [
+        "kbp version",
+        "kbp capture",
+        "kbp backup restore",
+        "まだ扱えない",
+        "proposal accept",
+    ] {
+        assert!(whole.contains(part), "{part}\n{whole}");
+    }
+    // 約束の操作は、どれも出る
+    for own in contract("kbp-io/ops.json")["ops"].as_array().unwrap() {
+        assert!(whole.contains(own["op"].as_str().unwrap()), "{own}");
+    }
+    assert_eq!(help(&["--json", "--help"]), whole);
+    assert_eq!(help(&[SECRET, "--help"]), whole);
+
+    let capture = help(&["capture", "--help"]);
+    for part in ["--body", "--basis", "--source", "--dry-run", "--input"] {
+        assert!(capture.contains(part), "{part}\n{capture}");
+    }
+    assert!(!capture.contains("--accept-loss"));
+    for args in [
+        &["capture", "--json", "--help"][..],
+        &["--space", "main", "capture", "--help"],
+        &["capture", "--body", SECRET, "--help"],
+        &["capture", "--dry-run", SECRET, "--help", "--bogus"],
+    ] {
+        assert_eq!(help(args), capture, "{args:?}");
+    }
+    assert!(help(&["resolve", "--help"]).contains("kbp resolve <参照>..."));
+    assert!(help(&["proposal", "accept", "--help"]).contains("まだ扱えない"));
+    let group = help(&["proposal", "--help"]);
+    assert!(group.contains("kbp proposal add") && group.contains("proposal accept"));
+    assert!(!group.contains("kbp capture"));
+    // 何も作らない
+    assert!(!place.root_of("LOCALAPPDATA").exists() && !place.root_of("APPDATA").exists());
+}
+
 #[test]
 fn every_other_operation_of_the_contract_is_unsupported() {
     let place = Place::new();
