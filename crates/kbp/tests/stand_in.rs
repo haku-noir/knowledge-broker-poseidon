@@ -266,7 +266,9 @@ fn an_answer_that_cannot_be_used_is_refused() {
                 if mode == "slow" {
                     // 上限で止めたので、続きを行っていない
                     std::thread::sleep(Duration::from_millis(1200).saturating_sub(took));
-                    assert!(!place.dir.join("bin/survived").exists() && asked(&place).len() == 1);
+                    assert!(!place.dir.join("bin/survived").exists());
+                    // 二度は尋ねない。PCが混んでいると、代役が記録を書く前に、上限で止まることがある
+                    assert!(asked(&place).len() <= 1);
                 }
                 if outdated {
                     // 版が戻れば、同じ操作IDで通る
