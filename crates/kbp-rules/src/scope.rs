@@ -1,16 +1,22 @@
 //! 公開範囲を変える操作と、緩める変更案の値（`docs/detail.md` の11章の `visibility` と、4章）。
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::actors::Caller;
-use crate::change::{Change, Field, Outcome, Request, State};
+use crate::actors::{ActorKind, By, Caller};
+use crate::change::{Change, Field, Item, Outcome, Request, State};
 use crate::decision::{item, told};
 use crate::ids::Ulid;
+use crate::knowledge::{Draft, Impact, first, text};
+use crate::mark::Mark;
 use crate::objects::{Kind, Obj};
-use crate::proposal::Check;
+use crate::proposal::{Action, Check, Proposal, Version};
 use crate::reason::{Reason, Reject};
 use crate::visibility::{Ai, Conversation, External, Scope};
+use crate::written::{Basis, New};
 
 /// 渡された値。省いた所は、今の値のままにする
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +40,8 @@ pub struct Loosening {
     pub wanted: Wanted,
     /// 書いたときの、対象の値。まだ保存していなければ `None`
     pub written: Option<Scope>,
+    /// KBPが作った、「元に戻す」もの
+    pub restores: bool,
 }
 
 impl Loosening {
@@ -137,4 +145,164 @@ pub fn set(
         items: heads.map(|own| item(own.head, own.state)).collect(),
         ..Outcome::default()
     })
+}
+
+/// 値が厳しくなる、有効な知識の今の版
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub obj: Obj,
+    pub title: String,
+    pub impact: Impact,
+    pub before: Scope,
+    pub after: Scope,
+    /// 直に変えたか
+    pub direct: bool,
+    /// この知識が直接か間接に元にしたもののうち、直に変わったもの
+    pub roots: Vec<Obj>,
+}
+
+/// 厳しくした操作
+pub struct Cause<'a> {
+    /// 「元に戻す」変更案の作成者。WMHを読む自動処理の担当か、いなければ操作した人
+    pub author: By,
+    pub by: ActorKind,
+    /// 人が本人として行ったか。直に指した知識では、戻すかを本人に尋ねない
+    pub itself: bool,
+    /// 渡された理由の、文章のIDと中身
+    pub reason: Option<(Ulid, &'a str)>,
+}
+
+/// 理由に並べる、きっかけの参照の数
+const NAMED: usize = 3;
+/// 変更案の理由の、字数の上限
+const LONGEST: usize = 1000;
+
+/// 伝わって厳しくなった知識に付ける印と、伏せられた、影響が「大」の知識を「元に戻す」変更案。[`Change::Tighten`] か
+/// 読み直しと、一つの取引で当てる。返事に出すものは、作った変更案
+pub fn hidden(ids: &mut dyn FnMut() -> Ulid, all: &[Hit], cause: &Cause) -> Outcome {
+    let mut outcome = Outcome::default();
+    for own in all {
+        if !own.direct {
+            outcome.changes.push(Change::Mark {
+                knowledge: own.obj.id(),
+                kind: Mark::Scope,
+                cause: Some(&own.roots[..]).and_then(|own| match own {
+                    [one] if named(one) => Some(*one),
+                    _ => None,
+                }),
+                reason: None,
+            });
+        }
+        // `external` だけが厳しくなったときは、尋ねない
+        let denied = own.after.denied_since(&own.before).ai != Scope::OPEN.ai;
+        if own.impact == Impact::High && denied && !(own.direct && cause.itself) {
+            let (made, changes) = restoring(ids, own, cause);
+            outcome.changes.extend(changes);
+            outcome.items.push(Item {
+                made: true,
+                ..item(made, State::Open)
+            });
+        }
+    }
+    outcome
+}
+
+/// 参照として示せるか。文章と、取り込んだ文書の、中だけのIDは示さない
+fn named(own: &Obj) -> bool {
+    !matches!(own.kind(), Kind::Text | Kind::Document)
+}
+
+/// なぜ伏せられたか。直に伏せたなら、渡された理由だけ
+fn why(own: &Hit, given: &str) -> String {
+    let mut told = String::new();
+    if !own.direct {
+        let shown = own.roots.iter().filter(|own| named(own)).take(NAMED);
+        let shown: Vec<String> = shown.map(ToString::to_string).collect();
+        let rest = own.roots.len() - shown.len();
+        let more = match (shown.is_empty(), rest) {
+            (_, 0) => String::new(),
+            (true, _) => format!("{rest}件の資料"),
+            (false, _) => format!("、ほか{rest}件"),
+        };
+        told = format!("元にした {}{more} が厳しくなった", shown.join("、"));
+    }
+    told += match (given.is_empty(), own.direct) {
+        (true, true) => "理由を書かずに、AIに送らない設定にされた",
+        (true, false) => "",
+        (false, true) => given,
+        (false, false) => return cut(told + "。理由：" + given),
+    };
+    cut(told)
+}
+
+fn cut(own: String) -> String {
+    match own.chars().count() > LONGEST {
+        true => own.chars().take(LONGEST - 1).chain(['…']).collect(),
+        false => own,
+    }
+}
+
+/// 厳しくなる前の値に戻す変更案。値は、厳しくなった後の知識、きっかけのすべて、渡された理由のどれよりも緩くない
+fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, Vec<Change>) {
+    // 第1版なので、番号は必ず合う
+    let id = ids();
+    let obj = Obj::new(Kind::Proposal, id, Some(1)).unwrap_or(Obj::entry(id));
+    let about = match cause.by {
+        ActorKind::Agent => "エージェントが伏せた知識を、元に戻すか",
+        _ => "伏せられた知識を、元に戻すか",
+    };
+    let reason = why(own, cause.reason.map_or("", |own| own.1));
+    let (mut changes, mut texts) = (Vec::new(), Vec::new());
+    for (field, body) in [
+        (Field::Title, own.title.clone()),
+        (Field::About, about.into()),
+        (Field::Reason, reason.clone()),
+    ] {
+        let id = ids();
+        changes.push(text(id, obj, field, body));
+        texts.push((field, 1, id));
+    }
+    changes.push(Change::Proposal {
+        own: Box::new(Version {
+            obj,
+            own: Proposal {
+                action: Action::Scope,
+                draft: Draft::default(),
+                about: about.into(),
+                reason,
+                target: Some(own.obj),
+                replaces: Vec::new(),
+                replaced_by: None,
+                basis: Vec::new(),
+                evidence: Vec::new(),
+                cancel: Vec::new(),
+                relations: Vec::new(),
+                remove: Vec::new(),
+                show: Vec::new(),
+                hide: Vec::new(),
+                scope: Loosening {
+                    wanted: Wanted {
+                        ai: Some(own.before.ai.clone()),
+                        external: Some(own.before.external),
+                    },
+                    written: Some(own.after.clone()),
+                    restores: true,
+                },
+            },
+            texts,
+            evidence: Vec::new(),
+            cancel: Vec::new(),
+            author: cause.author,
+        }),
+        state: State::Open,
+    });
+    let basis = [own.obj].into_iter().chain(own.roots.iter().copied());
+    let basis = basis.chain(cause.reason.map(|own| Obj::text(own.0)));
+    let new = New {
+        own: first(),
+        conversation: Conversation::NoFile,
+        basis: basis.map(Basis::one).collect(),
+    };
+    changes.push(Change::Create([(obj, new)].into()));
+    (obj, changes)
 }

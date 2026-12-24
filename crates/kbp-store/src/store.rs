@@ -1,6 +1,6 @@
 //! DBの場所と、作り方、開き方。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
+use kbp_rules::change::{Change, EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
@@ -19,9 +19,9 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Edge};
 use kbp_rules::reason::Reason;
 use kbp_rules::review::Recorded;
-use kbp_rules::scope::Pointed;
+use kbp_rules::scope::{self, Cause, Pointed};
 use kbp_rules::setup::First;
-use kbp_rules::visibility::{Ledger, Scope};
+use kbp_rules::visibility::{Event, Ledger, Scope};
 use kbp_rules::written::{Basis, New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -111,6 +111,38 @@ impl Now<'_> {
         version: Option<u64>,
     ) -> Result<Option<Pointed>, StoreError> {
         crate::visible::pointed(self.tx, kind, id, version)
+    }
+
+    /// 公開範囲を変える操作の結果に、伝わって厳しくなる知識の見直しの印と、「元に戻す」変更案を足す。`why` は、渡された理由
+    pub fn with_hidden(
+        &self,
+        ids: &mut dyn FnMut() -> Ulid,
+        mut done: Outcome,
+        why: &str,
+    ) -> Result<Outcome, StoreError> {
+        let Some(Change::Tighten { to, reason }) = done.changes.last() else {
+            return Ok(done);
+        };
+        let mut direct = BTreeSet::new();
+        for (obj, to) in to {
+            let now = scopes::value(self.tx, *obj)?;
+            let changed = now.is_some_and(|now| now.combine(to) != now);
+            direct.extend(changed.then_some(*obj));
+        }
+        let events = direct
+            .iter()
+            .map(|own| Event::Tighten(*own, to[own].clone()));
+        let hits = crate::visible::hits(self.tx, events.collect(), &direct)?;
+        let cause = Cause {
+            author: self.actors.automation.map_or(self.caller.by, By::Wmh),
+            by: self.caller.kind,
+            itself: self.caller.is_person_itself(),
+            reason: reason.map(|id| (id, why)),
+        };
+        let more = scope::hidden(ids, &hits, &cause);
+        done.changes.extend(more.changes);
+        done.items.extend(more.items);
+        Ok(done)
     }
 
     /// 今ある前提、一般化、置き換え

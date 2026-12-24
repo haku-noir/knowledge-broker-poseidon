@@ -121,7 +121,7 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
                 })?,
                 external: named(own, "external", External::from_name)?,
             },
-            written: None,
+            ..Loosening::default()
         },
     };
     fields.finish()?;
@@ -514,7 +514,7 @@ fn save(
         let seen = view.seen(own)?;
         let (caller, ids) = (&now.caller, &mut || ids.next());
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
-        let made = proposal::write(ids, &request, caller.by, own, last, &seen, talk, known)?;
+        let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
         let new = decision::unsaved(&made, &request, caller).filter(|_| accept);
         let Some((state, saved)) = new else {
             return Ok(made);

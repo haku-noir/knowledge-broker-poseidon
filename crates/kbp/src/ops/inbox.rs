@@ -36,6 +36,7 @@ pub fn inbox(call: &Call) -> Result<Reply, Refusal> {
 fn proposal(own: Awaited, actors: &Actors) -> Value {
     let action = own.plan.head.action;
     let why = match (own.plan.why, action) {
+        (Some(Why::HiddenHighImpact), _) => "影響が「大」の知識が、AIに送らない設定に変わったため",
         (Some(Why::Loosen), _) => "公開範囲を緩めるため",
         (Some(Why::Conflict), _) => "矛盾を、新しい根拠なしに決着させるため",
         (_, Action::Retire) => "影響が「大」の知識を廃止するため",

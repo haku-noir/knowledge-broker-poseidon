@@ -224,7 +224,7 @@ impl Caller {
     }
 
     /// 人が、本人として判断しているか。`--for human` まで要る
-    pub(crate) fn is_person_itself(&self) -> bool {
+    pub fn is_person_itself(&self) -> bool {
         self.named.reader == Reader::Human && self.person().is_ok()
     }
 

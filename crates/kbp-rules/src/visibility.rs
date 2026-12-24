@@ -442,6 +442,16 @@ impl<K: Ord + Clone> Ledger<K> {
         item.or_else(|| self.records.get(key).map(Mirror::ours))
     }
 
+    /// 直接か間接に元にしたもの。そのものは入らない。台帳に入れた範囲の中だけをたどる
+    pub fn sources_of<'a>(&'a self, key: &'a K) -> BTreeSet<&'a K> {
+        let (mut all, mut waiting) = (BTreeSet::new(), Vec::from([key]));
+        while let Some(own) = waiting.pop() {
+            let next = self.items.get(own).into_iter().flat_map(|own| &own.1);
+            waiting.extend(next.filter(|own| *own != key && all.insert(*own)));
+        }
+        all
+    }
+
     /// きっかけを順に当て、直接か間接に元にしたすべてへ伝える。変わったものと、新しい台帳を返す。
     ///
     /// この台帳は書き換えない。保存に失敗したら、同じきっかけを、もう一度当てればよい。

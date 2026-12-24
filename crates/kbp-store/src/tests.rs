@@ -33,6 +33,7 @@ mod proposal;
 mod restore;
 mod review;
 mod scopes;
+mod visible;
 use change::init;
 
 const GENERATION: &str = "01QAP30VM0WSGZ9J9NX2JTGCT9";
@@ -171,6 +172,13 @@ fn child_process() {
             let own = Obj::parse(&value).unwrap();
             let done = proposal::once(&patient(root), own, change::id(change::OP));
             println!("{done:?}");
+        }
+        "hide" => {
+            let own = Obj::parse(&value).unwrap();
+            println!(
+                "{:?}",
+                visible::hide(&patient(root), own, change::id(change::OP))
+            );
         }
         "review" => {
             let own = Obj::parse(&value).unwrap();

@@ -37,6 +37,8 @@ pub struct Reply {
     pub stricter: Vec<Stricter>,
     /// 取り消しで元に戻せなかったものと、その訳
     pub left: Vec<(Obj, Vec<Left>)>,
+    /// 「元に戻す」変更案を作った知識。送れないものは入れない
+    pub hidden: Vec<Obj>,
     /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
     pub cited: Vec<Option<Shown>>,
     /// 読む相手に送れないので、`items` から省いた件数。残すのは `visibility` だけで、ほかでは、返すたびに数える
@@ -381,7 +383,7 @@ pub(crate) fn apply(
                 reason,
             } => {
                 let cause = cause.map(|own| own.to_string());
-                put(*knowledge, *kind, cause.as_deref(), Some(*reason))
+                put(*knowledge, *kind, cause.as_deref(), *reason)
             }
             Change::Unmark {
                 knowledge,
@@ -484,7 +486,7 @@ pub(crate) fn apply(
     revised.settle(tx, &op, values.own())?;
     if request.operation == Operation::Visibility {
         let reader = request.given.named()?.reader;
-        visible::complete(tx, &reader, &values, &mut reply)?;
+        visible::complete(tx, &reader, &values, &outcome.changes, &mut reply)?;
     }
     // 印だけが付いた知識も、変わったものとして返す
     for own in marked {
@@ -642,7 +644,8 @@ pub(crate) fn reply_text(reply: &Reply) -> String {
         json!([obj.to_string(), all])
     });
     json!({"items": items, "left": left.collect::<Vec<_>>(), "settings": reply.settings.map(settings_name),
-           "stricter": stricter.collect::<Vec<_>>(), "withheld": reply.withheld})
+           "stricter": stricter.collect::<Vec<_>>(), "withheld": reply.withheld,
+           "hidden": reply.hidden.iter().map(ToString::to_string).collect::<Vec<_>>()})
     .to_string()
 }
 
@@ -681,6 +684,8 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         Some((Obj::parse(own[0].as_str()?)?, all.collect::<Option<_>>()?))
     };
     let items = value["items"].as_array()?.iter().map(item);
+    let hidden = value["hidden"].as_array().into_iter().flatten();
+    let hidden = hidden.map(|own| Obj::parse(own.as_str()?));
     let lefts = value["left"].as_array().into_iter().flatten().map(left);
     let all = value["stricter"].as_array().into_iter().flatten();
     Some(Reply {
@@ -688,6 +693,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         stricter: all.map(stricter).collect::<Option<_>>()?,
         left: lefts.collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
+        hidden: hidden.collect::<Option<_>>()?,
         withheld: value["withheld"].as_u64().unwrap_or(0).try_into().ok()?,
         ..Reply::default()
     })

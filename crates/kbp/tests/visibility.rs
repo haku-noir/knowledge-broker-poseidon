@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::example::{example, replaced, same, same_with_file};
+use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, propose, prove, version};
 use common::{Caller, Place, copy_folder};
 use kbp_rules::knowledge::{Impact, Proof};
@@ -71,7 +71,7 @@ fn staged(name: &str, ids: &[(&str, &str)]) -> Value {
     own
 }
 
-/// 約束の例。`visibility.high-impact` のほかの5つ
+/// 約束の例のすべて
 #[test]
 fn visibility_matches_the_examples() {
     let place = place();
@@ -84,6 +84,11 @@ fn visibility_matches_the_examples() {
     let known = |mark: &str| version(&place, None, mark, Impact::Normal);
     let [first, k2, k5] = ["撮影日", "割合", "預かり"].map(known);
     more(&k2, 1);
+    let k3 = version(&place, None, "元の写真", Impact::High);
+    more(&k3, 2);
+    let retire = world::plan("retire", "", json!({"target": k3}));
+    let p2 = world::add(&author, &[], &retire);
+    author.ok("proposal revise", &[&p2], Some(&retire.to_string()));
     world::deny_codex(&place, ADMIN, &k5);
     let revise =
         |target: &str, mark: &str| propose(&author, "revise", mark, json!({"target": target}));
@@ -102,6 +107,8 @@ fn visibility_matches_the_examples() {
         ("01QAP85N20EQQAQWJ11MN8KJYA", &p7),
         ("01QAP6P1M0F3AADN9MSQ0EH7WR", &k2),
         ("01QAP6SPT0GGHTZ1X9J5EK0YYZ", &k5),
+        ("01QAP5WDA0RTFV0V8ZCQZMGR7F", &k3),
+        ("01QAP8CZE0CQCG8T4KDM7D87J7", &p2),
     ];
     let run = |name: &str| {
         let copy = Place::new();
@@ -116,6 +123,30 @@ fn visibility_matches_the_examples() {
     let (copy, own, done) = run("visibility.codex");
     assert_eq!(same_with_file(&copy.with(&[]), &own), done);
     run("visibility.ok");
+    // 作った変更案のIDは、呼ぶたびに新しい
+    let copy = Place::new();
+    copy_folder(&place.dir, &copy.dir);
+    let own = staged("visibility.high-impact", &ids);
+    let sent = own["argv"].as_array().unwrap()[1..].iter();
+    let sent: Vec<&str> = sent.map(|own| own.as_str().unwrap()).collect();
+    write_ai_file(
+        &copy.with(&[]),
+        own["ai_file"]["before"].as_array().unwrap(),
+    );
+    let mut caller = copy.with(&[]);
+    for (name, value) in own["env"].as_object().unwrap() {
+        caller = caller.set(name, value.as_str().unwrap());
+    }
+    let done = caller.reply("visibility", &sent, Some(&own["input"].to_string()));
+    let made = done["data"]["items"][2]["ref"].as_str().unwrap();
+    let own = replaced(
+        &own,
+        &[(
+            "01QAP8QZ006MC3EGMF115F859Q",
+            made.split(['/', '@']).nth(1).unwrap(),
+        )],
+    );
+    assert_eq!(same_with_file(&copy.with(&[]), &own), done);
     run("visibility.loosen-agent");
     run("visibility.loosen-knowledge");
     let note = place.db().with_file_name("backups").join("after.jsonl");

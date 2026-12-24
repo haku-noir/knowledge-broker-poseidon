@@ -82,7 +82,7 @@ pub fn propose(store: &Store, own: &Proposal, last: Option<Obj>) -> Result<Done,
         let last = last.map(|own| looked(now, own)).transpose()?;
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
-        let (seen, by) = (now.view().seen(own)?, now.caller.by);
+        let (seen, by) = (now.view().seen(own)?, &now.caller);
         proposal::write(&mut fresh, asked, by, own, last, &seen, talk(), |own| {
             Ok(now.known(own)?)
         })
@@ -180,7 +180,7 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
     judge(store, asked, |now, asked| {
         let (seen, caller, ids) = (now.view().seen(&own)?, &now.caller, &mut fresh);
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
-        let made = proposal::write(ids, asked, caller.by, &own, None, &seen, talk(), known)?;
+        let made = proposal::write(ids, asked, caller, &own, None, &seen, talk(), known)?;
         let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
         let (read, actors) = (now.adopting(state, saved)?, &now.actors);
         decision::accept_new(ids, asked, actors, caller, made, &read, None, known)
@@ -379,8 +379,8 @@ fn a_version_cannot_change_the_target_of_a_proposal() {
         conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
         let put = |target: Option<Obj>| {
             let sql = "INSERT INTO proposal_versions(id, version, target, base, works, cited, author_kind,
-                                                     author_id, op_id)
-                       SELECT id, 9, ?1, ?2, works, cited, author_kind, author_id, op_id
+                                                     author_id, op_id, restores)
+                       SELECT id, 9, ?1, ?2, works, cited, author_kind, author_id, op_id, 0
                        FROM proposal_versions WHERE version = 1 ORDER BY id DESC LIMIT 1";
             let row = (
                 target.map(|own| own.id().to_string()),

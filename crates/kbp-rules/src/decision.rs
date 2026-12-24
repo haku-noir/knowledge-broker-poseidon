@@ -37,6 +37,8 @@ names! {
         Conflict = "conflict",
         /// 公開範囲を緩める
         Loosen = "loosen",
+        /// 影響が「大」の知識が伏せられたので、元に戻すかを決める
+        HiddenHighImpact = "hidden_high_impact",
     }
 }
 
@@ -194,7 +196,10 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     if own.action == Action::Scope {
         return Judgment {
             needed: Needed::Person,
-            why: Some(Why::Loosen),
+            why: Some(match own.scope.restores {
+                true => Why::HiddenHighImpact,
+                false => Why::Loosen,
+            }),
             of: target.map(|own| own.obj).collect(),
         };
     }
@@ -291,6 +296,9 @@ fn judged<'a>(
         ActorKind::Person => None,
         // 判断したのは人なので、エージェントの決まりは当てない
         ActorKind::Agent if caller.behalf().is_some() => None,
+        ActorKind::Agent if now.restores && to != State::Accepted => {
+            Some(Reason::RestoringNeedsPerson)
+        }
         ActorKind::Agent if by_author && to != State::Accepted => Some(Reason::OwnJudged),
         ActorKind::Agent if to == State::Rejected && now.authors.iter().any(person) => {
             Some(Reason::PersonsProposal)
@@ -445,7 +453,9 @@ pub fn accept<E: From<Reject>>(
             _ if by_author => (Some(Reason::OwnProposal), [of].into()),
             Some(Why::Conflict) => (Some(Reason::ConflictNeedsPerson), judgment.of),
             Some(Why::HighImpact) => (Some(Reason::ImpactNeedsPerson), judgment.of),
-            Some(Why::Loosen) => (Some(Reason::ScopeNeedsPerson), judgment.of),
+            Some(Why::Loosen | Why::HiddenHighImpact) => {
+                (Some(Reason::ScopeNeedsPerson), judgment.of)
+            }
             None => (None, judgment.of),
         };
         if let Some(reason) = reason {
@@ -532,6 +542,7 @@ pub fn unsaved(made: &Outcome, request: &Request, caller: &Caller) -> Option<(Cu
         authors: [saved.author].into(),
         source: request.source.clone(),
         readable: ai.readable_by(&caller.named.reader),
+        restores: false,
     };
     Some((now, saved))
 }

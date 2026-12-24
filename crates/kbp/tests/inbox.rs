@@ -1,6 +1,4 @@
 //! 人の番の一覧（`inbox`）。縮め方の細かい所は、`kbp` の中の試験で確かめる。
-//!
-//! 例 `inbox.person` のうち、公開範囲を緩める変更案（`scope`）の1件は、まだ作れないので除く。
 
 mod common;
 
@@ -99,12 +97,16 @@ fn the_inbox_matches_the_example() {
     let p2 = add(&other, &[], &retire);
     other.ok("proposal revise", &[&p2], Some(&retire.to_string()));
 
-    let mut own = example("inbox.person");
-    let items = own["stdout"]["data"]["items"].as_array_mut().unwrap();
-    items.retain(|own| own["action"] != "scope");
+    let k6 = titled(&place, "公開する前に、位置の記録を消す");
+    let why = "リードが、送れない資料に基づくと考えて、すべてのAIに送らない設定にした";
+    let hidden = other.ok("visibility", &[&k6, "--ai", "deny", "--reason", why], None);
+    let p4 = hidden["data"]["items"][1]["ref"].as_str().unwrap();
+    let own = example("inbox.person");
     let ids = [
         ("01QAP8CZE0CQCG8T4KDM7D87J7", bare(&p2)),
         ("01QAP5WDA0RTFV0V8ZCQZMGR7F", bare(&k3)),
+        ("01QAP8ET10X1EY15PYQ9FPT0B1", bare(p4)),
+        ("01QAP602G011MTP3EAJV5HZZJR", bare(&k6)),
         ("01QAP85N20EQQAQWJ11MN8KJYA", bare(&p7)),
         ("01QAP6EQ80VG2FJF7161CT8TCR", bare(&k1)),
         ("01QAP7Q0A09TJSZCGEGEAHZ85D", bare(&p8)),

@@ -256,3 +256,186 @@ fn a_loosening_must_loosen() {
     assert_eq!(accept(&place, &plan.replace("@1", "@2"), "2")["ok"], true);
     assert_eq!(values(&place, &k).1, "public");
 }
+
+/// 伏せて、返事と、作った変更案を返す。作らなければ `None`
+fn hide(own: &Caller, known: &str, args: &[&str]) -> (Value, Option<String>) {
+    let done = own.ok("visibility", &[&[known], args].concat(), None);
+    let items = done["data"]["items"].as_array().unwrap().iter();
+    let mut made = items.filter(|own| own["made"] == true);
+    let made = made.next().map(|own| own["ref"].as_str().unwrap().into());
+    let told = done["warnings"].to_string().contains("restore_proposed");
+    assert_eq!(told, made.is_some(), "{done}");
+    (done, made)
+}
+
+/// KBP-7。「元に戻す」変更案は、伏せたエージェントも、ほかのエージェントも、採用、差し戻し、却下、直し、取り下げのどれも
+/// できない。人が却下すれば伏せたまま、採用すれば戻る。知識が先に改訂されていれば、人が直して採用する
+#[test]
+fn kbp_7_only_a_person_answers_whether_to_restore() {
+    let place = place();
+    let person = place.with(&[]);
+    let hider = agent(&place, OTHER);
+    let k = version(&place, None, "元", Impact::High);
+    let codex = except("allow", &[("codex", "deny")]);
+    let (_, plan) = hide(&hider, &k, &["--ai", "allow,codex=deny"]);
+    let plan = plan.unwrap();
+    let judge = [&*plan, "--expect", "1", "--reason", "不要"];
+    let fix = json!({"action": "scope", "target": k, "reason": "狭める", "external": "public"})
+        .to_string();
+    for who in [&hider, &agent(&place, AGENT)] {
+        who.refused("proposal accept", &judge[..3], None, "needs_person");
+        let error = who.refused("proposal return", &judge, None, "needs_person");
+        assert_eq!(error["next"], json!(["inbox"]));
+        who.refused("proposal reject", &judge, None, "needs_person");
+        who.refused("proposal revise", &[&plan], Some(&fix), "needs_person");
+        who.refused("proposal withdraw", &[&plan], None, "blocked");
+    }
+    person.refused(
+        "proposal withdraw",
+        &[&[&*plan][..], &PERSON].concat(),
+        None,
+        "blocked",
+    );
+    person.ok("proposal reject", &[&judge[..], &PERSON].concat(), None);
+    assert_eq!(values(&place, &k).0, codex);
+
+    // 重ねて伏せると、新しく不可になった分だけを尋ねる
+    let (_, first) = hide(&hider, &k, &["--ai", "allow,agy=deny"]);
+    let (_, second) = hide(&hider, &k, &["--ai", "allow,gpt-5=deny"]);
+    assert_eq!(accept(&place, &first.unwrap(), "2")["ok"], true);
+    assert_eq!(
+        values(&place, &k).0,
+        except("allow", &[("codex", "deny"), ("gpt-5", "deny")])
+    );
+    let next = propose(&hider, "revise", "次", json!({"target": k, "impact": "大"}));
+    person.ok(
+        "proposal accept",
+        &[&[&*next, "--expect", "1"][..], &PERSON].concat(),
+        None,
+    );
+    let second = second.unwrap();
+    assert_eq!(
+        accept(&place, &second, "1")["error"]["next"],
+        json!(["proposal revise"])
+    );
+    let k = k.replace("@1", "@2");
+    let fix = json!({"action": "scope", "target": k, "reason": "戻す", "ai": codex}).to_string();
+    person.ok(
+        "proposal revise",
+        &[&[&*second][..], &PERSON].concat(),
+        Some(&fix),
+    );
+    let inbox = person.ok("inbox", &PERSON, None)["data"]["items"].take();
+    assert_eq!(
+        (inbox.as_array().unwrap().len(), &inbox[0]["why"]),
+        (1, &json!("hidden_high_impact"))
+    );
+    assert_eq!(accept(&place, &second.replace("@1", "@2"), "2")["ok"], true);
+    assert_eq!(values(&place, &k).0, codex);
+}
+
+/// 元から伝わった知識には `scope` の印が付く。影響が「大」なら、きっかけと理由を書いて尋ね、値は、きっかけのすべてに合わせる
+#[test]
+fn a_denial_from_a_source_marks_and_asks() {
+    let place = place();
+    let (own, other) = (agent(&place, AGENT), agent(&place, OTHER));
+    let entries = [(); 5].map(|()| {
+        let made = own.ok("capture", &["--body", "話"], None);
+        made["data"]["items"][0]["ref"].as_str().unwrap().to_owned()
+    });
+    let known = |impact: &str| {
+        let new = json!({"impact": impact, "basis": entries});
+        let plan = propose(&own, "new", impact, new);
+        let done = other.ok("proposal accept", &[&plan, "--expect", "1"], None);
+        done["data"]["items"][1]["ref"].as_str().unwrap().to_owned()
+    };
+    let [high, low] = ["大", "通常"].map(known);
+    // 一つの資料だけが agy に送れず、知識は人が緩めてある
+    own.ok("visibility", &[&entries[4], "--ai", "allow,agy=deny"], None);
+    world::loosen(&place, &high);
+    let all: Vec<&str> = entries.iter().map(|own| &**own).collect();
+    let args = [
+        &all[1..],
+        &["--ai", "allow,codex=deny", "--reason", "外の話"],
+    ]
+    .concat();
+    let (done, plan) = hide(&own, all[0], &args);
+    let plan = plan.unwrap();
+    let shown = own.ok("proposal show", &[&plan], None)["data"].take();
+    let wanted = format!(
+        "元にした {}、ほか2件 が厳しくなった。理由：外の話",
+        all[..3].join("、")
+    );
+    assert_eq!(
+        (&shown["reason"], &shown["why"]),
+        (&json!(wanted), &json!("hidden_high_impact"))
+    );
+    assert_eq!(
+        shown["ai"],
+        except("allow", &[("agy", "deny"), ("codex", "deny")])
+    );
+    let change = json!([{"field": "ai", "before": except("allow", &[("codex", "deny")]), "after": except("allow", &[])}]);
+    assert_eq!(shown["changes"], change);
+    assert_eq!(
+        done["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|own| own["made"] == true)
+            .count(),
+        1
+    );
+    for k in [&high, &low] {
+        let shown = own.ok("show", &[k], None)["data"]["items"][0]["detail"].take();
+        assert_eq!(
+            (&shown["marks"], &shown["mark_notes"][0]["reason"]),
+            (&json!(["scope"]), &Value::Null)
+        );
+    }
+}
+
+/// 尋ねないのは、人が本人として直に伏せたとき、`external` だけのとき、影響が「通常」のとき、今の版でないとき。読む相手に
+/// 送れなかった知識のことは、件数だけにする
+#[test]
+fn whether_to_ask_depends_on_who_and_what_was_hidden() {
+    let place = place();
+    let (own, person) = (agent(&place, AGENT), place.with(&[]));
+    let high = |mark: &str| version(&place, None, mark, Impact::High);
+    let deny = |more: &[&'static str]| [&["--ai", "allow,codex=deny"][..], more].concat();
+    let plain = ["--as", ADMIN, "--for", "ai:claude"];
+    let old = high("元");
+    let new = version(&place, Some(&old), "次", Impact::High);
+    let normal = version(&place, None, "元", Impact::Normal);
+    for (who, known, args, asks) in [
+        (&person, high("甲"), deny(&PERSON), false),
+        (&person, high("乙"), deny(&plain), true),
+        (&own, high("丙"), vec!["--external", "none"], false),
+        (&own, normal, deny(&[]), false),
+        (&own, new, deny(&[]), true),
+        // もう不可なので、伝わる先はない
+        (&own, old, deny(&[]), false),
+    ] {
+        assert_eq!(
+            hide(who, &known, &args).1.is_some(),
+            asks,
+            "{known} {args:?}"
+        );
+    }
+
+    let made = own.ok("capture", &["--body", "話"], None);
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let plan = propose(&own, "new", "隠", json!({"impact": "大", "basis": [entry]}));
+    let done = agent(&place, OTHER).ok("proposal accept", &[&plan, "--expect", "1"], None);
+    let k = done["data"]["items"][1]["ref"].as_str().unwrap();
+    hide(&own, k, &["--ai", "allow,codex=deny"]);
+    // codex には、知識も、それを元に戻す変更案も、件数だけになる。人が元を伏せても、伝わった知識では尋ねる
+    let codex = own.clone().set("KBP_FOR", "ai:codex");
+    let (done, plan) = hide(&codex, entry, &["--ai", "allow,agy=deny"]);
+    assert_eq!(
+        (plan, done["warnings"].to_string().contains(k)),
+        (None, false)
+    );
+    assert_eq!(done["more"]["withheld"], 3);
+    let args = [&["--ai", "allow,gpt-5=deny"][..], &PERSON].concat();
+    assert!(hide(&person, entry, &args).1.is_some());
+}

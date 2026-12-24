@@ -226,8 +226,8 @@ pub enum Change {
         knowledge: Ulid,
         kind: Mark,
         cause: Option<Obj>,
-        /// 文章のID
-        reason: Ulid,
+        /// 文章のID。値が厳しくなって付いた印にはない
+        reason: Option<Ulid>,
     },
     /// その種類の印を、すべて消す。`kind` を省けば、全部
     Unmark {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use kbp_rules::actors::{Actors, Claim, Given};
 use kbp_rules::change::{Change, Field};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
@@ -344,7 +345,12 @@ fn kbp_29_only_text_found_in_the_original_escapes_the_conversation() {
             next += 1;
             Ulid::from_bits(next)
         };
-        let by = kbp_rules::actors::By::Name(Ulid::from_bits(9));
+        let given = Given {
+            actor_arg: Some(Claim::Thread(Ulid::from_bits(9))),
+            ..Given::default()
+        };
+        let by = Actors::default().caller(given.named().unwrap(), Err(Reason::KindUnknown));
+        let by = &by.unwrap();
         let known = |own: &kbp_rules::written::Basis| {
             let ai = Ai::new(Permit::Allow, []);
             let external = External::None;

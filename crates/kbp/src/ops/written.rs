@@ -36,6 +36,10 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
         let message = format!("{}{marked}", Left::told(left));
         told.push(json!({"code": "not_restored", "message": message, "ref": own.to_string()}));
     }
+    for own in &done.hidden {
+        let message = "影響が「大」のため、元に戻すかを利用者に尋ねる";
+        told.push(json!({"code": "restore_proposed", "message": message, "ref": own.to_string()}));
+    }
     let items = done.items.iter().map(|own| {
         let mut item = json!({
             "ref": own.obj.to_string(), "state": own.state.map(|own| own.name()),

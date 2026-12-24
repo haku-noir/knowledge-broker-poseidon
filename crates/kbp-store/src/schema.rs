@@ -447,6 +447,8 @@ CREATE TABLE proposal_versions(
   -- 公開範囲を緩める変更案の、書いたときの対象の値と、緩めた後の値
   was       TEXT,
   wanted    TEXT,
+  -- KBPが作った、「元に戻す」ものか
+  restores  INTEGER NOT NULL CHECK (restores IN (0, 1)),
   kind      TEXT CHECK (kind IN ('finding', 'method')),
   support   TEXT CHECK (support IN ('hypothesis', 'confirmed', 'refuted')),
   impact    TEXT CHECK (impact IN ('high', 'normal')),
@@ -462,7 +464,7 @@ CREATE TABLE proposal_versions(
   own       TEXT AS ('kbp:proposal/' || id || '@' || version)
             REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (id, version),
-  CHECK ((was IS NULL) = (wanted IS NULL)),
+  CHECK ((was IS NULL) = (wanted IS NULL) AND (was IS NOT NULL OR restores = 0)),
   CHECK ((target IS NULL) = (base IS NULL) AND (next IS NULL) = (next_version IS NULL)),
   FOREIGN KEY (target, base) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (next, next_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
@@ -543,7 +545,7 @@ CREATE TABLE decisions(
   decided_id TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- 採用だけにある：要った判断、人が決める訳、変えた知識、作った版、採用の前の版
   needed   TEXT CHECK (needed IN ('author', 'other', 'person')),
-  why      TEXT CHECK (why IN ('high_impact', 'conflict', 'loosen')),
+  why      TEXT CHECK (why IN ('high_impact', 'conflict', 'loosen', 'hidden_high_impact')),
   knowledge TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   made     INTEGER,
   before   INTEGER,

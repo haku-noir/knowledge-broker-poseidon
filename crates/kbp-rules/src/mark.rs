@@ -102,7 +102,7 @@ pub fn mark(
             knowledge,
             kind: Mark::Manual,
             cause: None,
-            reason,
+            reason: Some(reason),
         },
         Act::Clear(kind) => Change::Unmark {
             knowledge,
@@ -149,7 +149,7 @@ pub(crate) fn left(
         knowledge: of.id(),
         kind: Mark::Manual,
         cause: Some(cause),
-        reason,
+        reason: Some(reason),
     });
     changes
 }

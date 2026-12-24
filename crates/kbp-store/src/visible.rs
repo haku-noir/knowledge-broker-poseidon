@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kbp_rules::change::{Item, State};
+use kbp_rules::change::{Change, Item, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::scope::Pointed;
-use kbp_rules::visibility::Reader;
+use kbp_rules::scope::{Hit, Pointed};
+use kbp_rules::visibility::{Event, Reader, Scope};
 use rusqlite::Connection;
 
-use crate::change::broken;
+use crate::change::{broken, words};
 use crate::scopes::{self, Values};
 use crate::{Reply, StoreError, entry, knowledge, mark, material, proposal, revs};
 
@@ -66,16 +66,59 @@ pub(crate) fn pointed(
     Ok(Some(Pointed { head, state, all }))
 }
 
+/// `events` で値が厳しくなる、有効な知識の今の版。`direct` は、直に変わるもの。値を書く前に求める
+pub(crate) fn hits(
+    conn: &Connection,
+    events: Vec<Event<Obj>>,
+    direct: &BTreeSet<Obj>,
+) -> Result<Vec<Hit>, StoreError> {
+    let roots: Vec<Obj> = direct.iter().copied().collect();
+    let ledger = scopes::ledger(conn, &roots)?;
+    let update = ledger.apply(events).map_err(|_| broken())?;
+    let mut all = Vec::new();
+    for (obj, after) in update.items {
+        let newest =
+            obj.kind() == Kind::Knowledge && current(conn, obj.kind(), obj.id())? == Some(obj);
+        if !newest || state(conn, obj)? != Some(State::Current) {
+            continue;
+        }
+        let own = knowledge::load(conn, obj)?;
+        let sources = ledger.sources_of(&obj);
+        all.push(Hit {
+            title: words(conn, own.title)?,
+            impact: own.impact,
+            before: ledger.value(&obj).ok_or_else(broken)?.clone(),
+            after,
+            direct: direct.contains(&obj),
+            roots: roots
+                .iter()
+                .copied()
+                .filter(|own| sources.contains(own))
+                .collect(),
+            obj,
+        });
+    }
+    Ok(all)
+}
+
 /// 指した対象の後に、値の変わったものを、参照の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
 /// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
+///
+/// 終わりに、作った「元に戻す」変更案を並べる。送れるかは、その知識で見る。
 ///
 /// 送れるかは、変わる前の値で決め、送れないものは件数にする。返事と一緒に残すので、送り直しでも同じになる
 pub(crate) fn complete(
     conn: &Connection,
     reader: &Reader,
     values: &Values,
+    changes: &[Change],
     reply: &mut Reply,
 ) -> Result<(), StoreError> {
+    let (made, items) = std::mem::take(&mut reply.items)
+        .into_iter()
+        .partition(|own| own.made);
+    let made: Vec<Item> = made;
+    reply.items = items;
     let heads: BTreeSet<Obj> = reply.items.iter().map(|own| own.obj).collect();
     let whole = |all: &BTreeSet<Obj>, own: Obj| {
         let mut all = all.iter();
@@ -106,9 +149,13 @@ pub(crate) fn complete(
         own.ai = scopes::value(conn, own.obj)?.map(|own| own.ai);
         own.rev = revs::rev(conn, own.obj)?;
     }
+    let sent = |obj: Obj, now: &Scope| {
+        let was = values.before(obj).unwrap_or(now);
+        was.ai.readable_by(reader)
+    };
     for obj in more.difference(&heads) {
         let now = scopes::value(conn, *obj)?.ok_or_else(broken)?;
-        if !values.before(*obj).unwrap_or(&now).ai.readable_by(reader) {
+        if !sent(*obj, &now) {
             reply.withheld += 1;
             continue;
         }
@@ -120,6 +167,20 @@ pub(crate) fn complete(
             ai: Some(now.ai),
             restored_from: None,
         });
+    }
+    for item in made {
+        let target = changes.iter().find_map(|own| match own {
+            Change::Proposal { own, .. } if own.obj == item.obj => own.own.target,
+            _ => None,
+        });
+        let target = target.ok_or_else(broken)?;
+        if !sent(target, &scopes::value(conn, target)?.ok_or_else(broken)?) {
+            reply.withheld += 1;
+            continue;
+        }
+        let ai = scopes::value(conn, item.obj)?.map(|own| own.ai);
+        reply.items.push(Item { ai, ..item });
+        reply.hidden.push(target);
     }
     Ok(())
 }

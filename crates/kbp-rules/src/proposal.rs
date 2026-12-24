@@ -125,6 +125,8 @@ pub struct Current {
     pub source: Option<Source>,
     /// 今の版を、読む相手に送れるか
     pub readable: bool,
+    /// KBPが作った、「元に戻す」ものか
+    pub restores: bool,
 }
 
 /// 保存する、一つの版。`own` の文章は、`texts`、`evidence`、`cancel` にIDで入る
@@ -581,7 +583,7 @@ impl Revised {
 pub fn write<E: From<Reject>>(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
-    author: By,
+    caller: &Caller,
     own: &Proposal,
     revised: Option<(&Revised, u64)>,
     seen: &Seen,
@@ -604,6 +606,14 @@ pub fn write<E: From<Reject>>(
             if (now.action, now.target) != (own.action, own.target.map(|own| own.id())) {
                 return Err(Reject::from(Reason::OtherTarget).into());
             }
+            if now.restores && !caller.is_person_itself() {
+                return Err(Reject {
+                    refs: [before].into(),
+                    readable: true,
+                    ..Reason::RestoringNeedsPerson.into()
+                }
+                .into());
+            }
             (last.id, next, Some(before))
         }
     };
@@ -614,6 +624,8 @@ pub fn write<E: From<Reject>>(
     }
     let mut own = own.with_excerpts(seen);
     if own.action == Action::Scope {
+        let last = revised.and_then(|own| own.0.now.as_ref());
+        own.scope.restores = last.is_some_and(|own| own.restores);
         own.scope.written = seen.target.as_ref().map(|own| own.value.clone());
     }
     let own = &own;
@@ -696,7 +708,7 @@ pub fn write<E: From<Reject>>(
             texts,
             evidence,
             cancel,
-            author,
+            author: caller.by,
         }),
         state: State::Open,
     });
@@ -733,6 +745,13 @@ pub fn withdraw(
     let mut authors = last.now.iter().flat_map(|own| &own.authors);
     let author = authors.any(|own| actors.same_person(*own, caller.by));
     let (of, now) = last.unfinished(author)?;
+    if now.restores {
+        return Err(Reject {
+            refs: [of].into(),
+            readable: now.readable,
+            ..Reason::RestoringStays.into()
+        });
+    }
     if !author {
         caller.person().map_err(|own| match own {
             Reason::NeedsPerson => Reason::NotAuthor,

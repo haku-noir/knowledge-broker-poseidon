@@ -146,7 +146,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "actor" => ("担当", "WMHのActor。wmh:actor/<ID>"),
         "kind" => (
             "種別",
-            "担当なら person、agent、automation、消す印なら manual、counter、conflict などのどれか",
+            "担当なら person、agent、automation、消す印なら manual、scope、counter、conflict などのどれか",
         ),
         "body" => ("文", "本文"),
         "refs" => ("参照", "挙げるだけの参照"),

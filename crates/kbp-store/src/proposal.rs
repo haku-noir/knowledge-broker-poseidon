@@ -82,14 +82,15 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
         return Ok(None);
     };
     let whole = whole(view.tx, own)?.ok_or_else(broken)?;
-    let sql = "SELECT author_kind, author_id, source FROM proposal_versions
+    let sql = "SELECT author_kind, author_id, source, restores FROM proposal_versions
                JOIN operations USING (op_id) WHERE id = ?1 ORDER BY version";
     let mut found = view.tx.prepare_cached(sql)?;
     let mut rows = found.query([own.to_string()])?;
-    let (mut authors, mut last) = (Vec::new(), None);
+    let (mut authors, mut last, mut restores) = (Vec::new(), None, false);
     while let Some(row) = rows.next()? {
         authors.push(read_by(&row.get::<_, String>(0)?, id(row, 1)?).ok_or_else(broken)?);
         last = source(view.tx, row, 2)?;
+        restores = row.get(3)?;
     }
     Ok(Some(Current {
         version,
@@ -103,6 +104,7 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
             view.pass(object(own, version)?, |_| Ok(()))?,
             Found::Shown(())
         ),
+        restores,
     }))
 }
 
@@ -203,9 +205,9 @@ pub(crate) fn save(
         tx,
         "INSERT INTO proposal_versions(id, version, target, base, next, next_version, kind,
                                        support, impact, works, cited, author_kind, author_id,
-                                       op_id, was, wanted)
+                                       op_id, was, wanted, restores)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16)",
+                 ?15, ?16, ?17)",
         params![
             id,
             version,
@@ -222,7 +224,8 @@ pub(crate) fn save(
             text(&new.author.id()),
             op,
             was.map(scope_text),
-            wanted.as_ref().map(scope_text)
+            wanted.as_ref().map(scope_text),
+            own.scope.restores
         ],
     )
 }
@@ -344,7 +347,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
     }
 
     let sql = "SELECT action, v.target, base, next, next_version, kind, support, impact, works,
-                      author_kind, author_id, cited, was, wanted
+                      author_kind, author_id, cited, was, wanted, restores
                FROM proposal_versions AS v JOIN proposals USING (id) WHERE id = ?1 AND version = ?2";
     let read = |row: &Row| -> Result<Version, StoreError> {
         let known = |at: usize| -> Result<Option<Obj>, StoreError> {
@@ -408,6 +411,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                 scope: Loosening {
                     wanted: wanted.unwrap_or_default(),
                     written: scope(12)?,
+                    restores: row.get(14)?,
                 },
             },
             texts: texts.clone(),

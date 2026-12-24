@@ -138,7 +138,10 @@ impl From<Reason> for Refusal {
             Reason::KnowledgeMoved => vec!["proposal revise".into()],
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
-            Reason::ImpactNeedsPerson | Reason::ConflictNeedsPerson | Reason::ScopeNeedsPerson => {
+            Reason::ImpactNeedsPerson
+            | Reason::ConflictNeedsPerson
+            | Reason::ScopeNeedsPerson
+            | Reason::RestoringNeedsPerson => {
                 vec!["inbox".into()]
             }
             Reason::NotLooser => vec!["visibility".into()],

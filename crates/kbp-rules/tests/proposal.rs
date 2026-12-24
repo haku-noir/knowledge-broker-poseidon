@@ -122,7 +122,11 @@ fn loosening(to: &[&str], written: Option<&[&str]>) -> Loosening {
     let ai = Some(denying(to).ai);
     let wanted = Wanted { ai, external: None };
     let written = written.map(denying);
-    Loosening { wanted, written }
+    Loosening {
+        wanted,
+        written,
+        restores: false,
+    }
 }
 
 /// 知識9の第2版には、codex に送れない値と、根拠20と、知識8への関係30（前提）と31（置き換え）がある
@@ -374,11 +378,11 @@ fn kbp_11_a_withheld_reference_is_told_first() {
     for last in [None, Some((&last, 5))] {
         let talk = Some(Conversation::NoFile);
         let known = |own: &Basis| Ok::<_, Reject>(open(own));
-        let author = By::Wmh(id(3));
+        let caller = called(&actors(), 60, Reader::AnyAi);
         let done = write(
             &mut ids(),
             &request(),
-            author,
+            &caller,
             &own,
             last,
             &seen,
@@ -476,7 +480,8 @@ fn written(own: &Proposal, last: Option<&Revised>) -> Result<Outcome, Reject> {
     let (ids, request, seen) = (&mut ids(), request(), seen());
     let known = |own: &Basis| Ok::<_, Reject>(open(own));
     let last = last.map(|own| (own, 5));
-    write(ids, &request, By::Wmh(id(3)), own, last, &seen, talk, known)
+    let caller = called(&actors(), 60, Reader::AnyAi);
+    write(ids, &request, &caller, own, last, &seen, talk, known)
 }
 
 fn last(state: State, readable: bool) -> Revised {
@@ -489,6 +494,7 @@ fn last(state: State, readable: bool) -> Revised {
         authors: vec![By::Name(id(50)), By::Wmh(id(60))],
         source: None,
         readable,
+        restores: false,
     };
     Revised {
         id: id(40),

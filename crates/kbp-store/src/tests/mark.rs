@@ -56,7 +56,7 @@ pub fn check(store: &Store, why: &str) {
                       WHERE kind = 'conflict' ORDER BY 1";
     let found = "SELECT DISTINCT knowledge || ' ' || kind || ' ' || CASE kind
                    WHEN 'conflict' THEN substr(cause, 1, instr(cause, '@') - 1) ELSE cause END
-                 FROM review_marks WHERE kind <> 'manual' ORDER BY 1";
+                 FROM review_marks WHERE kind IN ('counter', 'conflict') ORDER BY 1";
     assert_eq!(rows(store, found), rows(store, expected), "{why}");
     let twice = "SELECT knowledge FROM review_marks WHERE cleared IS NULL
                  GROUP BY knowledge, kind, cause HAVING count(*) > 1";

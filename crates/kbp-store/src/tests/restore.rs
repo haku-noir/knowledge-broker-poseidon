@@ -288,7 +288,7 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 18],
+    counts: [usize; 20],
 }
 
 /// DBの本体と、そのときの内容
@@ -1743,7 +1743,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     // 長く流すときは、最初の種を変え、数を増やす
     let given = |name, own| std::env::var(name).map_or(own, |own| own.parse().unwrap());
     let from: u32 = given("KBP_RESTORE_FROM", 0);
-    let rounds = from..from + given("KBP_RESTORE_ROUNDS", 6);
+    let rounds = from..from + given("KBP_RESTORE_ROUNDS", 8);
     let counts = std::thread::scope(|scope| {
         let rounds: Vec<_> = rounds
             .map(|round| {
@@ -1758,7 +1758,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 18, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 20, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1863,13 +1863,18 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         }
         return false;
     };
-    let new = format!(
-        "SELECT id FROM proposals WHERE id = '{}' AND action = 'new'",
-        last.id()
-    );
+    let is = |action: &str| {
+        let sql = "SELECT id FROM proposals WHERE action = '";
+        rows(store, &format!("{sql}{action}'")).contains(&last.id().to_string())
+    };
+    if is("scope") {
+        // 答えた後で、ほかの変更案も進める
+        super::visible::answer(store, last, roll(4));
+        return plan(store, roll, own, old);
+    }
     match roll(7) {
         0 => drop(applied(withdraw(store, last))),
-        3 if !rows(store, &new).is_empty() => {
+        3 if is("new") => {
             let made = draft_of(mark, None, &[obj(Kind::WmhReport, 1)], &[]);
             drop(applied(propose(store, &made, Some(last))));
         }
@@ -2068,7 +2073,7 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
 /// 見直しの印を付けたか消した、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 18] {
+fn history(dir: &TempDir, round: u32) -> [usize; 20] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -2092,7 +2097,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 18] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 18],
+        counts: [0; 20],
     };
     let mut writable = true;
     for step in 0..50 {
@@ -2175,10 +2180,25 @@ fn history(dir: &TempDir, round: u32) -> [usize; 18] {
                     assert_eq!(own, was, "{why}: {obj} に伝わっていない");
                 }
             }
+            _ if step % 8 == 7 && !truth.swapped && super::visible::widen(&store) => {
+                truth.revs = None;
+                truth.counts[19] += 1;
+            }
             6..8 if !own.is_empty() => {
-                let (obj, to, op) = (pick(roll, &own), scope(roll), fresh());
+                // 中身のあるものは、実際の操作で厳しくする
+                let real = super::visible::whole(&store);
+                let whole = !real.is_empty() && roll(2) == 0;
+                let obj = pick(roll, if whole { &real } else { &own });
+                let (to, op) = (scope(roll), fresh());
                 let more = denied(&values[&obj], &levels(&to));
-                let send = || drop(applied(change(&store, op, tighten([(obj, to.clone())]))));
+                let whole = whole && more != OPEN;
+                truth.counts[18] += usize::from(whole);
+                let send = || {
+                    drop(applied(match whole {
+                        true => super::visible::set(&store, obj, &to, false, op),
+                        false => change(&store, op, tighten([(obj, to.clone())])),
+                    }))
+                };
                 // 時々、確定の前で落ちる。記録には行が残る。送り直せば、その行は反映したことになる
                 let point = if roll(4) == 0 {
                     "note:synced"

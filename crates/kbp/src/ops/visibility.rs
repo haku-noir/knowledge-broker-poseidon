@@ -62,16 +62,9 @@ pub fn visibility(call: &Call) -> Result<Reply, Refusal> {
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
         let all = all.iter().map(|own| now.pointed(own.0, own.1, own.2));
         let all = all.collect::<Result<Vec<_>, StoreError>>()?;
-        let ids = &mut || ids.next();
-        Ok(scope::set(
-            ids,
-            &request,
-            &now.caller,
-            &all,
-            &wanted,
-            &why,
-            talk,
-        )?)
+        let (ids, caller) = (&mut || ids.next(), &now.caller);
+        let done = scope::set(ids, &request, caller, &all, &wanted, &why, talk)?;
+        Ok(now.with_hidden(ids, done, &why)?)
     });
     let done = done.map_err(|own| {
         let mut own = Refusal::from(own);

@@ -72,6 +72,10 @@ reasons! {
     NothingToLoosen,
     /// 緩める変更案を、本人でない担当が採用するか、代わりに記録しようとした
     ScopeNeedsPerson,
+    /// 「元に戻す」変更案を、エージェントが差し戻すか、却下するか、直そうとした
+    RestoringNeedsPerson,
+    /// 「元に戻す」変更案を取り下げようとした
+    RestoringStays,
     /// 知識の必須の項目がない。どれかは [`Reject::missing`]
     Lacking,
     /// 知識か根拠の文章が空か、長すぎるか、1行ではない
@@ -294,6 +298,16 @@ impl Reason {
                 NeedsPerson,
                 Some(7),
                 "公開範囲を緩める変更は、利用者が画面かコマンドで決める。代わりには記録できない",
+            ),
+            Self::RestoringNeedsPerson => (
+                NeedsPerson,
+                Some(7),
+                "伏せられた知識を元に戻すかは、人が決める。エージェントは、差し戻し、却下、直しのどれもできない",
+            ),
+            Self::RestoringStays => (
+                Blocked,
+                Some(7),
+                "伏せられた知識を元に戻すかを尋ねる変更案は、取り下げられない。伏せたままにするなら、人が却下する",
             ),
             Self::Lacking => (InvalidInput, None, "必須の項目がない"),
             Self::BadKnowledge => (
