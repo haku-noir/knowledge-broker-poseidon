@@ -1,5 +1,6 @@
 //! 投入。書いた後は、消去のほかに書き換えない（KBP-2）。
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -10,7 +11,7 @@ use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role, Worded};
 use crate::secrets;
 use crate::visibility::{Conversation, Scope};
-use crate::written::{New, stricter, written};
+use crate::written::{Basis, New, stricter, written};
 
 /// 本文の上限。UTF-8のバイト数
 const LARGEST: usize = 32 * 1024;
@@ -70,13 +71,13 @@ impl Capture {
     }
 }
 
-/// 投入する。`conversation` は、会話の値のファイルを読めなければ `None`。`known` は、対象の今の値
+/// 投入する。`conversation` は、会話の値のファイルを読めなければ `None`。`known` は、元の今の値
 pub fn capture<E: From<Reject>>(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
     own: &Capture,
     conversation: Option<Conversation>,
-    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+    mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
 ) -> Result<Outcome, E> {
     own.check(request)?;
     let conversation = conversation.ok_or(Reject::from(Reason::ConversationUnreadable))?;

@@ -36,8 +36,8 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let file = ValueFile::read(&now.caller.named.reader);
         let mut next = || ids.next();
-        entry::capture(&mut next, &request, &own, file.conversation, |obj| {
-            now.value(obj).map_err(kbp_store::ChangeError::from)
+        entry::capture(&mut next, &request, &own, file.conversation, |own| {
+            now.known(own).map_err(kbp_store::ChangeError::from)
         })
     })?;
     let before = |_: &Ai, _: &Ai, name: &Provider| own.own.ai.of(name) == Permit::Deny;

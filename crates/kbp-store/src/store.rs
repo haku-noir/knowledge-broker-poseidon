@@ -18,7 +18,7 @@ use kbp_rules::proposal;
 use kbp_rules::reason::Reason;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
-use kbp_rules::written::{New, Written};
+use kbp_rules::written::{Basis, New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
@@ -52,9 +52,9 @@ pub struct Now<'a> {
 }
 
 impl Now<'_> {
-    /// 公開範囲の今の値。知らなければ `None`
-    pub fn value(&self, obj: Obj) -> Result<Option<Scope>, StoreError> {
-        scopes::value(self.tx, obj)
+    /// 元の中の、公開範囲の値の分かるものと、今の値
+    pub fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
+        scopes::known(self.tx, own)
     }
 
     /// これから書くものの値。`Change::Create` で書くものと、同じ計算をする

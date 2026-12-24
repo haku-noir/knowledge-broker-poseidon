@@ -290,14 +290,11 @@ impl View<'_> {
             Ok(None) => return Ok((false, Some(Reason::SourceUnknown))),
             Ok(Some(own)) => own,
         };
-        let (mut withheld, mut reason) = (false, None);
-        for obj in basis.objects() {
-            match scopes::value(self.tx, obj)? {
-                Some(own) => withheld |= !self.readable(&own),
-                None if obj.kind().is_own() => reason = Some(Reason::RefMissing),
-                None => reason = Some(Reason::SourceUnknown),
-            }
-        }
-        Ok((withheld, reason))
+        let known = scopes::known(self.tx, &basis)?;
+        let reason = basis.unknown(&known).map(|own| match own.kind().is_own() {
+            true => Reason::RefMissing,
+            false => Reason::SourceUnknown,
+        });
+        Ok((!known.values().all(|own| self.readable(own)), reason))
     }
 }

@@ -219,8 +219,8 @@ fn a_revision_is_tied_to_the_version_it_came_from() {
     let Some(Change::Create(new)) = changes.last() else {
         panic!("{changes:?}");
     };
-    let basis = new[&obj].basis.iter().flat_map(|own| own.objects());
-    let basis: Vec<String> = basis.map(|own| own.to_string()).collect();
+    let basis = new[&obj].basis.iter();
+    let basis: Vec<String> = basis.map(|own| own.first().to_string()).collect();
     let ulid = "01QAP30VM0NM418HTA2QJPQM4A";
     let expected = [
         format!("wmh:doc/{ulid}"),

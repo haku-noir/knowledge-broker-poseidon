@@ -181,10 +181,8 @@ pub(crate) fn save(
 pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), ChangeError> {
     let to = own.to.clone().map(|own| own.body);
     let basis = to.basis()?.ok_or(Reason::SourceUnknown)?;
-    for obj in basis.objects() {
-        if scopes::value(tx, obj)?.is_none() {
-            return Err(refused(Reason::SourceUnknown, obj));
-        }
+    if let Some(obj) = basis.unknown(&scopes::known(tx, &basis)?) {
+        return Err(refused(Reason::SourceUnknown, obj));
     }
     write(
         tx,
@@ -343,12 +341,7 @@ pub(crate) fn pointed(conn: &Connection, to: &Ref) -> Result<Option<Scope>, Stor
     let Some(basis) = to.basis().ok().flatten() else {
         return Ok(None);
     };
-    let mut sum = Scope::OPEN;
-    for obj in basis.objects() {
-        let Some(own) = scopes::value(conn, obj)? else {
-            return Ok(None);
-        };
-        sum = sum.combine(&own);
-    }
-    Ok(Some(sum))
+    let known = scopes::known(conn, &basis)?;
+    let whole = basis.unknown(&known).is_none();
+    Ok(whole.then(|| Scope::combine_all(&Scope::OPEN, known.values())))
 }

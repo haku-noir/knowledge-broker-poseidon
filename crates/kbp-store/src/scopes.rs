@@ -10,7 +10,7 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
 use kbp_rules::restore::Value;
 use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
-use kbp_rules::written::{New, Written, written};
+use kbp_rules::written::{Basis, New, Written, written};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::after::Tightened;
@@ -147,6 +147,19 @@ pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreE
     Ok(row(conn, obj)?.map(|own| own.value))
 }
 
+/// 元の中の、値の分かるものと、KBPが使う値。範囲の長さによらず、知っているTurnの数だけを読む
+pub(crate) fn known(conn: &Connection, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
+    let first = own.first();
+    if first.part() == own.last() {
+        let value = value(conn, first)?;
+        return Ok(value.map(|own| (first, own)).into_iter().collect());
+    }
+    let whole = format!("{}/{}", first.kind().name(), first.id());
+    let mut all = values_of(conn, &whole)?;
+    all.retain(|(obj, _)| (first.part()..=own.last()).contains(&obj.part()));
+    Ok(all.into_iter().collect())
+}
+
 /// 対象の、版かTurnごとの値のすべて。`whole` は、版もTurnも付けない鍵
 pub(crate) fn values_of(conn: &Connection, whole: &str) -> Result<Vec<(Obj, Scope)>, StoreError> {
     // `#` と `@` は、`A` より前に並ぶ
@@ -183,7 +196,7 @@ pub(crate) fn values(
     conn: &Connection,
     new: &BTreeMap<Obj, New>,
 ) -> Result<BTreeMap<Obj, Written>, ChangeError> {
-    written(new, |obj| Ok(value(conn, obj)?))
+    written(new, |own| Ok(known(conn, own)?))
 }
 
 /// 鍵の並び。SQLには、JSONの配列で渡す

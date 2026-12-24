@@ -37,8 +37,8 @@ pub fn put(store: &Store, op: Ulid, body: &str) -> Result<Done, ChangeError> {
         &json!({"body": body}),
         |now| -> Result<Outcome, ChangeError> {
             let conversation = Some(Conversation::NoFile);
-            capture(&mut fresh, &own, &given, conversation, |obj| {
-                Ok(now.value(obj)?)
+            capture(&mut fresh, &own, &given, conversation, |own| {
+                Ok(now.known(own)?)
             })
         },
     )
@@ -58,8 +58,8 @@ pub fn put_on(store: &Store, basis: &[Ref]) -> Result<Done, ChangeError> {
     };
     store.change(&own, &json!({}), |now| {
         let conversation = Some(Conversation::NoFile);
-        capture(&mut fresh, &own, &given, conversation, |obj| {
-            Ok::<_, ChangeError>(now.value(obj)?)
+        capture(&mut fresh, &own, &given, conversation, |own| {
+            Ok::<_, ChangeError>(now.known(own)?)
         })
     })
 }

@@ -386,8 +386,8 @@ fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
         let last = last.as_ref().zip(next.transpose()?);
         let seen = now.view().seen(&own)?;
         let (by, ids) = (now.caller.by, &mut || ids.next());
-        proposal::write(ids, &request, by, &own, last, &seen, talk, |obj| {
-            now.value(obj).map_err(ChangeError::from)
+        proposal::write(ids, &request, by, &own, last, &seen, talk, |own| {
+            now.known(own).map_err(ChangeError::from)
         })
     })?;
     let mut reply = written(done, |_, _, _| false);

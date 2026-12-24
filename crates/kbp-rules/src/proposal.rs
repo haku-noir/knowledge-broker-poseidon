@@ -429,7 +429,7 @@ impl Revised {
     }
 }
 
-/// 変更案か、直した版を作る。`revised` は、直すものと、次に付ける番号。`conversation` は、会話の値のファイルを読めなければ `None`。`known` は、対象の
+/// 変更案か、直した版を作る。`revised` は、直すものと、次に付ける番号。`conversation` は、会話の値のファイルを読めなければ `None`。`known` は、元の
 /// 今の値
 #[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
 pub fn write<E: From<Reject>>(
@@ -440,7 +440,7 @@ pub fn write<E: From<Reject>>(
     revised: Option<(&Revised, u64)>,
     seen: &Seen,
     conversation: Option<Conversation>,
-    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+    mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
 ) -> Result<Outcome, E> {
     // 送れるかは、直す変更案との食い違いや、ほかの誤りより先に示す（KBP-11）
     let mut closed = seen.closed.iter();

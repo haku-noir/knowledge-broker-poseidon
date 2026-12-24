@@ -31,12 +31,30 @@ impl Basis {
         (from <= to).then_some(Self { first, last })
     }
 
-    pub fn objects(&self) -> impl Iterator<Item = Obj> + '_ {
-        let (from, to) = (self.first.part().unwrap_or(0), self.last.unwrap_or(0));
-        (from..=to).filter_map(|part| match self.first.part() {
-            Some(_) => Obj::new(self.first.kind(), self.first.id(), Some(part)),
-            None => Some(self.first),
-        })
+    /// 初めのもの
+    pub fn first(&self) -> Obj {
+        self.first
+    }
+
+    /// 終わりのものの、版かTurn
+    pub fn last(&self) -> Option<u64> {
+        self.last
+    }
+
+    /// `known`（この範囲の中の、値の分かるもの）にない、初めのもの。範囲は渡された数だけで決まり、とても長い
+    /// ことがあるので、中を一つずつは数えない
+    pub fn unknown(&self, known: &BTreeMap<Obj, Scope>) -> Option<Obj> {
+        let mut next = self.first;
+        for own in known.keys() {
+            if *own != next {
+                break;
+            }
+            if next.part() == self.last {
+                return None;
+            }
+            next = Obj::new(next.kind(), next.id(), next.part().map(|own| own + 1))?;
+        }
+        Some(next)
     }
 }
 
@@ -57,24 +75,30 @@ pub struct Written {
     pub sources: BTreeSet<Obj>,
 }
 
-/// 一度に書くものの値を決める。互いを元にしてもよい。`known` は、もうあるものの今の値。
+/// 一度に書くものの値を決める。互いを元にしてもよい。`known` は、もうあるもののうち、範囲の中の、値の分かるものと、
+/// 今の値。
 ///
 /// 値を知らない元があれば断る（KBP-8）。
 pub fn written<E: From<Reject>>(
     new: &BTreeMap<Obj, New>,
-    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+    mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
 ) -> Result<BTreeMap<Obj, Written>, E> {
     let mut all = BTreeMap::new();
     for (obj, own) in new {
         let (mut sources, mut values) = (BTreeSet::new(), Vec::new());
-        for source in own.basis.iter().flat_map(Basis::objects) {
-            if sources.insert(source) && !new.contains_key(&source) {
-                let unknown = || Reject {
-                    refs: [source].into(),
-                    ..Reason::SourceUnknown.into()
-                };
-                values.push(known(source)?.ok_or_else(unknown)?);
+        for basis in &own.basis {
+            if new.contains_key(&basis.first) {
+                sources.insert(basis.first);
+                continue;
             }
+            let found = known(basis)?;
+            if let Some(source) = basis.unknown(&found) {
+                let refs = [source].into();
+                let own = Reason::SourceUnknown.into();
+                return Err(Reject { refs, ..own }.into());
+            }
+            let found = found.into_iter().filter(|own| sources.insert(own.0));
+            values.extend(found.map(|own| own.1));
         }
         let value = written_value(&own.own, &values, &own.conversation);
         all.insert(*obj, Written { value, sources });
@@ -100,7 +124,7 @@ pub fn written<E: From<Reject>>(
 /// 書き手が決めた値より、厳しくしたこと。会話の値と、元のそれぞれについて返す
 pub(crate) fn stricter<E>(
     new: &New,
-    mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,
+    mut known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
 ) -> Result<Vec<Stricter>, E> {
     let mut all = Vec::new();
     let mut note = |basis, value: Scope| {
@@ -116,8 +140,8 @@ pub(crate) fn stricter<E>(
             continue;
         }
         let mut sum = new.own.clone();
-        for source in own.objects() {
-            sum = known(source)?.map_or(sum.clone(), |own| sum.combine(&own));
+        for own in known(own)?.values() {
+            sum = sum.combine(own);
         }
         note(Some(at), sum);
     }

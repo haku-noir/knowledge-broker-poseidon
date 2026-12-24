@@ -241,7 +241,7 @@ fn a_home_folder_in_a_reference_is_noticed() {
 }
 
 /// 一部のTurnを送れず、一部の値が分からない会話でも、`check` と `add` の答えは合う。送れない参照は、ほかの
-/// 誤りより先に示す
+/// 誤りより先に示す。範囲がとても長くても、数えずに答える
 #[test]
 fn check_and_add_agree_on_a_conversation_known_in_part() {
     let place = place();
@@ -269,9 +269,21 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     let mut own = finding();
     own["basis"] = json!([turn]);
     assert_eq!(ask(&own), (String::new(), Value::Null));
-    own["basis"] = json!([both]);
-    assert_eq!(ask(&own), ("refs".into(), json!("unavailable")));
+    let endless = format!("{turn}-9007199254740991");
+    for basis in [&both, &endless] {
+        own["basis"] = json!([basis]);
+        assert_eq!(ask(&own), ("refs".into(), json!("unavailable")));
+        codex.refused(
+            "capture",
+            &["--body", "a", "--basis", basis],
+            None,
+            "unavailable",
+        );
+        codex.ok("links", &[basis], None);
+    }
     let mut own = finding();
+    own["evidence"] = json!([{"ref": endless, "role": "case", "depth": "unchecked"}]);
+    assert_eq!(ask(&own), ("refs".into(), json!("withheld")));
     own["evidence"] = json!([{"ref": both, "role": "case", "depth": "unchecked"}]);
     own["reason"] = json!("");
     // 送れないものだけを先に出し、残りは検査の順に並べる

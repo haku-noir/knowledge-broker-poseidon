@@ -68,8 +68,8 @@ pub fn propose(store: &Store, own: &Proposal, last: Option<Obj>) -> Result<Done,
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
         let (seen, by) = (now.view().seen(own)?, now.caller.by);
-        proposal::write(&mut fresh, asked, by, own, last, &seen, talk(), |obj| {
-            Ok(now.value(obj)?)
+        proposal::write(&mut fresh, asked, by, own, last, &seen, talk(), |own| {
+            Ok(now.known(own)?)
         })
     })
 }

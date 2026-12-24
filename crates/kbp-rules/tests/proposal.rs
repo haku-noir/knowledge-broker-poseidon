@@ -1,6 +1,6 @@
 //! 変更案の規則。機械検査、直しと取り下げの順、値の元。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Claim, Given, Origin, Standing};
 use kbp_rules::change::{Change, Channel, EventKind, Field, Operation, Outcome, Request, State};
@@ -13,6 +13,7 @@ use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::{Conversation, Reader, Scope};
+use kbp_rules::written::Basis;
 
 const DOC: &str = "wmh:doc/01QAP30VM0NM418HTA2QJPQM4A@1";
 const REPORT: &str = "wmh:report/01QAP30VM0NM418HTA2QJPQM4A";
@@ -339,7 +340,7 @@ fn kbp_11_a_withheld_reference_is_told_first() {
     };
     for last in [None, Some((&last, 5))] {
         let talk = Some(Conversation::NoFile);
-        let known = |_| Ok::<_, Reject>(Some(Scope::OPEN));
+        let known = |own: &Basis| Ok::<_, Reject>(open(own));
         let author = By::Wmh(id(3));
         let done = write(
             &mut ids(),
@@ -432,10 +433,15 @@ fn ids() -> impl FnMut() -> Ulid {
     }
 }
 
+/// 一つだけの元を、どこにも送れるものとする
+fn open(own: &Basis) -> BTreeMap<Obj, Scope> {
+    [(own.first(), Scope::OPEN)].into()
+}
+
 fn written(own: &Proposal, last: Option<&Revised>) -> Result<Outcome, Reject> {
     let talk = Some(Conversation::NoFile);
     let (ids, request, seen) = (&mut ids(), request(), seen());
-    let known = |_| Ok::<_, Reject>(Some(Scope::OPEN));
+    let known = |own: &Basis| Ok::<_, Reject>(open(own));
     let last = last.map(|own| (own, 5));
     write(ids, &request, By::Wmh(id(3)), own, last, &seen, talk, known)
 }
@@ -468,8 +474,7 @@ fn kbp_8_a_proposal_is_tied_to_everything_it_shows() {
             match change {
                 Change::Create(new) => {
                     for (obj, own) in new.iter().filter(|own| own.0.kind() == Kind::Proposal) {
-                        let own = own.basis.iter().flat_map(|own| own.objects());
-                        all.extend(own.map(|own| own.to_string()));
+                        all.extend(own.basis.iter().map(|own| own.first().to_string()));
                         assert_eq!(obj.part(), Some(if last.is_some() { 5 } else { 1 }));
                     }
                 }

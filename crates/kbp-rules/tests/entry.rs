@@ -211,11 +211,17 @@ fn run(
         next += 1;
         Ulid::from_bits(next)
     };
-    capture(&mut ids, request, own, conversation, |obj| {
+    capture(&mut ids, request, own, conversation, |basis| {
+        let (first, last) = (basis.first(), basis.last());
+        let within = |own: &Obj| {
+            (own.kind(), own.id()) == (first.kind(), first.id())
+                && (first.part()..=last).contains(&own.part())
+        };
         Ok(values
             .iter()
-            .find(|(own, _)| *own == obj)
-            .map(|(_, own)| own.clone()))
+            .filter(|own| within(&own.0))
+            .cloned()
+            .collect())
     })
 }
 
