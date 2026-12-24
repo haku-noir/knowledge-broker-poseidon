@@ -166,7 +166,7 @@ fn request(source: Option<&str>) -> Request {
         op: Ulid::from_bits(2),
         operation: Operation::Capture,
         given: Given::default(),
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: source.map(|own| parse(own).map(worded)),
         at: Time(1),

@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::actors::{Actor, ActorKind, By, Given};
+use crate::actors::{Actor, Answer, By, Given};
 use crate::ids::{Time, Ulid};
 use crate::knowledge::{Evidence, Knowledge, Relation};
 use crate::material::Material;
@@ -116,8 +116,8 @@ pub struct Request {
     pub op: Ulid,
     pub operation: Operation,
     pub given: Given,
-    /// 名乗ったのがWMHのActorなら、鍵を取る前にWMHで確かめた種別。確かめられなければ `None`
-    pub checked: Option<ActorKind>,
+    /// 名乗ったのがWMHのActorなら、鍵を取る前に尋ねた、WMHの答え
+    pub checked: Answer,
     pub channel: Channel,
     pub source: Option<Source>,
     /// 発端を読めなかった理由。送り直しに最初の返事を返した後で断る

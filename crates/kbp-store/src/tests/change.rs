@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kbp_rules::actors::{ActorKind, By, Claim, Given, Name};
+use kbp_rules::actors::{ActorKind, Answer, By, Claim, Found, Given, Name, Standing};
 use kbp_rules::change::{
     Change, Channel, EventKind, Item, Operation, Outcome, Request, Source, State, Stricter,
 };
@@ -24,9 +24,15 @@ use crate::change::{read_reply, reply_text};
 use crate::value::{ai_text, read_ai};
 use crate::{ChangeError, Done, GivenAi, Position, Reply};
 
+/// WMHにいて、活動中
+pub fn is(kind: ActorKind) -> Answer {
+    Ok(Found { kind, active: true })
+}
+
 type Changed = Result<Done, ChangeError>;
 
 const OWNER: &str = "架空の持ち主";
+const AGENT_OP: &str = "01QAP8QZ007SQ6DTPW9R5A2B28";
 /// 送り直す操作のID
 pub const OP: &str = "01QAP8QZ00NT9TMWC8GWBJWW7E";
 const OWNER_AT_WMH: &str = "01QAP30VM0M9AH7HZ0YVNAG2HK";
@@ -70,7 +76,7 @@ pub fn request(operation: Operation, by: Option<Claim>) -> Request {
             actor_arg: by,
             ..Given::default()
         },
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: Some(source("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5")),
         at: Time(1_797_000_000_000),
@@ -127,7 +133,7 @@ pub fn first_link(store: &Store, op: Ulid, by: Claim) -> Changed {
     };
     let checked = |own, kind| Checked {
         id: id(own),
-        kind: Ok(kind),
+        answer: is(kind),
     };
     let own = Link {
         name: name(OWNER),
@@ -298,12 +304,12 @@ fn a_newcomer_adding_itself_is_saved_once() {
     applied(first_link(&store, id(OP), owner()));
     let me = fresh();
     let own = Request {
-        checked: Some(ActorKind::Person),
+        checked: is(ActorKind::Person),
         ..request(Operation::ActorAdd, Some(Claim::Wmh(me)))
     };
     let new = NewActor::Wmh(Checked {
         id: me,
-        kind: Ok(ActorKind::Person),
+        answer: own.checked,
     });
     let add_self = || {
         store.change(&own, &json!({"id": me.to_string()}), |now| {
@@ -593,28 +599,96 @@ fn a_connected_space_takes_wmh_actors_only() {
     let new = add_by(&store, owner(), "担当");
     assert_eq!(new, refused(Reason::NameAfterConnect));
 
-    for (checked, remembered) in [(None, false), (Some(ActorKind::Agent), true)] {
-        let agent = fresh();
-        let own = Request {
-            checked,
-            ..request(Operation::Capture, Some(Claim::Wmh(agent)))
-        };
-        applied(capture(&store, &own, &json!({})));
-        let actors = store.actors().unwrap();
-        assert_eq!(actors.all.contains_key(&agent), remembered);
-        // 後で種別を確かめられるかが変わっても、同じ操作とみなす
-        let resent = Request {
-            checked: Some(ActorKind::Agent),
-            ..own
-        };
-        let again = capture(&store, &resent, &json!({}));
-        assert!(matches!(again, Ok(Done::Replayed(_))), "{again:?}");
-        assert!(
-            dump(&store)
-                .iter()
-                .any(|row| row.starts_with("operations") && row.contains(&agent.to_string()))
-        );
+    let agent = fresh();
+    let with = |checked| Request {
+        checked,
+        op: id(AGENT_OP),
+        ..request(Operation::Capture, Some(Claim::Wmh(agent)))
+    };
+    let run = |checked| capture(&store, &with(checked), &json!({}));
+    // 確かめられない間は断り、何も残さない。同じ操作IDで送り直せる
+    let before = dump(&store);
+    let unknown = Err(Reason::KindUnknown);
+    assert_eq!(run(unknown), refused(Reason::KindUnknown));
+    assert!(dump(&store) == before);
+    let first = applied(run(is(ActorKind::Agent)));
+    // 後で状態や、確かめられるかが変わっても、同じ操作には、最初の返事を返す
+    let gone = Ok(Found {
+        kind: ActorKind::Agent,
+        active: false,
+    });
+    for checked in [unknown, gone, Err(Reason::NotFound)] {
+        assert_eq!(run(checked), Ok(Done::Replayed(first.clone())));
     }
+}
+
+/// 担当の状態を覚えるだけでは、操作も変化も番号も動かない。間にほかの操作が確かめていれば、活動中とは書かない
+#[test]
+fn seeing_an_actor_again_changes_nothing_else() {
+    let dir = TempDir::new("seen");
+    let store = patient(&made(&dir, "root"));
+    applied(first_link(&store, id(OP), owner()));
+    let me = id(OWNER_AT_WMH);
+    let rest = || {
+        let all = dump(&store).into_iter();
+        all.filter(|row| !row.starts_with("actors "))
+            .collect::<Vec<_>>()
+    };
+    let seen = || store.actors().unwrap().all[&me].seen.unwrap();
+    let (before, first) = (rest(), seen().1);
+    assert_eq!(seen().0, Standing::Active);
+    let [two, three, four] = [1, 2, 3].map(|more| Time(first.0 + more));
+    for (since, standing, at, expected) in [
+        (first, Standing::Retired, two, (Standing::Retired, two)),
+        // 終えたと分かる前に尋ねた答え
+        (first, Standing::Active, three, (Standing::Retired, two)),
+        (two, Standing::Active, three, (Standing::Active, three)),
+        // 時計が戻っていても、覚える
+        (three, Standing::Active, first, (Standing::Active, first)),
+        (three, Standing::Missing, four, (Standing::Missing, four)),
+    ] {
+        store.saw(me, since, standing, at).unwrap();
+        assert_eq!(seen(), expected);
+        assert!(rest() == before);
+    }
+    // 覚えていない担当と、名前だけの担当には、書かない
+    let all = store.actors().unwrap();
+    let name = all.named(&name(OWNER)).unwrap();
+    for own in [name.id, fresh()] {
+        store.saw(own, first, Standing::Retired, two).unwrap();
+    }
+    assert_eq!(store.actors().unwrap(), all);
+}
+
+/// 控えの後に、活動を終えたと分かったことは、戻した後も覚えている。失われる担当には数えない
+#[test]
+fn a_restore_keeps_what_was_last_seen_of_an_actor() {
+    let dir = TempDir::new("seen-restore");
+    let store = patient(&made(&dir, "root"));
+    applied(first_link(&store, id(OP), owner()));
+    let agent = fresh();
+    let own = Request {
+        checked: is(ActorKind::Agent),
+        ..request(Operation::Capture, Some(Claim::Wmh(agent)))
+    };
+    applied(capture(&store, &own, &json!({})));
+    let by = |operation| Request {
+        checked: is(ActorKind::Person),
+        ..request(operation, Some(at_wmh()))
+    };
+    let made = store.back_up(&by(Operation::BackupCreate), None).unwrap();
+    let since = store.actors().unwrap().all[&agent].seen.unwrap().1;
+    let at = Time(since.0 + 1);
+    store.saw(agent, since, Standing::Retired, at).unwrap();
+    let (which, asked) = (
+        crate::Which::Id(made.backup.id),
+        by(Operation::BackupRestore),
+    );
+    let shown = store.preview_restore(&asked, which).unwrap();
+    assert_eq!(shown.lost_actors, []);
+    store.restore(&asked, fresh(), which, false).unwrap();
+    let seen = store.actors().unwrap().all[&agent].seen;
+    assert_eq!(seen, Some((Standing::Retired, at)));
 }
 
 /// KBP-2。足すだけの表は、SQLで直に触っても書き換わらない。書き換えられるのは、消去のときの
@@ -734,10 +808,9 @@ fn kbp_39_changes_read_in_pieces_are_complete() {
                     let new = match expected.connected() {
                         true => NewActor::Wmh(Checked {
                             id: Ulid::from_bits(roll(40).into()),
-                            kind: ActorKind::ALL
+                            answer: ActorKind::ALL
                                 .get(roll(4) as usize)
-                                .copied()
-                                .ok_or(Reason::KindUnknown),
+                                .map_or(Err(Reason::KindUnknown), |own| is(*own)),
                         }),
                         false => NewActor::Name(name(&roll(40).to_string()), ActorKind::Agent),
                     };

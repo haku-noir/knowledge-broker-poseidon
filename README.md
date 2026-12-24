@@ -69,7 +69,7 @@ kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対
   kbp init --admin wmh:actor/<管理者のID> --automation wmh:actor/<自動処理の担当のID>
   ```
 
-  もう名前で始めた領域は、`kbp actor link --as "name:<自分の名前>" --name "<自分の名前>" --actor wmh:actor/<自分のID> --automation wmh:actor/<自動処理の担当のID>` でつなぎます。担当の種別は、`wmh` に尋ねて確かめます。`wmh` は、設定ファイル `kbp.toml` の `wmh = "<絶対パス>"`、なければ `PATH` から探します。返事を待つのは、初めの値で2秒までです（`peer_wait_seconds`）。
+  もう名前で始めた領域は、`kbp actor link --as "name:<自分の名前>" --name "<自分の名前>" --actor wmh:actor/<自分のID> --automation wmh:actor/<自動処理の担当のID>` でつなぎます。担当の種別は、`wmh` に尋ねて確かめます。つないだ後は、変更のたびに、操作する人が活動中かも尋ねます。`wmh` は、設定ファイル `kbp.toml` の `wmh = "<絶対パス>"`、なければ `PATH` から探します。返事を待つのは、初めの値で2秒までです（`peer_wait_seconds`）。
 
 ## できるようにすること
 

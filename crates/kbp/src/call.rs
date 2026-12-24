@@ -5,14 +5,15 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 
-use kbp_rules::actors::{ActorKind, Actors, Claim, Given};
+use kbp_rules::actors::{ActorKind, Actors, Answer, Claim, Found, Given, standing};
 use kbp_rules::change::{self, Channel, Request, Source};
-use kbp_rules::ids::Ulid;
+use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
-use kbp_store::{Space, Store, data_root, settings};
+use kbp_store::{Space, Store, StoreError, data_root, settings};
+use serde_json::{Value, json};
 
 use crate::args::{Args, SECRET_CHECKED};
 use crate::input::{Fields, ai_argument};
@@ -21,18 +22,20 @@ use crate::peer::{Peer, Unread};
 use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
-use crate::stamp::{NewIds, local, now};
+use crate::stamp::{NewIds, local, now, rfc3339};
 
-/// WMHに尋ねたものの種別か、確かめられない理由
-type Kinds = BTreeMap<Ulid, Result<ActorKind, Reason>>;
+/// WMHに尋ねたものの答え
+type Answers = BTreeMap<Ulid, Answer>;
 
 pub struct Call {
     pub args: Args,
     /// 変更の操作だけにある
     pub op: Option<Ulid>,
     space: Space,
-    /// WMHと約束の版が合わなかったときの、更新する製品
-    update: Cell<Option<&'static str>>,
+    /// WMHの答えを使えなかった訳
+    unread: Cell<Option<Unread>>,
+    /// 操作する人を、覚えている状態で決めたという知らせ
+    stale: Cell<Option<Value>>,
 }
 
 impl Call {
@@ -61,7 +64,8 @@ impl Call {
             args,
             op,
             space,
-            update: Cell::new(None),
+            unread: Cell::new(None),
+            stale: Cell::new(None),
         })
     }
 
@@ -74,13 +78,22 @@ impl Call {
             }
             Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
         };
+        let done = done.map(|mut own| {
+            own.warnings.extend(self.stale.take());
+            own
+        });
         done.map_err(|mut own| {
-            match (own.reason, self.update.get()) {
-                (Some(Reason::SecretFound), _) => {
-                    own.next = vec![format!("{} --secret-checked", self.args.operation.name)];
-                }
-                (Some(Reason::KindUnknown), Some(update)) => {
-                    own.message += &format!("。WMHと約束の版が合わないので、{update} を更新する");
+            let name = self.args.operation.name;
+            match own.reason {
+                Some(Reason::SecretFound) => own.next = vec![format!("{name} --secret-checked")],
+                Some(Reason::KindUnknown) => {
+                    if let Some(why) = self.unread.get() {
+                        own.message += &format!("。{}", why.told().1);
+                    }
+                    if let Some(op) = self.op {
+                        own.message += "。同じ操作IDで、後から送り直せる";
+                        own.next = vec![format!("{name} --op {op}")];
+                    }
                 }
                 _ => {}
             }
@@ -137,17 +150,23 @@ impl Call {
         Ok(Ok(Some(own.map(worded))))
     }
 
-    /// 変更の頼み。`actors` は、名乗ったWMHのActorの種別を、尋ねる要があるかを見るため。今のDBが
-    /// 読めなければ `None`
+    /// 変更の頼み。`actors` は、WMHに尋ねるときに名乗る担当と、覚えている状態を見るため。今のDBが読めなければ
+    /// `None` で、尋ねない
     pub fn request(&self, actors: Option<&Actors>) -> Result<Request, Refusal> {
         let internal = || Refusal::new("internal", "変更の操作ではない");
         let (given, at) = (self.given()?, now());
         let source = self.source(&mut NewIds::new(at)?)?;
+        // 食い違う名乗りでは、尋ねない（KBP-35）
+        given.named()?;
+        let checked = match actors {
+            Some(own) => self.claimed_now(&given, at, own)?,
+            None => Err(Reason::KindUnknown),
+        };
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
             operation: change::Operation::from_name(self.args.operation.name)
                 .ok_or_else(internal)?,
-            checked: self.claimed_kind(&given, actors)?,
+            checked,
             given,
             channel: self
                 .args
@@ -161,23 +180,53 @@ impl Call {
         })
     }
 
-    /// 名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる。今のDBが読めなければ、尋ねるときに
-    /// 名乗る担当も分からないので、尋ねない
-    fn claimed_kind(
-        &self,
-        given: &Given,
-        actors: Option<&Actors>,
-    ) -> Result<Option<ActorKind>, Refusal> {
-        let claim = given.actor_env.as_ref().or(given.actor_arg.as_ref());
-        match (claim, actors) {
-            (Some(Claim::Wmh(id)), Some(own)) if own.connected() => {
-                Ok(self.checked(*id, own)?.kind.ok())
+    /// 変更で名乗ったWMHのActorの、今の状態を尋ね、覚えていたものを新しくする（約束の3章）。答えがなければ、
+    /// 覚えている状態で決めることになるので、そのことを知らせる（KBP-20）
+    fn claimed_now(&self, given: &Given, at: Time, actors: &Actors) -> Result<Answer, Refusal> {
+        let Some(id) = claimed(given, actors) else {
+            return Ok(Err(Reason::KindUnknown));
+        };
+        let seen = actors.all.get(&id).and_then(|own| own.seen);
+        let own = self.one(id, actors)?;
+        let own = match own {
+            // 覚えている自動処理の担当が、自分で断られたなら、活動を終えている
+            Err(Reason::CannotReadWmh) => Ok(Found {
+                kind: ActorKind::Automation,
+                active: false,
+            }),
+            own => own,
+        };
+        match (seen, standing(own)) {
+            (Some((_, before)), Some(now)) if !self.args.dry_run() => {
+                // 覚えられないほどDBが使えなくても、控えから戻す操作は続けられる。ほかの変更は、この後で断られる
+                let saved = self.store()?.saw(id, before, now, at);
+                if let Err(error @ StoreError::Busy) = saved {
+                    return Err(error.into());
+                }
             }
-            _ => Ok(None),
+            (Some((_, before)), None) => {
+                let (code, why) = self.unread.get().unwrap_or(Unread::Unreachable).told();
+                let message = format!(
+                    "{why}。操作する人は、{} に確かめた状態で決めた",
+                    rfc3339(before)
+                );
+                let told = json!({"code": code, "message": message});
+                self.stale.set(Some(told));
+            }
+            _ => {}
         }
+        Ok(own)
     }
 
-    /// WMHのActorと種別。もう覚えているものは、尋ねない
+    fn one(&self, id: Ulid, actors: &Actors) -> Result<Answer, Refusal> {
+        let answers = match actors.automation {
+            Some(by) => self.ask(by, &[id])?,
+            None => Answers::new(),
+        };
+        Ok(answer(&answers, id))
+    }
+
+    /// 渡されたWMHのActorと、WMHの答え。もう覚えているものは、尋ねない
     pub fn checked(&self, id: Ulid, actors: &Actors) -> Result<Checked, Refusal> {
         let [own] = self.checked_by(actors.automation, [id], actors)?;
         Ok(own)
@@ -190,21 +239,20 @@ impl Call {
         ids: [Ulid; N],
         actors: &Actors,
     ) -> Result<[Checked; N], Refusal> {
-        let known = |id: &Ulid| actors.all.get(id).map(|own| own.kind);
-        let asked: Vec<Ulid> = ids.into_iter().filter(|id| known(id).is_none()).collect();
-        let found = match by {
-            Some(by) if !asked.is_empty() => self.ask_kinds(by, &asked)?,
-            _ => BTreeMap::new(),
+        let asked = ids.into_iter().filter(|id| !actors.all.contains_key(id));
+        let asked: Vec<Ulid> = asked.collect();
+        let answers = match by {
+            Some(by) if !asked.is_empty() => self.ask(by, &asked)?,
+            _ => Answers::new(),
         };
-        let asked = |id: &Ulid| found.get(id).copied().unwrap_or(Err(Reason::KindUnknown));
         Ok(ids.map(|id| Checked {
             id,
-            kind: known(&id).map_or_else(|| asked(&id), Ok),
+            answer: answer(&answers, id),
         }))
     }
 
-    /// 尋ねたものの種別か、確かめられない理由。答えがなければ入れない
-    fn ask_kinds(&self, by: Ulid, ids: &[Ulid]) -> Result<Kinds, Refusal> {
+    /// WMHに尋ねる。答えのないものは入れない
+    fn ask(&self, by: Ulid, ids: &[Ulid]) -> Result<Answers, Refusal> {
         let places = places(self.args.value("data"))?;
         let wmh = Peer::wmh(&places, &settings(&places.config_dir)?)?;
         let refs: Vec<String> = ids.iter().map(|id| wmh_actor(*id)).collect();
@@ -213,7 +261,7 @@ impl Call {
         args.extend(refs.iter().map(String::as_str));
         let data = match wmh.ask(&args) {
             Ok(own) => own,
-            // 担当ごと断られると、ほかも確かめられない。今渡された担当なら、渡し直せば通る
+            // 担当ごと断られると、ほかも確かめられない。その担当を尋ねていたなら、それが答えになる
             Err(own @ (Unread::NotFound | Unread::NotPermitted)) if ids.contains(&by) => {
                 let reason = match own {
                     Unread::NotFound => Reason::NotFound,
@@ -221,32 +269,40 @@ impl Call {
                 };
                 return Ok(ids.iter().map(|id| (*id, Err(reason))).collect());
             }
-            Err(Unread::Unreachable | Unread::NotFound | Unread::NotPermitted) => {
-                return Ok(BTreeMap::new());
-            }
-            Err(Unread::Mismatch { update }) => {
-                self.update.set(Some(update));
-                return Ok(BTreeMap::new());
+            Err(own) => {
+                self.unread.set(Some(own));
+                return Ok(Answers::new());
             }
         };
         let items = data["items"].as_array().into_iter().flatten();
-        let kinds = items.filter_map(|own| {
+        let answers = items.filter_map(|own| {
             let at = refs.iter().position(|id| own["ref"] == **id)?;
-            let kind = match own["status"].as_str()? {
-                "ok" => Ok(ActorKind::from_name(own["actor_kind"].as_str()?)?),
+            let answer = match own["status"].as_str()? {
+                "ok" => Ok(Found {
+                    kind: ActorKind::from_name(own["actor_kind"].as_str()?)?,
+                    active: match own["state"].as_str()? {
+                        "active" => true,
+                        "retired" => false,
+                        _ => return None,
+                    },
+                }),
                 "not_found" => Err(Reason::NotFound),
                 _ => return None,
             };
-            Some((ids[at], kind))
+            Some((ids[at], answer))
         });
-        Ok(kinds.collect())
+        Ok(answers.collect())
     }
 
-    /// 読むだけの操作の、読む相手を確かめる
+    /// 読むだけの操作の、読む相手を確かめる。名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
     pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
         let given = self.given()?;
-        let kind = self.claimed_kind(&given, Some(actors))?;
-        Ok(actors.reader(given.named()?, kind)?)
+        let new = claimed(&given, actors).filter(|id| !actors.all.contains_key(id));
+        let answer = match new {
+            Some(id) => self.one(id, actors)?,
+            None => Err(Reason::KindUnknown),
+        };
+        Ok(actors.reader(given.named()?, answer)?)
     }
 
     /// 読むだけの操作の、領域、担当の一覧、読む相手
@@ -296,6 +352,18 @@ impl Call {
         let (root, settings) = (data_root(&places)?, settings(&places.config_dir)?);
         Ok(Store::new(&root, &self.space, &settings, local))
     }
+}
+
+/// 名乗ったWMHのActor。つないでいない領域では、尋ねる先がないので `None`
+fn claimed(given: &Given, actors: &Actors) -> Option<Ulid> {
+    match given.actor_env.as_ref().or(given.actor_arg.as_ref()) {
+        Some(Claim::Wmh(id)) if actors.connected() => Some(*id),
+        _ => None,
+    }
+}
+
+fn answer(all: &Answers, id: Ulid) -> Answer {
+    all.get(&id).copied().unwrap_or(Err(Reason::KindUnknown))
 }
 
 /// 渡されたファイルか、標準入力（`-`）。始めのBOMは除く

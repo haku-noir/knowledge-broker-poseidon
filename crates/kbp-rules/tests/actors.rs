@@ -1,6 +1,8 @@
 //! 操作する人と読む相手の確かめと、担当を足す・結ぶ規則（`docs/detail.md` の11章）。
 
-use kbp_rules::actors::{ActorKind, Actors, By, Caller, Claim, Given, Name};
+use kbp_rules::actors::{
+    ActorKind, Actors, Answer, By, Caller, Claim, Found, Given, Name, Standing,
+};
 use kbp_rules::change::{Channel, Operation, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
@@ -27,10 +29,25 @@ fn wmh(number: u128) -> Claim {
     Claim::Wmh(id(number))
 }
 
+/// WMHにいて、活動中
+fn is(kind: ActorKind) -> Answer {
+    Ok(Found { kind, active: true })
+}
+
+fn retired(kind: ActorKind) -> Answer {
+    Ok(Found {
+        kind,
+        active: false,
+    })
+}
+
+/// 答えがない
+const NONE: Answer = Err(Reason::KindUnknown);
+
 fn checked(number: u128, kind: ActorKind) -> Checked {
     Checked {
         id: id(number),
-        kind: Ok(kind),
+        answer: is(kind),
     }
 }
 
@@ -39,7 +56,7 @@ fn request(operation: Operation, given: Given) -> Request {
         op: id(1),
         operation,
         given,
-        checked: None,
+        checked: NONE,
         channel: Channel::Cli,
         source: None,
         at: Time(1),
@@ -185,7 +202,7 @@ fn kbp_35_values_from_the_environment_cannot_be_replaced() {
             reader_env: reader(reader_env),
             reader_arg: reader(reader_arg),
         };
-        let found = given.named().and_then(|own| world.0.caller(own, None));
+        let found = given.named().and_then(|own| world.0.caller(own, NONE));
         let found = found.map(|own| own.named.reader);
         assert_eq!(found, expected.map(|own| reader(own).unwrap()), "{given:?}");
     }
@@ -291,7 +308,7 @@ fn linking_follows_the_order_and_refuses_what_does_not_fit() {
         .unwrap();
     let (me, person, reader) = (by(&named("人")), checked(1, Person), checked(2, Automation));
     let unsure = |own: Checked| Checked {
-        kind: Err(Reason::KindUnknown),
+        answer: NONE,
         ..own
     };
     for (own, to, automation, expected) in [
@@ -355,7 +372,7 @@ fn linking_follows_the_order_and_refuses_what_does_not_fit() {
             "{own}"
         );
     }
-    let new = |own| world.0.clone().caller(by(&wmh(own)).named().unwrap(), None);
+    let new = |own| world.0.clone().caller(by(&wmh(own)).named().unwrap(), NONE);
     assert_eq!(new(9).unwrap().kind, Agent);
     for (new, expected) in [
         (NewActor::Name(name("次"), Agent), Reason::NameAfterConnect),
@@ -371,8 +388,7 @@ fn linking_follows_the_order_and_refuses_what_does_not_fit() {
     assert_eq!(Reason::KindUnknown.code(), Code::Unavailable);
 }
 
-/// 種別をWMHで確かめられない相手は、エージェントに許す操作だけができる。種別が要るときは、
-/// 権限がないのではなく、確かめられないことを理由に断る
+/// WMHで確かめられない、覚えていない担当は、何も変更できない。権限がないのではなく、確かめられないことを理由に断る
 #[test]
 fn an_unchecked_actor_is_refused_for_the_real_reason() {
     let mut world = World::new(&First::Wmh {
@@ -390,54 +406,81 @@ fn an_unchecked_actor_is_refused_for_the_real_reason() {
         }
     };
     let new = NewActor::Wmh(checked(5, Agent));
-    for (by_env, reader, capture, setup) in [
-        (false, "ai", None, Reason::KindUnknown),
-        (false, "ai:claude", None, Reason::NeedsPerson),
-        (
-            false,
-            "human",
-            Some(Reason::KindUnknown),
-            Reason::KindUnknown,
-        ),
-        (
-            false,
-            "index",
-            Some(Reason::KindUnknown),
-            Reason::KindUnknown,
-        ),
-        (true, "ai", None, Reason::NeedsPerson),
-        (true, "ai:claude", None, Reason::NeedsPerson),
+    for (by_env, reader, expected) in [
+        (false, "ai", Reason::KindUnknown),
+        (false, "ai:claude", Reason::KindUnknown),
+        (false, "human", Reason::KindUnknown),
+        (false, "index", Reason::KindUnknown),
+        (true, "ai:claude", Reason::KindUnknown),
         // 環境変数では、人だと分かっても渡せない
-        (
-            true,
-            "human",
-            Some(Reason::ReaderNotAllowed),
-            Reason::ReaderNotAllowed,
-        ),
-        (
-            true,
-            "index",
-            Some(Reason::KindUnknown),
-            Reason::KindUnknown,
-        ),
+        (true, "human", Reason::ReaderNotAllowed),
+        (true, "index", Reason::KindUnknown),
     ] {
         let given = given(by_env, reader);
         let captured = request(Operation::Capture, given.clone());
         let captured = world.run(&captured, |_, _| Ok(Outcome::default()));
-        assert_eq!(captured.err(), capture, "{by_env} {reader}");
-        assert_eq!(
-            world.add(given, new.clone()),
-            Err(setup),
-            "{by_env} {reader}"
-        );
+        let added = world.add(given, new.clone());
+        assert_eq!(captured, Err(expected), "{by_env} {reader}");
+        assert_eq!(added, Err(expected), "{by_env} {reader}");
     }
     // 確かめられて、エージェントだと分かれば、権限がないと返す
     let mut agent = request(Operation::ActorAdd, given(false, "ai"));
-    agent.checked = Some(Agent);
+    agent.checked = is(Agent);
     let refused = world.run(&agent, |actors, caller| {
         add(&mut || id(50), &agent, actors, caller, &new)
     });
     assert_eq!(refused, Err(Reason::NeedsPerson));
+}
+
+/// 約束3章。WMHの今の答えを、覚えている状態より先に使う。答えがなければ、覚えている状態で決める。名乗りを確かめる
+/// 所までは通るので、送り直しには最初の返事を返せる
+#[test]
+fn a_change_follows_what_wmh_says_now_or_said_last() {
+    let world = World::new(&First::Wmh {
+        admin: checked(1, Person),
+        automation: checked(2, Automation),
+    });
+    let missing = Err(Reason::NotFound);
+    let (no, gone) = (Some(Reason::NotFound), Some(Reason::ActorRetired));
+    // 覚えている状態、WMHの答え、断る理由
+    for (last, now, expected) in [
+        (Some(Standing::Active), is(Person), None),
+        (Some(Standing::Active), retired(Person), gone),
+        (Some(Standing::Active), missing, no),
+        (Some(Standing::Active), NONE, None),
+        (Some(Standing::Retired), is(Person), None),
+        (Some(Standing::Retired), NONE, gone),
+        (Some(Standing::Missing), is(Person), None),
+        (Some(Standing::Missing), NONE, no),
+        (None, is(Person), None),
+        (None, retired(Person), gone),
+        (None, missing, no),
+        (None, NONE, Some(Reason::KindUnknown)),
+    ] {
+        let mut actors = world.0.clone();
+        match last {
+            Some(own) => actors.all.get_mut(&id(1)).unwrap().seen = Some((own, Time(1))),
+            None => drop(actors.all.remove(&id(1))),
+        }
+        let request = Request {
+            checked: now,
+            ..request(Operation::Capture, by(&wmh(1)))
+        };
+        let caller = actors.caller(request.given.named().unwrap(), now).unwrap();
+        let done = actors.begin(&caller, &request).map_err(|own| own.reason);
+        assert_eq!(done.err(), expected, "{last:?} {now:?}");
+        // 人は、覚えている種別でも、環境変数では渡せない
+        let by_env = Given {
+            actor_env: Some(wmh(1)),
+            ..Given::default()
+        };
+        if last.is_some() {
+            let refused = actors.caller(by_env.named().unwrap(), now);
+            assert_eq!(refused, Err(Reason::PersonByEnvironment));
+        }
+    }
+    let codes = [Reason::ActorRetired, Reason::NotFound].map(Reason::code);
+    assert_eq!(codes, [Code::NotPermitted, Code::NotFound]);
 }
 
 /// 初めて来た人が自分を足すか、自分に名前を結ぶと、その操作で新しく作ったことになる
@@ -456,7 +499,7 @@ fn a_newcomer_can_add_or_link_itself() {
         items.map(|own| (own.obj.id(), own.made)).collect()
     };
     let newcomer = |number, operation| Request {
-        checked: Some(Person),
+        checked: is(Person),
         ..request(operation, by(&wmh(number)))
     };
     let request = newcomer(7, Operation::ActorAdd);
@@ -556,7 +599,14 @@ fn every_combination_matches_the_written_rules() {
     let readers = ["human", "index", "ai", "ai:claude", "ai:codex"];
     let readers = readers.map(|own| Reader::parse(own).ok());
     let readers: Vec<_> = [None].into_iter().chain(readers).collect();
-    let kinds = [None, Some(Person), Some(Agent), Some(Automation)];
+    let answers = [
+        NONE,
+        Err(Reason::NotFound),
+        is(Person),
+        is(Agent),
+        is(Automation),
+        retired(Person),
+    ];
 
     let mut alone = World::alone();
     for (own, kind) in [("係", Agent), ("自動", Automation)] {
@@ -582,7 +632,7 @@ fn every_combination_matches_the_written_rules() {
                     reader_env: reader_env.clone(),
                     reader_arg: reader_arg.clone(),
                 };
-                for checked in kinds {
+                for checked in answers {
                     for operation in [Operation::ActorAdd, Operation::Capture] {
                         let expected = permitted(connected, &given, checked, operation);
                         let found = attempt(world.clone(), connected, &given, checked, operation);
@@ -595,7 +645,7 @@ fn every_combination_matches_the_written_rules() {
             }
         }
     }
-    assert_eq!(tried, 57_600);
+    assert_eq!(tried, 86_400);
     assert!(allowed > 1_000, "{allowed}");
 }
 
@@ -608,11 +658,11 @@ fn attempt(
     mut world: World,
     connected: bool,
     given: &Given,
-    checked_kind: Option<ActorKind>,
+    answer: Answer,
     operation: Operation,
 ) -> Result<Reader, Reason> {
     let request = Request {
-        checked: checked_kind,
+        checked: answer,
         ..request(operation, given.clone())
     };
     let new = match connected {
@@ -634,7 +684,7 @@ fn attempt(
 fn permitted(
     connected: bool,
     given: &Given,
-    checked: Option<ActorKind>,
+    checked: Answer,
     operation: Operation,
 ) -> Option<Reader> {
     // 環境変数で渡されたものは、引数で替えられない。読む相手を `ai` に狭めるのはよい
@@ -661,7 +711,10 @@ fn permitted(
         Claim::Wmh(own) if *own == id(1) => (connected, Some(Person)),
         Claim::Wmh(own) if *own == id(3) => (connected, Some(Agent)),
         Claim::Wmh(own) if *own == id(2) => (connected, Some(Automation)),
-        Claim::Wmh(_) => (connected, checked),
+        Claim::Wmh(_) => (
+            connected && checked.is_ok(),
+            checked.ok().map(|own| own.kind),
+        ),
         Claim::Thread(_) => (operation == Operation::Capture, Some(Agent)),
     };
     let (person, by_env) = (kind == Some(Person), given.actor_env.is_some());
@@ -671,6 +724,12 @@ fn permitted(
         Reader::Index => kind == Some(Automation),
         _ => true,
     };
+    // WMHが、いないか、活動を終えたと答えた担当は、覚えていても、何も変更できない
+    let refused = match checked {
+        Ok(own) => !own.active,
+        Err(own) => own == Reason::NotFound,
+    };
+    let usable = usable && !(matches!(who, Claim::Wmh(_)) && refused);
     // 担当を足せるのは、人が本人として行うときだけ
     let from_agent = by_env || matches!(reader, Reader::Provider(_));
     let may_act = operation == Operation::Capture || (person && !from_agent);
@@ -695,10 +754,15 @@ fn a_space_can_start_connected() {
         Err(Reason::WrongKind)
     );
     let unsure = Checked {
-        kind: Err(Reason::KindUnknown),
+        answer: NONE,
         ..person
     };
     assert_eq!(start(unsure, reader), Err(Reason::KindUnknown));
+    let gone = Checked {
+        answer: retired(Person),
+        ..person
+    };
+    assert_eq!(start(gone, reader), Err(Reason::ActorRetired));
     let world = World::new(&First::Wmh {
         admin: person,
         automation: reader,
@@ -806,7 +870,7 @@ fn readers_are_checked_without_a_change() {
             reader_arg: Some(Reader::parse(reader).unwrap()),
             ..Given::default()
         };
-        let got = world.0.reader(given.named().unwrap(), None);
+        let got = world.0.reader(given.named().unwrap(), NONE);
         let expected = expected.map(|()| Reader::parse(reader).unwrap());
         assert_eq!(got, expected, "{actor} {reader}");
     }

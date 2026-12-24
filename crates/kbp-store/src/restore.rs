@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kbp_rules::actors::{self, Actors, By, Name, Named};
+use kbp_rules::actors::{self, Actor, Actors, By, Name, Named};
 use kbp_rules::change::{EventKind, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
@@ -188,7 +188,15 @@ impl Store {
         if let Some(now) = &own.current {
             let held = &own.held.actors;
             let changed = now.actors.all.values();
-            let changed = changed.filter(|own| held.all.get(&own.id) != Some(own));
+            // 最後に確かめた状態は、次に尋ねれば戻るので、失われたうちに入れない
+            let same = |a: &Actor, b: &Actor| {
+                Actor {
+                    seen: a.seen,
+                    ..b.clone()
+                } == *a
+            };
+            let kept = |own: &&Actor| held.all.get(&own.id).is_some_and(|was| same(own, was));
+            let changed = changed.filter(|own| !kept(own));
             lost_actors.extend(changed.map(|own| Obj::actor(own.id)));
             let automation = now.actors.automation.filter(|_| held.automation.is_none());
             lost_actors.extend(automation.map(Obj::actor));
@@ -324,6 +332,14 @@ impl Store {
         }
         if let Some(live) = &live {
             keep_copies(live, &tx)?;
+        }
+        // 控えの後に、活動を終えたと分かったことも引き継ぐ
+        for own in own.current.iter().flat_map(|own| own.actors.all.values()) {
+            if let Some((standing, at)) = own.seen {
+                let sql = "UPDATE actors SET standing = ?2, checked_at = ?3
+                           WHERE id = ?1 AND checked_at < ?3";
+                tx.execute(sql, (own.id.to_string(), standing.name(), millis(at)?))?;
+            }
         }
         let (tightened, redacted, erased) = self.fix(&tx, op, at, own, live.as_ref())?;
 

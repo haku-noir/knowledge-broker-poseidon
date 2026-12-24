@@ -1,22 +1,32 @@
 //! 最初の人、担当を足す、担当を結ぶ。どれも、人が本人として行う。
 
-use crate::actors::{Actor, ActorKind, Actors, By, Caller, Name, Origin, check_source};
+use crate::actors::{
+    Actor, ActorKind, Actors, Answer, By, Caller, Found, Name, Origin, check_source,
+};
 use crate::change::{Change, Event, EventKind, Field, NewText, Outcome, Request};
 use crate::ids::Ulid;
 use crate::objects::Obj;
 use crate::reason::{Reason, Reject};
 
-/// WMHのActorと、WMHで確かめた種別。確かめられなければ、その理由
+/// 渡されたWMHのActorと、WMHの答え
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub id: Ulid,
-    pub kind: Result<ActorKind, Reason>,
+    pub answer: Answer,
 }
 
 impl Checked {
     fn known(self, actors: &Actors) -> Result<ActorKind, Reason> {
         let own = actors.all.get(&self.id).map(|own| own.kind);
-        own.map_or(self.kind, Ok)
+        own.map_or(self.answer.map(|own| own.kind), Ok)
+    }
+
+    /// これから操作する人は、活動を終えていてはいけない
+    fn working(self) -> Answer {
+        match self.answer? {
+            own if own.active => Ok(own),
+            _ => Err(Reason::ActorRetired),
+        }
     }
 
     fn must_be(self, kind: ActorKind, actors: &Actors) -> Result<(), Reason> {
@@ -50,12 +60,12 @@ pub fn init(
         First::Wmh { admin, automation } => {
             let nobody = Actors::default();
             admin.must_be(ActorKind::Person, &nobody)?;
+            let found = admin.working()?;
             automation.must_be(ActorKind::Automation, &nobody)?;
             if admin.id == automation.id {
                 return Err(Reason::WrongKind.into());
             }
-            let own = Actor::from_wmh(admin.id, ActorKind::Person, request);
-            outcome.add_actor(request, own);
+            outcome.add_actor(request, Actor::from_wmh(admin.id, found, request));
             connect(&mut outcome, request, &nobody, automation.id);
             By::Wmh(admin.id)
         }
@@ -93,8 +103,7 @@ pub fn add(
         }
         NewActor::Name(name, kind) => add_name(&mut outcome, ids, request, name, *kind).id(),
         NewActor::Wmh(own) => {
-            let kind = own.known(actors)?;
-            outcome.add_actor(request, Actor::from_wmh(own.id, kind, request));
+            outcome.add_actor(request, Actor::from_wmh(own.id, own.answer?, request));
             own.id
         }
     };
@@ -140,7 +149,11 @@ pub fn link(
     let mut outcome = Outcome::default();
     let new = !actors.all.contains_key(&link.to.id);
     if new {
-        outcome.add_actor(request, Actor::from_wmh(link.to.id, kind, request));
+        let found = match actors.connected() {
+            true => link.to.answer?,
+            false => link.to.working()?,
+        };
+        outcome.add_actor(request, Actor::from_wmh(link.to.id, found, request));
     }
     match (actors.connected(), link.automation) {
         (true, Some(_)) => return Err(Reason::AutomationAlreadySet),
@@ -173,8 +186,12 @@ pub fn link(
 /// WMHを読む自動処理の担当を決める
 fn connect(outcome: &mut Outcome, request: &Request, actors: &Actors, automation: Ulid) {
     if !actors.all.contains_key(&automation) {
-        let own = Actor::from_wmh(automation, ActorKind::Automation, request);
-        outcome.add_actor(request, own);
+        // 自動処理の担当として、WMHを読めた
+        let found = Found {
+            kind: ActorKind::Automation,
+            active: true,
+        };
+        outcome.add_actor(request, Actor::from_wmh(automation, found, request));
     }
     outcome.changes.push(Change::Automation(automation));
 }
@@ -201,6 +218,7 @@ fn add_name(
             name: Some(name.clone()),
             linked: None,
         },
+        seen: None,
         source: request.source.clone(),
     };
     outcome.add_actor(request, own);

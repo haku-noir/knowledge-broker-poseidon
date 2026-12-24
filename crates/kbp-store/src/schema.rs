@@ -207,8 +207,12 @@ CREATE TABLE actors(
   kind      TEXT NOT NULL CHECK (kind IN ('person', 'agent', 'automation')),
   name_text TEXT UNIQUE,
   linked_to TEXT UNIQUE REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  -- WMHのActorの、最後に確かめた状態と日時。操作とは別に書き換わる
+  standing   TEXT CHECK (standing IN ('active', 'retired', 'missing')),
+  checked_at INTEGER CHECK (checked_at >= 0),
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   CHECK ((home = 'kbp') = (name_text IS NOT NULL)),
+  CHECK ((home = 'wmh') = (standing IS NOT NULL) AND (home = 'wmh') = (checked_at IS NOT NULL)),
   FOREIGN KEY (name_text, id) REFERENCES texts(id, actor) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 

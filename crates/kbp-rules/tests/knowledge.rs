@@ -29,7 +29,7 @@ fn request() -> Request {
         op: id(1),
         operation: Operation::Capture,
         given: Given::default(),
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: None,
         at: Time(1),

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use kbp_rules::actors::{Actor, ActorKind, Actors, By, Claim, Given, Origin};
+use kbp_rules::actors::{Actor, ActorKind, Actors, By, Claim, Given, Origin, Standing};
 use kbp_rules::change::{Change, Channel, EventKind, Field, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
@@ -132,7 +132,7 @@ fn request() -> Request {
         op: id(1),
         operation: Operation::ProposalAdd,
         given: Given::default(),
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: None,
         at: Time(1),
@@ -525,6 +525,7 @@ fn a_revision_or_withdrawal_is_refused_in_order() {
                 let linked = Some(own);
                 Origin::Kbp { text, name, linked }
             }),
+            seen: linked.is_none().then_some((Standing::Active, Time(1))),
             source: None,
         };
         (own.id, own)
@@ -544,7 +545,9 @@ fn a_revision_or_withdrawal_is_refused_in_order() {
             reader_arg: Some(reader),
             ..Given::default()
         };
-        let caller = actors.caller(given.named().unwrap(), None).unwrap();
+        let caller = actors
+            .caller(given.named().unwrap(), Err(Reason::KindUnknown))
+            .unwrap();
         let done = withdraw(&mut ids(), &request(), &actors, &caller, &last, "", None);
         done.map(|own| own.items[0].state).map_err(|own| own.reason)
     };

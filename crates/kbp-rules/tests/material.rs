@@ -25,7 +25,7 @@ fn request() -> Request {
         op: id(1),
         operation: Operation::SourceAdd,
         given: actors::Given::default(),
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: None,
         at: Time(1),
@@ -261,7 +261,7 @@ fn kbp_7_only_a_person_can_revise_to_a_looser_value() {
         reader_arg: Reader::parse(reader).ok(),
         ..actors::Given::default()
     };
-    let caller = |own: actors::Given| actors.caller(own.named().unwrap(), None);
+    let caller = |own: actors::Given| actors.caller(own.named().unwrap(), Err(Reason::KindUnknown));
     let owner = caller(by(&person, "human")).unwrap();
     let new = NewActor::Name(Name::new("係").unwrap(), ActorKind::Agent);
     let made = actors::Actors::clone(&actors);
@@ -269,9 +269,14 @@ fn kbp_7_only_a_person_can_revise_to_a_looser_value() {
     let mut actors = actors.clone();
     actors.apply(&made.changes);
     let agent = by(&Claim::Name(Name::new("係").unwrap()), "ai:claude");
-    let agent = actors.caller(agent.named().unwrap(), None).unwrap();
+    let agent = actors
+        .caller(agent.named().unwrap(), Err(Reason::KindUnknown))
+        .unwrap();
     // 人の名前でも、読む相手がAIなら、本人の操作とみなさない
-    let driven = actors.caller(by(&person, "ai:claude").named().unwrap(), None);
+    let driven = actors.caller(
+        by(&person, "ai:claude").named().unwrap(),
+        Err(Reason::KindUnknown),
+    );
     let driven = driven.unwrap();
 
     let last = Scope {

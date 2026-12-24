@@ -31,7 +31,9 @@ fn main() -> ExitCode {
     if std::env::args().any(|own| own == "--list") {
         return ExitCode::SUCCESS;
     }
-    let tests: [fn(); 7] = [
+    let tests: [fn(); 9] = [
+        a_change_asks_for_the_actor_as_it_is_now,
+        without_wmh_only_remembered_actors_change_anything,
         init_matches_the_example,
         an_actor_wmh_will_not_accept_is_told_from_no_answer,
         a_wmh_actor_is_added_only_when_the_kind_is_known,
@@ -59,17 +61,24 @@ fn stand_in(folder: &Path) -> ExitCode {
     writeln!(asked, "{}", json!({"args": args, "env": env})).unwrap();
 
     let mode = fs::read_to_string(folder.join("mode")).unwrap();
+    // `retired <担当>` なら活動を終えていて、`gone <担当>` ならいない
+    let (mode, target) = mode.split_once(' ').unwrap_or((&mode, ""));
     let known = |own: &str| match own {
+        _ if mode == "gone" && own == target => None,
         ADMIN => Some("person"),
         AUTOMATION => Some("automation"),
         AGENT => Some("agent"),
         _ => None,
     };
+    let state = |own: &str| match mode == "retired" && own == target {
+        true => "retired",
+        false => "active",
+    };
     // 実際の `wmh` と同じに、`index` で読めるのは、いる自動処理の担当だけ
     let refusal = match known(&args[2]) {
         _ if mode == "refused" => Some("internal"),
         None => Some("not_found"),
-        Some("automation") => None,
+        Some("automation") if state(&args[2]) == "active" => None,
         Some(_) => Some("not_permitted"),
     };
     let refs = args[1..].iter().skip_while(|own| *own != "index").skip(1);
@@ -78,10 +87,11 @@ fn stand_in(folder: &Path) -> ExitCode {
         .map(|own| match known(own) {
             Some(_) if mode == "kind" => json!({"ref": own, "status": "ok", "actor_kind": SECRET}),
             Some(_) if mode == "withheld" => json!({"ref": own, "status": "withheld"}),
-            Some(kind) => json!({"ref": own, "status": "ok", "actor_kind": kind, "title": SECRET}),
+            Some(kind) => json!({"ref": own, "status": "ok", "actor_kind": kind,
+                                 "state": state(own), "title": SECRET}),
             None => json!({"ref": own, "status": "not_found"}),
         });
-    let contract = match &*mode {
+    let contract = match mode {
         "old" => "0.8",
         "new" => "0.10",
         "patch" => "0.9.7",
@@ -93,7 +103,7 @@ fn stand_in(folder: &Path) -> ExitCode {
         reply =
             json!({"contract": contract, "ok": false, "error": {"code": code, "message": SECRET}});
     }
-    match &*mode {
+    match mode {
         "large" => reply["more"] = json!("多".repeat(3 << 20)),
         "slow" => {
             std::thread::sleep(Duration::from_millis(900));
@@ -107,7 +117,7 @@ fn stand_in(folder: &Path) -> ExitCode {
         _ => {}
     }
     let text = reply.to_string();
-    let text = match &*mode {
+    let text = match mode {
         "torn" => &text[..text.len() / 2],
         "words" => SECRET,
         "twice" => &text.replacen('{', "{\"ok\":true,", 1),
@@ -208,9 +218,11 @@ fn only_the_chosen_environment_is_passed() {
         }
         assert!(own["env"]["WMH_DATA"].is_string() && own["env"]["WMH_CONFIG"].is_string());
     }
-    // もう覚えた担当は、尋ねない
+    // 変更のたびに、今の状態を尋ねる。読むだけなら、もう覚えた担当は尋ねない
     agent.ok("capture", &["--body", "続き"], None);
-    assert_eq!(asked(&place).len(), 2);
+    assert_eq!(asked(&place).len(), 3);
+    agent.ok("actor list", &[], None);
+    assert_eq!(asked(&place).len(), 3);
 }
 
 /// 遅い、落ちる、形が違う、版が違う、大量に出す。使えなければ `unavailable` で、何も作らず、返事の中身も
@@ -293,6 +305,121 @@ fn init_matches_the_example() {
     assert_eq!(same(&place.with(&[]), &own), first);
 }
 
+fn set_mode(place: &Place, mode: &str) {
+    fs::write(place.dir.join("bin/mode"), mode).unwrap();
+}
+
+/// 例の投入を、担当 `actor` のエージェントが行う呼び出し
+fn capturing<'a>(own: &Caller<'a>, actor: &str) -> Caller<'a> {
+    let turn = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
+    let own = own.clone().set("KBP_ACTOR", actor);
+    own.set("KBP_FOR", "ai:claude").set("KBP_SOURCE", turn)
+}
+
+const BODY: &str = r#"{"body": "回転した写真で、日付が読めないことがある。"}"#;
+
+/// 約束3章。WMHの今の答えに従う。終えたことは、WMHが止まっても覚えている。戻れば、次に尋ねたときに戻る。
+/// 送り直しには、今の状態によらず、最初の返事を返す（KBP-5）
+fn a_change_asks_for_the_actor_as_it_is_now() {
+    let place = Place::new();
+    let own = connected(&place);
+    let op = ["--op", OP];
+    let unknown = capturing(&own, UNKNOWN);
+    let error = unknown.refused("capture", &op, Some(BODY), "not_found");
+    assert_eq!(error["next"], json!([]));
+
+    let agent = capturing(&own, AGENT);
+    let first = agent.ok("capture", &op, Some(BODY));
+    let alone = capturing(&without_stand_in(&place), AGENT);
+    for (mode, code) in [("retired", "not_permitted"), ("gone", "not_found")] {
+        set_mode(&place, &format!("{mode} {AGENT}"));
+        // 試すだけなら、断るが、覚えない
+        agent.refused("capture", &["--dry-run"], Some(BODY), code);
+        alone.ok("capture", &[], Some(BODY));
+        for own in [&agent, &alone] {
+            own.refused("capture", &[], Some(BODY), code);
+            own.refused("backup create", &[], None, code);
+            assert_eq!(own.ok("capture", &op, Some(BODY)), first);
+        }
+        // 読むだけなら、変わらない
+        agent.ok("actor list", &[], None);
+        set_mode(&place, "");
+        agent.ok("capture", &[], Some(BODY));
+        alone.ok("capture", &[], Some(BODY));
+    }
+
+    // 人も、自動処理の担当も同じ。自動処理の担当が使えなければ、ほかの担当は、覚えている状態で決める
+    for (actor, env) in [(ADMIN, false), (AUTOMATION, true)] {
+        let back_up = |code: Option<&str>| {
+            let (own, args) = match env {
+                true => (own.clone().set("KBP_ACTOR", actor), vec![]),
+                false => (own.clone(), vec!["--as", actor]),
+            };
+            match code {
+                Some(code) => drop(own.refused("backup create", &args, None, code)),
+                None => drop(own.ok("backup create", &args, None)),
+            }
+        };
+        set_mode(&place, &format!("retired {actor}"));
+        back_up(Some("not_permitted"));
+        let out = agent.run(
+            &["capture", "--input", "-", "--json"],
+            Some(BODY.as_bytes()),
+        );
+        let told = out.json()["warnings"].to_string();
+        assert_eq!(
+            told.contains("自動処理の担当"),
+            actor == AUTOMATION,
+            "{told}"
+        );
+        set_mode(&place, "");
+        back_up(None);
+    }
+}
+
+/// 約束3章、KBP-20。WMHに尋ねられない間は、前に確かめた担当だけが、覚えている状態で変更できる。ほかは断り、同じ
+/// 操作IDで、後から送り直せる
+fn without_wmh_only_remembered_actors_change_anything() {
+    let place = Place::new();
+    let own = connected(&place);
+    set_mode(&place, "refused");
+    let agent = capturing(&own, AGENT);
+    let error = agent.refused("capture", &["--op", OP], Some(BODY), "unavailable");
+    assert_eq!(error["next"], json!([format!("capture --op {OP}")]));
+    assert!(error["message"].as_str().unwrap().contains("送り直せる"));
+    // 人かどうかも分からない
+    capturing(&own, UNKNOWN).refused("capture", &[], Some(BODY), "unavailable");
+    set_mode(&place, "");
+    agent.ok("capture", &["--op", OP], Some(BODY));
+
+    let told = |own: &Caller| {
+        let out = own.run(
+            &["capture", "--input", "-", "--json"],
+            Some(BODY.as_bytes()),
+        );
+        out.json()["warnings"].clone()
+    };
+    assert_eq!(told(&agent), json!([]));
+    for (mode, code, part) in [
+        ("refused", "stale_source", "WMHに届かない"),
+        ("old", "product_mismatch", "WMH を更新"),
+        ("new", "product_mismatch", "KBP を更新"),
+    ] {
+        set_mode(&place, mode);
+        let told = told(&agent);
+        assert_eq!(told[0]["code"], code, "{told}");
+        // 最後に確かめた日時を示す
+        let message = told[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(part) && message.contains("Z に確かめた"),
+            "{message}"
+        );
+        assert!(!message.contains(SECRET) && told[1].is_null(), "{told}");
+    }
+    // 人は、覚えている種別で、環境変数では渡せない
+    capturing(&own, ADMIN).refused("capture", &[], Some(BODY), "invalid_input");
+}
+
 /// WMHが答えたのに通らない担当は、待っても通らないので、`unavailable` にしない。何も作らず、直せば通る
 fn an_actor_wmh_will_not_accept_is_told_from_no_answer() {
     let place = Place::new();
@@ -311,7 +438,13 @@ fn an_actor_wmh_will_not_accept_is_told_from_no_answer() {
         assert!(!error.to_string().contains(SECRET), "{error}");
         assert!(!place.db().exists() && !place.root_of("APPDATA").join("cosmos.toml").exists());
     }
+    // 活動を終えた人は、最初の人になれない
     let args = [&INIT[..], &["--op", OP]].concat();
+    for (gone, code) in [(ADMIN, "not_permitted"), (AUTOMATION, "invalid_input")] {
+        set_mode(&place, &format!("retired {gone}"));
+        own.refused("init", &args, None, code);
+    }
+    set_mode(&place, "");
     own.ok("init", &args, None);
 
     // 最初の `actor link` でも同じ

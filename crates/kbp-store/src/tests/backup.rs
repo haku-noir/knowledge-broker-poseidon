@@ -182,7 +182,7 @@ fn kbp_37_only_a_person_copies_a_backup_elsewhere() {
         ),
     ] {
         let mut own = request(Operation::BackupCreate, Some(by));
-        (own.checked, own.given.reader_arg) = (Some(kind), Some(reader));
+        (own.checked, own.given.reader_arg) = (super::change::is(kind), Some(reader));
         refused(store.back_up(&own, Some(&out)), Reason::CopyNeedsPerson);
         let made = store.back_up(&own, None).unwrap().backup;
         assert_eq!(

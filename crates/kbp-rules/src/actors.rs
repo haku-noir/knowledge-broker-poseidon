@@ -4,7 +4,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use crate::change::{Change, Operation, Outcome, Request, Source};
-use crate::ids::Ulid;
+use crate::ids::{Time, Ulid};
 use crate::names::names;
 use crate::reason::{Place, Reason, Reject};
 use crate::secrets;
@@ -124,6 +124,38 @@ names! {
     }
 }
 
+names! {
+    /// WMHのActorの、最後に確かめた状態
+    Standing {
+        Active = "active",
+        Retired = "retired",
+        /// WMHにいない。WMHが控えから戻ると、起きることがある
+        Missing = "missing",
+    }
+}
+
+/// WMHにいたActor
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub kind: ActorKind,
+    /// 活動を終えていないか
+    pub active: bool,
+}
+
+/// WMHのActorについて尋ねた答え。答えがないか、尋ねていなければ [`Reason::KindUnknown`]、WMHにいなければ
+/// [`Reason::NotFound`]
+pub type Answer = Result<Found, Reason>;
+
+/// 答えから分かる状態。答えがなければ `None`
+pub fn standing(answer: Answer) -> Option<Standing> {
+    match answer {
+        Ok(own) if own.active => Some(Standing::Active),
+        Ok(_) => Some(Standing::Retired),
+        Err(Reason::NotFound) => Some(Standing::Missing),
+        Err(_) => None,
+    }
+}
+
 /// 操作した人の記録。名前は入れず、名前だけの担当は、KBPが付けたIDで指す
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum By {
@@ -146,6 +178,8 @@ pub struct Actor {
     pub id: Ulid,
     pub kind: ActorKind,
     pub origin: Origin,
+    /// 最後に確かめた状態と、その日時。WMHのActorにだけある
+    pub seen: Option<(Standing, Time)>,
     /// この担当を足した操作の発端
     pub source: Option<Source>,
 }
@@ -169,8 +203,8 @@ pub struct Caller {
     pub named: Named,
     /// WMHで種別を確かめたが、まだ `actors` にない
     new: bool,
-    /// 種別を確かめられず、エージェントとして扱っている
-    unsure: bool,
+    /// 新しい変更をできない理由。送り直しに最初の返事を返した後で断る
+    doubt: Option<Reason>,
 }
 
 impl Caller {
@@ -183,8 +217,7 @@ impl Caller {
         self.named.may_be_person()?;
         match self.kind {
             ActorKind::Person => Ok(()),
-            _ if self.unsure => Err(Reason::KindUnknown),
-            _ => Err(Reason::NeedsPerson),
+            _ => Err(self.doubt.unwrap_or(Reason::NeedsPerson)),
         }
     }
 }
@@ -226,8 +259,8 @@ impl Actors {
         settled(a) == settled(b)
     }
 
-    /// 誰の操作かを決める。`checked` は、名乗ったActorの種別を、WMHで確かめたもの
-    pub fn caller(&self, named: Named, checked: Option<ActorKind>) -> Result<Caller, Reason> {
+    /// 誰の操作かを決める。`checked` は、名乗ったActorについての、WMHの答え。答えがなければ、覚えているもので決める
+    pub fn caller(&self, named: Named, checked: Answer) -> Result<Caller, Reason> {
         let (by, known) = match named.claim.as_ref().ok_or(Reason::MissingActor)? {
             Claim::Name(name) => {
                 let own = self.named(name).ok_or(Reason::NotFound)?;
@@ -236,32 +269,45 @@ impl Actors {
             Claim::Wmh(id) => (By::Wmh(*id), self.all.get(id).map(|own| own.kind)),
             Claim::Thread(id) => (By::Thread(*id), Some(ActorKind::Agent)),
         };
-        let kind = known.or(checked).unwrap_or(ActorKind::Agent);
-        // つないでいない領域のWMHのActorは、種別が分かっても使えない
-        let unsure = known.or(checked).is_none() && self.connected();
+        let found = known.or(checked.ok().map(|own| own.kind));
+        let kind = found.unwrap_or(ActorKind::Agent);
+        // つないでいない領域のWMHのActorは、確かめられても使えない
+        let doubt = match by {
+            By::Wmh(id) if self.connected() => {
+                let seen = self.all.get(&id).and_then(|own| own.seen);
+                match standing(checked).or(seen.map(|own| own.0)) {
+                    Some(Standing::Active) => None,
+                    Some(Standing::Retired) => Some(Reason::ActorRetired),
+                    Some(Standing::Missing) => Some(Reason::NotFound),
+                    None => Some(Reason::KindUnknown),
+                }
+            }
+            _ => None,
+        };
+        let unsure = doubt.filter(|_| found.is_none());
         if named.by_env && kind == ActorKind::Person {
             return Err(Reason::PersonByEnvironment);
         }
-        match (&named.reader, kind) {
+        match (&named.reader, kind, unsure) {
             // 環境変数では人を渡せないので、種別が分かっても `human` は使えない
-            (Reader::Human, _) if unsure && !named.by_env => Err(Reason::KindUnknown),
-            (Reader::Index, _) if unsure => Err(Reason::KindUnknown),
-            (Reader::Human, ActorKind::Agent | ActorKind::Automation)
-            | (Reader::Index, ActorKind::Agent | ActorKind::Person) => {
+            (Reader::Human, _, Some(reason)) if !named.by_env => Err(reason),
+            (Reader::Index, _, Some(reason)) => Err(reason),
+            (Reader::Human, ActorKind::Agent | ActorKind::Automation, _)
+            | (Reader::Index, ActorKind::Agent | ActorKind::Person, _) => {
                 Err(Reason::ReaderNotAllowed)
             }
             _ => Ok(Caller {
                 by,
                 kind,
                 named,
-                new: known.is_none() && checked.is_some(),
-                unsure,
+                new: known.is_none() && checked.is_ok(),
+                doubt,
             }),
         }
     }
 
     /// 読むだけの操作の、読む相手。操作する人の指定は、`human` と `index` のときだけ要る
-    pub fn reader(&self, named: Named, checked: Option<ActorKind>) -> Result<Reader, Reason> {
+    pub fn reader(&self, named: Named, checked: Answer) -> Result<Reader, Reason> {
         match (&named.claim, &named.reader) {
             (None, Reader::Provider(_) | Reader::AnyAi) => Ok(named.reader),
             _ => self.caller(named, checked).map(|own| own.named.reader),
@@ -278,10 +324,17 @@ impl Actors {
             By::Wmh(_) if !self.connected() => return Err(Reason::NotConnected.into()),
             _ => {}
         }
+        if let Some(reason) = caller.doubt {
+            return Err(reason.into());
+        }
         check_source(request)?;
         let mut outcome = Outcome::default();
         if let (By::Wmh(id), true) = (caller.by, caller.new) {
-            outcome.add_actor(request, Actor::from_wmh(id, caller.kind, request));
+            let found = Found {
+                kind: caller.kind,
+                active: true,
+            };
+            outcome.add_actor(request, Actor::from_wmh(id, found, request));
         }
         self.apply(&outcome.changes);
         Ok(outcome)
@@ -320,11 +373,12 @@ pub(crate) fn check_source(request: &Request) -> Result<(), Reject> {
 }
 
 impl Actor {
-    pub(crate) fn from_wmh(id: Ulid, kind: ActorKind, request: &Request) -> Self {
+    pub(crate) fn from_wmh(id: Ulid, found: Found, request: &Request) -> Self {
         Self {
             id,
-            kind,
+            kind: found.kind,
             origin: Origin::Wmh,
+            seen: standing(Ok(found)).map(|own| (own, request.at)),
             source: request.source.clone(),
         }
     }

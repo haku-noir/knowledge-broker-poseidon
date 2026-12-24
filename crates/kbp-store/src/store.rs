@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kbp_rules::actors::{Actors, By, Caller};
+use kbp_rules::actors::{Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
@@ -340,9 +340,33 @@ impl Store {
         Ok((done, warnings))
     }
 
-    /// 担当の一覧。WMHで種別を確かめる要があるかも、これで分かる
+    /// 担当の一覧
     pub fn actors(&self) -> Result<Actors, StoreError> {
         self.read_until(self.deadline(), |tx| read_actors(tx))
+    }
+
+    /// 覚えているWMHのActorの、状態と日時を新しくする。操作にも変化にも残さず、更新番号も動かさない。
+    ///
+    /// `before` は、尋ねる前に覚えていた日時。進んでいれば、間にほかの操作が確かめたので、`active` は書かない。
+    /// どちらの答えが新しいかは分からず、書くと、終えたことを忘れるかもしれないため。日時の前後は比べない
+    pub fn saw(
+        &self,
+        id: Ulid,
+        before: Time,
+        standing: Standing,
+        at: Time,
+    ) -> Result<(), StoreError> {
+        let (_lock, conn) = self.hold(false)?;
+        let sql = "UPDATE actors SET standing = ?2, checked_at = ?3
+                   WHERE id = ?1 AND home = 'wmh' AND (checked_at = ?4 OR ?2 <> 'active')";
+        let row = (
+            id.to_string(),
+            standing.name(),
+            millis(at)?,
+            millis(before)?,
+        );
+        conn.execute(sql, row)?;
+        Ok(())
     }
 
     /// 今の位置。全体を読む前に取っておくと、読んでいる間の変化を落とさない

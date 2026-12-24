@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use kbp_rules::actors::{ActorKind, By, Claim, Given};
+use kbp_rules::actors::{ActorKind, By, Claim, Found, Given};
 use kbp_rules::backup::Local;
 use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
@@ -59,7 +59,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
         op: fresh(),
         operation,
         given,
-        checked: None,
+        checked: Err(Reason::KindUnknown),
         channel: Channel::Cli,
         source: None,
         at: now(),
@@ -72,7 +72,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
 fn checked(actor: &str, kind: ActorKind) -> Checked {
     Checked {
         id: Ulid::parse(actor.strip_prefix("wmh:actor/").unwrap()).unwrap(),
-        kind: Ok(kind),
+        answer: Ok(Found { kind, active: true }),
     }
 }
 

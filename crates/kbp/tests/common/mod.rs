@@ -173,7 +173,10 @@ impl Caller<'_> {
         }
     }
 
-    /// `--json` で呼び、返事の全体を、約束の形、終了コード、標準エラーの操作IDと照らして返す
+    /// `--json` で呼び、返事の全体を、約束の形、終了コード、標準エラーの操作IDと照らして返す。
+    ///
+    /// ふつうの試験にはWMHがないので、覚えている状態で決めたという知らせが付く。例と比べられるように、ここで
+    /// 除き、`stand_in.rs` で確かめる
     pub fn call(&self, op: &str, args: &[&str], input: Option<&str>) -> Value {
         let mut all: Vec<&str> = op.split(' ').chain(args.iter().copied()).collect();
         if input.is_some() {
@@ -185,7 +188,7 @@ impl Caller<'_> {
 
     pub fn reply(&self, op: &str, args: &[&str], input: Option<&str>) -> Value {
         let out = self.run(args, input.map(str::as_bytes));
-        let own = out.json();
+        let mut own = out.json();
         // 試すだけの返事は、約束の形にない。外側だけを確かめる
         let dry = args.contains(&"--dry-run");
         shape::check(if dry { "--dry-run" } else { op }, &own, out.code);
@@ -194,6 +197,9 @@ impl Caller<'_> {
             None => String::new(),
         };
         assert_eq!(out.stderr, told, "{args:?}");
+        if let Some(all) = own.get_mut("warnings").and_then(Value::as_array_mut) {
+            all.retain(|own| own["code"] != "stale_source");
+        }
         own
     }
 

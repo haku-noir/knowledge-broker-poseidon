@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
-use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin};
+use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin, Standing};
 use kbp_rules::change::{
     Change, Channel, EventKind, Field, Item, NewText, Outcome, Request, Source, State, Stricter,
 };
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::after::{Tightened, use_number};
+use crate::changes::unsigned;
 use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
@@ -374,11 +375,21 @@ pub(crate) fn apply(
                     Origin::Wmh => ("wmh", None),
                     Origin::Kbp { text, .. } => ("kbp", Some(text.to_string())),
                 };
+                let (standing, at) = own.seen.unzip();
+                let at = at.map(millis).transpose()?;
                 write(
                     tx,
-                    "INSERT INTO actors(id, home, kind, name_text, op_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![own.id.to_string(), home, own.kind.name(), text, op],
+                    "INSERT INTO actors(id, home, kind, name_text, standing, checked_at, op_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        own.id.to_string(),
+                        home,
+                        own.kind.name(),
+                        text,
+                        standing.map(Standing::name),
+                        at,
+                        op
+                    ],
                 )
             }
             Change::Link { name, to } => write(
@@ -443,7 +454,8 @@ pub(crate) fn read_actors(conn: &Connection) -> Result<Actors, StoreError> {
         ..Actors::default()
     };
     let mut all = conn.prepare(
-        "SELECT a.id, a.kind, a.name_text, a.linked_to, o.source, t.body, t.erasures
+        "SELECT a.id, a.kind, a.name_text, a.linked_to, o.source, t.body, t.erasures,
+                a.standing, a.checked_at
          FROM actors AS a JOIN operations AS o USING (op_id) LEFT JOIN texts AS t ON t.id = name_text",
     )?;
     let mut rows = all.query([])?;
@@ -461,7 +473,15 @@ pub(crate) fn read_actors(conn: &Connection) -> Result<Actors, StoreError> {
                 }
             }
         };
+        let seen = match &origin {
+            Origin::Kbp { .. } => None,
+            Origin::Wmh => {
+                let standing = Standing::from_name(&row.get::<_, String>(7)?);
+                Some((standing.ok_or_else(broken)?, Time(unsigned(row, 8)?)))
+            }
+        };
         let own = Actor {
+            seen,
             id: id(row, 0)?,
             kind: ActorKind::from_name(&kind).ok_or_else(broken)?,
             origin,

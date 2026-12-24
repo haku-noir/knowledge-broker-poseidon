@@ -35,6 +35,23 @@ pub enum Unread {
     Mismatch { update: &'static str },
 }
 
+impl Unread {
+    /// 知らせの記号と、文
+    pub fn told(self) -> (&'static str, String) {
+        match self {
+            Self::Unreachable => ("stale_source", "WMHに届かない".into()),
+            Self::NotFound | Self::NotPermitted => {
+                let why = "WMHを読む自動処理の担当が、WMHにいないか、活動を終えている";
+                ("stale_source", why.into())
+            }
+            Self::Mismatch { update } => {
+                let why = format!("WMHと約束の版が合わないので、{update} を更新する");
+                ("product_mismatch", why)
+            }
+        }
+    }
+}
+
 /// 相手の製品
 pub struct Peer {
     name: &'static str,
