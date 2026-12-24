@@ -13,6 +13,7 @@ pub mod decision;
 pub mod entry;
 pub mod ids;
 pub mod knowledge;
+pub mod mark;
 pub mod material;
 mod names;
 pub mod objects;

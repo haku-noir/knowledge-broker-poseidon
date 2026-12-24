@@ -13,6 +13,7 @@ use kbp_rules::change::{EventKind, Outcome, Request, State};
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
+use kbp_rules::mark::Marked;
 use kbp_rules::material::Current;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Edge};
@@ -94,6 +95,11 @@ impl Now<'_> {
     /// 確かめる代理の記録。判断がなければ `None`
     pub fn recorded(&self, record: Ulid) -> Result<Option<Recorded>, StoreError> {
         crate::review::recorded(&self.view(), record)
+    }
+
+    /// 印を付けるか消す知識。なければ `None`
+    pub fn marked(&self, id: Ulid) -> Result<Option<Marked>, StoreError> {
+        self.view().marked(id)
     }
 
     /// 今ある前提、一般化、置き換え

@@ -320,19 +320,25 @@ fn twin(other: bool) -> (Place, [String; 3]) {
             (&*shown, Proof::Origin, "", None),
         ];
         prove(&place, &last, &proofs);
-        let [own, to] = [&last, &shown].map(|own| Obj::parse(own).unwrap());
-        adopt(&place, |_, _| {
-            let mut next = 1000;
-            let mut ids = || {
-                next += 1;
-                Ulid::from_bits(next)
-            };
-            let ties = [Relation::Premise, Relation::General, Relation::Conflict];
-            let mut all = relate(&mut ids, own, None, &ties.map(|kind| (kind, to)))?;
-            all.extend(set_state(own.id(), State::Superseded, Some(to.id()))?);
-            Ok(all)
-        });
     }
+    let [own, to] = [&last, &shown].map(|own| Obj::parse(own).unwrap());
+    adopt(&place, |_, _| {
+        let mut next = 1000;
+        let mut ids = || {
+            next += 1;
+            Ulid::from_bits(next)
+        };
+        // 矛盾は、相手にも印が付くので、どちらの領域にも置く
+        let mut ties = vec![(Relation::Conflict, to)];
+        if other {
+            ties.extend([Relation::Premise, Relation::General].map(|kind| (kind, to)));
+        }
+        let mut all = relate(&mut ids, own, None, &ties)?;
+        if other {
+            all.extend(set_state(own.id(), State::Superseded, Some(to.id()))?);
+        }
+        Ok(all)
+    });
     (place, [hidden, half, shown])
 }
 

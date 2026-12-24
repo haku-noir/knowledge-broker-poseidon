@@ -1,5 +1,7 @@
 //! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識、変更案。
 
+use std::collections::BTreeSet;
+
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
 use kbp_rules::objects::Obj;
@@ -121,10 +123,12 @@ fn answer(
             id,
             version,
             ..
-        } => answered(
-            view.knowledge(*id, *version)?
-                .map(|found| knowledge(given, &opened(own, found.obj), &found, whole)),
-        ),
+        } => {
+            let bare = file.is_missing();
+            let shown =
+                |found: Known| knowledge(given, &opened(own, found.obj), &found, whole, bare);
+            answered(view.knowledge(*id, *version)?.map(shown))
+        }
         Ref::Object {
             kind: Target::KbpProposal,
             id,
@@ -245,7 +249,9 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
     }
 }
 
-fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>) -> Open {
+/// `bare` は、[`entry`] と同じ
+fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bare: bool) -> Open {
+    let mut hiding = Hiding::new(&found.value.ai, bare);
     let (own, value, version) = (&found.own, &found.value, found.obj.part());
     let mut item = json!({
         "ref": given, "status": "ok", "title": own.title, "summary": own.summary,
@@ -262,19 +268,34 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>) -> 
         let proofs = found.proofs.iter();
         let proofs = proofs.map(|(role, count)| (role.name().to_owned(), (*count).into()));
         let text = |own: &Option<String>| own.clone().unwrap_or_default();
+        // 種類は、重ねずに並べる
+        let marks: BTreeSet<_> = found.marks.iter().map(|own| own.kind).collect();
+        let marks: Vec<_> = marks.into_iter().map(|own| own.name()).collect();
         item["detail"] = json!({
             "kind": own.sort.name(), "applies_when": text(&own.applies_when),
             "not_when": text(&own.not_when), "env_note": text(&own.env_note),
             "exceptions": own.exceptions, "checked_scope": own.checked_scope, "body": own.body,
             "works": own.works.iter().map(|own| own.name()).collect::<Vec<_>>(),
             "topics": own.topics, "cues": own.cues, "support": own.support.name(),
-            "impact": own.impact.name(), "marks": [], "relations": relations.collect::<Vec<_>>(),
+            "impact": own.impact.name(), "marks": marks, "relations": relations.collect::<Vec<_>>(),
             "evidence_counts": Value::Object(proofs.collect()),
             "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
         });
+        let notes = found.marks.iter().enumerate().map(|(at, own)| {
+            let reason = hiding.text(format!("mark_notes.{at}.reason"), &own.reason);
+            json!({"kind": own.kind.name(), "reason": reason, "by": writer(own.by, actors),
+                   "at": rfc3339(own.at)})
+        });
+        let notes: Vec<_> = notes.collect();
+        if !notes.is_empty() {
+            item["detail"]["mark_notes"] = notes.into();
+        }
+        if !hiding.hidden.is_empty() {
+            item["detail"]["hidden"] = hiding.hidden.into();
+        }
     }
     Open {
-        ai: value.ai.clone(),
+        ai: hiding.ai,
         told: told.to_string(),
         item,
         plan: None,

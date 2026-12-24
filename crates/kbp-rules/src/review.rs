@@ -3,6 +3,7 @@
 //! 元に戻せるかは、取り消す時点の状態で決める。ほかの判断で採用された変更は、消さない（KBP-32）。
 
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -11,8 +12,9 @@ use crate::change::{Change, Field, Item, Outcome, Request, Source, State};
 use crate::decision::{item, told};
 use crate::ids::Ulid;
 use crate::knowledge::{Kept, Knowledge, Relation, copy_evidence, copy_text, restore, set_state};
+use crate::mark;
 use crate::names::names;
-use crate::objects::Obj;
+use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Edge, changed, reaches};
 use crate::reason::{Reason, Reject};
 use crate::refs::{Ref, Worded};
@@ -61,6 +63,16 @@ impl Left {
             Self::Proposal => "判断の後に、変更案が直されたか、ほかの判断をされている",
             Self::Copies => "取り消した根拠の写しが、統合した先の知識に残っている",
         }
+    }
+
+    /// 残ったもののすべてを書いた文
+    pub fn told(all: &[Self]) -> String {
+        let head = match all {
+            [Self::Copies] => "取り消して元に戻したが、消していないものがある",
+            _ => "取り消したが、元に戻していない",
+        };
+        let all: Vec<_> = all.iter().map(|own| own.message()).collect();
+        format!("{head}：{}", all.join("、"))
     }
 }
 
@@ -289,6 +301,16 @@ fn checked<'a>(
 }
 
 impl Recorded {
+    /// 残ったものがある知識に、見直しの印を付ける
+    fn mark(&self, ids: &mut dyn FnMut() -> Ulid, reason: &Worded, outcome: &mut Outcome) {
+        let known = |own: &&(Obj, _)| own.0.kind() == Kind::Knowledge;
+        for own in outcome.left.iter().filter(known) {
+            outcome
+                .changes
+                .extend(mark::left(ids, own, self.of, reason));
+        }
+    }
+
     /// 取り消す。戻せなければ、変更案の状態も変えない。`reason` は、取り消した理由
     fn cancel(
         &self,
@@ -313,6 +335,7 @@ impl Recorded {
         if done.to.is_none() {
             let of = self.since.as_ref().map_or(self.now, |own| own.now);
             outcome.left.push((of, left));
+            self.mark(ids, reason, outcome);
             return Ok(());
         }
         if let Some(since) = &self.since {
@@ -325,6 +348,7 @@ impl Recorded {
             let copies = copies.map(|own| (own, [Left::Copies].into()));
             outcome.left.extend(copies);
             outcome.items.extend(items);
+            self.mark(ids, reason, outcome);
         }
         for (entry, state) in &self.entries {
             outcome.changes.push(Change::Reopen(*entry));

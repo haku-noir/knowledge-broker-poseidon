@@ -186,7 +186,7 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
     })
 }
 
-/// 根拠を入れ替え、関係を足し、本文を変える改訂。採用で書く行の種類が、ほぼ全部そろう
+/// 根拠を反例に入れ替え、関係を足し、本文を変える改訂。採用で書く行の種類が、ほぼ全部そろう
 pub fn whole(store: &Store) -> Obj {
     let [report, proof] = [1, 2].map(|at| obj(Kind::WmhReport, at));
     for own in [report, proof] {
@@ -195,7 +195,7 @@ pub fn whole(store: &Store) -> Obj {
     let [k, near] = [(); 2].map(|()| made(store, &write("元", deny(&[]), &[])));
     applied(prove(store, k, &[evidence(proof, "古い", Proof::Case)]));
     let held = rows(store, "SELECT id FROM evidence").remove(0);
-    let proofs = [evidence(proof, "新しい", Proof::Case)];
+    let proofs = [evidence(proof, "新しい", Proof::Counter)];
     let entry = applied(super::entry::put_on(store, &[to(report)])).items[0].obj;
     let mut own = draft_of("目印", Some(k), &[report, entry], &proofs);
     own.cancel = vec![(Ulid::parse(&held).unwrap(), "誤り".into())];

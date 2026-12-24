@@ -30,6 +30,8 @@ kbp proposal accept <変更案@今の版> --expect <更新番号> --as "name:<�
 kbp proposal return <変更案@今の版> --expect <更新番号> --reason "<理由>" --as "name:<自分の名前>" --for human
 kbp proposal reject <変更案@今の版> --expect <更新番号> --reason "<理由>" --as "name:<自分の名前>" --for human
 kbp evidence add <知識@今の版> --ref <根拠の参照> --role 裏付け --depth 原文と照合 --as "name:<自分の名前>" --for human
+kbp mark add <知識> --reason "<理由>" --as "name:<自分の名前>"
+kbp mark clear <知識> --reason "<理由>" --as "name:<自分の名前>"
 kbp show <投入か資料か知識か変更案>...
 kbp resolve <参照>...
 kbp links <参照>...
@@ -64,13 +66,14 @@ kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対
 - `proposal add --accept` は、変更案を出すのと同時に採用します。採用できなければ、変更案も残しません。`evidence add` は、根拠を1件足す変更案を、同じように出して採用します。指す先を `#line=3-5` のように行で示し、抜粋（`--excerpt`）を省くと、その行を写します。
 - エージェントは、自分が書いた変更案を採用できません。小さな誤字の直しと、根拠を足すだけの変更は除きます。影響が「大」の知識を弱める変更と、新しい根拠のない矛盾の決着は、人だけが採用できます。人が決めるときは、`--for human` を付けます。
 - 人が会話で答えた採否は、エージェントが代わりに記録できます。`proposal accept`、`return`、`reject` に、判断した人（`--decided-by`）と、その発言（`--source acz:thread/<ID>#turn=<番号>`）を付けます。`proposal show` の `decisions` に、判断した人、記録したエージェント、発言が残り、本人が確かめるまで `proxy` が `unreviewed` になります。人のほかの判断は記録できません。
-- `review` は、自分の判断として記録されたものを、本人が確かめます。`decisions` の `record` を渡し、認める（`confirm`）か、理由を付けて取り消します（`cancel`）。認めるのは50件までまとめてでき、取り消しは1件ずつ行います。採用を取り消すと、知識を採用の前に戻し、変更案は差し戻しになります。後からほかの変更があって戻せなければ、何も消さずに、何が変わっていたかを `not_restored` で知らせます。
+- `review` は、自分の判断として記録されたものを、本人が確かめます。`decisions` の `record` を渡し、認める（`confirm`）か、理由を付けて取り消します（`cancel`）。認めるのは50件までまとめてでき、取り消しは1件ずつ行います。採用を取り消すと、知識を採用の前に戻し、変更案は差し戻しになります。後からほかの変更があって戻せなければ、何も消さずに、何が変わっていたかを `not_restored` で知らせ、知識に見直しの印を付けます。
 
   ```sh
   echo '{"items": [{"record": "<記録の番号>", "action": "cancel", "reason": "<理由>"}]}' |
     kbp review --input - --as "name:<自分の名前>" --for human
   ```
 
+- 見直しの印は、反例（`counter`）か矛盾の関係（`conflict`）が足された知識に、自動で付きます。気になる知識には、`mark add` で、理由を付けて印（`manual`）を付けられます。`show` の `marks` に種類が、`mark_notes` に理由、付けた人、日時が出ます。直したことを確かめたら、`mark clear` で消します。`--kind` で種類を選べます。改訂しても、自動では消えません。
 - だれが決められるかの細かい決まりは、[詳細設計の4章](docs/detail.md#誰が決めるか)にあります。
 - 鍵の形をした文字列があれば、場所だけを知らせて断ります。秘密でなければ、`--secret-checked` を付けて送り直します。
 - `show` は投入、資料、知識、変更案の全体を、`resolve` は題と今の状態を、50件まで返します。知識（`kbp:knowledge/<ID>`）では、有効性、置き換え先、関係、役割ごとの根拠の件数も分かります。版を省くと、今の版を開きます。

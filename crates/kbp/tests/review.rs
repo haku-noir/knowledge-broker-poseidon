@@ -1,5 +1,5 @@
 //! 代理の記録を、本人が確かめる操作。条件の一つずつは `kbp-rules`、無作為の列、値、途中の停止、控えから戻した後は `kbp-store` の
-//! 試験で確かめる。流さない約束の例：`review.cancel-later`（見直しの印がまだないので、知識の更新番号が例と合わない）。
+//! 試験で確かめる。
 
 mod common;
 
@@ -138,6 +138,41 @@ fn reviews_match_the_examples() {
     assert_eq!(decisions(&author, &made)[0]["proxy"], "confirmed");
     run(&copy, "review.cancel");
 
+    // 採用の後に、別の改訂がある。知識の更新番号も、例と同じになる
+    let k = known(&place, "取り込み");
+    let made = propose(
+        &author,
+        "revise",
+        "取り込み",
+        json!({"target": k, "summary": "加えた要点"}),
+    );
+    record(&author, &made);
+    let next = version(&place, Some(&k.replace("@1", "@2")), "次", Impact::Normal);
+    for role in [Proof::Origin, Proof::Case] {
+        prove(&place, &next, &[(REPORT, role, "", None)]);
+    }
+    let ids = [
+        ("01QAP7TNG0YGJC8JVPM93RFFQ6", &*number(&author, &made)),
+        ("01QAP7Q0A09TJSZCGEGEAHZ85D", &*bare(&made)),
+        ("01QAP63QP0RW8FGP0885WWP7PX", &*bare(&k)),
+    ];
+    let done = same(
+        &place.with(&[]),
+        &replaced(&example("review.cancel-later"), &ids),
+    );
+    let note = show(&author, &next)["detail"]["mark_notes"][0].take();
+    let why = note["reason"].as_str().unwrap();
+    assert!(
+        why.contains("改訂されている") && why.ends_with("続け方は決めていない"),
+        "{why}"
+    );
+    assert_eq!(
+        (&note["kind"], &note["by"]),
+        (&json!("manual"), &json!(ADMIN))
+    );
+    let told = done["warnings"][0]["message"].as_str().unwrap();
+    assert!(told.ends_with("見直しの印を付けた"), "{told}");
+
     // 会話から作り、画面で取り消した。似た知識が出ないように、別の領域で行う
     let place = self::place();
     let author = agent(&place, AGENT, "ai:claude");
@@ -185,6 +220,10 @@ fn kbp_32_a_cancelled_adoption_leaves_nothing() {
         for own in all.as_array_mut().unwrap() {
             for name in ["rev", "version", "current_version", "updated_at"] {
                 own[name] = Value::Null;
+            }
+            // 採用で付いた印は、残す
+            for name in ["marks", "mark_notes"] {
+                own["detail"][name] = Value::Null;
             }
         }
         // 根拠の、役割と抜粋の大きさ。変更案の行は、取り消しても残る
@@ -243,6 +282,7 @@ fn kbp_32_a_cancelled_adoption_leaves_nothing() {
     }
     let got = show(&own, &k.replace("@1", "@3"));
     assert_eq!((&got["version"], &got["status"]), (&json!(3), &json!("ok")));
+    assert_eq!(got["detail"]["marks"], json!(["counter", "conflict"]));
 }
 
 /// KBP-16、32。戻せなければ、何が変わっていたかを知らせ、ほかの採用の変更を残す。ほかの採用も取り消せば、`restored_from` は、実際に
@@ -276,6 +316,10 @@ fn kbp_32_what_changed_since_is_told() {
         "{told}"
     );
     assert_eq!(body(), last);
+    assert_eq!(
+        show(&own, &k.replace("@1", ""))["detail"]["marks"],
+        json!(["manual"])
+    );
     // 改訂が代理だけなら、新しい方から取り消せる
     let k = known(&place, "別");
     let made = [1, 2].map(|at| {
@@ -363,6 +407,7 @@ fn a_copy_left_in_a_merged_knowledge_is_told() {
         assert_eq!(told.contains("写し"), copied, "{how}: {told}");
         if copied {
             assert_eq!(got["warnings"][0]["ref"], json!(made));
+            assert_eq!(show(&own, &made)["detail"]["marks"], json!(["manual"]));
         }
         // どれも、統合した先の根拠は消さない
         assert_eq!(

@@ -4,6 +4,7 @@ use kbp_rules::actors::{Actor, ActorKind, Actors, By, Caller, Claim, Given, Orig
 use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Depth, Impact, Kept, Knowledge, Proof, Relation, Sort, Support};
+use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Edge};
 use kbp_rules::reason::Reason;
@@ -265,11 +266,13 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         // 変更案の状態は、判断の行と一緒に、一度だけ変わる
         let own_plan = |state| (plan(501, 1), state);
         if !expected.is_empty() {
-            assert_eq!(
-                (states, changed),
-                (vec![own_plan(State::Accepted)], 0),
-                "{at}"
-            );
+            assert_eq!(states, [own_plan(State::Accepted)], "{at}");
+            // 知識は変えずに、判断した版をきっかけにした印だけを付ける
+            let marked = done.changes.iter().filter(|own| {
+                matches!(own, Change::Mark { knowledge, kind: Mark::Manual, cause: Some(cause), .. }
+                         if (*knowledge, *cause) == (id(9), plan(501, 1)))
+            });
+            assert_eq!((marked.count(), changed), (1, 1), "{at}");
             continue;
         }
         let now = match action {

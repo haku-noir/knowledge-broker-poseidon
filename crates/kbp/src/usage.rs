@@ -111,6 +111,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "revised" => ("参照@今の版", ""),
         "proposal" => ("変更案", ""),
         "entries" => ("投入", ""),
+        "marked" => ("知識", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通
         "json" => ("", "標準出力に、JSONを一つだけ返す"),
@@ -142,7 +143,10 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "automation" => ("担当", "WMHを読む自動処理の担当"),
         "name" => ("名前", "担当の、KBPの中だけの名前"),
         "actor" => ("担当", "WMHのActor。wmh:actor/<ID>"),
-        "kind" => ("種別", "person、agent、automation のどれか"),
+        "kind" => (
+            "種別",
+            "担当なら person、agent、automation、消す印なら manual、counter、conflict などのどれか",
+        ),
         "body" => ("文", "本文"),
         "refs" => ("参照", "挙げるだけの参照"),
         "basis" => ("参照", "本文を書く元にした参照。版まで書く"),

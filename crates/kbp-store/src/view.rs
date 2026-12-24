@@ -20,7 +20,7 @@ use rusqlite::{OptionalExtension, Row, Transaction};
 use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
-use crate::{Apart, Reply, Store, StoreError, entry, knowledge, material, proposal, scopes};
+use crate::{Apart, Noted, Reply, Store, StoreError, entry, knowledge, material, proposal, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -115,6 +115,8 @@ pub struct Known {
     pub relations: Vec<(Relation, Obj)>,
     /// 取り消していない根拠の、役割ごとの件数。指す先を送れないものは入れない
     pub proofs: BTreeMap<Proof, usize>,
+    /// 消していない、見直しの印
+    pub marks: Vec<Noted>,
 }
 
 /// 変更案の、一つの版の見出しと、版によらない今の状態
@@ -261,6 +263,7 @@ impl View<'_> {
                     created: Time(created),
                     relations: relations.map(|(_, kind, to)| (kind, to)).collect(),
                     proofs,
+                    marks: self.notes(id)?,
                 })
             },
         )
@@ -497,12 +500,14 @@ impl View<'_> {
         Ok(Shown(if sent { own } else { own.without_words() }))
     }
 
-    /// 返事を、読む相手に合わせる。厳しくしたことの知らせに付ける、元の参照を入れ、採用で使用済みになった投入のうち、
-    /// 送れないものを件数にする
+    /// 返事を、読む相手に合わせる。厳しくしたことの知らせに付ける、元の参照を入れ、採用で使用済みになった投入と、一緒に変わった
+    /// 知識のうち、送れないものを件数にする
     pub(crate) fn cite(&self, reply: &mut Reply) -> Result<(), StoreError> {
-        for own in std::mem::take(&mut reply.items) {
-            let used = own.state == Some(State::Used);
-            match used && !matches!(self.pass(own.obj, |_| Ok(()))?, Found::Shown(())) {
+        for (at, own) in std::mem::take(&mut reply.items).into_iter().enumerate() {
+            // 初めの二つは、操作した対象
+            let beside = at > 1 && own.obj.kind() == Kind::Knowledge;
+            let beside = beside || own.state == Some(State::Used);
+            match beside && !matches!(self.pass(own.obj, |_| Ok(()))?, Found::Shown(())) {
                 true => reply.withheld += 1,
                 false => reply.items.push(own),
             }

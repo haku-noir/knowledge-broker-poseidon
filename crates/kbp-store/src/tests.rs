@@ -27,6 +27,7 @@ mod change;
 mod entry;
 mod export;
 mod knowledge;
+mod mark;
 mod material;
 mod proposal;
 mod restore;

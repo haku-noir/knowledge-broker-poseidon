@@ -10,6 +10,7 @@ use crate::decision::Decision;
 use crate::entry::Handled;
 use crate::ids::{Time, Ulid};
 use crate::knowledge::{Evidence, Knowledge, Relation};
+use crate::mark::Mark;
 use crate::material::Material;
 use crate::names::names;
 use crate::objects::Obj;
@@ -38,6 +39,8 @@ names! {
         ProposalReturn = "proposal return",
         ProposalReject = "proposal reject",
         Review = "review",
+        MarkAdd = "mark add",
+        MarkClear = "mark clear",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -211,6 +214,21 @@ pub enum Change {
         copied_from: Option<Ulid>,
     },
     Unrelate(Ulid),
+    /// 見直しの印を付ける。同じ種類ときっかけの印が、消されずにあれば、重ねない。反例と矛盾の印は、[`Self::Evidence`] と
+    /// [`Self::Relate`] を当てる所で付くので、渡さない
+    Mark {
+        knowledge: Ulid,
+        kind: Mark,
+        cause: Option<Obj>,
+        /// 文章のID
+        reason: Ulid,
+    },
+    /// その種類の印を、すべて消す。`kind` を省けば、全部
+    Unmark {
+        knowledge: Ulid,
+        kind: Option<Mark>,
+        reason: Ulid,
+    },
     /// 知識の有効性と、置き換え先
     Validity {
         id: Ulid,

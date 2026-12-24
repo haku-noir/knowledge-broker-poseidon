@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 28] = [
+const KEPT: [(&str, &str); 29] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -29,6 +29,7 @@ const KEPT: [(&str, &str); 28] = [
     ("proposal_relations", "(id, version, act, n)"),
     ("decisions", "id"),
     ("decision_reviews", "decision"),
+    ("review_marks", "(knowledge, n)"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -575,6 +576,33 @@ CREATE TABLE decision_reviews(
 CREATE TRIGGER decision_reviews_proxy BEFORE INSERT ON decision_reviews
 WHEN NOT EXISTS (SELECT 1 FROM decisions WHERE id = NEW.decision AND decided_id IS NOT NULL)
 BEGIN SELECT RAISE(ABORT, '代理の記録ではない'); END;
+
+-- 見直しの印。`cause` は、きっかけになった参照。`cleared` は、消した操作。理由は、どちらも別の値を持つ文章
+CREATE TABLE review_marks(
+  knowledge TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  n        INTEGER NOT NULL CHECK (n >= 1),
+  kind     TEXT NOT NULL CHECK (kind IN ('scope', 'counter', 'conflict', 'source_changed',
+                                         'source_lost', 'example', 'manual')),
+  cause    TEXT CHECK (cause NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
+  reason   TEXT,
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  cleared  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  cleared_reason TEXT,
+  reason_own TEXT AS ('kbp:text/' || reason),
+  cleared_own TEXT AS ('kbp:text/' || cleared_reason),
+  PRIMARY KEY (knowledge, n),
+  CHECK (kind <> 'manual' OR reason IS NOT NULL),
+  CHECK ((cleared IS NULL) = (cleared_reason IS NULL)),
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (cleared_reason, cleared_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX review_marks_once ON review_marks(knowledge, kind, ifnull(cause, ''))
+  WHERE cleared IS NULL;
+CREATE TRIGGER review_marks_cleared BEFORE UPDATE ON review_marks
+WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL
+  OR (NEW.knowledge, NEW.n, NEW.kind, NEW.op_id) <> (OLD.knowledge, OLD.n, OLD.kind, OLD.op_id)
+  OR NEW.cause IS NOT OLD.cause OR NEW.reason IS NOT OLD.reason
+BEGIN SELECT RAISE(ABORT, '一度だけ、消せる'); END;
 
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない

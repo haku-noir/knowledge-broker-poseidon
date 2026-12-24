@@ -332,6 +332,12 @@ fn undo(
         .clone()
         .for_each(|own| *met.entry(*own).or_default() += 1);
     let expected = free(&was, all, at);
+    // 残ったものを知らせた知識にだけ、判断した版をきっかけにした印が付く
+    let plan = reply.items[0].obj;
+    let marked = format!("SELECT knowledge FROM review_marks WHERE cause = '{plan}'");
+    let marked = rows(store, &marked);
+    let marked: BTreeSet<_> = marked.iter().filter_map(|own| Ulid::parse(own)).collect();
+    assert_eq!(told(&reply), marked, "{why}");
     let done = lefts.clone().all(|own| *own == Left::Copies);
     assert_eq!(
         done, expected,
@@ -357,8 +363,8 @@ fn undo(
         (action == Action::Revise).then_some(own.before),
         "{why}"
     );
-    assert_eq!(told(&reply), copied(&found, all, at), "{why}");
     assert!(!looped(&found), "{why}");
+    assert_eq!(told(&reply), copied(&found, all, at), "{why}");
     let own = &mut all[at];
     // 変えた所だけが戻り、ほかの採用の変更は、そのまま残る（KBP-32）
     assert_eq!(
@@ -435,6 +441,10 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
             }
             continue;
         }
+        // 印は、戻せるかに関わらない
+        if roll(4) == 0 {
+            super::mark::any(&store, &mut roll);
+        }
         let was = parts(&store);
         let Some(own) = random(&store, &mut roll, &was, step) else {
             continue;
@@ -459,6 +469,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
             undone: false,
         });
         super::restore::check_entries(&store, &why);
+        super::mark::check(&store, &why);
     }
     let mut open: Vec<_> = (0..all.len())
         .filter(|at| all[*at].record.is_some())
@@ -475,6 +486,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         assert!(done || !(pure && round == 0), "{why}");
         *undone.entry(action).or_default() += u32::from(done);
         super::restore::check_entries(&store, &why);
+        super::mark::check(&store, &why);
     }
     if pure && round == 0 {
         let now = parts(&store).into_iter();

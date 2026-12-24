@@ -311,7 +311,8 @@ pub(crate) fn told(
     Ok((Some(id), changes))
 }
 
-pub(crate) fn item(obj: Obj, state: State) -> Item {
+/// 返事に出す、変わった対象
+pub fn item(obj: Obj, state: State) -> Item {
     Item {
         obj,
         state: Some(state),

@@ -9,6 +9,8 @@ use kbp_rules::change::{
     Change, Channel, EventKind, Field, Item, NewText, Outcome, Request, Source, State, Stricter,
 };
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{Proof, Relation};
+use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
@@ -24,7 +26,7 @@ use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::damaged;
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError, knowledge, proposal};
+use crate::{CosmosFile, Shown, StoreError, knowledge, mark, proposal};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -300,7 +302,15 @@ pub(crate) fn apply(
     let mut revised = Revised::default();
     let mut proven = BTreeSet::new();
     let mut values = Values::new(tx, op.clone(), entry.at);
+    let mut marked = Vec::new();
     for change in &outcome.changes {
+        // 新しく付いた印だけを数える
+        let mut put = |own, kind, cause: Option<&str>, reason| {
+            if mark::put(tx, own, kind, cause, reason, &op)? {
+                marked.push(own);
+            }
+            Ok::<_, StoreError>(())
+        };
         match change {
             Change::Create(new) => {
                 values.create(new)?;
@@ -330,6 +340,10 @@ pub(crate) fn apply(
                 revised.changed(Kind::Knowledge, own.knowledge);
                 proven.insert(own.knowledge);
                 knowledge::save_evidence(tx, own, &op)?;
+                if own.role == Proof::Counter {
+                    let cause = own.to.column();
+                    put(own.knowledge, Mark::Counter, Some(&cause), None)?;
+                }
                 Ok(())
             }
             Change::CancelEvidence { id, reason } => {
@@ -346,12 +360,34 @@ pub(crate) fn apply(
             } => {
                 revised.changed(Kind::Knowledge, *own);
                 knowledge::relate(tx, (*id, *own, *kind, *to), *copied_from, &op)?;
+                if *kind == Relation::Conflict {
+                    let from = mark::object(tx, *own)?;
+                    put(*own, Mark::Conflict, Some(&to.to_string()), None)?;
+                    put(to.id(), Mark::Conflict, Some(&from.to_string()), None)?;
+                }
                 Ok(())
             }
             Change::Unrelate(id) => {
                 let own = knowledge::end(tx, "relations", *id, &op, None)?;
                 revised.changed(Kind::Knowledge, own);
                 Ok(())
+            }
+            Change::Mark {
+                knowledge,
+                kind,
+                cause,
+                reason,
+            } => {
+                let cause = cause.map(|own| own.to_string());
+                put(*knowledge, *kind, cause.as_deref(), Some(*reason))
+            }
+            Change::Unmark {
+                knowledge,
+                kind,
+                reason,
+            } => {
+                revised.changed(Kind::Knowledge, *knowledge);
+                mark::clear(tx, *knowledge, *kind, *reason, &op)
             }
             Change::Validity { id, state, to } => {
                 revised.state(Kind::Knowledge, *id, *state, *to);
@@ -441,7 +477,15 @@ pub(crate) fn apply(
     for own in proven {
         knowledge::check_evidence(tx, own)?;
     }
+    let changed = marked.iter().copied();
+    changed.for_each(|own| revised.changed(Kind::Knowledge, own));
     revised.settle(tx, &op, values.own())?;
+    // 印だけが付いた知識も、変わったものとして返す
+    for own in marked {
+        if !reply.items.iter().any(|item| item.obj.id() == own) {
+            reply.items.push(mark::beside(tx, own)?);
+        }
+    }
     for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {
         item.rev = revs::rev(tx, item.obj)?.or(item.rev);
     }

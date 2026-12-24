@@ -545,7 +545,7 @@ pub(crate) fn first() -> Scope {
 }
 
 /// 別の値を持つ文章。その文章だけを伏せられる
-fn apart(id: Ulid, field: Field, body: String, new: New) -> [Change; 2] {
+pub(crate) fn apart(id: Ulid, field: Field, body: String, new: New) -> [Change; 2] {
     let obj = Obj::text(id);
     [
         text(id, obj, field, body),

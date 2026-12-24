@@ -288,7 +288,7 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 17],
+    counts: [usize; 18],
 }
 
 /// DBの本体と、そのときの内容
@@ -1735,7 +1735,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
     }
 }
 
-/// KBP-33、34。作る、資料を登録して改訂する、変更案を書き、採否を決める、代理の採用を取り消す、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
+/// KBP-33、34。作る、資料を登録して改訂する、変更案を書き、採否を決める、代理の採用を取り消す、見直しの印を付けて消す、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
 /// 写しのほかをすべて失う、記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
@@ -1758,7 +1758,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 17, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 18, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1828,7 +1828,9 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let last = open.first().filter(|_| !old && roll(5) > 0);
     let Some(last) = last.map(|own| Obj::parse(own).unwrap()) else {
         let mut pick = || near[roll(near.len() as u32) as usize];
-        let (basis, mut proof) = (pick(), evidence(pick(), mark, Proof::Case));
+        let (basis, proof) = (pick(), pick());
+        let role = [Proof::Case, Proof::Counter][roll(2) as usize];
+        let mut proof = evidence(proof, mark, role);
         // 一部を消した後にも、原本にある
         proof.excerpt.as_mut().unwrap().body = "の話".into();
         let known = "SELECT 'kbp:knowledge/' || id || '@' || max(version) FROM knowledge
@@ -2015,6 +2017,7 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let at = roll(written.len() as u32) as usize;
     let (of, to) = (written[at], written[(at + 1) % written.len()]);
     let role = Proof::ALL[roll(5) as usize];
+    let kind = [Relation::General, Relation::Conflict][roll(2) as usize];
     let what = roll(6);
     applied(adopt(store, |now, asked| {
         let next = now.next_version(of.id())?;
@@ -2046,12 +2049,7 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         match now.relations.first() {
             Some(own) if what == 5 => all.extend(unrelate(&now, own.0)?),
             None if what == 5 => {
-                all.extend(relate(
-                    &mut fresh,
-                    of,
-                    Some(&now),
-                    &[(Relation::General, to)],
-                )?);
+                all.extend(relate(&mut fresh, of, Some(&now), &[(kind, to)])?);
             }
             _ => {}
         }
@@ -2069,12 +2067,12 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
-/// のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 17] {
+/// 見直しの印を付けたか消した、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 18] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(642 + round));
+    let (store, mut dice) = (patient(root), dice(100 + round));
     super::review::join(&store);
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
@@ -2094,7 +2092,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 17] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 17],
+        counts: [0; 18],
     };
     let mut writable = true;
     for step in 0..50 {
@@ -2348,6 +2346,13 @@ fn history(dir: &TempDir, round: u32) -> [usize; 17] {
                 truth.counts[16] += 1;
             }
             // ほかに何もしない番
+            _ if !truth.swapped
+                && roll(4) == 0
+                && !rows(&store, "SELECT id FROM knowledge").is_empty() =>
+            {
+                super::mark::any(&store, roll);
+                truth.counts[17] += 1;
+            }
             _ if !truth.swapped && roll(4) == 0 => {
                 truth.counts[14] += usize::from(tidy(&store, roll));
             }
@@ -2359,6 +2364,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 17] {
         }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        super::mark::check(&store, &why);
         truth.counts[15] += usize::from(check_entries(&store, &why) > 0);
     }
     truth.counts

@@ -2,6 +2,7 @@
 
 mod backup;
 mod capture;
+mod mark;
 mod page;
 mod plan;
 mod proposal;
@@ -249,6 +250,22 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(proposal::prove),
         texts: &["ref", "role", "depth", "excerpt", "note", "reason"],
         target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "mark add",
+        about: "知識に、見直しの印（manual）を付ける",
+        run: Run::Change(mark::add),
+        texts: &["reason"],
+        target: Some(mark::MARKED),
+        ..PLAIN
+    },
+    Operation {
+        name: "mark clear",
+        about: "知識の見直しの印を消す。--kind を省くと、全部",
+        run: Run::Change(mark::clear),
+        texts: &["kind", "reason"],
+        target: Some(mark::MARKED),
         ..PLAIN
     },
     Operation {

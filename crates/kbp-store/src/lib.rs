@@ -15,6 +15,7 @@ mod error;
 mod export;
 mod knowledge;
 mod lock;
+mod mark;
 mod material;
 mod proposal;
 mod restore;
@@ -44,6 +45,7 @@ pub use config::{
 };
 pub use error::StoreError;
 pub use export::{Exported, Sum};
+pub use mark::Noted;
 pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};

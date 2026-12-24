@@ -91,6 +91,8 @@ impl Revised {
             }
             let sql = "SELECT knowledge, NULL, NULL FROM evidence
                          WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+                       UNION SELECT knowledge, NULL, NULL FROM review_marks
+                         WHERE reason = ?1 OR cleared_reason = ?1
                        UNION SELECT NULL, id, NULL FROM proposal_evidence
                          WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
                        UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1

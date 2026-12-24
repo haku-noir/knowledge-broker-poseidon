@@ -132,6 +132,10 @@ reasons! {
     /// 代理の記録がない。本人が決めた判断も含む
     NoRecord,
     AlreadyReviewed,
+    /// 担当が付けた印が、まだある
+    MarkHeld,
+    /// 消す印がない
+    NoMark,
     /// 取り消しを、ほかの記録と一緒に出した
     CancelAlone,
     /// 同じ記録を、一緒に出した
@@ -397,6 +401,12 @@ impl Reason {
             ),
             Self::NoRecord => (NotFound, None, "その代理の記録はない"),
             Self::AlreadyReviewed => (Blocked, Some(31), "もう確かめた代理の記録がある"),
+            Self::MarkHeld => (
+                Blocked,
+                Some(3),
+                "消していない manual の印が、もうある。直したら、mark clear で消してから付け直す",
+            ),
+            Self::NoMark => (NotFound, None, "その種類の、消していない印はない"),
             Self::CancelAlone => (
                 InvalidInput,
                 None,

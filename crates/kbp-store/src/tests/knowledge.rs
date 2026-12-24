@@ -140,6 +140,8 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
     let own = values("key > 'kbp:knowledge/' || k.id AND key < 'kbp:knowledge/' || k.id || 'A'");
     let apart = values(
         "key IN (SELECT 'kbp:text/' || value FROM evidence, json_each(json_array(excerpt, note, reason))
+                  WHERE knowledge = k.id AND value IS NOT NULL
+                 UNION SELECT 'kbp:text/' || value FROM review_marks, json_each(json_array(reason, cleared_reason))
                   WHERE knowledge = k.id AND value IS NOT NULL)",
     );
     let entry = values("key = 'kbp:entry/' || id");
@@ -160,6 +162,8 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
            (SELECT group_concat(id || ifnull(cancelled, ''), ' ' ORDER BY id) FROM evidence
             WHERE knowledge = k.id),
            (SELECT group_concat(id || ifnull(removed, ''), ' ' ORDER BY id) FROM relations
+            WHERE knowledge = k.id),
+           (SELECT group_concat(n || ifnull(cleared, ''), ' ' ORDER BY n) FROM review_marks
             WHERE knowledge = k.id), {own}, {apart}) FROM knowledge AS k
          UNION ALL SELECT 'kbp:proposal/' || id || '|' || rev || '|' ||
            concat_ws(' ', state, {plan}, {held}, {reviews}) FROM proposals AS p
@@ -560,7 +564,7 @@ fn rows_are_not_replaced_through_other_unique_columns() {
     applied(super::entry::put_on(&store, &[to(report)]));
     let [k, other] = [(); 2].map(|()| made(&store, &write("元", deny(&[]), &[])));
     applied(prove(&store, k, &[evidence(report, "一", Proof::Case)]));
-    applied(prove(&store, k, &[evidence(report, "二", Proof::Origin)]));
+    applied(prove(&store, k, &[evidence(report, "二", Proof::Counter)]));
     let tie = [(Relation::General, other)];
     applied(adopt(&store, |_, _| Ok(relate(&mut fresh, k, None, &tie)?)));
     let conn = raw(&root);
@@ -584,6 +588,13 @@ fn rows_are_not_replaced_through_other_unique_columns() {
                 "INSERT OR REPLACE INTO relations(id, knowledge, kind, other, version, op_id)
              SELECT {new}, knowledge, kind, other, version, op_id FROM relations"
             ),
+        ),
+        // 残りの一つは式なので、名前がない
+        (
+            "review_marks(knowledge,kind)",
+            "INSERT OR REPLACE INTO review_marks(knowledge, n, kind, cause, op_id)
+             SELECT knowledge, 9, kind, cause, op_id FROM review_marks"
+                .into(),
         ),
         (
             "entries(body)",

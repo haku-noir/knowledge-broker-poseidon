@@ -553,6 +553,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::ProposalFinished, 3),
         (Reason::ProposalReturned, 3),
         (Reason::AlreadyReviewed, 31),
+        (Reason::MarkHeld, 3),
         (Reason::SecretFound, 30),
         (Reason::AlreadyAdded, 40),
         (Reason::AlreadyLinked, 40),
