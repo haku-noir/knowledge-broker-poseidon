@@ -17,6 +17,8 @@ pub struct Refusal {
     pub next: Vec<String>,
     /// 断る原因になった対象。読む相手が人のときだけ、返事に出す
     pub refs: Vec<String>,
+    /// `refs` のどれも、読む相手に送れると確かめてあり、人のほかにも出すか
+    pub readable: bool,
     /// 領域が決まる前に断ったか。返事の `space` を `null` にする
     pub before_space: bool,
 }
@@ -31,6 +33,7 @@ impl Refusal {
             missing: Vec::new(),
             next: Vec::new(),
             refs: Vec::new(),
+            readable: false,
             before_space: false,
         }
     }
@@ -76,6 +79,8 @@ impl Refusal {
 fn hint(field: &str) -> &'static str {
     match field {
         "body" => "投入する本文",
+        "expect" => "読んだときの、変更案の rev",
+        "reason" => "作成者が直せるように、理由が要る",
         "class" => "tool、skill、paper、video、audio、image、file のどれか",
         "title" => "資料の題か、道具の名前",
         "summary" => "用途か要点",
@@ -122,7 +127,12 @@ impl From<Reason> for Refusal {
             Reason::CannotReapply => vec!["backup restore --accept-loss".into()],
             Reason::BackupsLeft => vec!["backup restore".into()],
             Reason::MaterialChanged => vec!["show".into()],
-            Reason::KnowledgeChanged | Reason::ProposalChanged => vec!["resolve".into()],
+            Reason::KnowledgeChanged => vec!["resolve".into()],
+            Reason::ProposalChanged => vec!["proposal show".into()],
+            Reason::KnowledgeMoved => vec!["proposal revise".into()],
+            Reason::PersonsProposal => vec!["proposal return".into()],
+            Reason::OwnJudged => vec!["proposal withdraw".into()],
+            Reason::ImpactNeedsPerson | Reason::ConflictNeedsPerson => vec!["inbox".into()],
             _ => Vec::new(),
         };
         Self {
@@ -147,6 +157,7 @@ impl From<Reject> for Refusal {
         missing.extend(own.missing);
         Self {
             missing,
+            readable: reject.readable,
             refs: reject.refs.iter().filter_map(reference).collect(),
             message,
             ..own

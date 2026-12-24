@@ -215,8 +215,12 @@ ActorのないThreadができるのは、投入だけとする。
 - `link` と `retire` では知識の版は増えず、更新番号だけが上がる。
 - 一つの操作で、判断の記録（`decisions`）、変更案の状態、知識の変更、`changes` の `state` 1件を、まとめて保存する。採用した知識の内容は、`changes` には出さない（公開範囲が変わったときは出す）。
 - `decisions` には、要った判断、判断した人、自分の案だったか、作った版、採用の前の版も残す。一言（`note`）と理由は、会話の値を持つ別の文章とする。
-- `proposal show` の `changes` は、`new` では項目の全部、`revise` では変わった項目だけ、`link` では `evidence` と `relations`、`retire` では `state` と `replaced_by`。複数行の文章には、行ごとの差（`unified`）も付ける。根拠の `now` は、KBPのものなら今の版と比べ、相手の製品とGitのものは、読み直しができるまで `unknown` とする。照合例は `examples` に、見ていない検査は `not_checked` に返す。
-- `needed` と `why` は、見せるときも採用するときも、今の状態で計算する。
+- `proposal show` の `changes` は、`new` では項目の全部、`revise` では変わった項目だけ、`link` では `evidence` と `relations`、`retire` では `state` と `replaced_by`。`evidence` と `relations` は、`before` に取り消すものと外すもの、`after` に足すものだけを並べる。複数行の文章には、行ごとの差（`unified`）も付ける。根拠の `now` は、KBPのものなら今の版と比べ、相手の製品とGitのものは、読み直しができるまで `unknown` とする。照合例は `examples` に、見ていない検査は `not_checked` に返す。
+- `needed` と `why` は、見せるときも採用するときも、今の状態で計算する。採用した後だけは、知識が案と同じ中身になっているので、`decisions` に残したものを返す。
+- `proposal show` では、送れないものを次のように伏せ、項目の名前を `hidden` に入れる。
+  - 変更案は送れても、対象の今の版を送れなければ、`needed` と `why` を、見ていた版だけで計算し、そのことを `hidden` で示す。
+  - 取り消す根拠の指す先を送れなければ、根拠のIDだけを返す。
+  - 判断の理由が変更案より厳しく、会話の値のファイルがなければ、理由を伏せる。変更案を `basis` に挙げても、理由の不可は引き継がれないため。会話の値のファイルを渡せば読める。
 
 ### 代理の記録
 

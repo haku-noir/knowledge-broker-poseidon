@@ -166,7 +166,7 @@ pub const OPERATIONS: &[Operation] = &[
         about: "変更案を出す",
         run: Run::Change(proposal::add),
         texts: &["file"],
-        flags: &["show_restricted"],
+        flags: &["show_restricted", "accept"],
         ..PLAIN
     },
     Operation {
@@ -183,6 +183,30 @@ pub const OPERATIONS: &[Operation] = &[
         about: "変更案を取り下げる",
         run: Run::Change(proposal::withdraw),
         texts: &["reason"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal accept",
+        about: "変更案を採用し、知識に反映する",
+        run: Run::Change(proposal::accept),
+        texts: &["expect", "note", "decided_by"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal return",
+        about: "変更案を、理由を付けて差し戻す",
+        run: Run::Change(proposal::send_back),
+        texts: &["expect", "reason", "decided_by"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal reject",
+        about: "変更案を、理由を付けて却下する",
+        run: Run::Change(proposal::reject),
+        texts: &["expect", "reason", "decided_by"],
         target: Some(proposal::REVISED),
         ..PLAIN
     },

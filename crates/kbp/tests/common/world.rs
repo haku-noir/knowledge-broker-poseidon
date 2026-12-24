@@ -25,6 +25,8 @@ use super::Place;
 pub const ADMIN: &str = "wmh:actor/01QAP30VM0M9AH7HZ0YVNAG2HK";
 pub const AUTOMATION: &str = "wmh:actor/01QAP386009DMAPE27ZVD7TV32";
 pub const AGENT: &str = "wmh:actor/01QAP36BD0GTZ9MNBP5MRPMC16";
+/// 例の、もう一人のエージェント
+pub const OTHER: &str = "wmh:actor/01QAP34GT0EBFWZC64E2P2AQ6Y";
 
 /// 呼ぶたびに違うID
 fn fresh() -> Ulid {
@@ -92,10 +94,15 @@ pub fn connected(place: &Place) {
     store
         .init(fresh(), &mut fresh, &init, &json!({}), &first, made)
         .unwrap();
+    joined(place, AGENT);
+}
+
+/// エージェントを足す
+pub fn joined(place: &Place, agent: &str) {
     let request = request(Operation::ActorAdd, Some(ADMIN));
-    let agent = NewActor::Wmh(checked(AGENT, ActorKind::Agent));
+    let agent = NewActor::Wmh(checked(agent, ActorKind::Agent));
     let add = |now: &kbp_store::Now| add(&mut fresh, &request, &now.actors, &now.caller, &agent);
-    store.change(&request, &json!({}), add).unwrap();
+    store(place).change(&request, &json!({}), add).unwrap();
 }
 
 fn change(place: &Place, by: &str, change: Change) {

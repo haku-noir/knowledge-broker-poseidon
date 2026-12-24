@@ -1,7 +1,7 @@
 //! 知識を開く操作と逆引きを、約束の例と、`docs/detail.md` の8章で確かめる。
 //!
-//! 知識を作る公開の操作は、まだないので、採用が呼ぶ部品を直に呼ぶ。例のうち、Gitの文書の行と、採否の済んだ
-//! 変更案の行は、まだ作れないので除く。
+//! 公開の操作で知識を作る試験は `accept.rs` にあり、ここでは、多くは採用が呼ぶ部品を直に呼ぶ。例のうち、Gitの文書の
+//! 行と、代理の記録の発端の行は、まだ作れないので除く。
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
-use common::world::{self, ADMIN, AGENT, adopt, draft, knows, prove, supersede, write};
+use common::world::{self, ADMIN, AGENT, OTHER, adopt, draft, knows, prove, supersede, write};
 use common::{Caller, Place};
 use kbp_rules::change::State;
 use kbp_rules::knowledge::{Draft, Impact, Proof, Sort, Support, Work, cancel_evidence, set_state};
@@ -199,17 +199,19 @@ fn links_match_the_examples() {
     for at in [9, 13, 17, 18] {
         world::read_from_peer(&place, &turn(at), None);
     }
+    world::joined(&place, OTHER);
+    let other = place.with(&[("KBP_ACTOR", OTHER), ("KBP_FOR", "ai:claude")]);
     let agent = |at: u32| agent(&place, "ai:claude").set("KBP_SOURCE", &turn(at));
     let n3 = format!("{N3}@1");
     let whole = example("links.thread");
     let mut ids: BTreeMap<String, String> = BTreeMap::new();
-    let mut named = |title: &str, made: &str| {
+    let mut named = |title: &str, state: &str, made: &str| {
         let rows = whole["stdout"]["data"]["results"][0]["items"]
             .as_array()
             .unwrap();
-        // 同じ題の変更案が、採否の済んだものにもある
-        let open = |own: &&Value| own["title"] == title && own["state"] != "accepted";
-        let found = rows.iter().find(open).unwrap()["ref"].as_str().unwrap();
+        // 同じ題のものが、二つまである。状態で見分ける
+        let same = |own: &&Value| own["title"] == title && own["state"] == state;
+        let found = rows.iter().find(same).unwrap()["ref"].as_str().unwrap();
         let bare = |own: &str| own.split('@').next().unwrap().to_owned();
         ids.insert(bare(found), bare(made));
     };
@@ -217,7 +219,8 @@ fn links_match_the_examples() {
     let (body, t17) = (format!("{title}。"), turn(17));
     let args = ["--body", &body, "--refs", &t17, "--basis", &t17];
     let made = agent(17).ok("capture", &args, None);
-    named(title, made["data"]["items"][0]["ref"].as_str().unwrap());
+    let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+    named(title, "unhandled", made);
     let own = |title: &str, basis: &[&str]| {
         let own = Draft {
             title: title.into(),
@@ -226,15 +229,13 @@ fn links_match_the_examples() {
         };
         knows(&place, None, &write(&own, open(), basis))
     };
-    let first = own("前の題", &[]);
-    let k1 = write(&draft("例"), open(), &[]);
-    let k1 = knows(&place, Some(&first), &k1);
+    let k1 = own("前の題", &[]);
     prove(&place, &k1, &[(&n3, Proof::Case, "", None)]);
     let title = "撮影日のない写真が、一定の割合で混ざる";
     let k2 = own(title, &[&turn(13)]);
     let quote = (&*turn(13), Proof::Origin, "1000枚のうち34枚だった。", None);
     prove(&place, &k2, &[quote]);
-    named(title, &k2);
+    named(title, "current", &k2);
     let k5 = own("預かった写真", &[&n3]);
     prove(&place, &k5, &[(&n3, Proof::Origin, "", None)]);
     let title = "一覧の色分けは、三つまでにする";
@@ -250,8 +251,9 @@ fn links_match_the_examples() {
         let id = Obj::parse(&k8).unwrap().id();
         Ok(set_state(id, State::Retired, None)?)
     });
-    named(title, &k8);
-    let mut propose = |at: u32, title: &str, more: Value| {
+    named(title, "retired", &k8);
+    // `state` が確認待ちでなければ、別の担当が、差し戻すか採用する
+    let mut propose = |at: u32, title: &str, state: &str, more: Value| {
         let mut input = json!({
             "action": "new", "kind": "知見", "title": title, "summary": "要点", "reason": "理由", "about": "変更",
             "checked_scope": "範囲", "body": "本文", "support": "仮説", "impact": "通常",
@@ -265,16 +267,43 @@ fn links_match_the_examples() {
             &["--show-restricted"],
             Some(&input.to_string()),
         );
-        named(title, made["data"]["items"][0]["ref"].as_str().unwrap());
+        let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+        let args = [made, "--expect", "1", "--reason", "足りない"];
+        match state {
+            "returned" => drop(other.ok("proposal return", &args, None)),
+            "accepted" => drop(other.ok("proposal accept", &args[..3], None)),
+            _ => {}
+        }
+        named(title, state, made);
     };
     let proof = |to: &str, excerpt: &str| json!([{"ref": to, "role": "由来", "depth": "原文と照合", "excerpt": excerpt}]);
+    let quote = proof(&turn(9), "四色では、二つを取り違えた。");
+    let more = json!({"basis": [turn(9)], "evidence": quote});
+    propose(9, "一覧の色分けは、三つまでにする", "returned", more);
+    let title = "取り込みは、1枚ずつ保存する";
+    let more = json!({"action": "revise", "target": own("取り込み", &[])});
+    propose(11, title, "accepted", more);
+    propose(
+        14,
+        "並べ替えの順は、画面ごとに覚える",
+        "returned",
+        json!({}),
+    );
+    let title = "撮影日は、写真の中の記録から読む";
+    propose(
+        14,
+        title,
+        "accepted",
+        json!({"action": "revise", "target": k1}),
+    );
+    let k1 = k1.replace("@1", "@2");
     let quote = proof(&turn(17), "回転した3枚で、日付の場所が違った。");
     let more = json!({"action": "revise", "target": k1, "basis": [turn(17)], "evidence": quote});
-    propose(17, "撮影日は、写真の中の記録から読む", more);
+    propose(17, title, "open", more);
     let more = json!({"basis": [k1, n3], "evidence": proof(&n3, "")});
-    propose(17, "預かった写真は、撮影日のあるものから試す", more);
+    propose(17, "預かった写真は、撮影日のあるものから試す", "open", more);
     let title = "撮影日の読み方を変えたら、並べ替えも確かめる";
-    propose(18, title, json!({"basis": [k5]}));
+    propose(18, title, "open", json!({"basis": [k5]}));
     ids.extend(
         [(K1, &k1), (K5, &k5)]
             .map(|(from, to)| (from.into(), to.split('@').next().unwrap().into())),
@@ -282,12 +311,11 @@ fn links_match_the_examples() {
 
     let mut whole = whole;
     let rows = &mut whole["stdout"]["data"]["results"][0]["items"];
-    let decided = |own: &Value| {
-        let state = own["state"].as_str().unwrap();
-        own["ref"].as_str().unwrap().starts_with("kbp:proposal") && state != "open"
-    };
-    rows.as_array_mut().unwrap().retain(|own| !decided(own));
-    assert_eq!(rows.as_array().unwrap().len(), 11);
+    // 代理の記録は、まだ作れないので、その発端の行を除く
+    let proxies = [turn(10), turn(15)];
+    let proxy = |own: &Value| proxies.iter().any(|at| own["to"] == **at);
+    rows.as_array_mut().unwrap().retain(|own| !proxy(own));
+    assert_eq!(rows.as_array().unwrap().len(), 17);
     let caller = place.with(&[]);
     for own in [
         whole,

@@ -23,6 +23,7 @@ use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now, rfc3339};
+use crate::unsupported;
 
 /// WMHに尋ねたものの答え
 type Answers = BTreeMap<Ulid, Answer>;
@@ -42,6 +43,7 @@ impl Call {
     /// 引数を解釈し、領域と操作IDを決める
     pub fn new(args: &[OsString]) -> Result<Self, Refusal> {
         let args = Args::parse(args)?;
+        unsupported::option(&args)?;
         let space = match args.value("space") {
             Some(own) => Some(own.to_owned()),
             None => variable("KBP_SPACE")?,
@@ -97,7 +99,7 @@ impl Call {
                 }
                 _ => {}
             }
-            match own.refs.is_empty() || self.for_human() {
+            match own.refs.is_empty() || own.readable || self.for_human() {
                 true => own,
                 false => own.without_refs(),
             }

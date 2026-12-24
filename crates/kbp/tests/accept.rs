@@ -1,0 +1,475 @@
+//! 変更案の採否を、実際のコマンドで決める。決める人の細かい決まりは `kbp-rules`、途中の停止は `kbp-store` の試験で
+//! 確かめる。
+//!
+//! 流さない約束の例：`proposal-accept.by-proxy・proxy-*`、`proposal-accept.restore`（代理の記録と、元に戻す変更案が
+//! まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（相手の製品を
+//! 読み直すことが、まだない）。`links.thread` は `knowledge.rs` で比べる。
+
+mod common;
+
+use common::example::{example, replaced, same, same_with_file, write_ai_file};
+use common::world::{self, ADMIN, AGENT, OTHER, deny_codex, draft, knows, prove, write};
+use common::{Caller, Place};
+use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, relate};
+use kbp_rules::objects::Obj;
+use kbp_rules::visibility::{Ai, Permit};
+use regex::Regex;
+use serde_json::{Value, json};
+
+const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
+const DOC: &str = "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV";
+const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
+const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+
+fn place() -> Place {
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    for own in [REPORT, DOC, TURN] {
+        world::read_from_peer(&place, own, None);
+    }
+    place
+}
+
+fn agent<'a>(place: &'a Place, who: &str, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", who), ("KBP_FOR", reader)])
+}
+
+/// 影響が通常の知識
+fn known(place: &Place, mark: &str) -> String {
+    version(place, None, mark, Impact::Normal)
+}
+
+/// 知識を作るか、`last` の次の版を作る
+fn version(place: &Place, last: Option<&str>, mark: &str, impact: Impact) -> String {
+    let own = Draft {
+        impact: Some(impact),
+        ..draft(mark)
+    };
+    knows(place, last, &write(&own, Ai::new(Permit::Allow, []), &[]))
+}
+
+/// [`known`] と同じ中身に、`more` を重ねた変更案
+fn plan(action: &str, mark: &str, more: Value) -> Value {
+    let mut own = json!({"action": action, "about": "変更", "reason": "理由"});
+    if ["new", "revise"].contains(&action) {
+        own = json!({
+            "action": action, "about": "変更", "reason": "理由", "kind": "知見", "support": "仮説",
+            "impact": "通常", "title": format!("{mark}の題"), "summary": format!("{mark}の要点"),
+            "applies_when": format!("{mark}の場面"), "exceptions": [format!("{mark}の例外")],
+            "checked_scope": format!("{mark}の範囲"), "body": format!("{mark}の本文"),
+            "topics": [format!("{mark}の対象")], "cues": [format!("{mark}の語")],
+        });
+    }
+    let more = more.as_object().unwrap().clone();
+    own.as_object_mut().unwrap().extend(more);
+    own
+}
+
+fn add(own: &Caller, args: &[&str], input: &Value) -> String {
+    let made = own.ok("proposal add", args, Some(&input.to_string()));
+    made["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+/// 変わった対象の、参照、状態、更新番号
+fn items(reply: &Value) -> Vec<(String, String, u64)> {
+    let text = |own: &Value| own.as_str().unwrap().to_owned();
+    let all = reply["data"]["items"].as_array().unwrap().iter();
+    let rev = |own: &Value| own["rev"].as_u64().unwrap();
+    all.map(|own| (text(&own["ref"]), text(&own["state"]), rev(own)))
+        .collect()
+}
+
+/// [`plan`] の変更案を出す
+fn propose(own: &Caller, action: &str, mark: &str, more: Value) -> String {
+    add(own, &[], &plan(action, mark, more))
+}
+
+/// 採用が、`code` で断られることを確かめる
+fn refused(own: &Caller, plan: &str, code: &str) -> Value {
+    own.refused("proposal accept", &[plan, "--expect", "1"], None, code)
+}
+
+fn accept(own: &Caller, plan: &str) -> Value {
+    own.ok("proposal accept", &[plan, "--expect", "1"], None)
+}
+
+fn show(own: &Caller, known: &str) -> Value {
+    own.ok("show", &[known], None)["data"]["items"][0].clone()
+}
+
+fn next(own: &str) -> String {
+    own.replace("@1", "@2")
+}
+
+/// 約束の例。案の版、更新番号、知識の版は、例と同じになるように作る
+#[test]
+fn judgments_match_the_examples() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let other = agent(&place, OTHER, "ai:claude");
+    let k1 = known(&place, "撮影日");
+    let summary = json!({"target": k1, "summary": "短い要点", "exceptions": []});
+    let stale = propose(&other, "revise", "撮影日", summary);
+    let k1 = version(&place, Some(&k1), "撮影日", Impact::Normal);
+    let roles = [Proof::Origin, Proof::Case, Proof::Support, Proof::Applied];
+    for role in roles {
+        prove(&place, &k1, &[(REPORT, role, "", None)]);
+    }
+    let k3 = version(&place, None, "元の写真", Impact::High);
+    for role in &roles[..2] {
+        prove(&place, &k3, &[(REPORT, *role, "", None)]);
+    }
+    let revise = json!({
+        "target": k1, "exceptions": ["撮影日の例外", "回転した写真：回転する前の記録を読む"], "basis": [TURN],
+        "evidence": [{"ref": TURN, "role": "由来", "depth": "原文と照合", "excerpt": "場所が違った。"}],
+    });
+    let [p1, back] = [(); 2].map(|()| propose(&author, "revise", "撮影日", revise.clone()));
+    let retire = plan("retire", "", json!({"target": k3}));
+    let p2 = add(&other, &[], &retire);
+    other.ok("proposal revise", &[&p2], Some(&retire.to_string()));
+    let person = place.with(&[]);
+    let theirs = add(&person, &PERSON, &plan("new", "人の案", json!({})));
+
+    const P1: &str = "01QAP8B4V0PA7TBGHJ8K8T0XH7";
+    const P2: &str = "01QAP8CZE0CQCG8T4KDM7D87J7";
+    const K1: &str = "01QAP6EQ80VG2FJF7161CT8TCR";
+    const K3: &str = "01QAP5WDA0RTFV0V8ZCQZMGR7F";
+    const P4: &str = "01QAP8ET10X1EY15PYQ9FPT0B1";
+    const P5: &str = "01QAP8GMM071X6NCQJJY3PNZWS";
+    const P6: &str = "01QAP711608Q4501D3AJ2JVEKR";
+    let run = |name: &str, ids: &[(&str, &str)]| {
+        let id = |own: &'_ str| own.split(['/', '@']).nth(1).unwrap().to_owned();
+        let mut own = example(name);
+        for (from, to) in ids {
+            own = replaced(&own, &[(*from, &id(to))]);
+        }
+        match own["ai_file"].is_null() {
+            true => same(&person, &own),
+            false => same_with_file(&person, &own),
+        }
+    };
+    run("proposal-accept.stale", &[(P6, &stale), (K1, &k1)]);
+    run("proposal-accept.own", &[(P1, &p1)]);
+    run("proposal-return.no-reason", &[(P1, &p1)]);
+    run("proposal-return.ok", &[(P1, &back)]);
+    run("proposal-reject.persons", &[(P5, &theirs)]);
+    run("proposal-reject.ok", &[(P4, &theirs)]);
+    run("proposal-accept.conflict", &[(P2, &p2)]);
+    // 人が要る訳が、断る文から分かる
+    let got = run("proposal-accept.needs-person", &[(P2, &p2), (K3, &k3)]);
+    let told = got["error"]["message"].as_str().unwrap();
+    assert!(told.contains("影響が「大」") && !told.contains("写真"));
+    let done = run("proposal-accept.agent", &[(P1, &p1), (K1, &k1)]);
+    // 送り直しには、同じ結果を返す（KBP-5）
+    assert_eq!(run("proposal-accept.agent", &[(P1, &p1), (K1, &k1)]), done);
+    run("proposal-accept.person", &[(P2, &p2), (K3, &k3)]);
+}
+
+/// 種類ごとに、書いたとおりに知識が変わる。KBP-1：採用するまで、案の中身は知識として出ない。KBP-15：置き換えと廃止の後も、
+/// 元のIDから、置き換え先と当時の本文を開ける
+#[test]
+fn kbp_1_knowledge_changes_only_by_adoption() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude").set("KBP_SOURCE", TURN);
+    let other = agent(&place, OTHER, "ai:claude");
+    let [old, near] = ["前", "隣"].map(|mark| known(&place, mark));
+    let more = json!({
+        "basis": [REPORT], "replaces": [old], "relations": [{"kind": "前提", "ref": near}],
+        "evidence": [{"ref": format!("{DOC}@2"), "role": "由来", "depth": "原文と照合", "excerpt": "抜粋", "note": "補足"}],
+    });
+    let new = plan("new", "新しい", more);
+    let plans = [(); 4].map(|()| add(&author, &[], &new));
+    for (op, plan) in ["proposal return", "proposal reject"]
+        .iter()
+        .zip(&plans[1..])
+    {
+        other.ok(op, &[plan, "--expect", "1", "--reason", "理由"], None);
+    }
+    author.ok("proposal withdraw", &[&plans[3]], None);
+    let similar = || {
+        std::fs::write(place.path("a.json"), new.to_string()).unwrap();
+        let got = author.ok("proposal check", &["--input", "a.json"], None);
+        got["data"]["similar"].to_string()
+    };
+    let rows = |asked: &str| -> Vec<(String, u64)> {
+        let got = author.ok("links", &[asked], None);
+        let all = got["data"]["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter();
+        let text = |own: &Value| own.as_str().unwrap().to_owned();
+        let all = all.filter(|own| text(&own["ref"]).contains("knowledge"));
+        all.map(|own| (text(&own["role"]), own["excerpt_bytes"].as_u64().unwrap()))
+            .collect()
+    };
+    let before = [show(&author, &old), show(&author, &near)];
+    assert!(!format!("{before:?}{}", similar()).contains("新しい"));
+    assert_eq!(rows(REPORT).len() + rows(DOC).len(), 0);
+
+    let done = items(&accept(&other, &plans[0]));
+    let made = done[1].0.clone();
+    let row = |own: &str, state: &str, rev| (own.to_owned(), state.to_owned(), rev);
+    let expected = [
+        row(&plans[0], "accepted", 2),
+        row(&made, "current", 1),
+        row(&old, "superseded", 2),
+    ];
+    assert_eq!(done, expected);
+    let got = show(&author, &made);
+    for name in ["title", "summary"] {
+        assert_eq!(got[name], new[name]);
+    }
+    let own = &got["detail"];
+    for name in "applies_when exceptions checked_scope body topics cues".split(' ') {
+        assert_eq!(own[name], new[name]);
+    }
+    let ties = json!([{"kind": "premise", "ref": near}, {"kind": "supersedes", "ref": old}]);
+    assert_eq!(
+        (&own["relations"], &own["created_by"]),
+        (&ties, &json!(AGENT))
+    );
+    // 本文の元は、書き手が挙げたものだけ。置き換えた知識は、関係で分かる
+    assert_eq!(rows(REPORT), [("basis".into(), 0)]);
+    assert_eq!(rows(DOC), [("origin".into(), 6)]);
+    assert_eq!(rows(&old), []);
+    let was = show(&author, &old);
+    assert_eq!(
+        (&was["replaced_by"], &was["detail"]["body"]),
+        (&json!(made), &json!("前の本文"))
+    );
+    assert!(similar().contains("新しい"));
+
+    // 廃止。置き換え先を付ける
+    let more = json!({"target": made, "replaced_by": near});
+    let done = items(&accept(&other, &propose(&author, "retire", "", more)));
+    assert_eq!(done[1], row(&made, "retired", 2));
+    let was = show(&author, &made);
+    assert_eq!(
+        (&was["state"], &was["replaced_by"]),
+        (&json!("retired"), &json!(near))
+    );
+    // 有効でなくなった知識への案は、直しても採用できない
+    let proof = json!([{"ref": REPORT, "role": "事例", "depth": "未照合"}]);
+    let late = propose(&author, "revise", "新しい", json!({"target": near}));
+    accept(
+        &other,
+        &propose(&author, "retire", "", json!({"target": near})),
+    );
+    refused(&other, &late, "blocked");
+    // 根拠を足すだけなら、有効でなくても、作成者が決められる
+    let more = json!({"target": near, "evidence": proof});
+    let done = items(&accept(&author, &propose(&author, "link", "", more)));
+    assert_eq!(done[1], row(&near, "retired", 3));
+}
+
+/// KBP-6、7。作成者が決められるのは、誤字の直しと根拠だけ。誤字の直しは続けられない。人は、本人としてだけ、自分の案も
+/// 決められる。書き手が確かめた鍵の形の文字列は、採用する人には求めない
+#[test]
+fn kbp_6_an_author_decides_only_small_changes() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let k = known(&place, "目印");
+    let slip = |target: &str, title: &str| {
+        let more = json!({"target": target, "title": title});
+        propose(&author, "revise", "目印", more)
+    };
+    let done = items(&accept(&author, &slip(&k, "目印の代")));
+    assert_eq!(done[1], (next(&k), "current".into(), 2));
+    let again = slip(&next(&k), "目印の台");
+    let error = refused(&author, &again, "not_permitted");
+    assert_eq!(
+        (&error["rule"], &error["refs"]),
+        (&json!("KBP-6"), &json!([again]))
+    );
+
+    let person = place.with(&[]);
+    let key = format!("{}{}", "sk-ant-", "a1B2".repeat(6));
+    let more = json!({"target": next(&k), "body": key});
+    let args = [&PERSON[..], &["--secret-checked"]].concat();
+    let own = add(&person, &args, &plan("revise", "目印", more));
+    let asked = [&*own, "--expect", "1"];
+    let alone = [&asked[..], &["--as", ADMIN]].concat();
+    let error = person.refused("proposal accept", &alone, None, "needs_person");
+    assert!(error["message"].as_str().unwrap().contains("--for human"));
+    let full = [&asked[..], &PERSON].concat();
+    let noted = [&full[..], &["--note", &key]].concat();
+    person.refused("proposal accept", &noted, None, "blocked");
+    person.refused("proposal accept", &full[..1], None, "invalid_input");
+    let done = person.ok("proposal accept", &full, None);
+    assert_eq!(items(&done)[1].0, k.replace("@1", "@3"));
+}
+
+/// 版を上げない採用は、足すものがぶつからなければ、どちらも通る。見ていた更新番号は変更案のものなので変わらず、知識の
+/// 番号は、採用ごとに1つ上がる。ぶつかれば、直し方を示して断る
+#[test]
+fn links_that_do_not_collide_are_both_accepted() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let other = agent(&place, OTHER, "ai:claude");
+    let k = known(&place, "目印");
+    let doc = format!("{DOC}@1");
+    let [one, two, same] = [REPORT, &doc, REPORT].map(|to| {
+        let proof = json!([{"ref": to, "role": "事例", "depth": "未照合"}]);
+        propose(&author, "link", "", json!({"target": k, "evidence": proof}))
+    });
+    for (own, rev) in [(one, 2), (two, 3)] {
+        assert_eq!(
+            items(&accept(&other, &own))[1],
+            (k.clone(), "current".into(), rev)
+        );
+    }
+    let error = refused(&other, &same, "conflict");
+    assert_eq!(
+        (&error["next"], &error["refs"]),
+        (&json!(["proposal revise"]), &json!([k]))
+    );
+    assert_eq!(
+        show(&other, &k)["detail"]["evidence_counts"],
+        json!({"case": 2})
+    );
+}
+
+/// KBP-3。同じ変更案を二人が、同じ知識への二つの変更案を二人が、別のプロセスから同時に採用する。通るのは一方だけで、
+/// もう一方は食い違いになり、案は残る
+#[test]
+fn kbp_3_only_one_of_two_adoptions_at_once_succeeds() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let other = agent(&place, OTHER, "ai:claude");
+    let person = place.with(&[]);
+    let mut k = known(&place, "目印");
+    let mut won = [0; 2];
+    for round in 1..=6 {
+        let write = |mark: &str| {
+            let more = json!({"target": k, "body": format!("{mark}{round}の、新しい本文")});
+            propose(&author, "revise", "目印", more)
+        };
+        let one = write("甲");
+        let two = (round % 2 == 0).then_some("乙");
+        let two = two.map_or(one.clone(), write);
+        let run = |own: &Caller, plan: &str, more: &[&str]| {
+            let args = [&[plan, "--expect", "1"], more].concat();
+            own.call("proposal accept", &args, None)
+        };
+        let done = std::thread::scope(|scope| {
+            let ours = scope.spawn(|| run(&other, &one, &[]));
+            let theirs = scope.spawn(|| run(&person, &two, &PERSON));
+            [ours, theirs].map(|own| own.join().unwrap())
+        });
+        let at = usize::from(done[0]["ok"] != true);
+        assert_eq!(
+            (&done[at]["ok"], &done[1 - at]["error"]["code"]),
+            (&json!(true), &json!("conflict"))
+        );
+        won[at] += 1;
+        let (now, version) = (items(&done[at])[1].clone(), round + 1);
+        assert_eq!(
+            (now.0.ends_with(&format!("@{version}")), now.2),
+            (true, version)
+        );
+        k = now.0;
+        if one != two {
+            let left = if at == 0 { &two } else { &one };
+            let got = author.ok("resolve", &[left], None);
+            assert_eq!(got["data"]["items"][0]["state"], "open");
+        }
+    }
+    assert_eq!(won.iter().sum::<u32>(), 6);
+}
+
+/// KBP-11。読む相手に送れない、今の版、取り消す根拠の指す先、矛盾の相手の中身だけが違っても、採否の返事は同じ
+#[test]
+fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
+    let replies = |other: bool| {
+        let place = place();
+        let author = agent(&place, AGENT, "ai:claude");
+        let codex = agent(&place, OTHER, "ai:codex");
+        let ulid = Regex::new("[0-9A-HJKMNP-TV-Z]{26}").unwrap();
+        // 案を出した後に、codex に送れない今の版ができる
+        let k = known(&place, "見える");
+        let more = json!({"target": k, "body": "別の、長く書き直した本文"});
+        let revise = propose(&author, "revise", "見える", more);
+        let retire = |k: &str| propose(&author, "retire", "", json!({"target": k}));
+        let mut plans = vec![revise, retire(&k)];
+        let (mark, impact) = match other {
+            true => ("目印乙", Impact::High),
+            false => ("目印甲", Impact::Normal),
+        };
+        deny_codex(&place, ADMIN, &version(&place, Some(&k), mark, impact));
+        // 送れない知識からの矛盾。矛盾があることだけは、断る訳として分かる
+        let near = known(&place, "隣");
+        let hidden = known(&place, mark);
+        deny_codex(&place, ADMIN, &hidden);
+        let [from, to] = [&hidden, &near].map(|own| Obj::parse(own).unwrap());
+        world::adopt(&place, |_, _| {
+            let mut ids = || kbp_rules::ids::Ulid::from_bits(9);
+            Ok(relate(&mut ids, from, None, &[(Relation::Conflict, to)])?)
+        });
+        plans.push(retire(&near));
+        // 取り消す根拠の指す先だけを送れない
+        let last = known(&place, "三つ目");
+        prove(&place, &last, &[(&hidden, Proof::Case, "", None)]);
+        let mut id = String::new();
+        world::adopt(&place, |now, _| {
+            let own = now.knowledge(Obj::parse(&last).unwrap().id())?.unwrap();
+            id = own.evidence[0].0.to_string();
+            Ok(vec![])
+        });
+        let cancel = json!({"target": last, "cancel_evidence": [{"id": id, "reason": "誤り"}]});
+        plans.push(propose(&author, "link", "", cancel));
+        let mut all = Vec::new();
+        for own in &plans {
+            for (op, more) in [
+                ("proposal accept", vec!["--expect", "2"]),
+                ("proposal accept", vec!["--expect", "1"]),
+                ("proposal return", vec!["--expect", "1", "--reason", "理由"]),
+            ] {
+                let got = codex
+                    .call(op, &[&[&**own], &more[..]].concat(), None)
+                    .to_string();
+                assert!(!got.contains("目印"), "{got}");
+                all.push(ulid.replace_all(&got, "U").into_owned());
+            }
+        }
+        all
+    };
+    let [one, two] = std::thread::scope(|scope| {
+        let replies = &replies;
+        let all = [false, true].map(|other| scope.spawn(move || replies(other)));
+        all.map(|own| own.join().unwrap())
+    });
+    assert_eq!(one, two);
+    let code = |own: &String| {
+        let own: Value = serde_json::from_str(own).unwrap();
+        own["error"]["code"].as_str().unwrap_or("ok").to_owned()
+    };
+    let codes: Vec<String> = one.iter().map(code).collect();
+    let expected = "withheld withheld ok withheld withheld ok conflict needs_person ok \
+                    withheld withheld ok";
+    assert_eq!(codes.join(" "), expected);
+}
+
+/// KBP-8、29。採用した知識は、案と同じだけ厳しい。採用する人の会話の値は、一言にだけ付く。採用の後に、案の根拠の元が
+/// 厳しくなれば、知識にも伝わる
+#[test]
+fn kbp_8_adopted_knowledge_follows_what_the_proposal_showed() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let file = ("KBP_AI", "@run/thread-K/ai.jsonl");
+    let other = agent(&place, OTHER, "ai:claude").set(file.0, file.1);
+    let proof = json!([{"ref": REPORT, "role": "事例", "depth": "未照合"}]);
+    let own = propose(&author, "new", "目印", json!({"evidence": proof}));
+    let narrow = json!({"all": "deny", "except": {"claude": "allow"}});
+    write_ai_file(&other, &[json!({"ai": narrow})]);
+    let args = [&*own, "--expect", "1", "--note", "一言"];
+    let done = other.ok("proposal accept", &args, None);
+    let made = &done["data"]["items"][1];
+    assert_eq!(made["ai"], json!({"all": "allow", "except": {}}));
+    world::read_from_peer(&place, REPORT, Some("codex"));
+    let known = made["ref"].as_str().unwrap();
+    assert_eq!(
+        show(&author, known)["ai"]["except"],
+        json!({"codex": "deny"})
+    );
+}

@@ -4,7 +4,7 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, write proposals to change knowledge, and make, check and restore backups. Proposals cannot be accepted yet, so there is no way to create knowledge.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, create and change knowledge by accepting proposals, and make, check and restore backups. It cannot search knowledge or show the full content of a proposal yet.**
 
 ```sh
 kbp version
@@ -21,6 +21,9 @@ kbp proposal add --as "name:<your name>" --file <proposal file>
 kbp proposal revise <proposal@current version> --as "name:<your name>" --file <proposal file>
 kbp proposal withdraw <proposal@current version> --as "name:<your name>"
 kbp proposal list
+kbp proposal accept <proposal@current version> --expect <rev> --as "name:<your name>" --for human
+kbp proposal return <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
+kbp proposal reject <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp show <entry or source>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -35,7 +38,9 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 
-`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title and state of one. Showing its full content, accepting and rejecting are not there yet.
+`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title, state and `rev` of one. Showing its full content is not there yet.
+
+`proposal accept` applies a proposal to the knowledge; `proposal return` and `proposal reject` need a reason. `--expect` is the `rev` of the proposal you looked at, and the operation is refused if the proposal or its knowledge has changed since. An agent cannot accept its own proposal, except for a small typo fix or a change that only adds evidence. Only a person (`--for human`) can weaken knowledge with high impact, or settle a conflict without new evidence.
 
 `show` and `resolve` also open knowledge (`kbp:knowledge/<id>`; without a version, the current one). `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 

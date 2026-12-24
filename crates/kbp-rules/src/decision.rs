@@ -368,11 +368,11 @@ impl Adoption {
         let target = target.filter(|_| moved && own.refs.is_empty());
         let refs = own.refs.iter().copied().chain(target);
         let refs = refs.map(newest).collect();
-        let place = own.place;
         Err(Reject {
-            place,
-            missing: own.missing,
-            ..refused(if moved { KnowledgeMoved } else { own.reason }, refs)
+            reason: if moved { KnowledgeMoved } else { own.reason },
+            refs,
+            readable: true,
+            ..own
         })
     }
 }
@@ -403,18 +403,15 @@ pub fn accept<E: From<Reject>>(
     let (of, now, by_author) = judged(actors, caller, &last, expect, to)?;
     let own = &read.saved.own;
     let judgment = needed(own, &read.around);
-    if caller.kind == ActorKind::Agent {
-        match (judgment.needed, judgment.why) {
-            (Needed::Other | Needed::Person, _) if by_author => {
-                return Err(refused(Reason::OwnProposal, [of].into()).into());
-            }
-            (Needed::Person, Some(Why::Conflict)) => {
-                return Err(refused(Reason::ConflictNeedsPerson, judgment.of).into());
-            }
-            (Needed::Person, _) => {
-                return Err(refused(Reason::ImpactNeedsPerson, judgment.of).into());
-            }
-            _ => {}
+    if caller.kind == ActorKind::Agent && judgment.needed != Needed::Author {
+        let (reason, refs) = match judgment.why {
+            _ if by_author => (Some(Reason::OwnProposal), [of].into()),
+            Some(Why::Conflict) => (Some(Reason::ConflictNeedsPerson), judgment.of),
+            Some(Why::HighImpact) => (Some(Reason::ImpactNeedsPerson), judgment.of),
+            None => (None, judgment.of),
+        };
+        if let Some(reason) = reason {
+            return Err(refused(reason, refs).into());
         }
     }
     read.examined()?;

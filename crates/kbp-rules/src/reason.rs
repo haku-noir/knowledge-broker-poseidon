@@ -316,12 +316,12 @@ impl Reason {
             Self::ImpactNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "影響が「大」の知識を弱める変更は、人が本人として決める",
+                "影響が「大」の知識を弱める変更（廃止、置き換え、例外や語を減らすこと、影響の引き下げ）は、人が本人として決める",
             ),
             Self::ConflictNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "新しい根拠のない矛盾の決着は、人が本人として決める",
+                "矛盾の決着（矛盾の関係を外すか、片方を廃止するか置き換えること）は、原文と照合した新しい根拠がなければ、人が本人として決める",
             ),
             Self::NotAuthor => (
                 NotPermitted,

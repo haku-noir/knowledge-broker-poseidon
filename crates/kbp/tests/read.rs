@@ -324,7 +324,7 @@ fn kbp_28_lines_added_at_the_same_time_are_all_kept() {
     assert_eq!(counts, entries.into_iter().map(|own| (own, 36)).collect());
 }
 
-/// KBP-11。値の違う投入、資料、知識、変更案を多く作り、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
+/// KBP-11。値の違う投入、資料、知識、変更案を多く作り、一部を採用し、読む相手と会話の値を変えて読む。送れないものの目印は、どこにも
 /// 出ない。抜粋と補足は、送れるものも、開く操作がまだないので出ない
 #[test]
 fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
@@ -339,6 +339,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     let providers = ["claude", "codex", "agy"];
     let writer = agent(&place, "ai:claude");
     let (mut entries, mut sources, mut twice) = (Vec::new(), Vec::new(), 0);
+    let mut adopted: Vec<(String, String, [bool; 4])> = Vec::new();
     // 知識の今の版と、その根拠の指す先に送れるか
     let mut known: Vec<(String, Vec<[bool; 4]>)> = Vec::new();
     // 変更案の版と、その目印と、送れるか。値は、本文の元、根拠、前の版から決まる
@@ -423,6 +424,23 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             let made = person.ok(op, &args, Some(&input.to_string()));
             let made = made["data"]["items"][0]["ref"].as_str().unwrap();
             plans.push((made.into(), mark, allowed));
+            // 採用した知識。値は、案の元と根拠から決まり、中身は、送れる相手にだけ出る。案の一言は、どこにも出ない
+            let mark = format!("採{at:02}");
+            let [(basis, _, own), (proof, _, other)] =
+                [(); 2].map(|()| entries[roll(entries.len())].clone());
+            let input = json!({
+                "action": "new", "kind": "知見", "title": format!("{mark}の題"), "summary": mark,
+                "checked_scope": mark, "body": mark, "reason": "裏の理由", "support": "仮説", "impact": "通常",
+                "basis": [basis], "evidence": [{"ref": proof, "role": "由来", "depth": "未照合", "note": "裏の補足"}],
+            });
+            let args = ["--as", ADMIN, "--for", "human"];
+            let made = person.ok("proposal add", &args, Some(&input.to_string()));
+            let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+            let args = [&[made, "--expect", "1", "--note", "裏の一言"], &args[..]].concat();
+            let done = person.ok("proposal accept", &args, None);
+            let made = done["data"]["items"][1]["ref"].as_str().unwrap();
+            let allowed = std::array::from_fn(|at| own[at] && other[at]);
+            adopted.push((made.into(), mark, allowed));
             continue;
         }
         let mut source = format!("{THREAD}#{mark}");
@@ -518,6 +536,9 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
                 assert_eq!(told.contains(mark), shown, "{reader} {args:?} {told}");
             }
         }
+        for (_, mark, allowed) in &adopted {
+            assert!(may(allowed) || !told.contains(mark), "{reader} {told}");
+        }
         for (entry, mark, allowed) in &entries {
             match may(allowed) {
                 true if !listed => {
@@ -538,8 +559,15 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
     );
     // 根拠の件数にも、送れないものは入らない
     let known_refs: Vec<&str> = known.iter().map(|own| &*own.0).collect();
-    let (mut all, mut told) = (0, 0);
+    let (mut all, mut told, mut both) = (0, 0, [0; 2]);
     for reader in ["ai:claude", "ai:codex", "ai:new", "ai"] {
+        let refs: Vec<&str> = adopted.iter().map(|own| &*own.0).collect();
+        let got = agent(&place, reader).ok("show", &refs, None).to_string();
+        assert!(!got.contains('裏'), "{got}");
+        for (_, mark, allowed) in &adopted {
+            assert_eq!(got.contains(mark), may(reader, allowed), "{reader} {mark}");
+            both[usize::from(may(reader, allowed))] += 1;
+        }
         let got = agent(&place, reader).ok("show", &known_refs, None);
         for (item, (_, proofs)) in got["data"]["items"].as_array().unwrap().iter().zip(&known) {
             if item["status"] == "ok" {
@@ -551,6 +579,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         }
     }
     assert!(told > 5 && all > told + 5, "{all} {told}");
+    assert!(both.iter().all(|own| *own > 5), "{both:?}");
 }
 
 /// `allowed` は、claude、codex、agy、後から増えたものに、それぞれ送れるか

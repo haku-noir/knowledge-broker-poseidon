@@ -1,5 +1,6 @@
 //! 約束にあるが、まだ扱えない操作の一覧。扱えるようにしたら、ここから外す。
 
+use crate::args::{Args, long};
 use crate::refusal::Refusal;
 
 pub const OPERATIONS: &[&str] = &[
@@ -9,15 +10,27 @@ pub const OPERATIONS: &[&str] = &[
     "kinds",
     "inbox",
     "proposal show",
-    "proposal accept",
-    "proposal return",
-    "proposal reject",
     "source check",
     "visibility",
     "review",
     "redact",
     "changes",
 ];
+
+/// 約束にあるが、まだ扱えない指定。使い方には出さない
+pub const OPTIONS: &[&str] = &["decided_by", "accept"];
+
+/// まだ扱えない指定が、使われているか
+pub fn option(args: &Args) -> Result<(), Refusal> {
+    let mut used = OPTIONS.iter();
+    match used.find(|own| args.has(own) || args.value(own).is_some()) {
+        Some(name) => {
+            let message = format!("--{} は、この版では扱えない", long(name));
+            Err(Refusal::new("unsupported", message))
+        }
+        None => Ok(()),
+    }
+}
 
 /// まだ扱えない操作か、知らない操作
 pub fn operation(words: &[String]) -> Refusal {

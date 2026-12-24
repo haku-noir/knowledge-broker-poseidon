@@ -1,6 +1,7 @@
-//! 変更案のひな形を出す、検査する、書く、直す、取り下げる、並べる。
+//! 変更案のひな形を出す、検査する、書く、直す、取り下げる、並べる、採否を決める。
 
 use kbp_rules::change::State;
+use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{
     Depth, Draft, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort, Support, Work,
@@ -419,6 +420,71 @@ pub fn withdraw(call: &Call) -> Result<Reply, Refusal> {
         let (actors, caller) = (&now.actors, &now.caller);
         proposal::withdraw(ids, &request, actors, caller, &last, &reason, talk)
             .map_err(ChangeError::from)
+    })?;
+    Ok(written(done, |_, _, _| false))
+}
+
+pub fn accept(call: &Call) -> Result<Reply, Refusal> {
+    judge(call, State::Accepted, "note")
+}
+
+pub fn send_back(call: &Call) -> Result<Reply, Refusal> {
+    judge(call, State::Returned, "reason")
+}
+
+pub fn reject(call: &Call) -> Result<Reply, Refusal> {
+    judge(call, State::Rejected, "reason")
+}
+
+/// 採否を決める。`field` は、一言か理由の項目の名前
+fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> {
+    let (id, seen) = revised(call)?;
+    let mut fields = call.fields()?;
+    let input = json!({"revised": format!("{id}@{seen}"), "to": fields.value()});
+    let number = |own: &Value| own.as_str()?.parse::<u64>().ok();
+    let expect = fields.read("expect", number)?;
+    let expect = expect.ok_or_else(|| Refusal::lacking("expect", "見ていた更新番号がない"))?;
+    let words = tidy(&fields.text(field)?.unwrap_or_default());
+    fields.finish()?;
+    if to != State::Accepted && words.is_empty() {
+        let message = match to {
+            State::Returned => "差し戻す理由がない",
+            _ => "却下する理由がない",
+        };
+        return Err(Refusal::lacking("reason", message));
+    }
+    let store = call.store()?;
+    let request = call.request(Some(&store.actors()?))?;
+    let mut ids = NewIds::new(request.at)?;
+    let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
+        // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
+        let talk = ValueFile::read(&now.caller.named.reader).conversation;
+        let (actors, caller, ids) = (&now.actors, &now.caller, &mut || ids.next());
+        if to != State::Accepted {
+            let last = looked(now, (id, seen))?;
+            let (request, words) = (&request, &words);
+            let done =
+                decision::turn_down(ids, request, actors, caller, &last, expect, to, words, talk);
+            return Ok(done?);
+        }
+        let read = now.adoption(id)?;
+        let own = read.as_ref().map(|own| &own.saved.own);
+        let revised = own.filter(|own| own.action == Action::Revise);
+        let target = revised.and_then(|own| own.target);
+        let next = target.map(|own| now.next_version(own.id())).transpose()?;
+        let (read, asked) = (read.as_ref(), (id, seen, expect));
+        decision::accept(
+            ids,
+            &request,
+            actors,
+            caller,
+            asked,
+            read,
+            next,
+            &words,
+            talk,
+            |own| Ok(now.known(own)?),
+        )
     })?;
     Ok(written(done, |_, _, _| false))
 }
