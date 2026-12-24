@@ -116,7 +116,10 @@ impl Heads {
             let mut lines = Vec::new();
             for mut own in self.changes.iter().cloned() {
                 let mut left = 0;
-                if let (Some(most), Some(except)) = (most, own[name]["except"].as_object_mut()) {
+                // `external` の値は文字なので、中を持つのは `ai` だけ
+                let except = own.get_mut(name).and_then(|own| own.get_mut("except"));
+                let except = except.and_then(Value::as_object_mut);
+                if let (Some(most), Some(except)) = (most, except) {
                     left = except.len();
                     except.retain(|name, _| self.names[..most].binary_search(name).is_ok());
                     left -= except.len();

@@ -320,3 +320,76 @@ fn long_words_are_cut_within_two_kilobytes() {
         (&json!(title), 26)
     );
 }
+
+/// `external` が変わる変更案も、JSONと人向けの両方で開ける
+#[test]
+fn changes_of_external_are_shown() {
+    external_is_shown("allow,codex=deny", "理由");
+}
+
+/// 理由が長く、プロバイダが多くて縮めるときも、`external` の値は残る
+#[test]
+fn changes_of_external_are_never_cut() {
+    let many: String = (0..120).map(|at| format!(",p-{at:03}=deny")).collect();
+    external_is_shown(&format!("allow{many}"), &"長い理由。".repeat(180));
+}
+
+/// `external` だけ、`ai` と両方、狭まる改訂、両方を戻す「元に戻す」変更案を出して、開く
+fn external_is_shown(deny: &str, reason: &str) {
+    let place = place();
+    let own = agent(&place, AGENT);
+    let hide = |known: &str, args: &[&str]| {
+        let args = [&[known, "--ai", deny, "--reason", reason][..], args].concat();
+        own.ok("visibility", &args, None)
+    };
+    let widen = |known: &str, mut more: Value| {
+        (more["target"], more["external"]) = (json!(known), json!("public"));
+        more["reason"] = json!(reason);
+        propose(&own, "scope", "", more)
+    };
+    let only = widen(&titled(&place, "題"), json!({}));
+    let k = version(&place, None, "元", Impact::Normal);
+    hide(&k, &[]);
+    let both = widen(&k, json!({"ai": {"all": "allow", "except": {}}}));
+    // どのAIにも、外部にも出せる知識
+    let [k, other] = [(); 2].map(|()| titled(&place, "題"));
+    world::loosen(&place, &k);
+    world::loosen(&place, &other);
+    let mut weak = weaken(&k, "通常", &"本文".repeat(900));
+    weak["reason"] = json!(reason);
+    let weak = add(&own, &[], &weak);
+    hide(&weak, &[]);
+    let asked = hide(&other, &["--external", "none"]);
+    let asked = asked["data"]["items"][1]["ref"].as_str().unwrap();
+
+    let all = inbox(&place, ADMIN);
+    let person = ["--as", ADMIN, "--for", "human"];
+    let text = place.run(&[&["inbox"][..], &person].concat());
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    for (plan, from, to) in [
+        (&*only, "none", "public"),
+        (&*both, "external: none", "external: public"),
+        (&*weak, "external: public", "external: none"),
+        (asked, "external: none", "external: public"),
+    ] {
+        assert!(text.stdout.contains(plan));
+        let item = all.iter().find(|own| own["ref"] == plan).unwrap();
+        for (side, value) in [("before", from), ("after", to)] {
+            let side = item[side].as_str().unwrap();
+            assert!(side.lines().any(|own| own == value), "{item}");
+            let ai = side.starts_with("ai: {\"all\": \"allow\"");
+            assert_eq!(ai, plan != only, "{item}");
+        }
+    }
+    let plans = [&*only, &both, &weak, asked];
+    let shown = place
+        .with(&[])
+        .ok("show", &[&plans[..], &person].concat(), None);
+    for own in shown["data"]["items"].as_array().unwrap() {
+        assert!(
+            own["detail"]["changes"]
+                .to_string()
+                .contains("\"external\"")
+        );
+    }
+}
