@@ -1,6 +1,6 @@
 //! 投入を、約束の例と、`docs/detail.md` の12章の決まりで確かめる。
 //!
-//! `capture.*` の例のうち、`capture.actor-*` は、`stand_in.rs` で比べる。`capture.commit` だけは流さない。
+//! `capture.*` の例のうち、`capture.actor-*` と `capture.wmh-mismatch` は、`stand_in.rs` で比べる。`capture.commit` だけは流さない。
 //! コミットの値を読む、取り込み元の登録がまだないので、今は `unsupported` で断る。ACZの会話の値は、読んだものとして、保存の側で直に入れる。
 
 mod common;

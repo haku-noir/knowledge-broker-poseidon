@@ -328,10 +328,16 @@ fn actors_wmh_does_not_confirm_match_the_examples() {
     let place = Place::new();
     let own = with_stand_in(&place, "");
     let ours = place.path("ours").replace('\\', "/");
-    for name in ["init.admin-unknown", "init.automation-is-agent"] {
+    for (name, mode) in [
+        ("init.admin-unknown", ""),
+        ("init.automation-is-agent", ""),
+        ("init.wmh-mismatch", "old"),
+    ] {
+        set_mode(&place, mode);
         same(&own, &replaced(&example(name), &[("D:/cosmos", &ours)]));
         assert!(!place.dir.join("ours").exists());
     }
+    set_mode(&place, "");
     own.ok("init", &INIT, None);
     read_from_peer(&place, TURN, None);
     // 担当を覚えてから、尋ねられなくする
@@ -340,6 +346,8 @@ fn actors_wmh_does_not_confirm_match_the_examples() {
     let got = same_with_file(&own, &example("capture.actor-remembered"));
     assert_eq!(got["warnings"][0]["code"], "stale_source");
     same(&own, &example("capture.actor-unverified"));
+    set_mode(&place, "old");
+    same(&own, &example("capture.wmh-mismatch"));
     set_mode(&place, "");
     same(&own, &example("capture.actor-unknown"));
     set_mode(&place, &format!("retired {AGENT}"));
