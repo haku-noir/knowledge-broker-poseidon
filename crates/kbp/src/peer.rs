@@ -7,6 +7,7 @@ use std::sync::mpsc::channel;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use kbp_rules::reason::Reason;
 use kbp_store::{Places, Settings, data_root};
 use serde_json::Value;
 
@@ -31,8 +32,8 @@ pub enum Unread {
     NotFound,
     /// 渡した担当に、その読み方が許されていない
     NotPermitted,
-    /// 約束の版が合わない。`update` は、更新する製品
-    Mismatch { update: &'static str },
+    /// 約束の版が合わない。理由は、どちらを更新するかで分かれる
+    Mismatch(Reason),
 }
 
 impl Unread {
@@ -44,17 +45,15 @@ impl Unread {
                 let why = "WMHを読む自動処理の担当が、WMHにいないか、活動を終えている";
                 ("stale_source", why.into())
             }
-            Self::Mismatch { update } => {
-                let why = format!("WMHと約束の版が合わないので、{update} を更新する");
-                ("product_mismatch", why)
-            }
+            Self::Mismatch(reason) => ("product_mismatch", reason.message().into()),
         }
     }
 }
 
 /// 相手の製品
 pub struct Peer {
-    name: &'static str,
+    /// 相手の約束の版が古いときの理由
+    outdated: Reason,
     /// 実行ファイルの絶対パス。見つからなければ `None`
     program: Option<PathBuf>,
     /// 相手に渡す場所。3製品で同じ
@@ -67,7 +66,7 @@ impl Peer {
         let root = data_root(places)?.path().to_owned();
         let own = settings.wmh.clone();
         Ok(Self {
-            name: "WMH",
+            outdated: Reason::WmhOutdated,
             program: own.or_else(|| find("wmh")),
             places: [
                 ("WMH_DATA", root),
@@ -85,8 +84,12 @@ impl Peer {
         let theirs = theirs.ok_or(Unread::Unreachable)?;
         if Some(theirs) != version(CONTRACT) {
             let old = Some(theirs) < version(CONTRACT);
-            let update = if old { self.name } else { "KBP" };
-            return Err(Unread::Mismatch { update });
+            let reason = if old {
+                self.outdated
+            } else {
+                Reason::KbpOutdated
+            };
+            return Err(Unread::Mismatch(reason));
         }
         match (own["ok"].as_bool(), text.1, own["error"]["code"].as_str()) {
             (Some(true), true, _) => Ok(own["data"].take()),

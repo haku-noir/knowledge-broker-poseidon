@@ -144,8 +144,8 @@ pub struct Found {
     pub before: Option<(Standing, Time)>,
 }
 
-/// WMHのActorについて尋ねた答え。答えがないか、尋ねていなければ [`Reason::KindUnknown`]、WMHにいなければ
-/// [`Reason::NotFound`]
+/// WMHのActorについて尋ねた答え。答えがないか、尋ねていなければ [`Reason::KindUnknown`]、約束の版が合わなければ
+/// [`Reason::WmhOutdated`] か [`Reason::KbpOutdated`]、WMHにいなければ [`Reason::NotFound`]
 pub type Answer = Result<Found, Reason>;
 
 /// 答えから分かる状態。答えがなければ `None`
@@ -290,7 +290,7 @@ impl Actors {
                     Some(Standing::Active) => None,
                     Some(Standing::Retired) => Some(Reason::ActorRetired),
                     Some(Standing::Missing) => Some(Reason::NotFound),
-                    None => Some(Reason::KindUnknown),
+                    None => Some(checked.err().unwrap_or(Reason::KindUnknown)),
                 }
             }
             _ => None,

@@ -227,8 +227,8 @@ fn only_the_chosen_environment_is_passed() {
     assert_eq!(asked(&place).len(), 3);
 }
 
-/// 遅い、落ちる、形が違う、版が違う、大量に出す。使えなければ `unavailable` で、何も作らず、返事の中身も
-/// 出さない（KBP-20）
+/// 遅い、落ちる、形が違う、版が違う、大量に出す。使えなければ `unavailable` で、版が違えば `unsupported` で断る。
+/// 何も作らず、返事の中身も出さない（KBP-20）
 fn an_answer_that_cannot_be_used_is_refused() {
     let modes = [
         "slow", "endless", "crash", "torn", "words", "twice", "refused", "kind", "withheld", "old",
@@ -244,12 +244,21 @@ fn an_answer_that_cannot_be_used_is_refused() {
                     return;
                 }
                 let start = Instant::now();
-                let error = own.refused("init", &INIT, None, "unavailable");
+                let outdated = mode == "old" || mode == "new";
+                let code = if outdated {
+                    "unsupported"
+                } else {
+                    "unavailable"
+                };
+                let args = [&INIT[..], &["--op", OP]].concat();
+                let error = own.refused("init", &args, None, code);
                 let took = start.elapsed();
                 let message = error["message"].as_str().unwrap();
                 assert!(!error.to_string().contains(SECRET), "{mode}: {error}");
                 let update = ["WMH を更新", "KBP を更新"].map(|own| message.contains(own));
                 assert_eq!(update, [mode == "old", mode == "new"], "{mode}: {message}");
+                assert_eq!(message.contains("送り直せる"), !outdated, "{message}");
+                assert_eq!(error["next"] == json!([]), outdated, "{error}");
                 assert!(
                     !place.db().exists() && !place.root_of("APPDATA").join("cosmos.toml").exists()
                 );
@@ -257,6 +266,12 @@ fn an_answer_that_cannot_be_used_is_refused() {
                     // 上限で止めたので、続きを行っていない
                     std::thread::sleep(Duration::from_millis(1200).saturating_sub(took));
                     assert!(!place.dir.join("bin/survived").exists() && asked(&place).len() == 1);
+                }
+                if outdated {
+                    // 版が戻れば、同じ操作IDで通る
+                    set_mode(&place, "");
+                    own.ok("init", &args, None);
+                    return;
                 }
                 // WMHを使わない操作は動く
                 own.ok("init", &["--admin-name", OWNER], None);
@@ -413,6 +428,33 @@ fn without_wmh_only_remembered_actors_change_anything() {
     assert!(error["message"].as_str().unwrap().contains("送り直せる"));
     // 人かどうかも分からない
     capturing(&own, UNKNOWN).refused("capture", &[], Some(BODY), "unavailable");
+    // 約束の版が合わなければ、送り直しても通らないので、分けて断る。足す担当も、`human` として読む人も同じ
+    for (mode, update) in [("old", "WMH を更新"), ("new", "KBP を更新")] {
+        set_mode(&place, mode);
+        let person = own.clone().set("KBP_FOR", "human");
+        for mut error in [
+            agent.refused("capture", &["--op", OP], Some(BODY), "unsupported"),
+            own.refused(
+                "actor add",
+                &["--as", ADMIN, "--actor", AGENT],
+                None,
+                "unsupported",
+            ),
+            person.refused("actor list", &["--as", UNKNOWN], None, "unsupported"),
+        ] {
+            let message = error["message"].take();
+            let message = message.as_str().unwrap();
+            assert!(
+                message.contains(update) && !message.contains("送り直せる"),
+                "{message}"
+            );
+            let rest = json!({"code": "unsupported", "message": null, "rule": null, "refs": [],
+                              "missing": [], "next": []});
+            assert_eq!(error, rest);
+        }
+        assert!(!listed(&own).to_string().contains(AGENT));
+    }
+    // 版が戻れば、同じ操作IDで通る
     set_mode(&place, "");
     agent.ok("capture", &["--op", OP], Some(BODY));
 
@@ -485,6 +527,15 @@ fn an_actor_wmh_will_not_accept_is_told_from_no_answer() {
     }
     let link = ["--as", &me, "--name", OWNER, "--actor", ADMIN, "--op", OP];
     let link = [&link[..], &["--automation", AUTOMATION]].concat();
+    for (mode, code) in [
+        ("old", "unsupported"),
+        ("new", "unsupported"),
+        ("refused", "unavailable"),
+    ] {
+        set_mode(&place, mode);
+        own.refused("actor link", &link, None, code);
+    }
+    set_mode(&place, "");
     own.ok("actor link", &link, None);
 }
 

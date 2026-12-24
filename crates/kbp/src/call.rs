@@ -277,7 +277,11 @@ impl Call {
             }
             Err(own) => {
                 self.unread.set(Some(own));
-                return Ok(Answers::new());
+                return Ok(match own {
+                    // 待っても分からないので、答えがないのとは分ける
+                    Unread::Mismatch(reason) => ids.iter().map(|id| (*id, Err(reason))).collect(),
+                    _ => Answers::new(),
+                });
             }
         };
         let items = data["items"].as_array().into_iter().flatten();

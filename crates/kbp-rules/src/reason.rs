@@ -138,6 +138,9 @@ reasons! {
     /// 初めの人が人でないか、自動処理の担当が自動処理でない
     WrongKind,
     KindUnknown,
+    /// 同じく、WMHとの約束の版が合わない。古い方を更新するまで、送り直しても通らない
+    WmhOutdated,
+    KbpOutdated,
     /// 操作する人が、WMHで活動を終えている
     ActorRetired,
     /// 渡された自動処理の担当では、WMHを読めない
@@ -386,6 +389,16 @@ impl Reason {
             Self::KindDiffers => (Blocked, Some(40), "人、エージェント、自動処理の種別が違う"),
             Self::WrongKind => (InvalidInput, None, "担当の種別が、求められたものと違う"),
             Self::KindUnknown => (Unavailable, None, "担当の種別を、WMHで確かめられない"),
+            Self::WmhOutdated => (
+                Unsupported,
+                None,
+                "WMHと約束の版が合わないので、担当を確かめられない。WMH を更新する",
+            ),
+            Self::KbpOutdated => (
+                Unsupported,
+                None,
+                "WMHと約束の版が合わないので、担当を確かめられない。KBP を更新する",
+            ),
             Self::ActorRetired => (NotPermitted, None, "活動を終えた担当は、変更できない"),
             Self::CannotReadWmh => (
                 InvalidInput,

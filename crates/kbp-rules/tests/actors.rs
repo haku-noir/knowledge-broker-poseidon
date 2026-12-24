@@ -446,6 +446,7 @@ fn a_change_follows_what_wmh_says_now_or_said_last() {
         automation: checked(2, Automation),
     });
     let missing = Err(Reason::NotFound);
+    let old = Err(Reason::WmhOutdated);
     let (no, gone) = (Some(Reason::NotFound), Some(Reason::ActorRetired));
     // 覚えている状態、WMHの答え、断る理由
     for (last, now, expected) in [
@@ -461,6 +462,10 @@ fn a_change_follows_what_wmh_says_now_or_said_last() {
         (None, retired(Person), gone),
         (None, missing, no),
         (None, NONE, Some(Reason::KindUnknown)),
+        // 約束の版が合わない。覚えていれば、答えがないのと同じ
+        (Some(Standing::Active), old, None),
+        (Some(Standing::Retired), old, gone),
+        (None, old, Some(Reason::WmhOutdated)),
     ] {
         let mut actors = world.0.clone();
         match last {
