@@ -1,5 +1,7 @@
 //! 人の番を並べる。1件ごとに、合わせて2KB以内で返す。件数は限らない。見えない番ができるのを防ぐため。
 
+use std::collections::BTreeSet;
+
 use kbp_rules::actors::Actors;
 use kbp_rules::change::State;
 use kbp_rules::decision::Why;
@@ -28,8 +30,9 @@ pub fn inbox(call: &Call) -> Result<Reply, Refusal> {
         Ok((view.awaited()?, view.unreviewed(mine)?))
     })?;
     let awaited = awaited.into_iter().map(|own| proposal(own, &actors));
-    let unreviewed = unreviewed.iter().map(|own| proxy(own, &actors));
-    let items: Vec<_> = awaited.chain(unreviewed).map(fitted).collect();
+    let unreviewed = unreviewed.iter();
+    let unreviewed = unreviewed.map(|own| fitted(proxy(own, &actors), &Heads::default()));
+    let items: Vec<_> = awaited.chain(unreviewed).collect();
     Ok(Reply::new(json!({"items": items})))
 }
 
@@ -43,24 +46,92 @@ fn proposal(own: Awaited, actors: &Actors) -> Value {
         (_, Action::New) => "影響が「大」の知識を置き換えるため",
         _ => "影響が「大」の知識を弱めるため",
     };
+    let more = match own.plan.behind {
+        true => {
+            "。知識が改訂されているので、このままでは採用できない。今の版に合わせて直せば、採用できる"
+        }
+        false => "",
+    };
+    let why = format!("{why}{more}");
     let impact = own.plan.base.as_ref().map(|own| own.0.impact.name());
     let data = plan::whole(own.plan, actors, false, Vec::new()).data;
     let changes = data["changes"].as_array().map_or(&[][..], Vec::as_slice);
+    let (heads, changes) = Heads::split(changes);
+    let named = heads.named;
     let before = match action {
-        Action::New => {
-            let both = [side(changes, "before"), words(&data["replaces"])];
-            let both: Vec<String> = both.into_iter().flatten().collect();
-            (!both.is_empty()).then(|| both.join("\n"))
-        }
-        _ => side(changes, "before"),
+        Action::New => words(&data["replaces"]),
+        _ => side(&changes, "before", named),
     };
-    json!({
+    let own = json!({
         "kind": "proposal", "ref": data["ref"], "rev": data["rev"], "title": data["title"],
         "summary": data["summary"], "action": data["action"], "why": data["why"], "why_text": why,
-        "before": before, "after": side(changes, "after"), "reason": data["reason"],
+        "before": before, "after": side(&changes, "after", named), "reason": data["reason"],
         "from": writer(own.by, actors), "since": rfc3339(own.since),
         "target": data["target"]["ref"], "impact": impact,
-    })
+    });
+    fitted(own, &heads)
+}
+
+/// 前と後の、公開範囲の部分。終わりを切ると、何が不可になったかが見えなくなるので、ほかの項目とは分けて、先に書く
+#[derive(Default)]
+struct Heads {
+    changes: Vec<Value>,
+    /// 前と後で変わるプロバイダ
+    names: Vec<String>,
+    /// 変わる項目が二つ以上で、項目の名前を付けるか
+    named: bool,
+}
+
+impl Heads {
+    /// 公開範囲と、ほかの項目に分ける
+    fn split(all: &[Value]) -> (Self, Vec<Value>) {
+        let ours = |own: &Value| own["field"] == "ai" || own["field"] == "external";
+        let (changes, rest): (Vec<_>, Vec<_>) = all.iter().cloned().partition(ours);
+        let mut names = BTreeSet::new();
+        for own in changes.iter().filter(|own| own["field"] == "ai") {
+            let sides = [&own["before"], &own["after"]];
+            let all = sides.iter().filter_map(|own| own["except"].as_object());
+            let of = |own: &Value, name| own["except"].get(name).unwrap_or(&own["all"]).clone();
+            let all = all.flat_map(|own| own.keys());
+            names.extend(
+                all.filter(|name| of(sides[0], *name) != of(sides[1], *name))
+                    .cloned(),
+            );
+        }
+        let (names, named) = (names.into_iter().collect(), all.len() > 1);
+        (
+            Self {
+                changes,
+                names,
+                named,
+            },
+            rest,
+        )
+    }
+
+    /// `item` の前と後の、先に付ける。`most` があれば、変わるプロバイダの初めの `most` 個だけを書き、残りは件数にする
+    fn put(&self, item: &Value, most: Option<usize>) -> Value {
+        let mut item = item.clone();
+        for name in ["before", "after"] {
+            let mut lines = Vec::new();
+            for mut own in self.changes.iter().cloned() {
+                let mut left = 0;
+                if let (Some(most), Some(except)) = (most, own[name]["except"].as_object_mut()) {
+                    left = except.len();
+                    except.retain(|name, _| self.names[..most].binary_search(name).is_ok());
+                    left -= except.len();
+                }
+                let more = (left > 0).then(|| format!("、ほか{left}件"));
+                let line = side(&[own], name, self.named);
+                lines.extend(line.map(|own| own + &more.unwrap_or_default()));
+            }
+            lines.extend(item[name].as_str().map(String::from));
+            if !lines.is_empty() {
+                item[name] = lines.join("\n").into();
+            }
+        }
+        item
+    }
 }
 
 fn proxy(own: &Unreviewed, actors: &Actors) -> Value {
@@ -78,14 +149,16 @@ fn proxy(own: &Unreviewed, actors: &Actors) -> Value {
     })
 }
 
-/// 変わる項目の、前か後を一つの文にする。二つ以上なら、項目の名前を付けて、1行ずつ書く。何もなければ `None`
-fn side(changes: &[Value], name: &str) -> Option<String> {
-    if let [own] = changes {
-        return words(&own[name]);
-    }
+/// 変わる項目の、前か後を一つの文にする。`named` なら、項目の名前を付けて、1行ずつ書く。何もなければ `None`
+fn side(changes: &[Value], name: &str, named: bool) -> Option<String> {
     let all = changes.iter().filter_map(|own| {
         let text = words(&own[name])?;
-        Some(format!("{}: {text}", own["field"].as_str()?))
+        let field = own["field"].as_str()?;
+        Some(if named {
+            format!("{field}: {text}")
+        } else {
+            text
+        })
     });
     Some(all.collect::<Vec<_>>().join("\n")).filter(|own| !own.is_empty())
 }
@@ -118,8 +191,9 @@ fn words(own: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// 大きすぎれば、長い文章の終わりを縮め、大きさを付ける。理由、前、後だけでは、どれかが短くなりすぎるなら、要点も縮める
-fn fitted(mut own: Value) -> Value {
+/// 大きすぎれば、長い文章の終わりを縮め、大きさを付ける。理由、前、後だけでは、どれかが短くなりすぎるなら、要点も縮める。
+/// 公開範囲は、終わりを切らない。ほかを縮めても入らなければ、変わるプロバイダを、入るだけ書く
+fn fitted(own: Value, heads: &Heads) -> Value {
     let names = ["reason", "before", "after", "summary"];
     let cut = |names: &[&str], most: usize| {
         let mut own = own.clone();
@@ -130,22 +204,32 @@ fn fitted(mut own: Value) -> Value {
         }
         own
     };
-    if size(&own) > MOST {
+    let mut done = heads.put(&own, None);
+    if size(&done) > MOST {
+        let fits = |most, least| size(&heads.put(&cut(&names, least), most)) <= MOST;
+        // 一つに10バイトは要るので、入り得ない数は試さない
+        let all = heads.names.len().min(MOST / 10);
+        let some = |least| (1..=all).rev().find(|most| fits(Some(*most), least));
+        let most = match fits(None, LEAST) {
+            true => None,
+            false => Some(some(LEAST).or_else(|| some(LEAST / 4)).unwrap_or(0)),
+        };
+        let size = |own: &Value| size(&heads.put(own, most));
         let short = size(&cut(&names[..3], LEAST)) > MOST;
         let names = if short { &names[..] } else { &names[..3] };
         // 短い文章は残し、長いものだけを、収まる中で最も大きい、同じ大きさにそろえる
-        let (mut least, mut most) = (0, MOST);
-        while least < most {
-            let middle = (least + most).div_ceil(2);
+        let (mut least, mut largest) = (0, MOST);
+        while least < largest {
+            let middle = (least + largest).div_ceil(2);
             match size(&cut(names, middle)) <= MOST {
                 true => least = middle,
-                false => most = middle - 1,
+                false => largest = middle - 1,
             }
         }
-        own = cut(names, least);
+        done = heads.put(&cut(names, least), most);
     }
-    own["bytes"] = size(&own).into();
-    own
+    done["bytes"] = size(&done).into();
+    done
 }
 
 /// 空白を入れないJSONの大きさ
@@ -183,7 +267,7 @@ mod tests {
         for item in items {
             let mut bare = item.clone();
             bare.as_object_mut().unwrap().remove("bytes");
-            assert_eq!(&fitted(bare), item);
+            assert_eq!(&fitted(bare, &Heads::default()), item);
         }
         for part in ["長い文。", "👩\u{200d}💻", "行\n\"引用\"\\\t", "\u{1}", "a"] {
             for length in [0, 30, 90, 170, 900] {
@@ -191,7 +275,7 @@ mod tests {
                 own.as_object_mut().unwrap().remove("bytes");
                 let long = part.repeat(length);
                 (own["reason"], own["after"]) = (long.clone().into(), long.into());
-                let (whole, own) = (size(&own), fitted(own));
+                let (whole, own) = (size(&own), fitted(own, &Heads::default()));
                 let text = own.to_string();
                 assert!(text.len() <= 2048 && own["title"] == items[0]["title"]);
                 let read: Value = serde_json::from_str(&text).unwrap();
@@ -210,7 +294,37 @@ mod tests {
             own[name] = long.repeat(2).into();
         }
         (own["title"], own["from"]) = (long.clone().into(), format!("name:{long}").into());
-        let own = fitted(own);
+        let own = fitted(own, &Heads::default());
         assert!(own.to_string().len() <= 2048 && own["title"] == long);
+    }
+
+    /// 公開範囲が長くても、変わるプロバイダは切らずに書き、残りを件数にする。変わるものも多ければ、入るだけ書く
+    #[test]
+    fn what_was_hidden_is_never_cut() {
+        let ai = |all: &[String]| {
+            let all = all.iter().map(|own| (own.clone(), json!("deny")));
+            json!({"all": "allow", "except": Value::Object(all.collect())})
+        };
+        let many = |head: &str, count| (0..count).map(|at| format!("{head}-{at:03}")).collect();
+        for (same, moved, long) in [(0, 1, 900), (90, 1, 0), (90, 2, 900), (3, 300, 900)] {
+            let (mut all, new): (Vec<String>, Vec<String>) = (many("a", same), many("z", moved));
+            let before = ai(&all);
+            all.extend(new.iter().cloned());
+            let body = json!({"field": "body", "after": "長い文。".repeat(long)});
+            let own = [
+                body,
+                json!({"field": "ai", "before": before, "after": ai(&all)}),
+            ];
+            let (heads, rest) = Heads::split(&own);
+            let own = fitted(json!({"after": side(&rest, "after", true)}), &heads);
+            assert!(own.to_string().len() <= 2048);
+            let [before, after] = ["before", "after"].map(|name| own[name].as_str().unwrap());
+            let shown = new.iter().filter(|own| after.contains(&***own)).count();
+            assert!(shown == moved || (moved == 300 && shown > 9), "{after}");
+            for (text, left) in [(before, same), (after, all.len() - shown)] {
+                let left = format!("}}、ほか{left}件");
+                assert_eq!(text.contains(&left), same > 0, "{text}");
+            }
+        }
     }
 }

@@ -10,11 +10,12 @@ use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Field, Item, Outcome, Request, State};
 use crate::decision::{item, told};
 use crate::ids::Ulid;
-use crate::knowledge::{Draft, Impact, first, text};
+use crate::knowledge::{Draft, Impact, first, text, worded};
 use crate::mark::Mark;
 use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Check, Proposal, Version};
 use crate::reason::{Reason, Reject};
+use crate::refs::{Ref, Role};
 use crate::visibility::{Ai, Conversation, External, Scope};
 use crate::written::{Basis, New};
 
@@ -56,6 +57,10 @@ impl Loosening {
     pub(crate) fn fault(&self, now: &Scope) -> Option<(Check, Reason)> {
         let to = self.wanted.on(now);
         match &self.written {
+            // 外部へ公開できる範囲は、書いたときより厳しくなっていれば変えない
+            Some(was) if self.on(now) == *now && now.external < was.external.min(to.external) => {
+                Some((Check::Base, Reason::ExternalTightened))
+            }
             Some(_) if self.on(now) == *now => Some((Check::Base, Reason::NothingToLoosen)),
             Some(_) => None,
             None if now.combine(&to) != *now => Some((Check::Fields, Reason::NotLooser)),
@@ -356,6 +361,12 @@ fn restoring(ids: &mut dyn FnMut() -> Ulid, own: &Hit, cause: &Cause) -> (Obj, V
         }),
         state: State::Open,
     });
+    let all = Ref::parse(&own.obj.to_string())
+        .iter()
+        .map(|own| worded(ids, own))
+        .collect();
+    let role = Role::Basis;
+    changes.push(Change::Refs { obj, role, all });
     let basis = [own.obj].into_iter().chain(own.roots.iter().copied());
     let basis = basis.chain(cause.reason.map(|own| Obj::text(own.0)));
     let new = New {

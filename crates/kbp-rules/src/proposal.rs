@@ -249,6 +249,14 @@ impl Proposal {
         target.into_iter().chain(next).chain(replaces)
     }
 
+    /// 挙げた知識が改訂されていて、そのままでは採用できないが、今の版に合わせて直せば採用できるか
+    pub fn is_behind(&self, seen: &Seen) -> bool {
+        let known = |own: Obj| Some((own.part(), seen.newest.get(&own.id())?));
+        let all: Vec<_> = self.current().filter_map(|own| known(own.1)).collect();
+        let usable = |state| state == State::Current || self.action == Action::Link;
+        all.iter().any(|(part, now)| *part != Some(now.0)) && all.iter().all(|own| usable(own.1.1))
+    }
+
     /// 根拠か関係を、足すか取り消すか
     pub(crate) fn touches_parts(&self) -> bool {
         let evidence = self.evidence.len() + self.cancel.len();

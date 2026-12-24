@@ -112,7 +112,7 @@ pub(crate) fn asked(changes: &[Change], made: Obj) -> Option<Obj> {
     })
 }
 
-/// 指した対象の後に、値の変わったものを、参照の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
+/// 指した対象の後に、値の変わったものを、参照の文字の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
 /// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
 ///
 /// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。
@@ -147,7 +147,9 @@ pub(crate) fn complete(
     for own in changed {
         let within = own.kind() == Kind::Knowledge && values.is_direct(own) && whole(&heads, own);
         if own.kind() == Kind::Proposal {
-            more.extend(current(conn, own.kind(), own.id())?);
+            // 直に指した変更案の、変わっていない今の版は足さない
+            let now = current(conn, own.kind(), own.id())?;
+            more.extend(now.filter(|now| *now == own || !whole(&heads, own)));
         } else if !within {
             more.insert(own);
         }
@@ -173,7 +175,9 @@ pub(crate) fn complete(
         let was = values.before(obj).unwrap_or(now);
         was.ai.readable_by(reader)
     };
-    for obj in more.difference(&heads) {
+    let mut more: Vec<&Obj> = more.difference(&heads).collect();
+    more.sort_by_cached_key(|own| own.to_string());
+    for obj in more {
         let now = scopes::value(conn, *obj)?.ok_or_else(broken)?;
         if !sent(*obj, &now) || holders.get(obj) == Some(&false) {
             reply.withheld += 1;

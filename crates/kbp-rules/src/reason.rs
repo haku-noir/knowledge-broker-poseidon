@@ -70,6 +70,8 @@ reasons! {
     NotLooser,
     /// 緩める変更案の、緩む所が、もうない
     NothingToLoosen,
+    /// 同じく、外部へ公開できる範囲が、書いたときより厳しくなっている
+    ExternalTightened,
     /// 緩める変更案を、本人でない担当が採用するか、代わりに記録しようとした
     ScopeNeedsPerson,
     /// 「元に戻す」変更案を、エージェントが差し戻すか、却下するか、直そうとした
@@ -297,6 +299,11 @@ impl Reason {
                 Blocked,
                 Some(7),
                 "緩む所が、もうない。書いたときに不可だったものは、もう可になっている",
+            ),
+            Self::ExternalTightened => (
+                Blocked,
+                Some(7),
+                "外部へ公開できる範囲が、変更案を出した後に、もっと厳しくなっているので、緩められない。今の値に合わせて直してください",
             ),
             Self::ScopeNeedsPerson => (
                 NeedsPerson,

@@ -429,6 +429,13 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
     let made = own.ok("capture", &["--body", "話", "--ai", "deny"], None);
     let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
     let new = place.path("新しい");
+    let tool = json!({"class": "tool", "title": "道具", "summary": "用途", "place": "tool",
+                      "ai": {"all": "deny", "except": {}}});
+    let tool = own.ok("source add", &[], Some(&tool.to_string()));
+    let tool = tool["data"]["items"][0]["ref"].as_str().unwrap();
+    #[rustfmt::skip]
+    let revised = [tool, "--class", "tool", "--title", "道具", "--summary", "用途", "--place", "t"];
+    let loose = [&revised[..], &["--ai", "allow"]].concat();
     let confirm = asked(&["01QAP89A800HNWAYHQNJND7EWF"], "confirm");
     let decided = json!({"decided_by": ADMIN}).to_string();
     let none = Value::Null;
@@ -445,6 +452,8 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
         ("visibility", vec![&k, "--ai", "allow"], None, "needs_person", json!("KBP-7")),
         ("visibility", vec![&k, "--ai", "deny"], None, "invalid_input", none.clone()),
         ("visibility", vec![&k, "--ai", "allow,codex=deny"], None, "invalid_input", none.clone()),
+        ("source version", loose, None, "needs_person", json!("KBP-7")),
+        ("source version", revised.into(), None, "invalid_input", none.clone()),
         ("capture", vec!["--body", "話"], None, "invalid_input", none.clone()),
         ("evidence add", vec![&k, "--ref", REPORT], None, "invalid_input", none.clone()),
         ("mark add", vec![&k, "--reason", "訳"], None, "invalid_input", none.clone()),

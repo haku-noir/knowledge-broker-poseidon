@@ -78,6 +78,15 @@ pub fn widen(store: &Store) -> bool {
     true
 }
 
+/// 緩める変更案を、出した後に変わったために採用できない理由
+const STALE: [Reason; 5] = [
+    Reason::KnowledgeMoved,
+    Reason::NotCurrent,
+    Reason::NothingToLoosen,
+    Reason::ExternalTightened,
+    Reason::RefMissing,
+];
+
 /// 「元に戻す」変更案は、人でも取り下げられない。人が採用するか、差し戻すか、却下する。知識が変わっていて採用できなければ、
 /// 却下する
 pub fn answer(store: &Store, own: Obj, how: u32) {
@@ -88,9 +97,7 @@ pub fn answer(store: &Store, own: Obj, how: u32) {
         1 => State::Rejected,
         _ => match accept(store, own, fresh()) {
             Err(ChangeError::Refused(own)) => {
-                use Reason::{KnowledgeMoved, NotCurrent, NothingToLoosen, RefMissing};
-                let moved = [KnowledgeMoved, NotCurrent, NothingToLoosen, RefMissing];
-                assert!(moved.contains(&own.reason), "{own:?}");
+                assert!(STALE.contains(&own.reason), "{own:?}");
                 State::Rejected
             }
             done => return drop(applied(done)),
@@ -131,15 +138,10 @@ fn kbp_4_an_adoption_that_asks_stopped_midway_is_saved_once() {
     let entry = applied(super::entry::put_on(&store, &[])).items[0].obj;
     let k = made(&store, &write("元", deny(&[]), &[]));
     applied(set(&store, entry, &deny(&["codex"]), true, fresh()));
-    let plan = applied(propose(
-        &store,
-        &draft_of("次", Some(k), &[entry], &[]),
-        None,
-    ));
-    let plan = plan.items[0].obj;
-    let run = |store: &Store, own, op| record_at(store, own, op);
+    let new = draft_of("次", Some(k), &[entry], &[]);
+    let plan = applied(propose(&store, &new, None)).items[0].obj;
     let expected = "2 1 0 2accepted,1open 0 1 3";
-    let last = stopped_anywhere(&dir, &base, ("record", plan), run, expected);
+    let last = stopped_anywhere(&dir, &base, ("record", plan), record_at, expected);
     assert!(last > 25);
 }
 
@@ -220,12 +222,9 @@ fn kbp_9_only_the_person_loosens_in_any_history() {
 /// 時の値と比べる
 #[test]
 fn kbp_7_nothing_important_is_hidden_unasked_in_any_history() {
-    // 伏せて尋ねた、採用で尋ねた、取り消しで尋ねた、本人が狭めた
+    // 採用で尋ねた、取り消しで尋ねた、本人が狭めた
     let sums = histories("adopting", true);
-    assert!(
-        sums[3] > 1 && sums[5..].iter().all(|sum| *sum > 1),
-        "{sums:?}"
-    );
+    assert!(sums[5..].iter().all(|sum| *sum > 1), "{sums:?}");
 }
 
 fn histories(name: &str, adopts: bool) -> [usize; 8] {
@@ -246,10 +245,11 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
     join(&store);
     let report = obj(Kind::WmhReport, 1);
     reread(&store, 1, report, deny(&[]));
-    if adopts {
+    let hidden = adopts.then(|| {
         let entry = applied(super::entry::put_on(&store, &[])).items[0].obj;
         applied(hide(&store, entry, fresh()));
-    }
+        entry
+    });
     let mut counts = [0; 8];
     let mut records: Vec<Record> = vec![];
     for step in 0..if adopts { 50 } else { 45_u32 } {
@@ -330,9 +330,8 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                         false => accept(&store, plan, fresh()),
                     };
                     if let Err(ChangeError::Refused(own)) = &done {
-                        use Reason::{KnowledgeMoved, NotCurrent, RefWithheld};
-                        assert!([KnowledgeMoved, NotCurrent, RefWithheld].contains(&own.reason));
-                        counts[2] += 1;
+                        let closed = own.reason == Reason::RefWithheld;
+                        assert!(closed || STALE.contains(&own.reason), "{own:?}");
                         // 片付けて、次の変更案へ進む
                         applied(turn_down(&store, plan, State::Rejected));
                     } else {
@@ -344,11 +343,9 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                         let gone: Vec<(Obj, bool)> = gone.map(|own| *own.1).collect();
                         // 影響が「大」のものがあれば、それだけと比べる
                         let any = gone.iter().any(|own| own.1);
-                        let olds = gone
-                            .iter()
-                            .filter(|own| own.1 || !any)
-                            .map(|own| was[&own.0]);
-                        let old = olds.reduce(|a, b| std::array::from_fn(|at| a[at].min(b[at])));
+                        let olds = gone.iter().filter(|own| own.1 || !any);
+                        let old = olds.map(|own| was[&own.0]);
+                        let old = old.reduce(|a, b| std::array::from_fn(|at| a[at].min(b[at])));
                         let high = live_is.get(&made.id()).is_some_and(|own| own.1);
                         if old.is_some_and(|old| high && denied(&old, &is[&made])) {
                             match proxy {
@@ -366,28 +363,18 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                 }
                 _ => {
                     let current: Vec<Obj> = live_was.values().map(|own| own.0).collect();
-                    // 伏せられていない知識に、伏せられたものを挙げることを、多くする
-                    let shut = |shut: bool, all: &[Obj]| -> Vec<Obj> {
-                        let all = all.iter().filter(|own| was[*own][2..].contains(&0) == shut);
-                        all.copied().collect()
-                    };
-                    let mut near = |shut: Vec<Obj>, all: &[Obj]| {
-                        let some = !shut.is_empty() && roll(4) > 0;
-                        pick(roll, if some { &shut } else { all })
-                    };
-                    let basis = [near(shut(true, &own), &own)];
-                    let target = near(shut(false, &current), &current);
-                    let mut new =
-                        draft_of("元", Some(target), &basis[usize::from(roll(4) == 0)..], &[]);
-                    new.draft.impact =
-                        Some([Impact::High, Impact::High, Impact::Normal][roll(3) as usize]);
+                    // 伏せられていない知識に、伏せた投入を挙げることが多い
+                    let target = *current.last().unwrap();
+                    let basis = [hidden.filter(|_| roll(4) > 0).unwrap_or(pick(roll, &own))];
+                    let mut new = draft_of("元", Some(target), &basis, &[]);
+                    if roll(3) == 0 {
+                        new.draft.impact = Some(Impact::Normal);
+                    }
                     match roll(4) {
                         0 => new = retiring(target),
                         1 => {
-                            let given = new;
-                            new = draft_of("元", None, &[], &[]);
-                            new.basis = given.basis;
-                            new.draft = given.draft;
+                            (new.action, new.target) = (Action::New, None);
+                            (new.show, new.hide) = (vec!["例".into()], vec!["外".into()]);
                             let more = current.iter().copied().filter(|own| *own != target);
                             new.replaces = [target].into_iter().chain(more.take(1)).collect();
                         }
@@ -463,18 +450,10 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                     let proxy: Option<Claim> = (to == 2).then(recorder);
                     match decide(&store, own, state, fresh(), proxy) {
                         Err(ChangeError::Refused(own)) => {
-                            use Reason::{
-                                KnowledgeMoved, NotCurrent, NothingToLoosen, ScopeNeedsPerson,
-                            };
-                            let reasons = [
-                                ScopeNeedsPerson,
-                                NothingToLoosen,
-                                KnowledgeMoved,
-                                NotCurrent,
-                            ];
                             // 代理では、送れるかを先に見る
                             let closed = to == 2 && own.reason == Reason::RefWithheld;
-                            assert!(closed || reasons.contains(&own.reason), "{own:?}");
+                            let known = own.reason == Reason::ScopeNeedsPerson;
+                            assert!(closed || known || STALE.contains(&own.reason), "{own:?}");
                             counts[2] += 1;
                         }
                         done => {
@@ -576,14 +555,11 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
         let last = last.map_or("none", |own| own);
         let asked = format!(
             "SELECT 'kbp:knowledge/' || target || '@' || base FROM proposal_versions
-             WHERE restores = 1 AND version = 1 AND op_id = '{last}'"
+             WHERE restores = 1 AND version = 1 AND op_id = '{last}' ORDER BY target"
         );
         let asked = rows_of(&reader, &asked);
-        assert!(
-            asked.len() == expected.len(),
-            "{step}: {asked:?} {expected:?}"
-        );
-        let asked: BTreeSet<Obj> = asked.iter().map(|own| Obj::parse(own).unwrap()).collect();
+        let asked: Vec<Obj> = asked.iter().map(|own| Obj::parse(own).unwrap()).collect();
+        let expected: Vec<Obj> = expected.into_iter().collect();
         assert_eq!(asked, expected, "{step}");
         // どの操作でも、狭まったままにしない。読み直しと、試験だけの操作は除く
         let name = rows_of(

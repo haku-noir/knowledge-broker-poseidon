@@ -153,6 +153,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "source version",
         about: "資料の、新しい版を作る。項目は、全部を渡し直す",
         run: Run::Change(source::version),
+        alone: true,
         texts: MATERIAL,
         flags: &["own"],
         target: Some(source::REVISED),

@@ -485,6 +485,8 @@ pub struct Plan {
     pub why: Option<Why>,
     /// 今の版を送れない知識があるので、要る判断を、見ていた版だけで決めたか
     pub masked: bool,
+    /// 知識が改訂されていて、直せば採用できるか。終わった変更案では偽
+    pub behind: bool,
     /// 検査の結果。終わった変更案では検査しない
     pub examined: Option<Examined>,
     /// すべての版への判断を、した順に
@@ -573,10 +575,12 @@ impl View<'_> {
         let adopted = decisions.iter().rev().find_map(|own| own.adopted);
         let adopted = adopted.filter(|_| head.state == State::Accepted);
         let (needed, why) = adopted.unwrap_or((now.needed, now.why));
-        let examined = match head.state {
-            State::Open | State::Returned => Some(own.examined(true, &self.look(&own, true)?)),
+        let seen = match head.state {
+            State::Open | State::Returned => Some(self.look(&own, true)?),
             _ => None,
         };
+        let behind = seen.as_ref().is_some_and(|seen| own.is_behind(seen));
+        let examined = seen.map(|seen| own.examined(true, &seen));
 
         let mut basis = Vec::new();
         for to in self.refs(obj, Role::Basis)? {
@@ -657,6 +661,7 @@ impl View<'_> {
             needed,
             why,
             masked: masked && adopted.is_none(),
+            behind,
             examined,
             decisions,
         })

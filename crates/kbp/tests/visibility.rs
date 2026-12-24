@@ -280,6 +280,33 @@ fn kbp_11_a_holder_is_listed_only_with_a_text_that_was_shown() {
     );
     let done = agent(&copy, OTHER, "ai:claude").ok("visibility", &args, None);
     assert!(refs(&done).contains(&&*hidden) && done["more"]["withheld"] == 0);
+    // 伝わった先は、参照の文字の順
+    assert!(refs(&done)[1..].is_sorted(), "{done}");
+}
+
+/// 直に指した変更案の前の版だけが変わったら、今の版は並べない。伝わって変われば並べる
+#[test]
+fn an_unchanged_version_of_a_named_proposal_is_not_listed() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let plan = |body| world::plan("new", "元", json!({"body": body}));
+    let first = world::add(&own, &[], &plan("一つ目"));
+    own.ok(
+        "proposal revise",
+        &[&first],
+        Some(&plan("二つ目").to_string()),
+    );
+    let second = first.replace("@1", "@2");
+    let hide = |own: &Caller, ai: &str| {
+        let done = own.ok("visibility", &[&first, "--ai", ai], None);
+        refs(&done)
+            .iter()
+            .map(|own| own.to_string())
+            .collect::<Vec<_>>()
+    };
+    own.ok("visibility", &[&second, "--ai", CODEX], None);
+    assert_eq!(hide(&own, CODEX), [&*first]);
+    assert_eq!(hide(&own, "allow,agy=deny"), [&*first, &*second]);
 }
 
 /// KBP-11。会話の値のファイルを読めないか、理由に鍵の形があれば、理由を付けた操作は、送れない前の版だけが変わるときも、何も変わらないときも、同じに断る

@@ -238,6 +238,14 @@ pub struct Current {
     pub next: u64,
 }
 
+impl Given {
+    /// 書くと、今の版より緩くなるか
+    pub fn loosens(&self, now: &Current, conversation: &Conversation) -> bool {
+        let written = written_value(&self.scope(now.value.clone()), [], conversation);
+        now.value.combine(&written) != written
+    }
+}
+
 /// 登録する。`conversation` は、会話の値のファイルを読めなければ `None`
 pub fn add(
     ids: &mut dyn FnMut() -> Ulid,
@@ -278,8 +286,7 @@ pub fn revise(
         return Err(refuse(Reason::MaterialChanged));
     }
     let value = given.scope(now.value.clone());
-    let written = written_value(&value, [], &conversation);
-    if now.value.combine(&written) != written {
+    if given.loosens(&now, &conversation) {
         caller.person().map_err(|reason| match reason {
             Reason::NeedsPerson => refuse(Reason::LoosenNeedsPerson),
             other => other.into(),

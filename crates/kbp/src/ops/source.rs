@@ -3,6 +3,7 @@
 use kbp_rules::ids::Ulid;
 use kbp_rules::material::{self, Class, File, Given, Material};
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, External, Permit, Provider};
 use kbp_store::{ChangeError, Listed, Now};
@@ -45,6 +46,7 @@ fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
     if let Some(own) = revised.and_then(|(id, version)| Obj::new(Kind::Source, id, Some(version))) {
         input = json!({"revised": own.to_string(), "to": input});
     }
+    let proxy = fields.decided();
     let given = given(&mut fields)?;
     fields.finish()?;
     let store = call.store()?;
@@ -54,14 +56,27 @@ fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let read = ValueFile::read(&now.caller.named.reader).conversation;
         let mut next = || ids.next();
+        let mut decided = Reason::NothingDecided;
         let outcome = match revised {
             None => material::add(&mut next, &request, &given, read),
             Some(own) => {
                 let last = now.material(own.0)?;
+                let both = last.as_ref().zip(read.as_ref());
+                // 緩めるのは、本人だけができる
+                if both.is_some_and(|(now, talk)| given.loosens(now, talk)) {
+                    decided = Reason::LoosenNeedsPerson;
+                }
                 material::revise(&mut next, &request, &now.caller, own, last, &given, read)
             }
         };
-        outcome.map_err(ChangeError::from)
+        match outcome {
+            Ok(_) if proxy => Err(ChangeError::from(decided)),
+            own => own.map_err(ChangeError::from),
+        }
+    });
+    let done = done.map_err(|own| match proxy {
+        true => Refusal::from(own).for_someone(),
+        false => own.into(),
     })?;
     // 改訂では、前の版の値を引き継ぐことがある。厳しくした元は会話だけなので、新しく不可になって
     // いない不可は、どれも前からのもの

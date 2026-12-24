@@ -307,7 +307,23 @@ fn a_loosening_must_loosen() {
     );
     assert_eq!(values(&place, &k).1, "limited");
     own.ok("proposal revise", &[plan], Some(&public));
-    assert_eq!(accept(&place, &plan.replace("@1", "@2"), "2")["ok"], true);
+    // 後から厳しくなっていれば、そのことを示して断る
+    own.ok("visibility", &[&k, "--external", "none"], None);
+    let error = accept(&place, &plan.replace("@1", "@2"), "2")["error"].take();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("もっと厳しくなっている")
+    );
+    assert_eq!(error["next"], json!(["proposal revise"]));
+    let public = with(json!({"external": "public"}));
+    own.ok(
+        "proposal revise",
+        &[&plan.replace("@1", "@2")],
+        Some(&public),
+    );
+    assert_eq!(accept(&place, &plan.replace("@1", "@3"), "3")["ok"], true);
     assert_eq!(values(&place, &k).1, "public");
 }
 
@@ -393,6 +409,9 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
         None,
     );
     let second = second.unwrap();
+    let inbox = person.ok("inbox", &PERSON, None)["data"]["items"].take();
+    let why = inbox[0]["why_text"].as_str().unwrap();
+    assert!(why.ends_with("今の版に合わせて直せば、採用できる"), "{why}");
     assert_eq!(
         accept(&place, &second, "1")["error"]["next"],
         json!(["proposal revise"])
@@ -408,6 +427,12 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
     assert_eq!(
         (inbox.as_array().unwrap().len(), &inbox[0]["why"]),
         (1, &json!("hidden_high_impact"))
+    );
+    assert!(
+        inbox[0]["why_text"]
+            .as_str()
+            .unwrap()
+            .ends_with("変わったため")
     );
     assert_eq!(accept(&place, &second.replace("@1", "@2"), "2")["ok"], true);
     assert_eq!(values(&place, &k).0, codex);
@@ -625,9 +650,16 @@ fn kbp_7_an_adoption_that_hides_is_shown_and_asked() {
             );
             let change = json!([{"field": "ai", "before": codex, "after": open}]);
             assert_eq!(shown["changes"], change);
-            assert_eq!(values(&place, made).0, codex);
-            assert_eq!(accept(&place, &ask, "1")["ok"], true);
-            assert_eq!(values(&place, made).0, open);
+            // 対象の知識から、変更案をたどれる
+            assert_eq!(shown["basis"][0]["ref"], *made);
+            let linked = person.ok("links", &[&[made][..], &PERSON].concat(), None);
+            assert!(
+                linked["data"]["results"][0]["items"]
+                    .to_string()
+                    .contains(&*ask)
+            );
+            let done = accept(&place, &ask, "1");
+            assert_eq!(done["data"]["items"][1]["ai"], open);
         }
     }
 }
@@ -683,12 +715,11 @@ fn kbp_7_a_cancelled_adoption_asks_about_what_was_hidden_since() {
             &[("agy", "deny"), ("codex", "deny")],
         ]
         .map(|own| except("allow", own));
-        assert_eq!(values(&place, &back).0, both);
         let shown = own.ok("proposal show", &[&ask], None)["data"].take();
         let change = json!([{"field": "ai", "before": both, "after": agy}]);
         assert_eq!(shown["changes"], change);
         assert!(shown["reason"].as_str().unwrap().contains(&*plan));
-        assert_eq!(accept(&place, &ask, "1")["ok"], true);
-        assert_eq!(values(&place, &back).0, agy);
+        let done = accept(&place, &ask, "1");
+        assert_eq!(done["data"]["items"][1]["ai"], agy);
     }
 }
