@@ -4,17 +4,19 @@ use std::collections::BTreeSet;
 
 use kbp_rules::actors::By;
 use kbp_rules::change::State;
+use kbp_rules::decision::Held;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{
     Current, Evidence, Impact, Knowledge, Proof, Relation, Sort, Support, Work,
 };
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::proposal::Target;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::Scope;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
-use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, write};
+use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, words, write};
 use crate::changes::unsigned;
 use crate::{ChangeError, StoreError, scopes};
 
@@ -321,6 +323,32 @@ pub(crate) fn load(conn: &Connection, obj: Obj) -> Result<Knowledge<Ulid>, Store
     let mut found = conn.prepare_cached(sql)?;
     let found = found.query_row((&key.0, key.1), |row| Ok(read(row)));
     found.optional()?.ok_or_else(broken)?
+}
+
+/// 版の中身と、版によらない今の状態。読む相手によらず、全部を入れる
+pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
+    let exists = |sql: &str, given: &[&dyn ToSql]| conn.prepare_cached(sql)?.exists(given);
+    let id = obj.id().to_string();
+    let refs = "SELECT ref FROM refs WHERE obj = ?1 AND role = 'basis'";
+    let mut found = conn.prepare_cached(refs)?;
+    let mut rows = found.query([obj.to_string()])?;
+    let mut basis = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        basis.insert(cited(conn, &row.get::<_, String>(0)?)?.to_string());
+    }
+    let opposed = "SELECT 1 FROM relations WHERE other = ?1 AND kind = 'conflict'
+                                             AND removed IS NULL";
+    let slip = "SELECT 1 FROM decisions WHERE knowledge = ?1 AND made = ?2 AND needed = 'author'";
+    Ok(Held {
+        obj,
+        own: Target {
+            now: current(conn, obj.id())?.ok_or_else(broken)?,
+            own: load(conn, obj)?.try_map(|_, id| words(conn, id))?,
+            basis,
+        },
+        opposed: exists(opposed, &[&id])?,
+        slip: exists(slip, &[&id, &obj.part()])?,
+    })
 }
 
 /// 第1版を書いた人と、作った日時

@@ -1,7 +1,11 @@
 //! 変更案の、読み込みと保存。
 
-use kbp_rules::change::State;
+use kbp_rules::change::{Field, State};
+use kbp_rules::decision::{Adoption, Around, Decision};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{
+    Depth, Draft, Evidence, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
+};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Current, Proposal, Seen, Target, Version};
 use kbp_rules::reason::{Place, Reason};
@@ -9,7 +13,9 @@ use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::Scope;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::change::{broken, by_kind, id, id_or_none, internal, read_by, source, words, write};
+use crate::change::{
+    broken, by_kind, cited, id, id_or_none, internal, read_by, source, words, write,
+};
 use crate::changes::unsigned;
 use crate::{Found, Proposed, StoreError, View, knowledge, scopes};
 
@@ -69,6 +75,7 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
     }
     Ok(Some(Current {
         version,
+        rev: whole.rev,
         state: whole.state,
         action: whole.action,
         target: whole.target,
@@ -170,8 +177,9 @@ pub(crate) fn save(tx: &Transaction, new: &Version, op: &str) -> Result<(), Stor
     write(
         tx,
         "INSERT INTO proposal_versions(id, version, target, base, next, next_version, kind,
-                                       support, impact, works, author_kind, author_id, op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                       support, impact, works, cited, author_kind, author_id,
+                                       op_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id,
             version,
@@ -183,6 +191,7 @@ pub(crate) fn save(tx: &Transaction, new: &Version, op: &str) -> Result<(), Stor
             own.draft.support.map(|own| own.name()),
             own.draft.impact.map(|own| own.name()),
             works.join(" "),
+            own.basis.len() as u64,
             by_kind(new.author),
             text(&new.author.id()),
             op
@@ -191,21 +200,199 @@ pub(crate) fn save(tx: &Transaction, new: &Version, op: &str) -> Result<(), Stor
 }
 
 /// 判断を残す。状態は、更新番号と一緒に書く
-pub(crate) fn decide(
-    tx: &Transaction,
-    (id, of, to, reason): (Ulid, Obj, State, Option<Ulid>),
-    op: &str,
-) -> Result<(), StoreError> {
-    let sql = "INSERT INTO decisions(id, proposal, version, result, reason, op_id)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-    let [id, proposal] = [id, of.id()].map(|own| own.to_string());
-    let reason = reason.map(|own| own.to_string());
-    write(tx, sql, (id, proposal, of.part(), to.name(), reason, op))
+pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), StoreError> {
+    let text = |own: Ulid| own.to_string();
+    let adopted = own.adopted.as_ref();
+    let row = params![
+        text(own.id),
+        text(own.of.id()),
+        own.of.part(),
+        own.to.name(),
+        own.by_author,
+        adopted.map(|own| own.needed.name()),
+        adopted.and_then(|own| own.why).map(|own| own.name()),
+        adopted.map(|own| text(own.knowledge)),
+        adopted.and_then(|own| own.made),
+        adopted.and_then(|own| own.before),
+        own.reason.map(text),
+        op
+    ];
+    let sql = "INSERT INTO decisions(id, proposal, version, result, by_author, needed, why,
+                                     knowledge, made, before, reason, op_id)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+    write(tx, sql, row)
+}
+
+/// 書いたときのままの、一つの版。文章も参照も、送れるかを見ずに入れる
+pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError> {
+    let key = (obj.id().to_string(), obj.part());
+    let name = |row: &Row, at: usize| row.get::<_, Option<String>>(at);
+    let mut texts = Vec::new();
+    let sql = "SELECT field, n, body FROM proposal_texts WHERE id = ?1 AND version = ?2
+               ORDER BY field, n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query((&key.0, key.1))?;
+    while let Some(row) = rows.next()? {
+        let field = Field::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        texts.push((field, row.get(1)?, id(row, 2)?));
+    }
+    let many = |field| -> Result<Vec<String>, StoreError> {
+        let own = texts.iter().filter(|own| own.0 == field);
+        own.map(|own| words(conn, own.2)).collect()
+    };
+    let one = |field| Ok::<_, StoreError>(many(field)?.pop().unwrap_or_default());
+
+    let (mut evidence, mut proofs) = (Vec::new(), Vec::new());
+    let (mut cancel, mut reasons) = (Vec::new(), Vec::new());
+    let sql = "SELECT evidence, ref, role, depth, excerpt, note, reason FROM proposal_evidence
+               WHERE id = ?1 AND version = ?2 ORDER BY n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query((&key.0, key.1))?;
+    while let Some(row) = rows.next()? {
+        let own = id(row, 0)?;
+        if let Some(reason) = id_or_none(row, 6)? {
+            reasons.push((own, reason));
+            cancel.push((own, words(conn, reason)?));
+            continue;
+        }
+        let to = cited(conn, &name(row, 1)?.ok_or_else(broken)?)?;
+        let [role, depth] = [name(row, 2)?, name(row, 3)?].map(Option::unwrap_or_default);
+        let own = Evidence {
+            id: own,
+            knowledge: obj.id(),
+            to,
+            role: Proof::from_name(&role).ok_or_else(broken)?,
+            depth: Depth::from_name(&depth).ok_or_else(broken)?,
+            excerpt: id_or_none(row, 4)?,
+            note: id_or_none(row, 5)?,
+        };
+        let text = |own: Option<Ulid>| own.map(|own| words(conn, own)).transpose();
+        let copied = false;
+        proofs.push(NewEvidence {
+            to: own.to.clone().map(|own| own.body),
+            role: own.role,
+            depth: own.depth,
+            excerpt: text(own.excerpt)?.map(|body| Excerpt { body, copied }),
+            note: text(own.note)?,
+        });
+        evidence.push(own);
+    }
+
+    let (mut relations, mut remove, mut replaces) = (Vec::new(), Vec::new(), Vec::new());
+    let sql = "SELECT kind, other, other_version, relation FROM proposal_relations
+               WHERE id = ?1 AND version = ?2 ORDER BY n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query((&key.0, key.1))?;
+    while let Some(row) = rows.next()? {
+        if let Some(own) = id_or_none(row, 3)? {
+            remove.push(own);
+            continue;
+        }
+        let to = knowledge::object(id(row, 1)?, row.get(2)?)?;
+        match name(row, 0)? {
+            Some(kind) => relations.push((Relation::from_name(&kind).ok_or_else(broken)?, to)),
+            None => replaces.push(to),
+        }
+    }
+
+    let sql = "SELECT action, v.target, base, next, next_version, kind, support, impact, works,
+                      author_kind, author_id, cited
+               FROM proposal_versions AS v JOIN proposals USING (id) WHERE id = ?1 AND version = ?2";
+    let read = |row: &Row| -> Result<Version, StoreError> {
+        let known = |at: usize| -> Result<Option<Obj>, StoreError> {
+            let own = id_or_none(row, at)?;
+            own.map(|own| knowledge::object(own, row.get(at + 1)?))
+                .transpose()
+        };
+        let works: String = row.get(8)?;
+        let works = works.split_whitespace();
+        let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = 'basis' ORDER BY n LIMIT ?2";
+        let mut found = conn.prepare_cached(sql)?;
+        let mut rows = found.query((obj.to_string(), row.get::<_, u64>(11)?))?;
+        let mut basis = Vec::new();
+        while let Some(row) = rows.next()? {
+            basis.push(cited(conn, &row.get::<_, String>(0)?)?.map(|own| own.body));
+        }
+        Ok(Version {
+            obj,
+            author: read_by(&row.get::<_, String>(9)?, id(row, 10)?).ok_or_else(broken)?,
+            own: Proposal {
+                action: Action::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
+                draft: Draft {
+                    sort: name(row, 5)?.and_then(|own| Sort::from_name(&own)),
+                    title: one(Field::Title)?,
+                    summary: one(Field::Summary)?,
+                    applies_when: one(Field::AppliesWhen)?,
+                    not_when: one(Field::NotWhen)?,
+                    env_note: one(Field::EnvNote)?,
+                    exceptions: many(Field::Exception)?,
+                    checked_scope: one(Field::CheckedScope)?,
+                    body: one(Field::Body)?,
+                    works: works
+                        .map(|own| Work::from_name(own).ok_or_else(broken))
+                        .collect::<Result<_, _>>()?,
+                    topics: many(Field::Topic)?,
+                    cues: many(Field::Cue)?,
+                    support: name(row, 6)?.and_then(|own| Support::from_name(&own)),
+                    impact: name(row, 7)?.and_then(|own| Impact::from_name(&own)),
+                },
+                about: one(Field::About)?,
+                reason: one(Field::Reason)?,
+                target: known(1)?,
+                replaced_by: known(3)?,
+                replaces,
+                basis,
+                evidence: proofs,
+                cancel,
+                relations,
+                remove,
+                show: many(Field::Show)?,
+                hide: many(Field::Hide)?,
+            },
+            texts: texts.clone(),
+            evidence,
+            cancel: reasons,
+        })
+    };
+    let mut found = conn.prepare_cached(sql)?;
+    found.query_row((&key.0, key.1), |row| Ok(read(row)))?
+}
+
+/// 採用を決めるときに読むもの
+pub(crate) fn adoption(view: &View, own: Ulid) -> Result<Option<Adoption>, StoreError> {
+    let Some(now) = current(view, own)? else {
+        return Ok(None);
+    };
+    let saved = version(view.tx, object(own, now.version)?)?;
+    Ok(Some(Adoption {
+        now,
+        seen: view.look(&saved.own, true)?,
+        around: around(view.tx, &saved.own)?,
+        saved,
+    }))
+}
+
+/// 対象と置き換える知識の、今の版
+fn around(conn: &Connection, own: &Proposal) -> Result<Around, StoreError> {
+    let held = |own: &Obj| {
+        let newest = knowledge::newest(conn, own.id())?.ok_or_else(broken)?;
+        knowledge::held(conn, knowledge::object(own.id(), newest)?)
+    };
+    Ok(Around {
+        target: own.target.as_ref().map(held).transpose()?,
+        replaces: own.replaces.iter().map(held).collect::<Result<_, _>>()?,
+    })
 }
 
 impl View<'_> {
     /// 変更案に挙げられたものの、今の状態。**送れるかを先に見て、送れないものは、何も入れない**（KBP-11）
     pub fn seen(&self, own: &Proposal) -> Result<Seen, StoreError> {
+        self.look(own, false)
+    }
+
+    /// `saved` は、もう出してある変更案か。そこに書かれた、取り消す根拠の指す先を送れなければ、送れないものとする。
+    /// これから書くものでは、ないのと同じに見せる
+    fn look(&self, own: &Proposal, saved: bool) -> Result<Seen, StoreError> {
         let mut seen = Seen::default();
         for (basis, at) in own.basis.iter().zip(1..) {
             // 送れないものを元に挙げても、断らずに、値を厳しくする
@@ -217,7 +404,7 @@ impl View<'_> {
             seen.closed.push((Place::Basis(at), closed, None));
         }
         for (own, at) in own.evidence.iter().zip(1..) {
-            let place = Place::Part(kbp_rules::change::Field::Reference, at);
+            let place = Place::Part(Field::Reference, at);
             let closed = self.unusable(&own.to)?;
             seen.closed.extend(closed.map(|own| (place, own, None)));
         }
@@ -248,9 +435,16 @@ impl View<'_> {
         if let Some(target) = target.filter(|own| seen.newest.contains_key(own)) {
             let mut now = knowledge::current(self.tx, target)?.ok_or_else(broken)?;
             let mut kept = Vec::new();
-            for own in now.evidence {
-                if self.evidence(&own.1)?.is_some() {
-                    kept.push(own);
+            for evidence in now.evidence {
+                let shown = self.evidence(&evidence.1)?.is_some();
+                if !shown && saved {
+                    let at = own.cancel.iter().position(|own| own.0 == evidence.0);
+                    let place = at.map(|at| Place::Nth("cancel_evidence", at + 1));
+                    let closed = place.map(|own| (own, Reason::RefWithheld, None));
+                    seen.closed.extend(closed);
+                }
+                if shown || saved {
+                    kept.push(evidence);
                 }
             }
             now.evidence = kept;

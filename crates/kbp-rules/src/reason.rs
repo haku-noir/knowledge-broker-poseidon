@@ -95,6 +95,22 @@ reasons! {
     ProposalChanged,
     /// 採用、却下、取り下げの後
     ProposalFinished,
+    /// 差し戻しの後で、直した版がまだない
+    ProposalReturned,
+    /// 出した後に知識が変わり、そのままでは採用できない
+    KnowledgeMoved,
+    /// 自動処理の担当が、採否を決めようとした
+    AutomationJudges,
+    /// 人が、`--for human` を付けずに、採否を決めようとした
+    JudgeAsPerson,
+    /// エージェントが、自分が版を書いた変更案を、採用しようとした
+    OwnProposal,
+    /// 同じく、差し戻すか却下しようとした
+    OwnJudged,
+    /// エージェントが、人が書いた変更案を却下しようとした
+    PersonsProposal,
+    ImpactNeedsPerson,
+    ConflictNeedsPerson,
     NotAuthor,
     /// 種類か対象の知識を変えて直そうとした
     OtherTarget,
@@ -267,9 +283,46 @@ impl Reason {
             Self::ProposalChanged => (
                 Conflict,
                 Some(3),
-                "渡された版は、今の版ではない。読み直してください",
+                "見ていた後に、変更案が変わっている。読み直してください",
             ),
             Self::ProposalFinished => (Blocked, Some(3), "もう終わった変更案"),
+            Self::ProposalReturned => (
+                Blocked,
+                Some(3),
+                "差し戻された変更案。直した版が出てから決める",
+            ),
+            Self::KnowledgeMoved => (
+                Conflict,
+                Some(3),
+                "変更案を出した後に、知識が変わっている。今の状態に合わせて直してください",
+            ),
+            Self::AutomationJudges => (NotPermitted, None, "自動処理の担当は、採否を決められない"),
+            Self::JudgeAsPerson => (
+                NeedsPerson,
+                Some(7),
+                "人の判断は、本人として行うとき（--for human）だけ受ける",
+            ),
+            Self::OwnProposal => (NotPermitted, Some(6), "自分が書いた変更案は採用できない"),
+            Self::OwnJudged => (
+                NotPermitted,
+                Some(6),
+                "自分が書いた変更案は、差し戻しも却下もできない。やめるなら取り下げる",
+            ),
+            Self::PersonsProposal => (
+                NotPermitted,
+                Some(7),
+                "人が書いた変更案は却下できない。差し戻しはできる",
+            ),
+            Self::ImpactNeedsPerson => (
+                NeedsPerson,
+                Some(7),
+                "影響が「大」の知識を弱める変更は、人が本人として決める",
+            ),
+            Self::ConflictNeedsPerson => (
+                NeedsPerson,
+                Some(7),
+                "新しい根拠のない矛盾の決着は、人が本人として決める",
+            ),
             Self::NotAuthor => (
                 NotPermitted,
                 None,
@@ -501,6 +554,8 @@ pub struct Reject {
     pub reason: Reason,
     /// 断る原因になった対象
     pub refs: Vec<Obj>,
+    /// `refs` のどれも、読む相手に送れると確かめたか
+    pub readable: bool,
     pub place: Option<Place>,
     /// 足りない項目の名前のすべて
     pub missing: Vec<&'static str>,
@@ -511,6 +566,7 @@ impl From<Reason> for Reject {
         Self {
             reason,
             refs: Vec::new(),
+            readable: false,
             place: None,
             missing: Vec::new(),
         }

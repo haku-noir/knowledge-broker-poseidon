@@ -215,6 +215,11 @@ impl Caller {
         self.new && self.by == By::Wmh(id)
     }
 
+    /// 人が、本人として判断しているか。`--for human` まで要る
+    pub(crate) fn is_person_itself(&self) -> bool {
+        self.named.reader == Reader::Human && self.person().is_ok()
+    }
+
     pub(crate) fn person(&self) -> Result<(), Reason> {
         self.named.may_be_person()?;
         match self.kind {

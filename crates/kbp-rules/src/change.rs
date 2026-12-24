@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::{Actor, Answer, By, Given};
+use crate::decision::Decision;
 use crate::ids::{Time, Ulid};
 use crate::knowledge::{Evidence, Knowledge, Relation};
 use crate::material::Material;
@@ -29,6 +30,9 @@ names! {
         ProposalAdd = "proposal add",
         ProposalRevise = "proposal revise",
         ProposalWithdraw = "proposal withdraw",
+        ProposalAccept = "proposal accept",
+        ProposalReturn = "proposal return",
+        ProposalReject = "proposal reject",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -204,14 +208,8 @@ pub enum Change {
     /// 変更案の、一つの版。第1版なら、変更案の行も作る。状態は確認待ちになる。文章は、先に [`Self::Text`]
     /// で置く
     Proposal(Box<Version>),
-    /// 変更案の判断。`reason` は、文章のID
-    Decide {
-        id: Ulid,
-        /// 判断した版
-        of: Obj,
-        to: State,
-        reason: Option<Ulid>,
-    },
+    /// 変更案の判断。状態も、これで変わる
+    Decide(Decision),
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
     Refs {
         obj: Obj,

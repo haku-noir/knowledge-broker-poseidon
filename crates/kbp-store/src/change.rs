@@ -356,9 +356,9 @@ pub(crate) fn apply(
                 }
                 proposal::save(tx, own, &op)
             }
-            Change::Decide { id, of, to, reason } => {
-                revised.state(Kind::Proposal, of.id(), *to, None);
-                proposal::decide(tx, (*id, *of, *to, *reason), &op)
+            Change::Decide(own) => {
+                revised.state(Kind::Proposal, own.of.id(), own.to, None);
+                proposal::decide(tx, own, &op)
             }
             Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {

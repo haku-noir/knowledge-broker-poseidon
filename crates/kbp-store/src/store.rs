@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use kbp_rules::actors::{Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Outcome, Request};
+use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
 use kbp_rules::material::Current;
@@ -80,6 +81,11 @@ impl Now<'_> {
     /// 直すか取り下げる変更案の、今の状態。変更案がなければ `None`
     pub fn proposal(&self, id: Ulid) -> Result<Option<proposal::Current>, StoreError> {
         crate::proposal::current(&self.view(), id)
+    }
+
+    /// 採用を決めるときに読むもの。変更案がなければ `None`
+    pub fn adoption(&self, id: Ulid) -> Result<Option<Adoption>, StoreError> {
+        crate::proposal::adoption(&self.view(), id)
     }
 
     /// 変更案の次の版の番号

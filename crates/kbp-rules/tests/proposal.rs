@@ -1,9 +1,10 @@
-//! 変更案の規則。機械検査、直しと取り下げの順、値の元。
+//! 変更案の規則。機械検査、要る判断、直しと取り下げと採否の順、値の元。
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kbp_rules::actors::{Actor, ActorKind, Actors, By, Claim, Given, Origin, Standing};
+use kbp_rules::actors::{Actor, ActorKind, Actors, By, Caller, Claim, Given, Origin, Standing};
 use kbp_rules::change::{Change, Channel, EventKind, Field, Operation, Outcome, Request, State};
+use kbp_rules::decision::*;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     self, Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
@@ -449,6 +450,7 @@ fn written(own: &Proposal, last: Option<&Revised>) -> Result<Outcome, Reject> {
 fn last(state: State, readable: bool) -> Revised {
     let now = Current {
         version: 2,
+        rev: 4,
         state,
         action: Action::Revise,
         target: Some(id(9)),
@@ -505,22 +507,8 @@ fn kbp_8_a_proposal_is_tied_to_everything_it_shows() {
     assert!(texts.contains(&(Field::Title, "題".into())));
 }
 
-/// 直しと取り下げは、送れるか、今の版か、終わっていないか、の順に見る。取り下げは、書いた担当か人だけ
-#[test]
-fn a_revision_or_withdrawal_is_refused_in_order() {
-    let own = good(Action::Revise);
-    let old = |own: Revised| Revised { seen: 1, ..own };
-    let refused = |last: Revised| written(&own, Some(&last)).unwrap_err().reason;
-    let done = State::Withdrawn;
-    assert_eq!(refused(old(last(done, false))), Reason::RefWithheld);
-    assert_eq!(refused(old(last(done, true))), Reason::ProposalChanged);
-    assert_eq!(refused(last(done, true)), Reason::ProposalFinished);
-    let mut none = last(done, true);
-    none.now = None;
-    assert_eq!(refused(none), Reason::NoProposal);
-    let other = written(&good(Action::Link), Some(&last(State::Open, true)));
-    assert_eq!(other.unwrap_err().reason, Reason::OtherTarget);
-
+/// 51、60、61はエージェントで、50は51と同じ人の名前。70は人、80は自動処理
+fn actors() -> Actors {
     let actor = |number, kind, linked: Option<Ulid>| {
         let (text, name) = (id(1), None);
         let own = Actor {
@@ -539,20 +527,43 @@ fn a_revision_or_withdrawal_is_refused_in_order() {
     let more = [
         actor(50, ActorKind::Agent, Some(id(51))),
         actor(70, ActorKind::Person, None),
+        actor(80, ActorKind::Automation, None),
     ];
-    let actors = Actors {
+    Actors {
         all: agents.into_iter().chain(more).collect(),
         automation: Some(id(1)),
+    }
+}
+
+fn called(actors: &Actors, who: u128, reader: Reader) -> Caller {
+    let given = Given {
+        actor_arg: Some(Claim::Wmh(id(who))),
+        reader_arg: Some(reader),
+        ..Given::default()
     };
+    let named = given.named().unwrap();
+    actors.caller(named, Err(Reason::KindUnknown)).unwrap()
+}
+
+/// 直しと取り下げは、送れるか、今の版か、終わっていないか、の順に見る。取り下げは、書いた担当か人だけ
+#[test]
+fn a_revision_or_withdrawal_is_refused_in_order() {
+    let own = good(Action::Revise);
+    let old = |own: Revised| Revised { seen: 1, ..own };
+    let refused = |last: Revised| written(&own, Some(&last)).unwrap_err().reason;
+    let done = State::Withdrawn;
+    assert_eq!(refused(old(last(done, false))), Reason::RefWithheld);
+    assert_eq!(refused(old(last(done, true))), Reason::ProposalChanged);
+    assert_eq!(refused(last(done, true)), Reason::ProposalFinished);
+    let mut none = last(done, true);
+    none.now = None;
+    assert_eq!(refused(none), Reason::NoProposal);
+    let other = written(&good(Action::Link), Some(&last(State::Open, true)));
+    assert_eq!(other.unwrap_err().reason, Reason::OtherTarget);
+
+    let actors = actors();
     let withdraw = |who: u128, last: Revised, reader: Reader| {
-        let given = Given {
-            actor_arg: Some(Claim::Wmh(id(who))),
-            reader_arg: Some(reader),
-            ..Given::default()
-        };
-        let caller = actors
-            .caller(given.named().unwrap(), Err(Reason::KindUnknown))
-            .unwrap();
+        let caller = called(&actors, who, reader);
         let done = withdraw(&mut ids(), &request(), &actors, &caller, &last, "", None);
         done.map(|own| own.items[0].state).map_err(|own| own.reason)
     };
@@ -570,4 +581,390 @@ fn a_revision_or_withdrawal_is_refused_in_order() {
         assert_eq!(withdraw(who, last, Reader::AnyAi), expected, "{who}");
     }
     assert_eq!(withdraw(70, open(true), Reader::Human), gone);
+}
+
+/// KBP-3、6、7。採否は、送れるか、見ていた版と更新番号か、状態、決めてよい人か、機械検査、の順に断る。人は、自分の案も
+/// 決められる。知識が変わったために外れた検査は、直して出し直せるように、食い違いとして返す
+#[test]
+fn kbp_6_a_judgment_is_refused_in_order() {
+    use Reason::*;
+    use State::*;
+    let actors = actors();
+    let ai = || Reader::AnyAi;
+    // 判断する人、読む相手、読めるか、見ていた更新番号、今の状態、判断、理由
+    let turned = |who, reader, readable, rev, state, to| {
+        let caller = called(&actors, who, reader);
+        let mut last = last(state, readable);
+        last.now.as_mut().unwrap().authors[0] = By::Wmh(id(if who == 61 { 70 } else { 50 }));
+        let (ids, asked, talk) = (&mut ids(), request(), Some(Conversation::NoFile));
+        let done = turn_down(ids, &asked, &actors, &caller, &last, rev, to, "理由", talk);
+        done.map(|own| assert_eq!(own.items[0].state, Some(to)))
+            .map_err(|own| (own.reason, own.readable))
+    };
+    let refused = |reason| Err((reason, true));
+    #[rustfmt::skip]
+    let cases = [
+        (turned(60, ai(), false, 9, Accepted, Returned), Err((RefWithheld, false))),
+        (turned(60, ai(), true, 9, Accepted, Returned), refused(ProposalChanged)),
+        (turned(60, ai(), true, 4, Accepted, Returned), refused(ProposalFinished)),
+        (turned(60, ai(), true, 4, Returned, Returned), refused(ProposalReturned)),
+        (turned(60, ai(), true, 4, Open, Returned), refused(OwnJudged)),
+        (turned(80, ai(), true, 4, Open, Returned), refused(AutomationJudges)),
+        (turned(70, ai(), true, 4, Open, Returned), refused(JudgeAsPerson)),
+        (turned(61, ai(), true, 4, Open, Rejected), refused(PersonsProposal)),
+        (turned(61, ai(), true, 4, Open, Returned), Ok(())),
+        (turned(70, Reader::Human, true, 4, Returned, Rejected), Ok(())),
+    ];
+    for (at, (found, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(found, expected, "{at}");
+    }
+
+    type Edit = fn(&mut Adoption);
+    type Answer = Result<(), (Reason, bool)>;
+    let accepted = |who, reader, edit: Edit| {
+        let own = plain(Action::Link);
+        let now = last(Open, true).now.unwrap();
+        let mut read = Adoption {
+            now: kbp_rules::proposal::Current {
+                action: own.action,
+                ..now
+            },
+            seen: seen(),
+            around: Around {
+                target: Some(held(9)),
+                replaces: vec![],
+            },
+            saved: Version {
+                obj: Obj::new(Kind::Proposal, id(40), Some(2)).unwrap(),
+                own: Proposal {
+                    evidence: vec![proof(DOC, Proof::Case)],
+                    ..own
+                },
+                texts: vec![],
+                evidence: vec![],
+                cancel: vec![],
+                author: By::Wmh(id(60)),
+            },
+        };
+        edit(&mut read);
+        let caller = called(&actors, who, reader);
+        let known = |own: &Basis| Ok::<_, Reject>(open(own));
+        let (ids, asked, given) = (&mut ids(), request(), (id(40), 2, 4));
+        accept(
+            ids,
+            &asked,
+            &actors,
+            &caller,
+            given,
+            Some(&read),
+            None,
+            "",
+            None,
+            known,
+        )
+        .map(|own| assert_eq!(own.items.len(), 2))
+        .map_err(|own| (own.reason, own.readable))
+    };
+    let untie: Edit = |own| {
+        conflict(own.around.target.as_mut().unwrap());
+        own.seen.target = own.around.target.as_ref().map(|own| own.own.clone());
+        own.saved.own.evidence.clear();
+        own.saved.own.remove = vec![id(40)];
+    };
+    let hidden: Edit = |own| {
+        let closed = (Place::Named("target"), RefWithheld, None);
+        (own.seen.closed, own.now.state) = (vec![closed], State::Accepted);
+    };
+    #[rustfmt::skip]
+    let cases: [(u128, Reader, Edit, Answer); 10] = [
+        // 根拠を足すだけなら、作成者も決められる
+        (60, ai(), |_| {}, Ok(())),
+        (61, ai(), |_| {}, Ok(())),
+        (60, ai(), hidden, Err((RefWithheld, false))),
+        (60, ai(), untie, refused(OwnProposal)),
+        (61, ai(), untie, refused(ConflictNeedsPerson)),
+        (70, Reader::Human, untie, Ok(())),
+        (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), refused(KnowledgeMoved)),
+        (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], refused(KnowledgeMoved)),
+        (61, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
+        // 鍵の形の文字列は、書き手が確かめているので、採用では見ない
+        (61, ai(), |own| own.saved.own.reason = key(), Ok(())),
+    ];
+    for (at, (who, reader, edit, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(accepted(who, reader, edit), expected, "{at}");
+    }
+}
+
+/// 影響が通常の、矛盾のない知識。中身と根拠は [`seen`] の対象と同じ
+fn held(number: u128) -> Held {
+    let mut own = seen().target.unwrap();
+    own.own.impact = Impact::Normal;
+    let (obj, opposed, slip) = (known(number, 2), false, false);
+    Held {
+        obj,
+        own,
+        opposed,
+        slip,
+    }
+}
+
+/// 種類ごとの、根拠も関係も中身も変えない変更案。`new` は、知識8を置き換える
+fn plain(action: Action) -> Proposal {
+    let mut own = good(action);
+    bare(&mut own);
+    own.draft = draft();
+    own.draft.impact = Some(Impact::Normal);
+    own
+}
+
+fn judge(own: &Proposal, held: Held) -> (Needed, Option<Why>, usize) {
+    let mut around = Around::default();
+    match own.action {
+        Action::New => around.replaces = some(!own.replaces.is_empty(), held),
+        _ => around.target = Some(held),
+    }
+    let own = needed(own, &around);
+    (own.needed, own.why, own.of.len())
+}
+
+fn conflict(held: &mut Held) {
+    let tie = (id(40), Relation::Conflict, known(5, 1));
+    held.own.now.relations.push(tie);
+}
+
+fn high(held: &mut Held) {
+    held.own.own.impact = Impact::High;
+}
+
+/// 設計書4章「誰が決めるか」の表と箇条書き。影響が「大」の知識では、影響も「大」のまま渡す
+#[test]
+fn kbp_7_who_decides_follows_the_design() {
+    use Action::*;
+    type Edit = fn(&mut Proposal, &mut Held);
+    type Answer = (Needed, Option<Why>);
+    const AUTHOR: Answer = (Needed::Author, None);
+    const OTHER: Answer = (Needed::Other, None);
+    const IMPACT: Answer = (Needed::Person, Some(Why::HighImpact));
+    const CONFLICT: Answer = (Needed::Person, Some(Why::Conflict));
+    fn add(own: &mut Proposal, to_: &str) {
+        own.evidence.push(proof(to_, Proof::Counter));
+    }
+    fn untie(own: &mut Proposal, held: &mut Held) {
+        conflict(held);
+        own.remove = vec![id(40)];
+    }
+    const NEW: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
+    #[rustfmt::skip]
+    let cases: &[(Action, Edit, Answer)] = &[
+        // 根拠を足すだけ。反例でも、影響が「大」でも
+        (Link, |own, held| { high(held); add(own, NEW) }, AUTHOR),
+        // 誤字の直し：題、要点、本文の、合わせて20字以下
+        (Revise, |own, _| own.draft.title = "代".into(), AUTHOR),
+        (Revise, |own, held| { keep_high(own, held); own.draft.summary = "用点".into() }, AUTHOR),
+        (Revise, |own, _| own.draft.body = format!("## 本{}文\n\n一行", long(20)), AUTHOR),
+        (Revise, |own, _| own.draft.body = format!("## 本{}文\n\n一行", long(21)), OTHER),
+        (Revise, |own, _| { own.draft.body += &long(10); own.draft.title += &long(10) }, AUTHOR),
+        (Revise, |own, _| { own.draft.body += &long(10); own.draft.title += &long(11) }, OTHER),
+        // 数字：変わった所か、その両隣の1字
+        (Revise, |own, held| { held.own.own.title = "1.5".into(); own.draft.title = "15".into() }, OTHER),
+        (Revise, |own, held| { held.own.own.title = "１度目".into(); own.draft.title = "１回目".into() }, OTHER),
+        (Revise, |own, held| { held.own.own.title = "二つ".into(); own.draft.title = "三つ".into() }, OTHER),
+        (Revise, |own, held| { held.own.own.title = "3回目だ".into(); own.draft.title = "3回目た".into() }, AUTHOR),
+        // 続けては使えない。ほかを一つでも変えれば、誤字の直しではない
+        (Revise, |own, held| { held.slip = true; own.draft.title = "代".into() }, OTHER),
+        (Revise, |own, _| { own.draft.title = "代".into(); own.draft.env_note = "環".into() }, OTHER),
+        (Revise, |own, _| { own.draft.title = "代".into(); own.basis.clear() }, OTHER),
+        (Revise, |own, _| { own.draft.title = "代".into(); add(own, NEW) }, OTHER),
+        (Revise, |own, _| own.draft.support = Some(Support::Refuted), OTHER),
+        // 別の人：新規、統合、廃止、根拠の取り消し、関係の変更
+        (New, |own, _| own.replaces.clear(), OTHER),
+        (New, |_, _| {}, OTHER),
+        (Retire, |_, _| {}, OTHER),
+        (Link, |own, held| { high(held); own.cancel = vec![(id(20), "誤り".into())] }, OTHER),
+        (Link, |own, _| own.relations = vec![(Relation::Conflict, known(7, 1))], OTHER),
+        (Link, |own, held| { conflict(held); own.remove = vec![id(30)] }, OTHER),
+        // 影響が「大」の知識を弱める
+        (Retire, |_, held| high(held), IMPACT),
+        (New, |_, held| high(held), IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.exceptions.clear() }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.exceptions = vec!["例外だ".into()] }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.exceptions.insert(0, "別".into()) }, OTHER),
+        (Revise, |_, held| high(held), IMPACT),
+        (Revise, |own, _| own.draft.impact = Some(Impact::High), OTHER),
+        (Revise, |own, held| { keep_high(own, held); own.draft.topics = vec!["別".into()] }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.cues.clear() }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.works = vec![Work::Fix] }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.works.push(Work::Fix) }, OTHER),
+        (Revise, |own, held| { keep_high(own, held); held.own.own.works.clear() }, IMPACT),
+        (Revise, |own, held| { keep_high(own, held); own.draft.works.clear() }, OTHER),
+        (Revise, |own, _| own.draft.exceptions.clear(), OTHER),
+        // 矛盾の決着。どちらの側からの関係でも。新しい、原文と照合した根拠があれば、別の人
+        (Link, untie, CONFLICT),
+        (Revise, untie, CONFLICT),
+        (Retire, |_, held| conflict(held), CONFLICT),
+        (Retire, |_, held| held.opposed = true, CONFLICT),
+        (Retire, |_, held| { high(held); held.opposed = true }, IMPACT),
+        (New, |_, held| held.opposed = true, CONFLICT),
+        (New, |own, held| { held.opposed = true; add(own, NEW) }, OTHER),
+        (Link, |own, held| { untie(own, held); add(own, NEW) }, OTHER),
+        (Link, |own, held| { untie(own, held); add(own, NEW); own.evidence[0].depth = Depth::Secondary }, CONFLICT),
+        // 写した根拠と、箇所だけを変えた根拠は、新しくない。新しい版なら、新しい
+        (New, |own, held| { held.opposed = true; add(own, REPORT) }, CONFLICT),
+        (Link, |own, held| { untie(own, held); add(own, &format!("{REPORT}#sec=別")) }, CONFLICT),
+        (Link, |own, held| { untie(own, held); held.own.now.evidence[0].1 = to(DOC); add(own, &DOC.replace("@1", "@2")) }, OTHER),
+        (Link, |own, held| { untie(own, held); held.own.now.evidence[0].1 = to(DOC); add(own, &format!("{DOC}#line=3")) }, CONFLICT),
+    ];
+    for (at, (action, edit, expected)) in cases.iter().enumerate() {
+        let (mut own, mut held) = (plain(*action), held(9));
+        edit(&mut own, &mut held);
+        let (needed, why, of) = judge(&own, held);
+        assert_eq!((needed, why), *expected, "{at}");
+        assert_eq!(of, usize::from(why.is_some()), "{at}");
+    }
+}
+
+/// 一か所だけを変えた変更案を無作為に作り、何を変えたかから直に決めた答えと比べる
+#[test]
+fn kbp_7_who_decides_agrees_with_a_plain_reading() {
+    let mut seed = 11_u64;
+    let mut roll = |most: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % most
+    };
+    // 変わった所の、最も短い取り方を総当たりで探し、字数と、数字が触れるかを返す
+    let region = |old: &[char], new: &[char]| {
+        let most = old.len().min(new.len());
+        let fits = |head: &usize| old[..*head] == new[..*head];
+        let head = (0..=most).rev().find(fits).unwrap();
+        let ends = |tail: &usize| old[old.len() - tail..] == new[new.len() - tail..];
+        let tail = (0..=most - head).rev().find(ends).unwrap();
+        let near = [old, new].iter().any(|own| {
+            let last = own.len() - tail;
+            let near = |(at, c): (usize, &char)| {
+                at + 1 >= head && at <= last && ['3', '４', '五'].contains(c)
+            };
+            own.iter().enumerate().any(near)
+        });
+        (old.len().max(new.len()) - head - tail, near)
+    };
+    let mut met: BTreeMap<String, u32> = BTreeMap::new();
+    for _ in 0..6000 {
+        let action = Action::ALL[roll(4)];
+        let (mut own, mut held) = (plain(action), held(9));
+        let (is_high, tied, opposed) = (roll(3) == 0, roll(3) == 0, roll(4) == 0);
+        (held.slip, held.opposed) = (roll(6) == 0, opposed);
+        if is_high {
+            keep_high(&mut own, &mut held);
+        }
+        if tied {
+            conflict(&mut held);
+        }
+        let mut fresh = false;
+        let mut prove = |own: &mut Proposal, at: usize| {
+            // 新しい資料、前と同じ資料、箇所だけが違うもの、照合していないもの
+            let moved = format!("{REPORT}#line=2");
+            let to_ = [DOC, REPORT, &moved, DOC][at];
+            own.evidence.push(proof(to_, Proof::Support));
+            if at == 3 {
+                own.evidence[0].depth = Depth::Unchecked;
+            }
+            fresh = at == 0;
+        };
+        let (mut weak, mut settles, mut author) = (false, false, false);
+        match action {
+            Action::New | Action::Retire => {
+                (weak, settles) = (true, tied || opposed);
+                if action == Action::New && roll(2) == 0 {
+                    prove(&mut own, roll(4));
+                }
+            }
+            Action::Link => match roll(5) {
+                0 => {
+                    prove(&mut own, roll(4));
+                    author = true;
+                }
+                1 => own.cancel = vec![(id(20), "a".into())],
+                2 => own.relations = vec![(Relation::Premise, known(7, 1))],
+                3 => own.remove = vec![id(30)],
+                _ if tied => {
+                    own.remove = vec![id(40)];
+                    settles = true;
+                    if roll(2) == 0 {
+                        prove(&mut own, roll(4));
+                    }
+                }
+                _ => continue,
+            },
+            Action::Revise => match roll(9) {
+                0 => {
+                    own.draft.exceptions.clear();
+                    weak = true;
+                }
+                1 => {
+                    own.draft.cues = vec!["ほか".into()];
+                    weak = true;
+                }
+                2 => own.draft.topics.push("足す".into()),
+                3 => {
+                    own.draft.works = vec![Work::Test];
+                    weak = true;
+                }
+                4 => own.draft.checked_scope = "別".into(),
+                5 => own.basis.clear(),
+                _ => {
+                    let old: Vec<char> = (0..30).map(|_| letter(&mut roll)).collect();
+                    let most = [4, 26][roll(2)];
+                    let (from, size) = (roll(31), roll(most));
+                    let mut new = old.clone();
+                    let more: Vec<char> = (0..roll(most)).map(|_| letter(&mut roll)).collect();
+                    new.splice(from..(from + size).min(30), more);
+                    let place = |own: &mut [&mut String; 3], at: usize, text: &[char]| {
+                        *own[at] = text.iter().collect();
+                    };
+                    let (at, draft, was) = (roll(3), &mut own.draft, &mut held.own.own);
+                    let parts = [&mut draft.title, &mut draft.summary, &mut draft.body];
+                    place(&mut { parts }, at, &new);
+                    let parts = [&mut was.title, &mut was.summary, &mut was.body];
+                    place(&mut { parts }, at, &old);
+                    let (size, near) = region(&old, &new);
+                    // 空にはできない
+                    if new.iter().collect::<String>().trim().is_empty() || old == new {
+                        continue;
+                    }
+                    author = size <= 20 && !near && !held.slip;
+                }
+            },
+        }
+        let expected = match (weak && is_high, settles && !fresh, author) {
+            (true, ..) => (Needed::Person, Some(Why::HighImpact)),
+            (_, true, _) => (Needed::Person, Some(Why::Conflict)),
+            (.., true) => (Needed::Author, None),
+            _ => (Needed::Other, None),
+        };
+        let (needed, why, _) = judge(&own, held.clone());
+        assert_eq!((needed, why), expected, "{own:?}\n{held:?}");
+        *met.entry(format!("{action:?} {needed:?} {why:?}"))
+            .or_default() += 1;
+    }
+    // どの種類でも、あり得る答えのすべてが、十分に出ている
+    assert!(
+        met.len() == 12 && met.values().all(|own| *own > 50),
+        "{met:#?}"
+    );
+}
+
+/// 時々、数字を混ぜる
+fn letter(roll: &mut impl FnMut(usize) -> usize) -> char {
+    match roll(40) {
+        0 => ['3', '４', '五'][roll(3)],
+        _ => ['あ', 'い', 'う', 'え'][roll(4)],
+    }
+}
+
+/// 影響が「大」のままにする
+fn keep_high(own: &mut Proposal, held: &mut Held) {
+    high(held);
+    own.draft.impact = Some(Impact::High);
 }

@@ -227,18 +227,32 @@ impl Ref {
         if own != theirs {
             return None;
         }
-        // 短く書いたコミットは、始まりが同じなら、同じものとみなす
-        let same = |a: &str, b: &str| match self.is_git() {
-            true => a.starts_with(b) || b.starts_with(a),
-            false => a == b,
-        };
-        let differs = version.zip(other).is_some_and(|(a, b)| !same(&a, &b));
+        let differs = version.zip(other);
+        let differs = differs.is_some_and(|(a, b)| !self.is_same_version(&a, &b));
         let how = match (&at, &to) {
             (None, _) => Match::Object,
             (_, None) => Match::Whole,
             (Some(at), Some(to)) => at.meets(to)?,
         };
         Some((how, differs))
+    }
+
+    /// 短く書いたコミットは、始まりが同じなら、同じものとみなす
+    fn is_same_version(&self, a: &str, b: &str) -> bool {
+        match self.is_git() {
+            true => a.starts_with(b) || b.starts_with(a),
+            false => a == b,
+        }
+    }
+
+    /// 箇所を除いて、版まで同じ資料を指すか。箇所だけを変えても、別の資料にはならない
+    pub fn same_source(&self, other: &Self) -> bool {
+        let ((own, version, _), (theirs, other, _)) = (self.parts(), other.parts());
+        own == theirs
+            && match (version, other) {
+                (Some(a), Some(b)) => self.is_same_version(&a, &b),
+                (a, b) => a == b,
+            }
     }
 
     /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す。KBPのものなら、

@@ -1,16 +1,21 @@
 //! 変更案の保存の試験。値の伝わり、更新番号、変化の記録、書き換えの禁止。
 
-use kbp_rules::change::{EventKind, Operation, Request};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
+use kbp_rules::decision;
+use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Proposal, Revised};
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::Reader;
+use kbp_rules::written::Basis;
 use serde_json::json;
 
-use super::change::{applied, dump, fresh, owner, request};
-use super::knowledge::{draft, evidence, made, revs, talk, to, write};
-use super::scopes::{deny, now, obj, reread};
+use super::change::{OP, applied, dump, fresh, id, owner, request};
+use super::knowledge::{draft, evidence, made, prove, revs, talk, to, write};
+use super::scopes::{deny, now, obj, reread, rows};
 use super::*;
 use crate::{ChangeError, Done, Now};
 
@@ -48,9 +53,17 @@ pub fn draft_of(
 fn change(
     store: &Store,
     operation: Operation,
-    decide: impl FnOnce(&Now, &Request) -> Result<kbp_rules::change::Outcome, ChangeError>,
+    decide: impl FnOnce(&Now, &Request) -> Result<Outcome, ChangeError>,
 ) -> Result<Done, ChangeError> {
-    let mut own = request(operation, Some(owner()));
+    judge(store, request(operation, Some(owner())), decide)
+}
+
+/// 人が、本人として行う変更
+fn judge(
+    store: &Store,
+    mut own: Request,
+    decide: impl FnOnce(&Now, &Request) -> Result<Outcome, ChangeError>,
+) -> Result<Done, ChangeError> {
     own.given.reader_arg = Some(Reader::Human);
     store.change(&own, &json!({}), |now| decide(now, &own))
 }
@@ -81,6 +94,131 @@ pub fn withdraw(store: &Store, own: Obj) -> Result<Done, ChangeError> {
         let done = proposal::withdraw(&mut fresh, asked, actors, caller, &last, why, talk());
         Ok(done?)
     })
+}
+
+/// 採用する。`next` は、改訂でだけ使われる
+pub fn accept(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
+    let asked = Request {
+        op,
+        ..request(Operation::ProposalAccept, Some(owner()))
+    };
+    judge(store, asked, |now, asked| {
+        let read = now.adoption(own.id())?;
+        let saved = read.as_ref().unwrap();
+        let expect = (own.id(), own.part().unwrap(), saved.now.rev);
+        let next = match saved.saved.own.action {
+            Action::Revise => Some(now.next_version(saved.now.target.unwrap())?),
+            _ => None,
+        };
+        let (actors, caller, read) = (&now.actors, &now.caller, read.as_ref());
+        let ids = &mut fresh;
+        let known = |own: &Basis| Ok(now.known(own)?);
+        decision::accept(
+            ids,
+            asked,
+            actors,
+            caller,
+            expect,
+            read,
+            next,
+            "一言",
+            talk(),
+            known,
+        )
+    })
+}
+
+/// 差し戻すか、却下する
+pub fn turn_down(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
+    let asked = request(Operation::ProposalReturn, Some(owner()));
+    judge(store, asked, |now, asked| {
+        let last = looked(now, own)?;
+        let (rev, why) = (last.now.as_ref().unwrap().rev, "甲の話、乙の話");
+        let (actors, caller) = (&now.actors, &now.caller);
+        let ids = &mut fresh;
+        Ok(decision::turn_down(
+            ids,
+            asked,
+            actors,
+            caller,
+            &last,
+            rev,
+            to,
+            why,
+            talk(),
+        )?)
+    })
+}
+
+/// 根拠を入れ替え、関係を足し、本文を変える改訂。採用で書く行の種類が、ほぼ全部そろう
+pub fn whole(store: &Store) -> Obj {
+    let [report, proof] = [1, 2].map(|at| obj(Kind::WmhReport, at));
+    for own in [report, proof] {
+        reread(store, 1, own, deny(&[]));
+    }
+    let [k, near] = [(); 2].map(|()| made(store, &write("元", deny(&[]), &[])));
+    applied(prove(store, k, &[evidence(proof, "古い", Proof::Case)]));
+    let held = rows(store, "SELECT id FROM evidence").remove(0);
+    let proofs = [evidence(proof, "新しい", Proof::Case)];
+    let mut own = draft_of("目印", Some(k), &[report], &proofs);
+    own.cancel = vec![(Ulid::parse(&held).unwrap(), "誤り".into())];
+    own.relations = vec![(Relation::General, near)];
+    applied(propose(store, &own, None)).items[0].obj
+}
+
+/// KBP-4、KBP-5。採用の途中のどこで強制終了しても、何も残らず、送り直せば一度だけ反映される。保存した直後なら、
+/// 最初の返事が返る
+#[test]
+fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
+    let dir = TempDir::new("accept-stop");
+    let base = super::made(&dir, "base");
+    let own = whole(&patient(&base));
+    let before = dump(&patient(&base));
+    let state = "SELECT concat_ws(' ', (SELECT max(version) FROM knowledge_versions),
+                   (SELECT count(*) FROM decisions), (SELECT count(*) FROM relations),
+                   (SELECT group_concat(rev || state) FROM proposals),
+                   (SELECT count(*) FROM evidence WHERE cancelled IS NULL),
+                   (SELECT count(*) FROM events WHERE kind = 'state'))";
+    let named = ["change:decided", "change:applied", "change:committed"].map(String::from);
+    let (next, last) = (AtomicU32::new(0), AtomicU32::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    let part = format!("change:part:{}", (at + 1).saturating_sub(named.len()));
+                    let point = named.get(at).unwrap_or(&part);
+                    let root = dir.join(point.replace(':', "-"));
+                    copy_to(&base, &root);
+                    let value = own.to_string();
+                    let mut child = Process::start(&root, Some(point), Some(("accept", &value)));
+                    let stopped = child.reaches(REACHED);
+                    child.kill();
+                    let store = patient(&root);
+                    let saved = !stopped || point == "change:committed";
+                    assert_eq!(dump(&store) == before, !saved, "{point}");
+                    let again = accept(&store, own, id(OP)).unwrap();
+                    assert_eq!(matches!(again, Done::Replayed(_)), saved, "{point}");
+                    let items = applied_or_replayed(again).items;
+                    let numbers: Vec<_> =
+                        items.iter().map(|own| (own.obj.part(), own.rev)).collect();
+                    assert_eq!(numbers, [(Some(1), Some(2)), (Some(2), Some(3))]);
+                    assert_eq!(rows(&store, state), ["2 1 1 2accepted 1 1"], "{point}");
+                    if !stopped {
+                        last.fetch_max(at as u32, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    // 知識の版、文章、根拠、関係、判断、状態、変化、値のどれを書く前でも止めた
+    assert!(last.into_inner() > 35);
+}
+
+fn applied_or_replayed(own: Done) -> crate::Reply {
+    let (Done::Applied(own) | Done::Replayed(own)) = own;
+    own
 }
 
 /// KBP-2、8〜10、39。挙げたものと前の版が厳しくなれば、変更案に伝わる。番号は操作ごとに1つだけ上がり、変化は、
@@ -170,9 +308,9 @@ fn a_version_cannot_change_the_target_of_a_proposal() {
         let conn = raw(&root);
         conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
         let put = |target: Option<Obj>| {
-            let sql = "INSERT INTO proposal_versions(id, version, target, base, works, author_kind,
+            let sql = "INSERT INTO proposal_versions(id, version, target, base, works, cited, author_kind,
                                                      author_id, op_id)
-                       SELECT id, 9, ?1, ?2, works, author_kind, author_id, op_id
+                       SELECT id, 9, ?1, ?2, works, cited, author_kind, author_id, op_id
                        FROM proposal_versions WHERE version = 1 ORDER BY id DESC LIMIT 1";
             let row = (
                 target.map(|own| own.id().to_string()),

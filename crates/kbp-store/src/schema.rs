@@ -423,6 +423,8 @@ CREATE TABLE proposal_versions(
   impact    TEXT CHECK (impact IN ('high', 'normal')),
   -- 作業の種類を、空白で区切る
   works     TEXT NOT NULL CHECK (works NOT GLOB '*[^a-z ]*'),
+  -- 本文の元のうち、書き手が挙げた件数。後ろの残りは、対象と置き換える知識
+  cited     INTEGER NOT NULL CHECK (cited >= 0),
   author_kind TEXT NOT NULL CHECK (author_kind IN ('wmh', 'name')),
   author_id TEXT NOT NULL CHECK (length(author_id) = 26),
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -503,11 +505,24 @@ CREATE TABLE decisions(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
   proposal TEXT NOT NULL,
   version  INTEGER NOT NULL,
-  result   TEXT NOT NULL CHECK (result IN ('withdrawn')),
+  result   TEXT NOT NULL CHECK (result IN ('accepted', 'returned', 'rejected', 'withdrawn')),
+  -- 判断した人が、この変更案の版を一つでも書いたか
+  by_author INTEGER NOT NULL CHECK (by_author IN (0, 1)),
+  -- 採用だけにある：要った判断、人が決める訳、変えた知識、作った版、採用の前の版
+  needed   TEXT CHECK (needed IN ('author', 'other', 'person')),
+  why      TEXT CHECK (why IN ('high_impact', 'conflict')),
+  knowledge TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  made     INTEGER,
+  before   INTEGER,
   -- 別の値を持つ文章
   reason   TEXT,
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   reason_own TEXT AS ('kbp:text/' || reason),
+  CHECK ((result = 'accepted') = (needed IS NOT NULL)),
+  CHECK ((needed IS NULL) = (knowledge IS NULL) AND (needed IS 'person') = (why IS NOT NULL)),
+  CHECK ((knowledge IS NULL) = (made IS NULL AND before IS NULL)),
+  FOREIGN KEY (knowledge, made) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (knowledge, before) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (proposal, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;

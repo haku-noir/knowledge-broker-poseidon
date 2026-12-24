@@ -7,10 +7,11 @@ use kbp_rules::actors::{ActorKind, Claim, Name};
 use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
-    Proof, Relation, add_evidence, cancel_evidence, relate, revise, set_state, unrelate,
+    Draft, Proof, Relation, add_evidence, cancel_evidence, relate, revise, set_state, unrelate,
 };
 use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
+use kbp_rules::proposal::Action;
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::setup::{NewActor, add};
@@ -25,7 +26,7 @@ use super::knowledge::{
     write,
 };
 use super::material::{given, made as made_one, put as put_source, status as opened};
-use super::proposal::{draft_of, propose, withdraw};
+use super::proposal::{accept, draft_of, propose, turn_down, withdraw};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -285,7 +286,7 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 13],
+    counts: [usize; 14],
 }
 
 /// DBの本体と、そのときの内容
@@ -1732,7 +1733,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
     }
 }
 
-/// KBP-33、34。作る、資料を登録して改訂する、変更案を書いて直し、取り下げる、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
+/// KBP-33、34。作る、資料を登録して改訂する、変更案を書き、採否を決める、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
 /// 写しのほかをすべて失う、記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
@@ -1755,27 +1756,106 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 13, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 14, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
-/// 変更案を作るか、直すか、取り下げる。挙げるのは、`own` のどれか
-fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) {
+/// 変更案を作るか、直すか、取り下げるか、採否を決める。挙げるのは、`own` のどれか。採用したら真
+fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) -> bool {
     let kinds = [Kind::Entry, Kind::Source, Kind::Proposal];
     let near = own.iter().filter(|own| kinds.contains(&own.kind()));
     let near: Vec<Obj> = near.copied().chain([obj(Kind::WmhReport, 1)]).collect();
-    let mut pick = || near[roll(near.len() as u32) as usize];
-    let (basis, proof) = (pick(), evidence(pick(), "甲の話、乙の話", Proof::Case));
-    let made = draft_of("甲の話、乙の話", None, &[basis], &[proof]);
-    let open = "SELECT id || '@' || max(version) FROM proposal_versions JOIN proposals USING (id)
-                WHERE state = 'open' GROUP BY id";
+    let mark = "甲の話、乙の話";
+    let open = "SELECT 'kbp:proposal/' || id || '@' || max(version) FROM proposal_versions
+                JOIN proposals USING (id) WHERE state = 'open' GROUP BY id";
     let open = rows(store, open);
-    let last = open.first().filter(|_| !old && roll(4) > 0);
-    let last = last.map(|own| Obj::parse(&format!("kbp:proposal/{own}")).unwrap());
-    drop(applied(match last {
-        Some(last) if roll(3) == 0 => withdraw(store, last),
-        last => propose(store, &made, last),
-    }));
+    let last = open.first().filter(|_| !old && roll(5) > 0);
+    let Some(last) = last.map(|own| Obj::parse(own).unwrap()) else {
+        let mut pick = || near[roll(near.len() as u32) as usize];
+        let (basis, proof) = (pick(), evidence(pick(), mark, Proof::Case));
+        let known = "SELECT 'kbp:knowledge/' || id || '@' || max(version) FROM knowledge
+                     JOIN knowledge_versions USING (id) WHERE state = 'current' GROUP BY id";
+        let known = rows(store, known);
+        let known = known
+            .last()
+            .filter(|_| !old)
+            .map(|own| Obj::parse(own).unwrap());
+        let target = known.filter(|_| roll(3) > 0);
+        let mut made = draft_of(mark, target, &[basis], &[proof]);
+        match target {
+            None => made.replaces.extend(known.filter(|_| roll(2) == 0)),
+            // 根拠を足すだけの変更
+            Some(_) if roll(3) == 0 => {
+                (made.action, made.draft, made.basis) = (Action::Link, Draft::default(), vec![]);
+            }
+            Some(_) => {}
+        }
+        match propose(store, &made, None) {
+            Err(ChangeError::Refused(own)) => assert_eq!(own.reason, Reason::EvidenceRepeated),
+            done => drop(applied(done)),
+        }
+        return false;
+    };
+    let new = format!(
+        "SELECT id FROM proposals WHERE id = '{}' AND action = 'new'",
+        last.id()
+    );
+    match roll(7) {
+        0 => drop(applied(withdraw(store, last))),
+        3 if !rows(store, &new).is_empty() => {
+            let made = draft_of(mark, None, &[obj(Kind::WmhReport, 1)], &[]);
+            drop(applied(propose(store, &made, Some(last))));
+        }
+        1 => drop(applied(turn_down(store, last, State::Rejected))),
+        2 => drop(applied(turn_down(store, last, State::Returned))),
+        _ => return adopted(store, last),
+    }
+    false
+}
+
+/// 採用する。作った版の値は、変更案、本文の元、元の版のどれよりも緩くない。挙げた根拠とも、変更案だけを人が緩めて
+/// いなければ、同じ
+fn adopted(store: &Store, own: Obj) -> bool {
+    let done = match accept(store, own, fresh()) {
+        // 出した後に、知識が変わったか、戻して失われた
+        Err(ChangeError::Refused(own)) => {
+            let moved = [
+                Reason::KnowledgeMoved,
+                Reason::NotCurrent,
+                Reason::RefMissing,
+            ];
+            assert!(moved.contains(&own.reason), "{own:?}");
+            return false;
+        }
+        done => applied(done),
+    };
+    let made = done.items[1].obj;
+    if done.items[1].ai.is_none() {
+        return true;
+    }
+    let values = values_of(&rows(store, VALUES));
+    let within = |a: &Obj, b: &Obj| values[a].iter().zip(&values[b]).all(|(a, b)| a <= b);
+    let sql = format!("SELECT source FROM basis WHERE item = '{made}'");
+    let sources: Vec<Obj> = rows(store, &sql)
+        .iter()
+        .map(|own| Obj::parse(own).unwrap())
+        .collect();
+    assert!(sources.contains(&own) && sources.iter().all(|own| within(&made, own)));
+    if made.part() != Some(1) {
+        // 今の版への改訂なので、元の版は、前の番号
+        assert!(sources.iter().any(|own| own.id() == made.id()));
+    }
+    let (id, version) = (own.id(), own.part().unwrap());
+    let sql =
+        format!("SELECT ref FROM proposal_evidence WHERE id = '{id}' AND version = {version}");
+    for proof in rows(store, &sql) {
+        let proof = Obj::parse(&proof).unwrap();
+        assert!(
+            within(&made, &proof) || !within(&own, &proof),
+            "{made} {proof}"
+        );
+    }
+    true
 }
 
 /// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか
@@ -1858,12 +1938,12 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
-/// 写しのほかをすべて失った、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 13] {
+/// 写しのほかをすべて失った、変更案を採用した、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 14] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(624 + round));
+    let (store, mut dice) = (patient(root), dice(636 + round));
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -1882,10 +1962,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 13],
+        counts: [0; 14],
     };
     let mut writable = true;
-    for step in 0..40 {
+    for step in 0..45 {
         let why = format!("{round}-{step}");
         let mut held = Some(super::reader(root));
         let values = values_of(&rows(&store, VALUES));
@@ -1907,7 +1987,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
             })
         };
         let late = || !rows(&store, "SELECT op_id FROM unwritten").is_empty();
-        match if step < 2 { 3 } else { roll(26) } {
+        match if step < 2 { 3 } else { roll(32) } {
             0..3 if roll(2) == 0 => {
                 // 本体が古い間は、番号も戻っているので、改訂しない
                 let all = own.iter().filter(|own| own.kind() == Kind::Source);
@@ -2098,7 +2178,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
                 truth.newest = truth.epoch;
                 truth.counts[12] += 1;
             }
-            19.. if !truth.shots.is_empty() => {
+            19..26 if !truth.shots.is_empty() => {
                 let at = roll(truth.shots.len() as u32) as usize;
                 held = None;
                 if roll(5) < 2 {
@@ -2133,8 +2213,9 @@ fn history(dir: &TempDir, round: u32) -> [usize; 13] {
             }
             // ほかに何もしない番
             _ => {
-                plan(&store, roll, &own, truth.swapped);
+                let done = plan(&store, roll, &own, truth.swapped);
                 truth.counts[11] += 1;
+                truth.counts[13] += usize::from(done);
             }
         }
         held.get_or_insert_with(|| super::reader(root));

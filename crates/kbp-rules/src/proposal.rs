@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::actors::{Actors, By, Caller};
 use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Source, State};
+use crate::decision::Decision;
 use crate::ids::Ulid;
 use crate::knowledge::{
     self, Draft, Evidence, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check, first,
@@ -89,6 +90,7 @@ pub struct Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
     pub version: u64,
+    pub rev: u64,
     pub state: State,
     pub action: Action,
     pub target: Option<Ulid>,
@@ -203,6 +205,12 @@ impl Proposal {
         let replaces = self.replaces.iter().zip(1..);
         let replaces = replaces.map(|(own, at)| (Place::Nth("replaces", at), *own));
         target.into_iter().chain(next).chain(replaces)
+    }
+
+    /// 根拠か関係を、足すか取り消すか
+    pub(crate) fn touches_parts(&self) -> bool {
+        let evidence = self.evidence.len() + self.cancel.len();
+        evidence + self.relations.len() + self.remove.len() > 0
     }
 
     fn missing(&self) -> Vec<&'static str> {
@@ -357,8 +365,7 @@ impl Proposal {
 
     /// 変わる所がないか。見ていた版が今の版でなければ、比べない
     fn is_same(&self, target: Option<&Target>) -> bool {
-        let parts = self.evidence.len() + self.cancel.len();
-        if parts + self.relations.len() + self.remove.len() > 0 {
+        if self.touches_parts() {
             return false;
         }
         match (self.action, target) {
@@ -550,7 +557,7 @@ pub fn write<E: From<Reject>>(
     })
 }
 
-fn changed(obj: Obj, source: Option<Source>) -> Change {
+pub(crate) fn changed(obj: Obj, source: Option<Source>) -> Change {
     Change::Event(Event {
         kind: EventKind::State,
         obj,
@@ -586,12 +593,14 @@ pub fn withdraw(
         (reason, changes) = (Some(id), more);
     }
     let to = State::Withdrawn;
-    changes.push(Change::Decide {
+    changes.push(Change::Decide(Decision {
         id: ids(),
         of,
         to,
         reason,
-    });
+        by_author: author,
+        adopted: None,
+    }));
     changes.push(changed(of, now.source.clone()));
     Ok(outcome(changes, of, to, false, None))
 }

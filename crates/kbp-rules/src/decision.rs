@@ -1,0 +1,531 @@
+//! 変更案の採否（`docs/detail.md` の4章「誰が決めるか」「採否の操作」）。
+
+use alloc::collections::BTreeMap;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+use crate::actors::{ActorKind, Actors, By, Caller};
+use crate::change::{Change, Field, Item, Outcome, Request, State};
+use crate::ids::Ulid;
+use crate::knowledge::{
+    self, Depth, Evidence, Impact, Knowledge, Relation, Work, Write, create, first, relate, revise,
+    set_state,
+};
+use crate::names::names;
+use crate::objects::{Kind, Obj};
+use crate::proposal::{Action, Check, Current, Proposal, Revised, Seen, Target, Version, changed};
+use crate::reason::{Place, Reason, Reject};
+use crate::refs::Ref;
+use crate::visibility::{Conversation, Scope};
+use crate::written::{Basis, written};
+
+names! {
+    /// 要る判断
+    Needed {
+        /// 作成者が、自分で決められる
+        Author = "author",
+        /// その変更案の版を、一つも書いていないエージェントか、人
+        Other = "other",
+        Person = "person",
+    }
+    /// 人が決める訳。両方に当たれば、初めの方
+    Why {
+        /// 影響が「大」の知識を弱める
+        HighImpact = "high_impact",
+        /// 新しい根拠のない、矛盾の決着
+        Conflict = "conflict",
+    }
+}
+
+/// 対象か、置き換える知識の、決める人を選ぶのに要る今の状態。読む相手によらず、全部を入れる
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub obj: Obj,
+    pub own: Target,
+    /// 相手の側から、矛盾の関係で結ばれているか
+    pub opposed: bool,
+    /// この版が、誤字の直しでできたか
+    pub slip: bool,
+}
+
+/// 変更案に関わる知識の、今の状態
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Around {
+    /// `new` のほかにある
+    pub target: Option<Held>,
+    pub replaces: Vec<Held>,
+}
+
+/// 要る判断と、人が決める訳、その元になった知識
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judgment {
+    pub needed: Needed,
+    pub why: Option<Why>,
+    pub of: Vec<Obj>,
+}
+
+/// 採否を決めるときに読むもの。`seen` には、送れないものがあることも入る
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adoption {
+    pub now: Current,
+    /// 今の版
+    pub saved: Version,
+    pub seen: Seen,
+    pub around: Around,
+}
+
+/// `decisions` の行。`reason` は、文章のID
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub id: Ulid,
+    /// 判断した版
+    pub of: Obj,
+    pub to: State,
+    pub reason: Option<Ulid>,
+    /// 判断した人が、版を一つでも書いたか
+    pub by_author: bool,
+    /// 採用だけにある
+    pub adopted: Option<Adopted>,
+}
+
+/// 採用で要った判断と、変えた知識
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adopted {
+    pub needed: Needed,
+    pub why: Option<Why>,
+    pub knowledge: Ulid,
+    /// 作った版
+    pub made: Option<u64>,
+    /// 採用の前の版。新規にはない
+    pub before: Option<u64>,
+}
+
+impl Held {
+    fn conflicts(&self) -> bool {
+        let mut own = self.own.now.relations.iter();
+        self.opposed || own.any(|own| own.1 == Relation::Conflict)
+    }
+
+    /// 影響が「大」の知識を、`own` への改訂で弱めるか
+    fn weakened_by(&self, own: &Proposal) -> bool {
+        let (old, new) = (&self.own.own, &own.draft);
+        let lost = |old: &[_], new: &[_]| old.iter().any(|own| !new.contains(own));
+        new.impact != Some(Impact::High)
+            || lost(&old.exceptions, &new.exceptions)
+            || lost(&old.topics, &new.topics)
+            || lost(&old.cues, &new.cues)
+            || narrowed(&old.works, &new.works)
+    }
+
+    /// 誤字の直しか：題、要点、本文の、合わせて20字以下の、数字に触れない変更だけ
+    fn slipped_by(&self, own: &Proposal) -> bool {
+        let basis = own.basis.iter().map(Ref::to_string).collect();
+        if self.slip || own.touches_parts() || self.own.basis != basis {
+            return false;
+        }
+        let old = &self.own.own;
+        let Ok(new) = own.draft.checked_as(true) else {
+            return false;
+        };
+        let pairs = [
+            (&old.title, &new.title),
+            (&old.summary, &new.summary),
+            (&old.body, &new.body),
+        ];
+        let sizes = pairs.map(|(old, new)| replaced(old, new));
+        let rest = Knowledge {
+            title: old.title.clone(),
+            summary: old.summary.clone(),
+            body: old.body.clone(),
+            ..new.clone()
+        };
+        let size = sizes.into_iter().sum::<Option<usize>>();
+        rest == *old && size.is_some_and(|own| own <= 20)
+    }
+}
+
+/// 種類を付けていない知見は、種類を問わずに出る
+fn narrowed(old: &[Work], new: &[Work]) -> bool {
+    match (old, new) {
+        (_, []) => false,
+        ([], _) => true,
+        _ => old.iter().any(|own| !new.contains(own)),
+    }
+}
+
+/// 同じ始まりと終わりを除いた、変わった所の字数。長い方で数える。変わった所か、その両隣の1字に、数字があれば `None`
+fn replaced(old: &str, new: &str) -> Option<usize> {
+    let [old, new]: [Vec<char>; 2] = [old, new].map(|own| own.chars().collect());
+    if old == new {
+        return Some(0);
+    }
+    let same = |(a, b): &(&char, &char)| a == b;
+    let head = old.iter().zip(&new).take_while(same).count();
+    let tails = old[head..].iter().rev().zip(new[head..].iter().rev());
+    let tail = tails.take_while(same).count();
+    let near = |own: &[char]| {
+        let end = (own.len() - tail + 1).min(own.len());
+        own[head.saturating_sub(1)..end].iter().any(is_digit)
+    };
+    let size = old.len().max(new.len()) - head - tail;
+    (!near(&old) && !near(&new)).then_some(size)
+}
+
+/// 全角、丸数字、漢数字も数字とする
+fn is_digit(own: &char) -> bool {
+    own.is_numeric() || "〇零一二三四五六七八九十百千万億兆壱弐参拾".contains(*own)
+}
+
+/// 要る判断。どれも、採用するときと見せるときの、今の状態で決める
+pub fn needed(own: &Proposal, around: &Around) -> Judgment {
+    use Action::{Link, New, Retire, Revise};
+    let target = around.target.iter();
+    let all = || target.clone().chain(&around.replaces);
+    let known = |to: &Ref| {
+        let mut all = all().flat_map(|own| &own.own.now.evidence);
+        all.any(|own| own.1.same_source(to))
+    };
+    // 写した根拠や、箇所だけを変えた根拠は、新しい根拠ではない
+    let mut proofs = own.evidence.iter();
+    let proven = proofs.any(|own| own.depth == Depth::Checked && !known(&own.to));
+
+    let weakened = all().filter(|held| {
+        let weakened = match own.action {
+            New | Retire => true,
+            Revise => held.weakened_by(own),
+            Link => false,
+        };
+        weakened && held.own.own.impact == Impact::High
+    });
+    let settled = all().filter(|held| match own.action {
+        New | Retire => held.conflicts(),
+        Revise | Link => {
+            let mut all = held.own.now.relations.iter();
+            all.any(|tie| tie.1 == Relation::Conflict && own.remove.contains(&tie.0))
+        }
+    });
+    let settled = settled.filter(|_| !proven);
+    let weakened: Vec<Obj> = weakened.map(|own| own.obj).collect();
+    let settled: Vec<Obj> = settled.map(|own| own.obj).collect();
+    for (why, of) in [(Why::HighImpact, weakened), (Why::Conflict, settled)] {
+        if !of.is_empty() {
+            let (needed, why) = (Needed::Person, Some(why));
+            return Judgment { needed, why, of };
+        }
+    }
+    let changed = own.cancel.len() + own.relations.len() + own.remove.len() > 0;
+    let slipped = target.clone().any(|held| held.slipped_by(own));
+    Judgment {
+        needed: match own.action {
+            Link if !changed => Needed::Author,
+            Revise if slipped => Needed::Author,
+            _ => Needed::Other,
+        },
+        why: None,
+        of: Vec::new(),
+    }
+}
+
+/// `refs` の、どれも読む相手に送れると確かめた後に断る
+fn refused(reason: Reason, refs: Vec<Obj>) -> Reject {
+    Reject {
+        refs,
+        readable: true,
+        ..reason.into()
+    }
+}
+
+/// 判断できる変更案と、判断する人が書いた版があるか。送れるか、見ていた版と更新番号か、状態、決めてよい人か、の順に
+/// 見る
+fn judged<'a>(
+    actors: &Actors,
+    caller: &Caller,
+    last: &'a Revised,
+    expect: u64,
+    to: State,
+) -> Result<(Obj, &'a Current, bool), Reject> {
+    let now = last.now.as_ref().ok_or(Reason::NoProposal)?;
+    let of = Obj::new(Kind::Proposal, last.id, Some(now.version)).ok_or(Reason::NoProposal)?;
+    let of_it = || Vec::from([of]);
+    if !now.readable {
+        let refs = of_it();
+        return Err(Reject {
+            refs,
+            ..Reason::RefWithheld.into()
+        });
+    }
+    let reason = match now.state {
+        _ if (now.version, now.rev) != (last.seen, expect) => Some(Reason::ProposalChanged),
+        State::Open => None,
+        State::Returned if to == State::Rejected => None,
+        State::Returned => Some(Reason::ProposalReturned),
+        _ => Some(Reason::ProposalFinished),
+    };
+    let own = |by: &By| actors.same_person(*by, caller.by);
+    let by_author = now.authors.iter().any(own);
+    let person = |by: &By| {
+        let own = actors.all.get(&by.id());
+        own.is_some_and(|own| own.kind == ActorKind::Person)
+    };
+    let reason = reason.or(match caller.kind {
+        ActorKind::Automation => Some(Reason::AutomationJudges),
+        ActorKind::Person if !caller.is_person_itself() => Some(Reason::JudgeAsPerson),
+        ActorKind::Person => None,
+        ActorKind::Agent if by_author && to != State::Accepted => Some(Reason::OwnJudged),
+        ActorKind::Agent if to == State::Rejected && now.authors.iter().any(person) => {
+            Some(Reason::PersonsProposal)
+        }
+        ActorKind::Agent => None,
+    });
+    match reason {
+        Some(reason) => Err(refused(reason, of_it())),
+        None => Ok((of, now, by_author)),
+    }
+}
+
+/// 一言か理由の文章。書かれていなければ `None`。会話の値のファイルが要るのは、書くときだけ
+fn told(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    field: Field,
+    body: &str,
+    conversation: Option<Conversation>,
+) -> Result<(Option<Ulid>, Vec<Change>), Reject> {
+    if body.trim().is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+    let (checked, place) = (request.secret_checked, Place::Item(field));
+    let (id, changes) = knowledge::reason(ids, checked, place, body, conversation)?;
+    Ok((Some(id), changes))
+}
+
+fn item(obj: Obj, state: State) -> Item {
+    Item {
+        obj,
+        state: Some(state),
+        rev: Some(1),
+        made: false,
+        ai: None,
+    }
+}
+
+/// 差し戻すか、却下する。`expect` は、見ていた更新番号
+#[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
+pub fn turn_down(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    actors: &Actors,
+    caller: &Caller,
+    last: &Revised,
+    expect: u64,
+    to: State,
+    why: &str,
+    conversation: Option<Conversation>,
+) -> Result<Outcome, Reject> {
+    let (of, now, by_author) = judged(actors, caller, last, expect, to)?;
+    let (reason, mut changes) = told(ids, request, Field::Reason, why, conversation)?;
+    if reason.is_none() {
+        let missing = ["reason"].into();
+        let own = Reason::Lacking.into();
+        return Err(Reject { missing, ..own });
+    }
+    let id = ids();
+    changes.push(Change::Decide(Decision {
+        id,
+        of,
+        to,
+        reason,
+        by_author,
+        adopted: None,
+    }));
+    changes.push(changed(of, now.source.clone()));
+    Ok(Outcome {
+        changes,
+        items: [item(of, to)].into(),
+        ..Outcome::default()
+    })
+}
+
+impl Adoption {
+    /// 採用した後に外れる検査。保存のときは通っていたので、根拠、関係、版の食い違いは、知識が変わったため。
+    /// 鍵の形の文字列は、書き手が、保存するときに確かめている
+    fn examined(&self) -> Result<(), Reject> {
+        let failed = self.saved.own.examine(true, &self.seen).into_iter().next();
+        let Some((check, own)) = failed else {
+            return Ok(());
+        };
+        use Reason::*;
+        let moved = match own.reason {
+            KnowledgeChanged | NoEvidence | EvidenceRepeated | NoRelation | BadRelation => true,
+            _ => check == Check::Cycle,
+        };
+        let newest = |own: Obj| {
+            let version = self.seen.newest.get(&own.id()).map(|own| own.0);
+            Obj::new(Kind::Knowledge, own.id(), version).unwrap_or(own)
+        };
+        let target = self.saved.own.target;
+        let target = target.filter(|_| moved && own.refs.is_empty());
+        let refs = own.refs.iter().copied().chain(target);
+        let refs = refs.map(newest).collect();
+        let place = own.place;
+        Err(Reject {
+            place,
+            missing: own.missing,
+            ..refused(if moved { KnowledgeMoved } else { own.reason }, refs)
+        })
+    }
+}
+
+/// 採用する。`next` は、作る版の番号。`known` は、元の今の値
+#[allow(clippy::too_many_arguments, reason = "どれも、呼ぶ側が別々に読む")]
+pub fn accept<E: From<Reject>>(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    actors: &Actors,
+    caller: &Caller,
+    (id, seen, expect): (Ulid, u64, u64),
+    read: Option<&Adoption>,
+    next: Option<u64>,
+    note: &str,
+    conversation: Option<Conversation>,
+    known: impl FnMut(&Basis) -> Result<BTreeMap<Obj, Scope>, E>,
+) -> Result<Outcome, E> {
+    let read = read.ok_or(Reject::from(Reason::NoProposal))?;
+    let now = Some(read.now.clone());
+    let last = Revised { id, seen, now };
+    // 挙げたものに送れないものがあれば、中身を比べた答えを、何も返さない（KBP-11）
+    let mut closed = read.seen.closed.iter();
+    if read.now.readable && closed.any(|own| own.1 == Reason::RefWithheld) {
+        return Err(Reject::from(Reason::RefWithheld).into());
+    }
+    let to = State::Accepted;
+    let (of, now, by_author) = judged(actors, caller, &last, expect, to)?;
+    let own = &read.saved.own;
+    let judgment = needed(own, &read.around);
+    if caller.kind == ActorKind::Agent {
+        match (judgment.needed, judgment.why) {
+            (Needed::Other | Needed::Person, _) if by_author => {
+                return Err(refused(Reason::OwnProposal, [of].into()).into());
+            }
+            (Needed::Person, Some(Why::Conflict)) => {
+                return Err(refused(Reason::ConflictNeedsPerson, judgment.of).into());
+            }
+            (Needed::Person, _) => {
+                return Err(refused(Reason::ImpactNeedsPerson, judgment.of).into());
+            }
+            _ => {}
+        }
+    }
+    read.examined()?;
+
+    let (reason, mut changes) = told(ids, request, Field::Note, note, conversation)?;
+    let mut items = Vec::from([item(of, to)]);
+    let (knowledge, made) = adopt(ids, request, read, of, next)?;
+    changes.extend(knowledge);
+    let before = own.target.and_then(|own| own.part());
+    let target = made
+        .or(own.target)
+        .ok_or(Reject::from(Reason::NoKnowledge))?;
+    let state = match (own.action, &read.around.target) {
+        (Action::Retire, _) => State::Retired,
+        (Action::Link, Some(held)) => held.own.now.state,
+        _ => State::Current,
+    };
+    // 値は、案の版と、元の版と、本文の元から決まる。採用する人の会話の値は、書いた一言にだけ付く
+    let new = changes.iter().find_map(|own| match own {
+        Change::Create(new) if new.keys().next().copied() == made => Some(new),
+        _ => None,
+    });
+    let value = new.map(|own| written(own, known)).transpose()?;
+    let value = value.and_then(|mut own| own.remove(&target));
+    items.push(Item {
+        made: own.action == Action::New,
+        ai: value.map(|own| own.value.ai),
+        ..item(target, state)
+    });
+    let replaced = own.replaces.iter();
+    items.extend(replaced.map(|own| item(*own, State::Superseded)));
+    let id = ids();
+    changes.push(Change::Decide(Decision {
+        id,
+        of,
+        to,
+        reason,
+        by_author,
+        adopted: Some(Adopted {
+            needed: judgment.needed,
+            why: judgment.why,
+            knowledge: target.id(),
+            made: made.and_then(|own| own.part()),
+            before,
+        }),
+    }));
+    changes.push(changed(of, now.source.clone()));
+    Ok(Outcome {
+        changes,
+        items,
+        ..Outcome::default()
+    })
+}
+
+/// 知識に当てる変更と、作った版。根拠は、案のIDと文章をそのまま引き継ぐ
+fn adopt(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    read: &Adoption,
+    of: Obj,
+    next: Option<u64>,
+) -> Result<(Vec<Change>, Option<Obj>), Reject> {
+    let (own, saved) = (&read.saved.own, &read.saved);
+    // 書き手が、保存するときに確かめている
+    let checked = Request {
+        secret_checked: true,
+        ..request.clone()
+    };
+    let write = Write {
+        draft: own.draft.clone(),
+        basis: own.basis.clone(),
+        also: Ref::parse(&of.to_string()).into_iter().collect(),
+        own: first(),
+        author: saved.author,
+    };
+    let talk = Some(Conversation::NoFile);
+    let target = own.target.map(|own| (own.id(), own.part()));
+    let (made, mut changes) = match (own.action, target, next) {
+        (Action::New, ..) => create(ids, &checked, &write, talk)?,
+        (Action::Revise, Some((id, Some(from))), Some(next)) => {
+            revise(ids, &checked, (id, next, from), &write, talk)?
+        }
+        (_, Some(_), _) => (of, Vec::new()),
+        _ => return Err(Reason::NoKnowledge.into()),
+    };
+    let made = (made != of).then_some(made);
+    let Some(to) = made.or(own.target) else {
+        return Err(Reason::NoKnowledge.into());
+    };
+    // 取り消してから足す。同じ参照と役割のものを、入れ替えられる
+    let cancel = saved.cancel.iter();
+    changes.extend(cancel.map(|(id, reason)| Change::CancelEvidence {
+        id: *id,
+        reason: *reason,
+    }));
+    changes.extend(own.remove.iter().map(|own| Change::Unrelate(*own)));
+    changes.extend(saved.evidence.iter().map(|own| {
+        Change::Evidence(Evidence {
+            knowledge: to.id(),
+            ..own.clone()
+        })
+    }));
+    changes.extend(relate(ids, to, None, &own.relations)?);
+    let replaces = own.replaces.iter().map(|own| (Relation::Supersedes, *own));
+    changes.extend(relate(ids, to, None, &replaces.collect::<Vec<_>>())?);
+    for old in &own.replaces {
+        changes.extend(set_state(old.id(), State::Superseded, Some(to.id()))?);
+    }
+    if own.action == Action::Retire {
+        let next = own.replaced_by.map(|own| own.id());
+        changes.extend(set_state(to.id(), State::Retired, next)?);
+    }
+    Ok((changes, made))
+}

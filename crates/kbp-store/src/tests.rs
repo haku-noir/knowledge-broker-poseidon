@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::backup::Local;
 use kbp_rules::ids::Time;
+use kbp_rules::objects::Obj;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
@@ -157,6 +158,13 @@ fn child_process() {
             "{:?}",
             export::write_to(&patient(root), change::id(change::OP), Path::new(&value))
         ),
+        "accept" => {
+            let own = Obj::parse(&value).unwrap();
+            println!(
+                "{:?}",
+                proposal::accept(&patient(root), own, change::id(change::OP))
+            );
+        }
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),
     }
