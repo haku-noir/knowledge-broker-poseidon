@@ -15,12 +15,12 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, likeness};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{OptionalExtension, Row, Transaction};
 
 use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
-use crate::{Reply, Store, StoreError, knowledge, material, proposal, scopes};
+use crate::{Apart, Reply, Store, StoreError, entry, knowledge, material, proposal, scopes};
 
 /// 一つの対象を読んだ結果
 pub enum Found<T> {
@@ -65,6 +65,11 @@ pub struct Entry {
     /// 更新番号が最後に上がった日時
     pub changed: Time,
     pub rev: u64,
+    pub state: State,
+    /// 初めに採用した、使った変更案の版
+    pub used_in: Option<Shown>,
+    /// 今、不要であるなら、その理由
+    pub dropped: Apart,
 }
 
 /// 資料の、一つの版
@@ -159,14 +164,6 @@ pub struct Linked {
 pub struct View<'a> {
     pub(crate) tx: &'a Transaction<'a>,
     pub(crate) reader: &'a Reader,
-}
-
-pub(crate) fn entry_body(conn: &Connection, own: Ulid) -> Result<String, StoreError> {
-    let mut found = conn.prepare_cached("SELECT body FROM entries WHERE id = ?1")?;
-    words(
-        conn,
-        found.query_row([own.to_string()], |row| Ok(id(row, 0)))??,
-    )
 }
 
 impl Store {
@@ -271,27 +268,50 @@ impl View<'_> {
 
     pub fn entry(&self, own: Ulid) -> Result<Found<Entry>, StoreError> {
         let obj = Obj::entry(own);
-        self.pass(obj, |value| {
-            let sql = "SELECT body, rev, made.by_kind, made.by_id, made.at, last.at FROM entries
-                 JOIN operations AS made USING (op_id)
-                 JOIN operations AS last ON last.op_id = changed WHERE id = ?1";
-            let read = |row: &Row| {
-                let by = read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?;
-                Ok(Entry {
-                    value,
-                    body: words(self.tx, id(row, 0)?)?,
-                    refs: self.refs(obj, Role::Cited)?,
-                    source: self.refs(obj, Role::Source)?.pop(),
-                    by,
-                    at: Time(unsigned(row, 4)?),
-                    changed: Time(unsigned(row, 5)?),
-                    rev: row.get(1)?,
-                })
-            };
-            let mut found = self.tx.prepare_cached(sql)?;
-            let found = found.query_row([own.to_string()], |row| Ok(read(row)));
-            found.optional()?.ok_or_else(broken)?
+        self.pass(obj, |value| self.whole_entry(obj, value))
+    }
+
+    /// 投入を、新しい順に。送れない件数は、[`Self::sources`] と同じに、いつも全部を数える
+    pub fn entries(
+        &self,
+        state: State,
+        after: Option<Ulid>,
+        limit: usize,
+    ) -> Result<Page<(Obj, Entry)>, StoreError> {
+        let sql = format!(
+            "SELECT 'kbp:entry/' || id, {} FROM entries ORDER BY id DESC",
+            entry::STATE
+        );
+        let asked = |row: &Row| Ok(row.get::<_, String>(1)? == state.name());
+        self.page(&sql, asked, after, limit, |obj, value| {
+            Ok((obj, self.whole_entry(obj, value)?))
         })
+    }
+
+    fn whole_entry(&self, obj: Obj, value: Scope) -> Result<Entry, StoreError> {
+        let (state, used_in, reason) = entry::results(self.tx, obj.id())?;
+        let sql = "SELECT body, rev, made.by_kind, made.by_id, made.at, last.at FROM entries
+             JOIN operations AS made USING (op_id)
+             JOIN operations AS last ON last.op_id = changed WHERE id = ?1";
+        let read = |row: &Row| {
+            let by = read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?;
+            Ok(Entry {
+                value,
+                body: words(self.tx, id(row, 0)?)?,
+                refs: self.refs(obj, Role::Cited)?,
+                source: self.refs(obj, Role::Source)?.pop(),
+                by,
+                at: Time(unsigned(row, 4)?),
+                changed: Time(unsigned(row, 5)?),
+                rev: row.get(1)?,
+                state,
+                used_in: used_in.map(|own| self.reference(&own)).transpose()?,
+                dropped: self.apart(reason)?,
+            })
+        };
+        let mut found = self.tx.prepare_cached(sql)?;
+        let found = found.query_row([obj.id().to_string()], |row| Ok(read(row)));
+        found.optional()?.ok_or_else(broken)?
     }
 
     /// 資料。`version` を省けば、今の版
@@ -477,8 +497,16 @@ impl View<'_> {
         Ok(Shown(if sent { own } else { own.without_words() }))
     }
 
-    /// 厳しくしたことの知らせに付ける、元の参照を入れる
+    /// 返事を、読む相手に合わせる。厳しくしたことの知らせに付ける、元の参照を入れ、採用で使用済みになった投入のうち、
+    /// 送れないものを件数にする
     pub(crate) fn cite(&self, reply: &mut Reply) -> Result<(), StoreError> {
+        for own in std::mem::take(&mut reply.items) {
+            let used = own.state == Some(State::Used);
+            match used && !matches!(self.pass(own.obj, |_| Ok(()))?, Found::Shown(())) {
+                true => reply.withheld += 1,
+                false => reply.items.push(own),
+            }
+        }
         if let (Some(item), false) = (reply.items.first(), reply.stricter.is_empty()) {
             let all = self.refs(item.obj, Role::Basis)?;
             let of = |own: &Stricter| own.basis.and_then(|at| all.get(at).cloned());
@@ -561,8 +589,9 @@ impl View<'_> {
                         (title, whole.state, Some(own.impact))
                     }
                     _ => {
-                        let body = entry_body(self.tx, obj.id())?;
-                        (title(&body), State::Unhandled, None)
+                        let body = entry::body(self.tx, obj.id())?;
+                        let state = entry::state(self.tx, obj.id())?.ok_or_else(broken)?;
+                        (title(&body), state, None)
                     }
                 };
                 let excerpt = excerpt.and_then(|id| Some((Obj::new(Kind::Text, id, None)?, id)));

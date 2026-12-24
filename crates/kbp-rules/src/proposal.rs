@@ -212,6 +212,13 @@ impl Proposal {
             .chain(evidence.map(|(own, at)| (Place::Part(Field::Reference, at), &own.to)))
     }
 
+    /// 本文の元か根拠に挙げた投入
+    pub fn entries(&self) -> BTreeSet<Ulid> {
+        let all = self.cited().filter_map(|own| own.1.object());
+        let all = all.filter(|own| own.0 == crate::refs::Target::KbpEntry);
+        all.map(|own| own.1).collect()
+    }
+
     /// 照らすか写すのに要る、引用と抜粋の指す先
     pub fn quoted(&self) -> Vec<Ref> {
         let quotes = quotes(&self.draft.body).into_iter().flatten();

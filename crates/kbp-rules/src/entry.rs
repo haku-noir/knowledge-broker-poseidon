@@ -5,7 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::change::{Change, Field, Item, NewText, Outcome, Request, State};
+use crate::decision::item;
 use crate::ids::Ulid;
+use crate::knowledge;
 use crate::objects::Obj;
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role, Worded};
@@ -152,5 +154,65 @@ fn text(own: &Worded, obj: Obj, field: Field) -> Change {
         obj,
         field,
         body: own.body.clone(),
+    })
+}
+
+/// 投入を片付けた訳。使ったなら採用の判断、不要なら理由の文章の、ID
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handled {
+    Used(Ulid),
+    Dropped(Ulid),
+}
+
+/// 使わないことにした投入を、不要にする。`all` は、投入ごとの、今の状態と、操作する人に送れるか。投入がなければ `None`
+pub fn drop(
+    ids: &mut dyn FnMut() -> Ulid,
+    request: &Request,
+    all: &[(Ulid, Option<(State, bool)>)],
+    why: &str,
+    conversation: Option<Conversation>,
+) -> Result<Outcome, Reject> {
+    // 送れるかを、先に見る
+    let wrong = |own: &Option<(State, bool)>| match own {
+        Some((_, false)) => Some(Reason::RefWithheld),
+        None => Some(Reason::RefMissing),
+        Some((state, _)) if *state != State::Unhandled => Some(Reason::EntryHandled),
+        _ => None,
+    };
+    for reason in [
+        Reason::RefWithheld,
+        Reason::RefMissing,
+        Reason::EntryHandled,
+    ] {
+        let refs = all.iter().filter(|own| wrong(&own.1) == Some(reason));
+        let refs: Vec<Obj> = refs.map(|own| Obj::entry(own.0)).collect();
+        if !refs.is_empty() {
+            return Err(Reject {
+                refs,
+                readable: reason == Reason::EntryHandled,
+                ..reason.into()
+            });
+        }
+    }
+    if why.trim().is_empty() {
+        return Err(Reject {
+            missing: ["reason"].into(),
+            ..Reason::Lacking.into()
+        });
+    }
+    let conversation = conversation.ok_or(Reason::ConversationUnreadable)?;
+    let (checked, place) = (request.secret_checked, Place::Item(Field::Reason));
+    let (reason, mut changes) = knowledge::reason(ids, checked, place, why, conversation)?;
+    changes.extend(all.iter().map(|own| Change::Handle {
+        entry: own.0,
+        how: Handled::Dropped(reason),
+    }));
+    let items = all
+        .iter()
+        .map(|own| item(Obj::entry(own.0), State::Dropped));
+    Ok(Outcome {
+        changes,
+        items: items.collect(),
+        ..Outcome::default()
     })
 }

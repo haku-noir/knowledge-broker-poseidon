@@ -87,19 +87,28 @@ pub fn read(
 }
 
 /// 送れない文章を伏せて、項目の名前を残す
-struct Hiding {
+pub struct Hiding {
     /// 変更案の値に、返した文章の値を合わせたもの
-    ai: Ai,
+    pub ai: Ai,
     /// 会話の値のファイルがないか。変更案を元に挙げるだけでは、文章の不可を引き継げないので、変更案より
     /// 厳しいものを伏せる
     bare: bool,
-    hidden: Vec<String>,
+    pub hidden: Vec<String>,
     /// 返した根拠の、指す先と値
     told: Vec<(String, Ai)>,
 }
 
 impl Hiding {
-    fn text(&mut self, name: String, own: &Apart) -> Value {
+    pub fn new(ai: &Ai, bare: bool) -> Self {
+        Self {
+            ai: ai.clone(),
+            bare,
+            hidden: Vec::new(),
+            told: Vec::new(),
+        }
+    }
+
+    pub fn text(&mut self, name: String, own: &Apart) -> Value {
         match own {
             None => return Value::Null,
             Some(Some((body, ai))) => {
@@ -118,12 +127,8 @@ impl Hiding {
 
 fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
     let masked = ["needed", "why"].into_iter().filter(|_| own.masked);
-    let mut hiding = Hiding {
-        ai: own.head.value.ai.clone(),
-        bare,
-        hidden: masked.map(Into::into).collect(),
-        told: Vec::new(),
-    };
+    let mut hiding = Hiding::new(&own.head.value.ai, bare);
+    hiding.hidden.extend(masked.map(String::from));
     let mut evidence = Vec::new();
     for (at, own) in own.evidence.iter().enumerate() {
         hiding.told.push((own.to.to_string(), own.ai.clone()));

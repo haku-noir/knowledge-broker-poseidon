@@ -179,7 +179,8 @@ pub fn whole(store: &Store) -> Obj {
     applied(prove(store, k, &[evidence(proof, "古い", Proof::Case)]));
     let held = rows(store, "SELECT id FROM evidence").remove(0);
     let proofs = [evidence(proof, "新しい", Proof::Case)];
-    let mut own = draft_of("目印", Some(k), &[report], &proofs);
+    let entry = applied(super::entry::put_on(store, &[to(report)])).items[0].obj;
+    let mut own = draft_of("目印", Some(k), &[report, entry], &proofs);
     own.cancel = vec![(Ulid::parse(&held).unwrap(), "誤り".into())];
     own.relations = vec![(Relation::General, near)];
     applied(propose(store, &own, None)).items[0].obj
@@ -192,8 +193,14 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
     let dir = TempDir::new("accept-stop");
     let base = super::made(&dir, "base");
     let own = whole(&patient(&base));
-    // 知識の版、文章、根拠、関係、判断、状態、変化、値のどれを書く前でも止めた
-    let last = stopped_anywhere(&dir, &base, ("accept", own), accept, "2 1 1 2accepted 1 1");
+    // 知識の版、文章、根拠、関係、判断、投入の片付け、状態、変化、値のどれを書く前でも止めた
+    let last = stopped_anywhere(
+        &dir,
+        &base,
+        ("accept", own),
+        accept,
+        "2 1 1 2accepted 1 1 2",
+    );
     assert!(last > 35);
 }
 
@@ -222,7 +229,8 @@ fn stopped_anywhere(
                    (SELECT count(*) FROM decisions), (SELECT count(*) FROM relations),
                    (SELECT group_concat(rev || state) FROM proposals),
                    (SELECT count(*) FROM evidence WHERE cancelled IS NULL),
-                   (SELECT count(*) FROM events WHERE kind = 'state'))";
+                   (SELECT count(*) FROM events WHERE kind = 'state'),
+                   (SELECT group_concat(rev) FROM entries))";
     let named = ["change:decided", "change:applied", "change:committed"].map(String::from);
     let (next, last) = (AtomicU32::new(0), AtomicU32::new(0));
     std::thread::scope(|scope| {
@@ -245,7 +253,7 @@ fn stopped_anywhere(
                     assert_eq!(matches!(again, Done::Replayed(_)), saved, "{point}");
                     let items = applied_or_replayed(again).items;
                     let first = items[0].rev.unwrap();
-                    assert!(expected.contains(&format!(" {first}accepted")) && items.len() == 2);
+                    assert!(expected.contains(&format!(" {first}accepted")) && items.len() > 1);
                     let made = expected.starts_with(&items[1].obj.part().unwrap().to_string());
                     assert!(made && items[1].rev > Some(1));
                     assert_eq!(rows(&store, state), [expected], "{point}");

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input;
-use crate::ops::plan::{self, Whole};
+use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, actor, ai_json, by_ref};
@@ -20,7 +20,7 @@ use crate::value_file::{ValueFile, limited};
 /// 開く参照の、引数の呼び名
 pub const REFS: &str = "refs";
 /// 一度に受ける参照の数
-const MOST: usize = 50;
+pub const MOST: usize = 50;
 
 enum Answer {
     Open(Box<Open>),
@@ -103,7 +103,10 @@ fn answer(
             id,
             version: None,
             ..
-        } => answered(view.entry(*id)?.map(|own| entry(given, &own, whole))),
+        } => {
+            let bare = file.is_missing();
+            answered(view.entry(*id)?.map(|own| entry(given, &own, whole, bare)))
+        }
         Ref::Object {
             kind: Target::KbpSource,
             id,
@@ -212,11 +215,13 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     })
 }
 
-fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
+/// `bare` は、会話の値のファイルがないか
+fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
+    let mut hiding = Hiding::new(&own.value.ai, bare);
     let at = rfc3339(own.at);
     let mut item = json!({
         "ref": given, "status": "ok", "title": title(&own.body), "summary": null,
-        "state": "unhandled", "version": null, "current_version": null, "changed": false,
+        "state": own.state.name(), "version": null, "current_version": null, "changed": false,
         "rev": own.rev, "replaced_by": null, "updated_at": rfc3339(own.changed), "ai": ai_json(&own.value.ai),
         "external": own.value.external.name(),
     });
@@ -225,11 +230,15 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>) -> Open {
         item["detail"] = json!({
             "body": own.body, "refs": own.refs.iter().map(Shown::to_string).collect::<Vec<_>>(),
             "source": own.source.as_ref().map(Shown::to_string), "created_by": by, "created_at": at,
-            "used_in": null, "dropped_reason": null,
+            "used_in": own.used_in.as_ref().map(Shown::to_string),
+            "dropped_reason": hiding.text("dropped_reason".into(), &own.dropped),
         });
+        if !hiding.hidden.is_empty() {
+            item["detail"]["hidden"] = hiding.hidden.into();
+        }
     }
     Open {
-        ai: own.value.ai.clone(),
+        ai: hiding.ai,
         told: given.into(),
         item,
         plan: None,

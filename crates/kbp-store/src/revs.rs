@@ -89,15 +89,17 @@ impl Revised {
                 self.changed(obj.kind(), obj.id());
                 continue;
             }
-            let sql = "SELECT knowledge, NULL FROM evidence
+            let sql = "SELECT knowledge, NULL, NULL FROM evidence
                          WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-                       UNION SELECT NULL, id FROM proposal_evidence
+                       UNION SELECT NULL, id, NULL FROM proposal_evidence
                          WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-                       UNION SELECT NULL, proposal FROM decisions WHERE reason = ?1";
+                       UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1
+                       UNION SELECT NULL, NULL, entry FROM entry_results WHERE reason = ?1";
             let mut found = tx.prepare_cached(sql)?;
             let mut rows = found.query([obj.id().to_string()])?;
             while let Some(row) = rows.next()? {
-                for (at, kind) in [(0, Kind::Knowledge), (1, Kind::Proposal)] {
+                let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Entry];
+                for (at, kind) in kinds.into_iter().enumerate() {
                     self.changed
                         .extend(id_or_none(row, at)?.map(|id| (kind, id)));
                 }

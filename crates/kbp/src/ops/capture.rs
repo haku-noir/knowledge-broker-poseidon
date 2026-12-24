@@ -1,16 +1,23 @@
-//! 投入。
+//! 投入と、その片付け。
 
+use std::collections::BTreeSet;
+
+use kbp_rules::change::State;
 use kbp_rules::entry::{self, Capture};
-use kbp_rules::refs::Ref;
+use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
-use serde_json::Value;
+use kbp_store::{ChangeError, StoreError};
+use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input::{self, Fields};
+use crate::ops::page;
+use crate::ops::read::MOST;
 use crate::ops::written::written;
+use crate::proposal_file::tidy;
 use crate::refusal::Refusal;
-use crate::reply::Reply;
-use crate::stamp::NewIds;
+use crate::reply::{Reply, ai_json};
+use crate::stamp::{NewIds, rfc3339};
 use crate::value_file::ValueFile;
 
 pub fn capture(call: &Call) -> Result<Reply, Refusal> {
@@ -51,4 +58,67 @@ fn refs(fields: &mut Fields, name: &'static str) -> Result<Vec<Ref>, Refusal> {
     };
     let all: Vec<String> = fields.read(name, texts)?.unwrap_or_default();
     input::refs(name, &all)
+}
+
+/// 片付ける投入の、引数の呼び名
+pub const ENTRIES: &str = "entries";
+
+/// 使わないことにした投入を、不要にする
+pub fn drop(call: &Call) -> Result<Reply, Refusal> {
+    let mut all = BTreeSet::new();
+    for own in input::refs("引数", &call.args.values(ENTRIES))? {
+        match own {
+            Ref::Object {
+                kind: Target::KbpEntry,
+                id,
+                version: None,
+                spot: None,
+            } => all.insert(id),
+            _ => return Err(Refusal::invalid("投入は、kbp:entry/<ID> で指す")),
+        };
+    }
+    if all.len() > MOST {
+        return Err(Refusal::invalid("投入は、一度に50件まで"));
+    }
+    let mut fields = call.fields()?;
+    let names: Vec<String> = all.iter().map(ToString::to_string).collect();
+    let input = json!({"entries": names, "to": fields.value()});
+    let reason = tidy(&fields.text("reason")?.unwrap_or_default());
+    fields.finish()?;
+    let store = call.store()?;
+    let request = call.request(Some(&store.actors()?))?;
+    let mut ids = NewIds::new(request.at)?;
+    let done = store.change(&request, &input, |now| -> Result<_, ChangeError> {
+        let talk = ValueFile::read(&now.caller.named.reader).conversation;
+        let all = all.iter().map(|id| Ok((*id, now.entry(*id)?)));
+        let all = all.collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(entry::drop(
+            &mut || ids.next(),
+            &request,
+            &all,
+            &reason,
+            talk,
+        )?)
+    })?;
+    Ok(written(done, |_, _, _| false))
+}
+
+/// 投入の一覧。省けば、未処理のもの
+pub fn list(call: &Call) -> Result<Reply, Refusal> {
+    let of = |own: &str| {
+        let all = [State::Unhandled, State::Used, State::Dropped];
+        all.into_iter().find(|state| state.name() == own)
+    };
+    let state = call.args.read("state", of)?.unwrap_or(State::Unhandled);
+    page::list(
+        call,
+        |view, after, limit| view.entries(state, after, limit),
+        |(obj, own)| {
+            let item = json!({
+                "ref": obj.to_string(), "title": entry::title(&own.body), "state": own.state.name(),
+                "rev": own.rev, "created_at": rfc3339(own.at), "ai": ai_json(&own.value.ai),
+            });
+            (*obj, &own.value.ai, item)
+        },
+    )
 }

@@ -33,6 +33,8 @@ pub struct Reply {
     pub stricter: Vec<Stricter>,
     /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
     pub cited: Vec<Option<Shown>>,
+    /// 読む相手に送れないので、`items` から省いた投入の件数。残さない
+    pub withheld: usize,
     /// `init` が、`cosmos.toml` にしたこと
     pub settings: Option<CosmosFile>,
     /// 今回、知らせること。残さないので、再送では、その時のものになる
@@ -278,9 +280,8 @@ pub(crate) fn apply(
     let mut reply = Reply {
         items: outcome.items,
         stricter: outcome.stricter,
-        cited: Vec::new(),
         settings,
-        warnings: Vec::new(),
+        ..Reply::default()
     };
     let entry = Entry {
         op: request.op,
@@ -307,6 +308,12 @@ pub(crate) fn apply(
                 revised.made(Kind::Entry, *id);
                 let sql = "INSERT INTO entries(id, body, op_id, changed) VALUES (?1, ?2, ?3, ?3)";
                 write(tx, sql, (id.to_string(), body.to_string(), &op))
+            }
+            Change::Handle { entry, how } => {
+                if crate::entry::handle(tx, *entry, *how, &op)? {
+                    revised.changed(Kind::Entry, *entry);
+                }
+                Ok(())
             }
             Change::Knowledge { obj, own, author } => {
                 match obj.part() {
@@ -601,9 +608,8 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
     Some(Reply {
         items: items.collect::<Option<_>>()?,
         stricter: all.map(stricter).collect::<Option<_>>()?,
-        cited: Vec::new(),
         settings: optional(&value["settings"], settings)?,
-        warnings: Vec::new(),
+        ..Reply::default()
     })
 }
 

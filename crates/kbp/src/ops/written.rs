@@ -37,6 +37,7 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
     });
     Reply {
         warnings: told,
+        withheld: done.withheld,
         ..Reply::new(json!({"items": items.collect::<Vec<_>>()}))
     }
 }

@@ -111,6 +111,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         // 名前を付けずに渡す対象
         "revised" => ("参照@今の版", ""),
         "proposal" => ("変更案", ""),
+        "entries" => ("投入", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通
         "json" => ("", "標準出力に、JSONを一つだけ返す"),

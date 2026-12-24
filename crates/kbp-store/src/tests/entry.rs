@@ -1,7 +1,7 @@
 //! 投入と、対象が使った参照の保存の試験。
 
 use kbp_rules::change::{Operation, Outcome, Request};
-use kbp_rules::entry::{Capture, capture};
+use kbp_rules::entry::{self, Capture, capture};
 use kbp_rules::ids::Ulid;
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::{Conversation, External, Reader, Scope};
@@ -51,7 +51,7 @@ pub fn put_on(store: &Store, basis: &[Ref]) -> Result<Done, ChangeError> {
         ..request(Operation::Capture, Some(owner()))
     };
     let given = Capture {
-        body: "気づき".into(),
+        body: "甲の話、気づき".into(),
         refs: Vec::new(),
         basis: basis.into(),
         own: Scope::OPEN,
@@ -61,6 +61,18 @@ pub fn put_on(store: &Store, basis: &[Ref]) -> Result<Done, ChangeError> {
         capture(&mut fresh, &own, &given, conversation, |own| {
             Ok::<_, ChangeError>(now.known(own)?)
         })
+    })
+}
+
+/// 人が本人として、不要にする
+pub fn drop(store: &Store, all: &[Obj]) -> Result<Done, ChangeError> {
+    let mut own = request(Operation::EntryDrop, Some(owner()));
+    (own.op, own.given.reader_arg) = (fresh(), Some(Reader::Human));
+    store.change(&own, &json!({}), |now| -> Result<Outcome, ChangeError> {
+        let all = all.iter().map(|own| Ok((own.id(), now.entry(own.id())?)));
+        let all = all.collect::<Result<Vec<_>, StoreError>>()?;
+        let talk = Some(Conversation::NoFile);
+        Ok(entry::drop(&mut fresh, &own, &all, "乙の話", talk)?)
     })
 }
 
@@ -114,13 +126,14 @@ fn kbp_2_words_are_only_in_texts_and_entries_never_change() {
     let dir = TempDir::new("capture-words");
     let root = made(&dir, "root");
     let store = patient(&root);
-    applied(put(&store, fresh(), "目印。"));
+    let entry = applied(put(&store, fresh(), "目印。")).items[0].obj;
+    applied(drop(&store, &[entry]));
     for row in dump(&store) {
         assert!(!row.contains("目印") || row.starts_with("texts "), "{row}");
     }
     assert_eq!(
         (rows(&store, "texts").len(), rows(&store, "refs").len()),
-        (6, 4)
+        (7, 4)
     );
     let conn = raw(&root);
     let edits = [
@@ -131,6 +144,9 @@ fn kbp_2_words_are_only_in_texts_and_entries_never_change() {
         "INSERT OR REPLACE INTO entries(id, body, op_id, changed) SELECT id, body, op_id, changed FROM entries",
         "UPDATE refs SET ref = 'x'",
         "DELETE FROM refs",
+        "UPDATE entry_results SET act = 'used'",
+        "DELETE FROM entry_results",
+        "INSERT OR REPLACE INTO entry_results(entry, n, act, reason, op_id) SELECT entry, n, act, reason, op_id FROM entry_results",
         "INSERT OR REPLACE INTO refs(obj, role, n, ref, op_id) SELECT obj, role, n, ref, op_id FROM refs",
     ];
     let before = dump(&store);

@@ -78,6 +78,8 @@ reasons! {
     NoKnowledge,
     NoEvidence,
     NoRelation,
+    /// もう使用済みか、不要にした投入を、不要にしようとした
+    EntryHandled,
     /// 変更案に挙げた参照が、読む相手に送れない
     RefWithheld,
     /// 同じく、ないか、失われた
@@ -266,6 +268,11 @@ impl Reason {
             Self::NoKnowledge => (NotFound, None, "その知識はない"),
             Self::NoEvidence => (NotFound, None, "その根拠はないか、もう取り消してある"),
             Self::NoRelation => (NotFound, None, "その関係はないか、もう外してある"),
+            Self::EntryHandled => (
+                Blocked,
+                Some(3),
+                "もう変更案に使ったか、不要にした投入がある",
+            ),
             Self::RefWithheld => (
                 Withheld,
                 Some(11),

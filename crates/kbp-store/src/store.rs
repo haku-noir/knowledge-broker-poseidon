@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{EventKind, Outcome, Request};
+use kbp_rules::change::{EventKind, Outcome, Request, State};
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
@@ -34,7 +34,7 @@ use crate::material;
 use crate::revs::{Counter, Revised, next_number};
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread, Values};
-use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
+use crate::{ChangeError, Done, Found, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -76,6 +76,13 @@ impl Now<'_> {
     /// 知識の次の版の番号。版を作るときだけに求める。番号を使い切っても、ほかの変更はできる
     pub fn next_version(&self, id: Ulid) -> Result<u64, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Knowledge, id))
+    }
+
+    /// 投入の今の状態と、操作する人に送れるか。投入がなければ `None`
+    pub fn entry(&self, id: Ulid) -> Result<Option<(State, bool)>, StoreError> {
+        let shown = self.view().pass(Obj::entry(id), |_| Ok(()))?;
+        let state = crate::entry::state(self.tx, id)?;
+        Ok(state.map(|own| (own, matches!(shown, Found::Shown(())))))
     }
 
     /// 直すか取り下げる変更案の、今の状態。変更案がなければ `None`

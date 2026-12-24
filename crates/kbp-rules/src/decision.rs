@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Field, Item, Outcome, Request, State};
+use crate::entry::Handled;
 use crate::ids::Ulid;
 use crate::knowledge::{
     self, Depth, Evidence, Impact, Kept, Knowledge, Relation, Work, Write, copy_evidence, create,
@@ -74,6 +75,8 @@ pub struct Adoption {
     pub around: Around,
     /// 置き換える知識の、取り消していない根拠。読む相手に送れないものも入る
     pub kept: Vec<Kept>,
+    /// 挙げた投入のうち、もう使用済みのもの
+    pub used: Vec<Ulid>,
 }
 
 /// `decisions` の行。`reason` は、文章のID
@@ -304,7 +307,7 @@ fn told(
     Ok((Some(id), changes))
 }
 
-fn item(obj: Obj, state: State) -> Item {
+pub(crate) fn item(obj: Obj, state: State) -> Item {
     Item {
         obj,
         state: Some(state),
@@ -461,6 +464,13 @@ pub fn accept<E: From<Reject>>(
             before,
         }),
     }));
+    for entry in own.entries() {
+        let how = Handled::Used(id);
+        changes.push(Change::Handle { entry, how });
+        if !read.used.contains(&entry) {
+            items.push(item(Obj::entry(entry), State::Used));
+        }
+    }
     changes.push(changed(of, now.source.clone()));
     Ok(Outcome {
         changes,

@@ -22,7 +22,7 @@ use crate::change::{
     broken, by_kind, cited, id, id_or_none, internal, read_by, source, words, write,
 };
 use crate::changes::unsigned;
-use crate::{Found, Proposed, Shown, StoreError, View, knowledge, material, scopes};
+use crate::{Found, Proposed, Shown, StoreError, View, entry, knowledge, material, scopes};
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Proposal, id, Some(version)).ok_or_else(broken)
@@ -393,11 +393,18 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     for own in &saved.own.replaces {
         kept.extend(knowledge::kept(view.tx, own.id())?);
     }
+    let mut used = Vec::new();
+    for own in saved.own.entries() {
+        if entry::state(view.tx, own)? == Some(State::Used) {
+            used.push(own);
+        }
+    }
     Ok(Adoption {
         now,
         seen: view.look(&saved.own, true)?,
         around: view.around(&saved.own, false)?.0,
         kept,
+        used,
         saved,
     })
 }
@@ -580,7 +587,7 @@ impl View<'_> {
         })
     }
 
-    fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
+    pub(crate) fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
         let Some(id) = own else {
             return Ok(None);
         };
@@ -757,7 +764,7 @@ impl View<'_> {
         let found = self.pass(obj, |_| {
             Ok(Some(match obj.kind() {
                 Kind::Entry => Words {
-                    body: crate::view::entry_body(self.tx, *id)?,
+                    body: entry::body(self.tx, *id)?,
                     ..Words::default()
                 },
                 Kind::Knowledge => {

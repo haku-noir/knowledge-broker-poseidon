@@ -115,6 +115,23 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "entry list",
+        about: "投入を並べる。省くと、未処理のもの",
+        run: Run::Read(capture::list),
+        texts: &["state", "limit", "after"],
+        flags: &["show_restricted"],
+        ..PLAIN
+    },
+    Operation {
+        name: "entry drop",
+        about: "使わないことにした投入を、理由を付けて「不要」にする",
+        run: Run::Change(capture::drop),
+        texts: &["reason"],
+        target: Some(capture::ENTRIES),
+        many: true,
+        ..PLAIN
+    },
+    Operation {
         name: "source add",
         about: "資料、道具、スキルを台帳に載せる",
         run: Run::Change(source::add),

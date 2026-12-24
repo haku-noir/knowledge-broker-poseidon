@@ -636,6 +636,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
                 replaces: vec![],
             },
             kept: vec![],
+            used: vec![],
             saved: Version {
                 obj: Obj::new(Kind::Proposal, id(40), Some(2)).unwrap(),
                 own: Proposal {

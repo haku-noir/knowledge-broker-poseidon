@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 26] = [
+const KEPT: [(&str, &str); 27] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -14,6 +14,7 @@ const KEPT: [(&str, &str); 26] = [
     ("scope_changes", "(op_id, key)"),
     ("copies", "op_id"),
     ("entries", "id"),
+    ("entry_results", "(entry, n)"),
     ("knowledge", "id"),
     ("knowledge_versions", "(id, version)"),
     ("version_works", "(id, version, n)"),
@@ -64,7 +65,8 @@ const PARTS: [(&str, &str); 8] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 16] = [
+const FIXED: [&str; 17] = [
+    "entry_results",
     "knowledge_versions",
     "version_works",
     "version_words",
@@ -271,6 +273,22 @@ CREATE TABLE entries(
   own   TEXT AS ('kbp:entry/' || id) REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
+
+-- 投入を片付けた記録。足すだけで、今の状態は、行から決める。使ったものは、採用ごとに1行で、どの判断で使ったかを
+-- 持つので、採用の取り消しも、行を足して表せる。`reason` は、別の値を持つ文章
+CREATE TABLE entry_results(
+  entry    TEXT NOT NULL REFERENCES entries DEFERRABLE INITIALLY DEFERRED,
+  n        INTEGER NOT NULL CHECK (n >= 1),
+  act      TEXT NOT NULL CHECK (act IN ('used', 'dropped')),
+  decision TEXT REFERENCES decisions DEFERRABLE INITIALLY DEFERRED,
+  reason   TEXT,
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  reason_own TEXT AS ('kbp:text/' || reason),
+  PRIMARY KEY (entry, n),
+  CHECK ((act = 'used') = (decision IS NOT NULL)),
+  CHECK ((act = 'dropped') = (reason IS NOT NULL)),
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
 
 -- 知識の、版によらない所。第1版と一緒に作る
 CREATE TABLE knowledge(

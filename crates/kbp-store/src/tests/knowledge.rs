@@ -142,6 +142,8 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
                   WHERE knowledge = k.id AND value IS NOT NULL)",
     );
     let entry = values("key = 'kbp:entry/' || id");
+    let dropped = values("key IN (SELECT reason_own FROM entry_results WHERE entry = id)");
+    let state = crate::entry::STATE;
     let plan = values("key > 'kbp:proposal/' || id AND key < 'kbp:proposal/' || id || 'A'");
     let held = values(
         "key IN (SELECT 'kbp:text/' || value FROM proposal_evidence AS e, json_each(json_array(excerpt, note, reason))
@@ -156,7 +158,8 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
             WHERE knowledge = k.id), {own}, {apart}) FROM knowledge AS k
          UNION ALL SELECT 'kbp:proposal/' || id || '|' || rev || '|' ||
            concat_ws(' ', state, {plan}, {held}) FROM proposals AS p
-         UNION ALL SELECT 'kbp:entry/' || id || '|' || rev || '|' || {entry} FROM entries"
+         UNION ALL SELECT 'kbp:entry/' || id || '|' || rev || '|' || {state} ||
+           {entry} || ifnull({dropped}, '') FROM entries"
     );
     let split = |own: String| {
         let mut parts = own.splitn(3, '|').map(String::from);

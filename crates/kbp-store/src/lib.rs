@@ -10,6 +10,7 @@ mod backup;
 mod change;
 mod changes;
 mod config;
+mod entry;
 mod error;
 mod export;
 mod knowledge;

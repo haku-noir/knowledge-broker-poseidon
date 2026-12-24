@@ -183,6 +183,7 @@ pub fn dump(store: &Store) -> Vec<String> {
             "unwritten",
             "copies",
             "entries",
+            "entry_results",
             "refs",
         ] {
             let columns = match table {
@@ -470,7 +471,6 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
         .collect();
     for settings in [None, Some(CosmosFile::Created), Some(CosmosFile::Same)] {
         let items = items.clone();
-        let warnings = Vec::new();
         let denied = super::scopes::deny(&["codex"]);
         let stricter = [None, Some(3)].map(|basis| Stricter {
             basis,
@@ -479,9 +479,8 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
         let reply = Reply {
             items,
             stricter: stricter.into(),
-            cited: Vec::new(),
             settings,
-            warnings,
+            ..Reply::default()
         };
         assert_eq!(read_reply(&reply_text(&reply)), Some(reply));
     }

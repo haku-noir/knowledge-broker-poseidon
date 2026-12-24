@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::actors::{Actor, Answer, By, Given};
 use crate::decision::Decision;
+use crate::entry::Handled;
 use crate::ids::{Time, Ulid};
 use crate::knowledge::{Evidence, Knowledge, Relation};
 use crate::material::Material;
@@ -25,6 +26,7 @@ names! {
         ActorAdd = "actor add",
         ActorLink = "actor link",
         Capture = "capture",
+        EntryDrop = "entry drop",
         SourceAdd = "source add",
         SourceVersion = "source version",
         ProposalAdd = "proposal add",
@@ -175,6 +177,11 @@ pub enum Change {
     Entry {
         id: Ulid,
         body: Ulid,
+    },
+    /// 投入を片付けた記録を足す。状態は、行から決まる
+    Handle {
+        entry: Ulid,
+        how: Handled,
     },
     /// 資料の、一つの版の行。文章は、先に [`Self::Text`] で置く
     Material {

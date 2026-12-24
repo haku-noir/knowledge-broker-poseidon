@@ -33,6 +33,7 @@ use super::scopes::{
 };
 use super::*;
 use crate::after::After;
+use crate::entry;
 use crate::{Backup, ChangeError, Restored, Warning, Which};
 
 const NOW: u64 = 1_797_000_000_000;
@@ -286,7 +287,7 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 14],
+    counts: [usize; 16],
 }
 
 /// DBの本体と、そのときの内容
@@ -1756,8 +1757,60 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 14, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 16, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
+}
+
+/// 投入を作るか、未処理のものを不要にする。不要にしたら真
+fn tidy(store: &Store, roll: &mut dyn FnMut(u32) -> u32) -> bool {
+    let sql = format!(
+        "SELECT own FROM entries WHERE {} = 'unhandled'",
+        entry::STATE
+    );
+    let left = rows(store, &sql);
+    if left.is_empty() || roll(2) == 0 {
+        applied(super::entry::put_on(store, &[to(obj(Kind::WmhReport, 1))]));
+        return false;
+    }
+    let left = left.iter().take(1 + roll(2) as usize);
+    let left: Vec<Obj> = left.map(|own| Obj::parse(own).unwrap()).collect();
+    applied(super::entry::drop(store, &left));
+    // 片付けたものは、もう不要にできない
+    let again = super::entry::drop(store, &left[..1]).unwrap_err();
+    assert!(matches!(again, ChangeError::Refused(own) if own.reason == Reason::EntryHandled));
+    true
+}
+
+/// 使用済みなのは、採用した版の元か根拠に挙げた投入のすべてで、使った変更案は、初めに採用したもの。片付けた記録とは別に、
+/// 判断からたどって比べる。使用済みの件数を返す
+fn check_entries(store: &Store, why: &str) -> usize {
+    let sql = "SELECT ref || ' kbp:proposal/' || d.proposal || '@' || d.version
+               FROM decisions AS d JOIN operations USING (op_id) JOIN (
+                 SELECT id, version, ref FROM proposal_evidence WHERE act = 'add' UNION
+                 SELECT id, version, ref FROM proposal_versions
+                   JOIN refs ON obj = own AND role = 'basis' AND n <= cited
+               ) AS c ON c.id = d.proposal AND c.version = d.version
+               WHERE result = 'accepted' AND ref GLOB 'kbp:entry/*' ORDER BY d.rowid DESC";
+    let split = |own: &String| own.split_once(' ').map(|own| (own.0.into(), own.1.into()));
+    let expected: BTreeMap<String, String> = rows(store, sql).iter().filter_map(split).collect();
+    let page = |state| {
+        let all = store.view(&Reader::Human, |view| view.entries(state, None, 1000));
+        all.unwrap().items.into_iter()
+    };
+    let used = page(State::Used).map(|(obj, own)| {
+        assert!(own.dropped.is_none());
+        (obj.to_string(), own.used_in.unwrap().to_string())
+    });
+    assert_eq!(used.collect::<BTreeMap<_, _>>(), expected, "{why}");
+    for (obj, own) in page(State::Dropped).chain(page(State::Unhandled)) {
+        let state = own.state == State::Dropped;
+        assert_eq!(
+            (own.dropped.is_some(), own.used_in),
+            (state, None),
+            "{why} {obj}"
+        );
+    }
+    expected.len()
 }
 
 /// 変更案を作るか、直すか、取り下げるか、採否を決める。挙げるのは、`own` のどれか。採用したら真
@@ -1782,6 +1835,12 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         let near = &known[known.len().saturating_sub(2)..];
         let known = known.last().copied().filter(|_| !old);
         let target = known.filter(|_| roll(3) > 0);
+        // 投入は少ないので、選ばれやすくする
+        let entry = own.iter().rfind(|own| own.kind() == Kind::Entry);
+        let basis = match roll(3) {
+            0 => basis,
+            _ => entry.copied().unwrap_or(basis),
+        };
         let mut made = draft_of(mark, target, &[basis], &[proof]);
         match target {
             // 二つまでを統合する
@@ -1978,12 +2037,13 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
-/// 写しのほかをすべて失った、変更案を採用した、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 14] {
+/// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、
+/// のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 16] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(636 + round));
+    let (store, mut dice) = (patient(root), dice(642 + round));
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -2002,7 +2062,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 14] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 14],
+        counts: [0; 16],
     };
     let mut writable = true;
     for step in 0..45 {
@@ -2252,6 +2312,9 @@ fn history(dir: &TempDir, round: u32) -> [usize; 14] {
                 truth.restore(root, at, crash, left, &why);
             }
             // ほかに何もしない番
+            _ if !truth.swapped && roll(4) == 0 => {
+                truth.counts[14] += usize::from(tidy(&store, roll));
+            }
             _ => {
                 let done = plan(&store, roll, &own, truth.swapped);
                 truth.counts[11] += 1;
@@ -2260,6 +2323,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 14] {
         }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        truth.counts[15] += usize::from(check_entries(&store, &why) > 0);
     }
     truth.counts
 }

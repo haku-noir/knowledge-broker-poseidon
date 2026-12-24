@@ -12,6 +12,8 @@ kbp init --admin-name "<your name>"
 kbp actor add --as "name:<your name>" --name "<actor name>" --kind agent
 kbp actor list
 kbp capture --as "name:<your name>" --body "<note>" --basis <entry or source it is based on>
+kbp entry list
+kbp entry drop <entry>... --reason "<why>" --as "name:<your name>"
 kbp source add --as "name:<your name>" --class tool --title "<name>" --summary "<purpose>" --place "<where it is>"
 kbp source version <source@current version> --as "name:<your name>" --input <file>
 kbp source list --class tool
@@ -37,6 +39,8 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 ```
 
 `kbp --help` lists the operations, and `kbp <operation> --help` shows the options of one (in Japanese).
+
+`entry list` shows the notes no accepted proposal has used yet; `--state used` and `--state dropped` show the rest. Accepting a proposal marks the entries it is based on as used, and `entry drop` marks those that will not be used.
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 

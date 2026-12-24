@@ -488,8 +488,8 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             own = own.set(AI_FILE.0, AI_FILE.1);
         }
         let op = [
-            "show", "resolve", "links", "list", "check", "template", "plans",
-        ][roll(7)];
+            "show", "resolve", "links", "list", "check", "template", "plans", "entries",
+        ][roll(8)];
         let mut args = vec![op];
         // 知識の今の版への改訂。送れなければ、対象と比べた答えを、何も返さない
         let target = &known[roll(known.len())].0;
@@ -501,6 +501,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             "check" => args = vec!["proposal", "check", "--input", "-"],
             "template" => args = vec!["proposal", "template", "--target", target],
             "plans" => args = vec!["proposal", "list", "--limit", "50"],
+            "entries" => args = vec!["entry", "list", "--limit", "50"],
             "resolve" | "show" => {
                 args.extend(&refs);
                 args.extend(plans.iter().map(|own| &*own.0));
