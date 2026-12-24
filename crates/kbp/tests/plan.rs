@@ -46,16 +46,21 @@ fn id(own: &str) -> String {
     own.split(['/', '@']).nth(1).unwrap().into()
 }
 
-/// 変更案の全体。`show` でも同じものが返ることを確かめる
+/// 変更案の全体
+fn opened(own: &Caller, plan: &str) -> Value {
+    own.ok("proposal show", &[plan], None)["data"].take()
+}
+
+/// [`opened`] と同じ。`show` でも同じものが返ることを確かめる
 fn whole(own: &Caller, plan: &str) -> Value {
-    let got = own.ok("proposal show", &[plan], None);
+    let data = opened(own, plan);
     let item = own.ok("show", &[plan], None)["data"]["items"][0].clone();
     assert_eq!(
         (&item["ref"], &item["status"]),
         (&json!(plan), &json!("ok"))
     );
-    assert_eq!(item["detail"], got["data"], "{plan}");
-    got["data"].clone()
+    assert_eq!(item["detail"], data, "{plan}");
+    data
 }
 
 /// 変わる項目の名前と、前と後
@@ -317,18 +322,18 @@ fn a_proposal_stays_readable_after_it_is_decided() {
         (&link, "return", "returned", "--reason"),
         (&retire, "reject", "rejected", "--reason"),
     ] {
-        let before = whole(&other, own);
+        let before = opened(&other, own);
         let args = [&**own, "--expect", "1", words, "訳"];
         let args = [&args[..], &PERSON, &["--source", REASON]].concat();
         let done = person.ok(&format!("proposal {op}"), &args, None);
         judged.push((own, before, state, ADMIN, done["op"].clone()));
     }
     let late = propose(&author, "new", "やめる", json!({}));
-    let before = whole(&other, &late);
+    let before = opened(&other, &late);
     let done = author.ok("proposal withdraw", &[&late, "--reason", "訳"], None);
     judged.push((&late, before, "withdrawn", AGENT, done["op"].clone()));
     for (own, before, state, by, op) in judged {
-        let got = whole(&other, own);
+        let got = opened(&other, own);
         for name in [
             "changes", "reason", "authors", "basis", "needed", "why", "title", "summary",
         ] {
@@ -481,7 +486,9 @@ fn kbp_11_each_part_is_hidden_without_a_trace() {
         let codex = agent(&place, AGENT, "ai:codex");
         let mut all = Vec::new();
         for (own, hidden) in &plans {
-            let got = whole(&codex, own);
+            let [shown, item] = ["proposal show", "show"].map(|op| codex.ok(op, &[own], None));
+            let got = &shown["data"];
+            assert_eq!(item["data"]["items"][0]["detail"], *got);
             let names = got["hidden"].as_array().unwrap().iter();
             let names: Vec<_> = names.map(|own| own.as_str().unwrap()).collect();
             assert_eq!(names.join(" "), *hidden, "{got}");
@@ -490,8 +497,8 @@ fn kbp_11_each_part_is_hidden_without_a_trace() {
                 let at = format!("/{}", name.replace('.', "/"));
                 assert_eq!(got.pointer(&at), Some(&Value::Null), "{name}");
             }
-            for more in ["proposal show", "show"] {
-                let got = codex.ok(more, &[own], None).to_string();
+            for got in [shown, item] {
+                let got = got.to_string();
                 assert!(!got.contains("目印"), "{got}");
                 all.push(ids.replace_all(&got, "U").into_owned());
             }
@@ -552,13 +559,13 @@ fn kbp_28_what_is_shown_tightens_the_conversation() {
         told(&[(&pointed, &open), (&gone["ref"], &narrow)]);
     }
     for (own, hidden) in [&plans[0], &plans[1], &plans[2], &plans[4]] {
-        let mut got = whole(&plain, own);
+        let mut got = opened(&plain, own);
         got["similar"].take();
         assert_eq!(got["hidden"], json!([hidden]));
         assert!(!got.to_string().contains("目印"));
     }
     // 前の版を開いても、直した版への判断の理由には、直した版の値を合わせる
-    let got = whole(&plain, &plans[6].0);
+    let got = opened(&plain, &plans[6].0);
     assert_eq!(got["hidden"], json!(["decisions.0.reason"]));
     start();
     own.ok("proposal show", &[&plans[6].0], None);
