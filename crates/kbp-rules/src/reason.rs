@@ -76,7 +76,7 @@ reasons! {
     ScopeNeedsPerson,
     /// 「元に戻す」変更案を、エージェントが差し戻すか、却下するか、直そうとした
     RestoringNeedsPerson,
-    /// 「元に戻す」変更案を取り下げようとした
+    /// 「元に戻す」変更案を、人が差し戻すか、直そうとしたか、だれかが取り下げようとした
     RestoringStays,
     /// 知識の必須の項目がない。どれかは [`Reject::missing`]
     Lacking,
@@ -318,7 +318,7 @@ impl Reason {
             Self::RestoringStays => (
                 Blocked,
                 Some(7),
-                "伏せられた知識を元に戻すかを尋ねる変更案は、取り下げられない。伏せたままにするなら、人が却下する",
+                "伏せられた知識を元に戻すかを尋ねる変更案は、KBPが今の状態に合わせるので、差し戻し、直し、取り下げはできない。戻すなら採用し、伏せたままにするなら却下する",
             ),
             Self::Lacking => (InvalidInput, None, "必須の項目がない"),
             Self::BadKnowledge => (

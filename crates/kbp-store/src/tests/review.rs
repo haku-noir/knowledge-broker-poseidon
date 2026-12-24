@@ -420,7 +420,8 @@ fn histories(rounds: [u32; 3]) {
 }
 
 fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, u32>) {
-    let store = patient(&super::made(dir, &format!("history-{round}")));
+    let root = super::made(dir, &format!("history-{round}"));
+    let (store, reader) = (patient(&root), super::reader(&root));
     join(&store);
     for at in 1..4 {
         reread(&store, 1, obj(Kind::WmhReport, at), deny(&[]));
@@ -476,6 +477,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         });
         super::restore::check_entries(&store, &why);
         super::mark::check(&store, &why);
+        super::visible::check(&reader, &why);
     }
     let mut open: Vec<_> = (0..all.len())
         .filter(|at| all[*at].record.is_some())
@@ -493,6 +495,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         *undone.entry(action).or_default() += u32::from(done);
         super::restore::check_entries(&store, &why);
         super::mark::check(&store, &why);
+        super::visible::check(&reader, &why);
     }
     if pure && round == 0 {
         let now = parts(&store).into_iter();

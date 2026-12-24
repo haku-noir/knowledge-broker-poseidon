@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::after::Tightened;
+use crate::asked::Who;
 use crate::backup::{Copied, count};
 use crate::change::{Key, apply, broken, internal, millis, read_actors, seen, write};
 use crate::changes::position;
@@ -116,7 +117,7 @@ impl Store {
             if fs::exists(to)? || fs::exists(&new)? {
                 return Err(Reason::FileTaken.into());
             }
-            apply(conn, request, &key, caller.by, begun, None)?;
+            apply(conn, request, &key, caller.by, Who::default(), begun, None)?;
             let sql = "INSERT INTO copies(op_id, kind, place, name, at, generation, who)
                        SELECT ?1, 'export', ?2, ?3, ?4, generation, ?5 FROM meta";
             let row = (

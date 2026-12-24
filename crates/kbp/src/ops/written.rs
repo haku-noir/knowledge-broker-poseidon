@@ -1,6 +1,7 @@
 //! 投入と資料を書いた後の返事。
 
-use kbp_rules::objects::Kind;
+use kbp_rules::change::State;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::review::Left;
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
 use kbp_store::Done;
@@ -48,7 +49,12 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
         let message = format!("{}{marked}", Left::told(left));
         told.push(json!({"code": "not_restored", "message": message, "ref": own.to_string()}));
     }
-    for own in &done.hidden {
+    let open = |own: Obj| {
+        let mut items = done.items.iter();
+        items.any(|item| item.obj == own && item.state == Some(State::Open))
+    };
+    // 取り下げたものは、`items` に並べるだけにする
+    for (_, own) in done.asked.iter().filter(|own| open(own.0)) {
         let message = "影響が「大」のため、元に戻すかを利用者に尋ねる";
         told.push(json!({"code": "restore_proposed", "message": message, "ref": own.to_string()}));
     }

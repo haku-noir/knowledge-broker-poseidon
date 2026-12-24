@@ -208,7 +208,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal revise",
-        about: "変更案を直した、新しい版を作る",
+        about: "変更案を直した、新しい版を作る。「元に戻す」変更案は、KBPだけが直す",
         run: Run::Change(proposal::revise),
         texts: &["file"],
         flags: &["show_restricted"],
@@ -217,7 +217,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal withdraw",
-        about: "変更案を取り下げる",
+        about: "変更案を取り下げる。「元に戻す」変更案は、KBPだけが取り下げる",
         run: Run::Change(proposal::withdraw),
         texts: &["reason"],
         target: Some(proposal::REVISED),
@@ -233,7 +233,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "proposal return",
-        about: "変更案を、理由を付けて差し戻す",
+        about: "変更案を、理由を付けて差し戻す。「元に戻す」変更案は、採用か却下だけができる",
         run: Run::Change(proposal::send_back),
         texts: &["expect", "reason", "decided_by"],
         target: Some(proposal::REVISED),

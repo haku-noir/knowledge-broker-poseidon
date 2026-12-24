@@ -17,7 +17,6 @@ use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Check, Current, Proposal, Revised, Seen, Target, Version, changed};
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::Ref;
-use crate::scope::{Cause, Hit, How, hidden};
 use crate::visibility::{Conversation, Scope};
 use crate::written::{Basis, New, written};
 
@@ -250,19 +249,17 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     }
 }
 
-/// 採用で作る版と比べる、前の値。改訂では対象の値、置き換えでは、置き換える知識の値を合わせたもの。影響が「大」のものがあれば、
-/// それだけを合わせる。比べるものがなければ `None`
+/// 採用で作る版と比べる、前の値。改訂では対象の値、置き換えでは、置き換える知識のどれかで可の所を可にした値。比べるものが
+/// なければ `None`
 pub fn value_before(own: &Proposal, around: &Around) -> Option<Scope> {
     let all: Vec<&Held> = match own.action {
         Action::Revise => around.target.iter().collect(),
         Action::New => around.replaces.iter().collect(),
         _ => return None,
     };
-    let high = |own: &&&Held| own.own.own.impact == Impact::High;
-    let any = all.iter().any(|own| high(&own));
-    let mut all = all.iter().filter(|own| !any || high(own));
-    let first = &all.next()?.own.value;
-    Some(Scope::combine_all(first, all.map(|own| &own.own.value)))
+    let mut all = all.into_iter().map(|own| &own.own.value);
+    let first = all.next()?.clone();
+    Some(all.fold(first, |sum, own| sum.loosest(own)))
 }
 
 /// 今、採用したら、作る版の値になるもの。[`accept`] と同じ計算をする。`of` は、変更案の版
@@ -316,6 +313,10 @@ fn judged<'a>(
     let reason = reason.or(match caller.kind {
         ActorKind::Automation => Some(Reason::AutomationJudges),
         ActorKind::Person if !caller.is_person_itself() => Some(Reason::JudgeAsPerson),
+        // 直せる担当がいないので、差し戻すと、だれにも尋ねていないのと同じになる
+        ActorKind::Person if now.restores.is_some() && to == State::Returned => {
+            Some(Reason::RestoringStays)
+        }
         ActorKind::Person => None,
         // 伏せたことに本人が気づかないまま、終わりにできないようにする。代わりにも記録できない
         ActorKind::Agent if now.restores.is_some() && to != State::Accepted => {
@@ -509,7 +510,7 @@ pub fn accept<E: From<Reject>>(
     let value = new.map(|own| written(own, known)).transpose()?;
     let value = value.and_then(|mut own| own.remove(&target));
     let value = value.map(|own| own.value).or(read.loosened());
-    let (mut stricter, mut asked) = (Vec::new(), Outcome::default());
+    let mut stricter = Vec::new();
     if let (Some(after), Some(before)) = (&value, value_before(own, &read.around)) {
         let denied = after.denied_since(&before);
         if denied != Scope::OPEN {
@@ -520,16 +521,6 @@ pub fn accept<E: From<Reject>>(
                 denied,
             });
         }
-        let hit = Hit {
-            obj: target,
-            title: own.draft.title.clone(),
-            impact: own.draft.impact.unwrap_or(Impact::Normal),
-            before,
-            after: after.clone(),
-            how: How::Adopted(of),
-            roots: Vec::new(),
-        };
-        asked = hidden(ids, &[hit], &Cause::new(actors, caller));
     }
     items.push(Item {
         made: own.action == Action::New,
@@ -562,8 +553,6 @@ pub fn accept<E: From<Reject>>(
         }
     }
     changes.push(changed(of, now.source.clone()));
-    changes.extend(asked.changes);
-    items.extend(asked.items);
     Ok(Outcome {
         changes,
         items,

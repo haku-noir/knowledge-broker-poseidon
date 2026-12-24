@@ -322,6 +322,11 @@ impl<'a> Values<'a> {
         self.touched.get(&own).map(|(before, _)| &before.value)
     }
 
+    /// 直に変わり、先へ伝えたもの
+    pub(crate) fn roots(&self) -> impl Iterator<Item = Obj> {
+        self.tightened.keys().copied()
+    }
+
     /// 伝わったのではなく、直に変えたか
     pub(crate) fn is_direct(&self, own: Obj) -> bool {
         self.causes.contains_key(&own)

@@ -75,6 +75,24 @@ impl Revised {
         self.states.insert((kind, id), (state, to));
     }
 
+    /// 作ったか、変わったもの
+    pub(crate) fn all(&self, kind: Kind) -> impl Iterator<Item = Ulid> {
+        let changed = self.made.iter().chain(&self.changed);
+        let all = changed.chain(self.states.keys());
+        all.filter(move |own| own.0 == kind).map(|own| own.1)
+    }
+
+    /// 決まっていれば、終わりの状態と、置き換え先
+    pub(crate) fn end(&self, kind: Kind, id: Ulid) -> Option<(State, Option<Ulid>)> {
+        self.states.get(&(kind, id)).copied()
+    }
+
+    /// 終わりに置き換え先のある知識と、その置き換え先
+    pub(crate) fn replaced(&self) -> impl Iterator<Item = (Ulid, Ulid)> {
+        let all = self.states.iter();
+        all.filter_map(|((_, id), (_, to))| Some((*id, (*to)?)))
+    }
+
     /// 番号を上げる。`values` は、値が変わったもの。抜粋、補足、理由なら、それを持つ知識と変更案を上げる。
     ///
     /// 値の行だけがあって、中身の行のないものには、番号がない

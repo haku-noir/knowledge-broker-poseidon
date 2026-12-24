@@ -299,6 +299,9 @@ CREATE TABLE knowledge(
   state TEXT NOT NULL CHECK (state IN ('current', 'superseded', 'retired')),
   replaced_by TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   rev   INTEGER NOT NULL CHECK (rev >= 1),
+  -- 人が認めた公開範囲。すべて不可から始め、作る操作の終わりに、今の版の値まで広げる。今の版の値より厳しくはしない。返事にも変化にも
+  -- 出ないので、これだけが変わっても、更新番号は上げない
+  agreed TEXT NOT NULL DEFAULT '{\"ai\":{\"all\":\"deny\",\"except\":{}},\"external\":\"none\"}',
   -- 最後に変えた操作と、作った操作
   changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -426,15 +429,21 @@ CREATE TABLE proposals(
   target  TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   state   TEXT NOT NULL
           CHECK (state IN ('open', 'returned', 'accepted', 'rejected', 'withdrawn')),
+  -- KBPが作った、「元に戻す」ものか
+  restores INTEGER NOT NULL DEFAULT 0 CHECK (restores IN (0, 1)),
   rev     INTEGER NOT NULL CHECK (rev >= 1),
   -- 最後に変えた操作と、作った操作
   changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   op_id   TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   first   INTEGER AS (1),
   CHECK ((action = 'new') = (target IS NULL)),
+  CHECK (restores = 0 OR (action = 'scope' AND state <> 'returned')),
   FOREIGN KEY (id, first) REFERENCES proposal_versions(id, version)
     DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
+
+-- 「元に戻す」変更案は、知識ごとに一つだけが、確認待ちになる
+CREATE UNIQUE INDEX proposals_restoring ON proposals(target) WHERE restores = 1 AND state = 'open';
 
 CREATE TABLE proposal_versions(
   id        TEXT NOT NULL REFERENCES proposals DEFERRABLE INITIALLY DEFERRED,
@@ -447,8 +456,6 @@ CREATE TABLE proposal_versions(
   -- 公開範囲を緩める変更案の、書いたときの対象の値と、緩めた後の値
   was       TEXT,
   wanted    TEXT,
-  -- KBPが作った、「元に戻す」ものか
-  restores  INTEGER NOT NULL CHECK (restores IN (0, 1)),
   kind      TEXT CHECK (kind IN ('finding', 'method')),
   support   TEXT CHECK (support IN ('hypothesis', 'confirmed', 'refuted')),
   impact    TEXT CHECK (impact IN ('high', 'normal')),
@@ -464,7 +471,7 @@ CREATE TABLE proposal_versions(
   own       TEXT AS ('kbp:proposal/' || id || '@' || version)
             REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (id, version),
-  CHECK ((was IS NULL) = (wanted IS NULL) AND (was IS NOT NULL OR restores = 0)),
+  CHECK ((was IS NULL) = (wanted IS NULL)),
   CHECK ((target IS NULL) = (base IS NULL) AND (next IS NULL) = (next_version IS NULL)),
   FOREIGN KEY (target, base) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (next, next_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
@@ -699,7 +706,7 @@ WHEN EXISTS (SELECT 1 FROM scopes WHERE key = NEW.obj)
 BEGIN SELECT RAISE(ABORT, '使った参照は、作るときにだけ決められる'); END;
 CREATE TRIGGER knowledge_fixed BEFORE UPDATE OF id, op_id ON knowledge
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
-CREATE TRIGGER proposals_fixed BEFORE UPDATE OF id, action, target, op_id ON proposals
+CREATE TRIGGER proposals_fixed BEFORE UPDATE OF id, action, target, restores, op_id ON proposals
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER proposal_versions_target BEFORE INSERT ON proposal_versions
 WHEN NEW.target IS NOT (SELECT target FROM proposals WHERE id = NEW.id)

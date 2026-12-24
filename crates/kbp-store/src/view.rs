@@ -534,22 +534,21 @@ impl View<'_> {
     }
 
     /// 返事を、読む相手に合わせる。厳しくしたことの知らせに付ける、元の参照を入れ、採用で使用済みになった投入と、一緒に変わった
-    /// 知識のうち、送れないものを件数にする。作った「元に戻す」変更案を送れるかは、その知識で見る
+    /// 知識のうち、送れないものを件数にする。「元に戻す」変更案を送れるかは、その知識で見る
     pub(crate) fn cite(&self, reply: &mut Reply) -> Result<(), StoreError> {
-        let mut targets = std::mem::take(&mut reply.hidden).into_iter();
+        let all = std::mem::take(&mut reply.asked);
         for (at, own) in std::mem::take(&mut reply.items).into_iter().enumerate() {
-            // 初めの二つは、操作した対象。後に作った変更案は、`hidden` と同じ順に並んでいる
-            let asked = at > 1 && own.made && own.obj.kind() == Kind::Proposal;
-            let asked = if asked { targets.next() } else { None };
+            let asked = all.iter().find(|asked| asked.0 == own.obj);
+            // 初めの二つは、操作した対象
             let beside = at > 1 && own.obj.kind() == Kind::Knowledge;
             let beside = beside || own.state == Some(State::Used) || asked.is_some();
-            let of = asked.unwrap_or(own.obj);
+            let of = asked.map_or(own.obj, |own| own.1);
             if beside && !matches!(self.pass(of, |_| Ok(()))?, Found::Shown(())) {
                 reply.withheld += 1;
                 continue;
             }
             reply.items.push(own);
-            reply.hidden.extend(asked);
+            reply.asked.extend(asked);
         }
         if let (Some(item), false) = (reply.items.first(), reply.stricter.is_empty()) {
             let all = self.refs(item.obj, Role::Basis)?;

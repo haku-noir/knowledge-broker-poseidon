@@ -379,8 +379,8 @@ fn a_version_cannot_change_the_target_of_a_proposal() {
         conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
         let put = |target: Option<Obj>| {
             let sql = "INSERT INTO proposal_versions(id, version, target, base, works, cited, author_kind,
-                                                     author_id, op_id, restores)
-                       SELECT id, 9, ?1, ?2, works, cited, author_kind, author_id, op_id, 0
+                                                     author_id, op_id)
+                       SELECT id, 9, ?1, ?2, works, cited, author_kind, author_id, op_id
                        FROM proposal_versions WHERE version = 1 ORDER BY id DESC LIMIT 1";
             let row = (
                 target.map(|own| own.id().to_string()),

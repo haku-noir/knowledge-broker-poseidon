@@ -150,7 +150,6 @@ fn since(action: Action) -> Since {
             author: By::Wmh(id(60)),
             value: Scope::OPEN,
         }),
-        returned: vec![],
     }
 }
 

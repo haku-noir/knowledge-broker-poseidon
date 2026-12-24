@@ -17,7 +17,8 @@ pub struct Noted {
     pub kind: Mark,
     /// 理由。KBPが、反例と矛盾の印を付けたときはない
     pub reason: Apart,
-    pub by: By,
+    /// 相手の値の読み直しで付き、自動処理の担当もいなければ `None`
+    pub by: Option<By>,
     pub at: Time,
 }
 
@@ -102,10 +103,12 @@ impl View<'_> {
         let mut rows = found.query([own.to_string()])?;
         let mut all = Vec::new();
         while let Some(row) = rows.next()? {
+            let by = row.get::<_, Option<String>>(2)?;
+            let by = by.map(|kind| read_by(&kind, id(row, 3)?).ok_or_else(broken));
             all.push(Noted {
                 kind: Mark::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
                 reason: self.apart(id_or_none(row, 1)?)?,
-                by: read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?,
+                by: by.transpose()?,
                 at: Time(unsigned(row, 4)?),
             });
         }

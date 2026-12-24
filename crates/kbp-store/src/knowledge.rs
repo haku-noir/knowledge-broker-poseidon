@@ -438,6 +438,16 @@ pub(crate) fn written(conn: &Connection, own: Obj) -> Result<(By, u64), StoreErr
     found.optional()?.ok_or_else(broken)?
 }
 
+/// 版の案を書いた人。操作の行がまだなくても読める
+pub(crate) fn author(conn: &Connection, own: Obj) -> Result<By, StoreError> {
+    let sql =
+        "SELECT author_kind, author_id FROM knowledge_versions WHERE id = ?1 AND version = ?2";
+    let read = |row: &Row| read_by(&row.get::<_, String>(0)?, id(row, 1)?).ok_or_else(broken);
+    let mut found = conn.prepare_cached(sql)?;
+    let key = (own.id().to_string(), own.part());
+    found.query_row(key, |row| Ok(read(row)))?
+}
+
 /// 参照が指す対象の、合わせた値。消去で範囲が読めなくなったか、値を知らないものがあれば `None`
 pub(crate) fn pointed(conn: &Connection, to: &Ref) -> Result<Option<Scope>, StoreError> {
     let Some(basis) = to.basis().ok().flatten() else {

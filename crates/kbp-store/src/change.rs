@@ -16,16 +16,18 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::review::Left;
+use kbp_rules::scope;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::after::{Tightened, use_number};
+use crate::asked::{self, Who};
 use crate::changes::unsigned;
 use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
-use crate::store::damaged;
+use crate::store::{damaged, hashed_id};
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
 use crate::{CosmosFile, Shown, StoreError, knowledge, mark, proposal, visible};
 
@@ -37,8 +39,8 @@ pub struct Reply {
     pub stricter: Vec<Stricter>,
     /// 取り消しで元に戻せなかったものと、その訳
     pub left: Vec<(Obj, Vec<Left>)>,
-    /// 「元に戻す」変更案を作った知識。送れないものは入れない
-    pub hidden: Vec<Obj>,
+    /// `items` の中の、作ったか、直したか、取り下げた「元に戻す」変更案と、対象の知識。送れないものは入れない
+    pub asked: Vec<(Obj, Obj)>,
     /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
     pub cited: Vec<Option<Shown>>,
     /// 読む相手に送れないので、`items` から省いた件数。残すのは `visibility` だけで、ほかでは、返すたびに数える
@@ -275,41 +277,49 @@ fn largest_number(outcome: &Outcome) -> u64 {
         .unwrap_or(0)
 }
 
-/// 記録、変更、返事のすべてを書き、控えの後の記録に書くことを返す。一つでも書けなければ、呼んだ側が全部を取り消す
-pub(crate) fn apply(
-    tx: &Transaction,
-    request: &Request,
-    key: &Key,
-    by: By,
-    outcome: Outcome,
-    settings: Option<CosmosFile>,
-) -> Result<(Reply, Tightened), ChangeError> {
-    use_number(tx, largest_number(&outcome))?;
-    let mut reply = Reply {
-        items: outcome.items,
-        stricter: outcome.stricter,
-        left: outcome.left,
-        settings,
-        ..Reply::default()
-    };
-    let entry = Entry {
-        op: request.op,
-        operation: request.operation.name(),
-        key: Some(key),
-        by: Some(by),
-        channel: Some(request.channel),
-        source: request.source.as_ref(),
-        at: millis(request.at)?,
-    };
-    let op = request.op.to_string();
-    let mut revised = Revised::default();
-    let mut proven = BTreeSet::new();
-    let mut values = Values::new(tx, op.clone(), entry.at);
-    let mut marked = Vec::new();
-    for change in &outcome.changes {
+/// 一つの操作の間の、変更を当てる所
+pub(crate) struct Work<'a> {
+    pub(crate) tx: &'a Transaction<'a>,
+    id: Ulid,
+    op: String,
+    at: Time,
+    pub(crate) revised: Revised,
+    pub(crate) values: Values<'a>,
+    /// 根拠を足した知識
+    proven: BTreeSet<Ulid>,
+    /// 新しく印の付いた知識
+    pub(crate) marked: Vec<Ulid>,
+}
+
+impl<'a> Work<'a> {
+    pub(crate) fn new(tx: &'a Transaction<'a>, op: Ulid, at: Time) -> Result<Self, StoreError> {
+        Ok(Self {
+            tx,
+            id: op,
+            op: op.to_string(),
+            at,
+            revised: Revised::default(),
+            values: Values::new(tx, op.to_string(), millis(at)?),
+            proven: BTreeSet::new(),
+            marked: Vec::new(),
+        })
+    }
+
+    fn put(&mut self, change: &Change) -> Result<(), ChangeError> {
+        let Self {
+            tx,
+            id,
+            op,
+            revised,
+            values,
+            proven,
+            marked,
+            ..
+        } = self;
+        let (tx, op) = (*tx, &*op);
         // 新しく付いた印だけを数える
         let mut put = |own, kind, cause: Option<&str>, reason| {
-            if mark::put(tx, own, kind, cause, reason, &op)? {
+            if mark::put(tx, own, kind, cause, reason, op)? {
                 marked.push(own);
             }
             Ok::<_, StoreError>(())
@@ -321,14 +331,14 @@ pub(crate) fn apply(
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),
             Change::Loosen { to, reason } => values.loosen(to, *reason),
-            Change::Text(own) => write_words(tx, own, request.op),
+            Change::Text(own) => write_words(tx, own, *id),
             Change::Entry { id, body } => {
                 revised.made(Kind::Entry, *id);
                 let sql = "INSERT INTO entries(id, body, op_id, changed) VALUES (?1, ?2, ?3, ?3)";
-                write(tx, sql, (id.to_string(), body.to_string(), &op))
+                write(tx, sql, (id.to_string(), body.to_string(), op))
             }
             Change::Handle { entry, how } => {
-                if crate::entry::handle(tx, *entry, *how, &op)? {
+                if crate::entry::handle(tx, *entry, *how, op)? {
                     revised.changed(Kind::Entry, *entry);
                 }
                 Ok(())
@@ -338,12 +348,12 @@ pub(crate) fn apply(
                     Some(1) => revised.made(Kind::Knowledge, obj.id()),
                     _ => revised.changed(Kind::Knowledge, obj.id()),
                 }
-                knowledge::save(tx, *obj, own, *author, &op)
+                knowledge::save(tx, *obj, own, *author, op)
             }
             Change::Evidence(own) => {
                 revised.changed(Kind::Knowledge, own.knowledge);
                 proven.insert(own.knowledge);
-                knowledge::save_evidence(tx, own, &op)?;
+                knowledge::save_evidence(tx, own, op)?;
                 if own.role == Proof::Counter {
                     let cause = own.to.column();
                     put(own.knowledge, Mark::Counter, Some(&cause), None)?;
@@ -351,7 +361,7 @@ pub(crate) fn apply(
                 Ok(())
             }
             Change::CancelEvidence { id, reason } => {
-                let own = knowledge::end(tx, "evidence", *id, &op, Some(*reason))?;
+                let own = knowledge::end(tx, "evidence", *id, op, Some(*reason))?;
                 revised.changed(Kind::Knowledge, own);
                 Ok(())
             }
@@ -363,7 +373,7 @@ pub(crate) fn apply(
                 copied_from,
             } => {
                 revised.changed(Kind::Knowledge, *own);
-                knowledge::relate(tx, (*id, *own, *kind, *to), *copied_from, &op)?;
+                knowledge::relate(tx, (*id, *own, *kind, *to), *copied_from, op)?;
                 if *kind == Relation::Conflict {
                     let from = mark::object(tx, *own)?;
                     put(*own, Mark::Conflict, Some(&to.to_string()), None)?;
@@ -372,7 +382,7 @@ pub(crate) fn apply(
                 Ok(())
             }
             Change::Unrelate(id) => {
-                let own = knowledge::end(tx, "relations", *id, &op, None)?;
+                let own = knowledge::end(tx, "relations", *id, op, None)?;
                 revised.changed(Kind::Knowledge, own);
                 Ok(())
             }
@@ -391,7 +401,7 @@ pub(crate) fn apply(
                 reason,
             } => {
                 revised.changed(Kind::Knowledge, *knowledge);
-                mark::clear(tx, *knowledge, *kind, *reason, &op)
+                mark::clear(tx, *knowledge, *kind, *reason, op)
             }
             Change::Validity { id, state, to } => {
                 revised.state(Kind::Knowledge, *id, *state, *to);
@@ -406,29 +416,29 @@ pub(crate) fn apply(
                         revised.state(Kind::Proposal, id, State::Open, None);
                     }
                 }
-                proposal::save(tx, own, *state, &op)
+                proposal::save(tx, own, *state, op)
             }
             Change::Decide(own) => {
                 revised.state(Kind::Proposal, own.of.id(), own.to, None);
-                proposal::decide(tx, own, &op)
+                proposal::decide(tx, own, op)
             }
             Change::Review(own) => {
-                revised.changed(Kind::Proposal, own.proposal);
+                revised.changed(Kind::Proposal, own.of.id());
                 if let Some(to) = own.to {
-                    revised.state(Kind::Proposal, own.proposal, to, None);
+                    revised.state(Kind::Proposal, own.of.id(), to, None);
                 }
-                proposal::review(tx, own, &op)
+                proposal::review(tx, own, op)
             }
             Change::Reopen(entry) => {
                 revised.changed(Kind::Entry, *entry);
                 Ok(())
             }
-            Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
+            Change::Material { obj, own } => crate::material::save(tx, *obj, own, op),
             Change::Refs { obj, role, all } => {
                 for (own, at) in all.iter().zip(1_u32..) {
                     let sql =
                         "INSERT INTO refs(obj, role, n, ref, op_id) VALUES (?1, ?2, ?3, ?4, ?5)";
-                    let row = (obj.to_string(), role.name(), at, own.column(), &op);
+                    let row = (obj.to_string(), role.name(), at, own.column(), op);
                     write(tx, sql, row)?;
                 }
                 Ok(())
@@ -477,18 +487,100 @@ pub(crate) fn apply(
                 ],
             ),
         }?;
+        Ok(())
     }
-    for own in proven {
-        knowledge::check_evidence(tx, own)?;
+
+    /// すべてを当てた後に、変わった知識の、人が認めた範囲と「元に戻す」変更案をそろえ、更新番号を上げる。作ったか、直したか、取り下げた変更案と、
+    /// 対象の知識を返す。どの操作も、相手の値の読み直しも、ここを通る
+    pub(crate) fn settle(
+        &mut self,
+        changes: &[Change],
+        stricter: &[Stricter],
+        who: Who,
+    ) -> Result<Vec<(Item, Obj)>, ChangeError> {
+        let tx = self.tx;
+        let given = changes.iter().find_map(|own| match own {
+            Change::Tighten { reason, .. } => *reason,
+            _ => None,
+        });
+        let given = given.map(|id| Ok::<_, StoreError>((id, words(tx, id)?)));
+        let given = given.transpose()?;
+        let (mut asked, mut later) = (Vec::new(), Vec::new());
+        for own in asked::settling(self, changes, stricter, who)? {
+            let (op, at, mut n) = (self.op.clone(), self.at, 0);
+            // 時刻は操作のもので、残りは、操作と知識と、何番目かから決まる
+            let mut ids = || {
+                n += 1;
+                hashed_id(at, &format!("settle {op} {} {n}", own.obj.id()))
+            };
+            let reason = given.as_ref().map(|own| (own.0, &*own.1));
+            let (agreed, done) = scope::settle(&mut ids, &own, who.agent, reason);
+            if agreed != own.agreed {
+                let sql = "UPDATE knowledge SET agreed = ?2 WHERE id = ?1";
+                write(tx, sql, (own.obj.id().to_string(), scope_text(&agreed)))?;
+            }
+            use_number(tx, own.asked.map_or(1, |own| own.next))?;
+            let made = done.items.iter().any(|own| own.made);
+            asked.extend(done.items.into_iter().map(|item| (item, own.obj)));
+            for change in done.changes {
+                match change {
+                    // 却下したものの状態を書いてから作る。DBは、一つだけを許す
+                    change if made && !matches!(change, Change::Mark { .. }) => later.push(change),
+                    change => self.put(&change)?,
+                }
+            }
+        }
+        for own in &self.marked {
+            self.revised.changed(Kind::Knowledge, *own);
+        }
+        let revised = std::mem::take(&mut self.revised);
+        revised.settle(tx, &self.op, self.values.own())?;
+        for change in &later {
+            self.put(change)?;
+        }
+        Ok(asked)
     }
-    for own in &marked {
-        revised.changed(Kind::Knowledge, *own);
+}
+
+/// 記録、変更、返事のすべてを書き、控えの後の記録に書くことを返す。一つでも書けなければ、呼んだ側が全部を取り消す
+pub(crate) fn apply(
+    tx: &Transaction,
+    request: &Request,
+    key: &Key,
+    by: By,
+    who: Who,
+    outcome: Outcome,
+    settings: Option<CosmosFile>,
+) -> Result<(Reply, Tightened), ChangeError> {
+    use_number(tx, largest_number(&outcome))?;
+    let mut reply = Reply {
+        items: outcome.items,
+        stricter: outcome.stricter,
+        left: outcome.left,
+        settings,
+        ..Reply::default()
+    };
+    let entry = Entry {
+        op: request.op,
+        operation: request.operation.name(),
+        key: Some(key),
+        by: Some(by),
+        channel: Some(request.channel),
+        source: request.source.as_ref(),
+        at: millis(request.at)?,
+    };
+    let mut work = Work::new(tx, request.op, request.at)?;
+    for change in &outcome.changes {
+        work.put(change)?;
     }
-    revised.settle(tx, &op, values.own())?;
+    for own in &work.proven {
+        knowledge::check_evidence(tx, *own)?;
+    }
+    let asked = work.settle(&outcome.changes, &reply.stricter, who)?;
+    let (values, marked) = (work.values, work.marked);
     if request.operation == Operation::Visibility {
         let reader = request.given.named()?.reader;
-        let changes = &outcome.changes;
-        visible::complete(tx, &reader, &values, &marked, changes, &mut reply)?;
+        visible::complete(tx, &reader, &values, &marked, asked, &mut reply)?;
     } else {
         // 印だけが付いた知識も、変わったものとして返す。送れるかは、この後の `cite` で見る
         for own in marked {
@@ -496,11 +588,10 @@ pub(crate) fn apply(
                 reply.items.push(mark::beside(tx, own)?);
             }
         }
-        for item in reply.items.iter_mut().filter(|own| own.made) {
-            if let Some(target) = visible::asked(&outcome.changes, item.obj) {
-                item.ai = scopes::value(tx, item.obj)?.map(|own| own.ai);
-                reply.hidden.push(target);
-            }
+        for (item, target) in asked {
+            let ai = scopes::value(tx, item.obj)?.map(|own| own.ai);
+            reply.asked.push((item.obj, target));
+            reply.items.push(Item { ai, ..item });
         }
     }
     for item in reply.items.iter_mut().filter(|own| own.rev.is_some()) {
@@ -655,9 +746,11 @@ pub(crate) fn reply_text(reply: &Reply) -> String {
         let all: Vec<_> = all.iter().map(|own| own.name()).collect();
         json!([obj.to_string(), all])
     });
+    let asked = reply.asked.iter();
+    let asked = asked.map(|(own, of)| json!([own.to_string(), of.to_string()]));
     json!({"items": items, "left": left.collect::<Vec<_>>(), "settings": reply.settings.map(settings_name),
            "stricter": stricter.collect::<Vec<_>>(), "withheld": reply.withheld,
-           "hidden": reply.hidden.iter().map(ToString::to_string).collect::<Vec<_>>()})
+           "asked": asked.collect::<Vec<_>>()})
     .to_string()
 }
 
@@ -697,8 +790,8 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         Some((Obj::parse(own[0].as_str()?)?, all.collect::<Option<_>>()?))
     };
     let items = value["items"].as_array()?.iter().map(item);
-    let hidden = value["hidden"].as_array().into_iter().flatten();
-    let hidden = hidden.map(|own| Obj::parse(own.as_str()?));
+    let asked = value["asked"].as_array().into_iter().flatten();
+    let pair = |own: &Value| Some((Obj::parse(own[0].as_str()?)?, Obj::parse(own[1].as_str()?)?));
     let lefts = value["left"].as_array().into_iter().flatten().map(left);
     let all = value["stricter"].as_array().into_iter().flatten();
     Some(Reply {
@@ -706,7 +799,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         stricter: all.map(stricter).collect::<Option<_>>()?,
         left: lefts.collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
-        hidden: hidden.collect::<Option<_>>()?,
+        asked: asked.map(pair).collect::<Option<_>>()?,
         withheld: value["withheld"].as_u64().unwrap_or(0).try_into().ok()?,
         ..Reply::default()
     })

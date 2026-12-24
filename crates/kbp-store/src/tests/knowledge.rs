@@ -567,6 +567,8 @@ fn rows_are_not_replaced_through_other_unique_columns() {
     applied(prove(&store, k, &[evidence(report, "二", Proof::Counter)]));
     let tie = [(Relation::General, other)];
     applied(adopt(&store, |_, _| Ok(relate(&mut fresh, k, None, &tie)?)));
+    super::review::join(&store);
+    applied(super::visible::hide(&store, k, fresh()));
     let conn = raw(&root);
     crate::store::configure(&conn).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
@@ -615,6 +617,15 @@ fn rows_are_not_replaced_through_other_unique_columns() {
             format!(
                 "INSERT OR REPLACE INTO actors(id, home, kind, linked_to, op_id)
              SELECT {new}, 'wmh', kind, id, op_id FROM actors LIMIT 1"
+            ),
+        ),
+        (
+            "proposals(target)",
+            format!(
+                "INSERT OR REPLACE INTO proposals(id, action, target, state, restores, rev, changed,
+                                                  op_id)
+             SELECT {new}, action, target, state, restores, 1, changed, op_id FROM proposals
+             WHERE restores = 1"
             ),
         ),
         (

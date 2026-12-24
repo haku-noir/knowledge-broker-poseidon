@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use common::example::{ai_file, write_ai_file};
-use common::world::{self, ADMIN, AGENT, adopt, deny_codex, draft, knows, prove, write};
+use common::world::{self, ADMIN, AGENT, adopt, deny_codex, draft, knows, prove, version, write};
 use common::{Caller, Place};
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Draft, Proof, Relation, Sort, Work, relate, set_state};
+use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, Sort, Work, relate, set_state};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::{Ai, Permit, Provider};
 use regex::Regex;
@@ -698,11 +698,7 @@ fn proposals_are_listed_from_the_newest() {
         None,
         &write(&draft("対象"), Ai::new(Permit::Allow, []), &[]),
     );
-    let hidden = knows(
-        &place,
-        None,
-        &write(&draft("狭い"), Ai::new(Permit::Allow, []), &[]),
-    );
+    let hidden = version(&place, None, "狭い", Impact::Normal);
     deny_codex(&place, ADMIN, &hidden);
     let retire = json!({"action": "retire", "target": k, "about": "廃止する", "reason": "b"});
     let mut all = Vec::new();

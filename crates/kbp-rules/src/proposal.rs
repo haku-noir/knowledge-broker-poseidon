@@ -614,10 +614,15 @@ pub fn write<E: From<Reject>>(
             if (now.action, now.target) != (own.action, own.target.map(|own| own.id())) {
                 return Err(Reject::from(Reason::OtherTarget).into());
             }
-            if let (Some(of), false) = (now.restores, caller.is_person_itself()) {
+            if let Some(of) = now.restores {
+                let (reason, of) = match caller.is_person_itself() {
+                    true => (Reason::RestoringStays, before),
+                    false => (Reason::RestoringNeedsPerson, of),
+                };
+                let refs = [of].into();
                 return Err(Reject {
-                    refs: [of].into(),
-                    ..Reason::RestoringNeedsPerson.into()
+                    refs,
+                    ..reason.into()
                 }
                 .into());
             }
@@ -631,8 +636,6 @@ pub fn write<E: From<Reject>>(
     }
     let mut own = own.with_excerpts(seen);
     if own.action == Action::Scope {
-        let last = revised.and_then(|own| own.0.now.as_ref());
-        own.scope.restores = last.is_some_and(|own| own.restores.is_some());
         own.scope.written = seen.target.as_ref().map(|own| own.value.clone());
     }
     let own = &own;

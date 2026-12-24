@@ -440,11 +440,16 @@ fn linked(own: &Caller, args: &[&str]) -> (Vec<(String, String, u64)>, Value) {
 fn links_follow_the_current_version() {
     let place = place();
     let own = agent(&place, "ai:claude");
-    let one = knows(&place, None, &write(&draft("一"), open(), &[R2]));
+    // 影響が「大」なら、伏せたことを尋ねる変更案も返る
+    let normal = |mark: &str| Draft {
+        impact: Some(Impact::Normal),
+        ..draft(mark)
+    };
+    let one = knows(&place, None, &write(&normal("一"), open(), &[R2]));
     let two = knows(
         &place,
         Some(&one),
-        &write(&draft("二"), deny(&["codex"]), &[R4]),
+        &write(&normal("二"), deny(&["codex"]), &[R4]),
     );
     assert_eq!(linked(&own, &[R2]).0, []);
     assert_eq!(linked(&own, &[R4]).0, [(two.clone(), "basis".into(), 0)]);

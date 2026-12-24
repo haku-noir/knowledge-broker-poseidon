@@ -288,7 +288,9 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 20],
+    /// DBを替えたときの、知識の更新番号。その後に変わっていない知識では、伏せられていても、まだ尋ねていないことがある
+    replaced: BTreeMap<String, u64>,
+    counts: [usize; 21],
 }
 
 /// DBの本体と、そのときの内容
@@ -1122,6 +1124,39 @@ fn restore_at(store: &Store, at: u64, which: Which, accept: bool) -> Result<Rest
     store.restore(&own, fresh(), which, accept)
 }
 
+/// KBP-7、34。戻すと、不可は残り、人が認めた範囲と変更案は、控えのものになる。戻す操作では尋ねず、戻した後に変わった知識から尋ねる。
+/// 控えの後に、本人が伏せると決めたことは失われるので、それも尋ねる
+#[test]
+fn kbp_7_after_a_restore_a_changed_knowledge_is_asked_again() {
+    use super::visible::{hide, set, unsettled};
+    let dir = TempDir::new("restore-asks");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    super::review::join(&store);
+    let write = || super::knowledge::made(&store, &super::knowledge::write("元", deny(&[]), &[]));
+    let [one, two] = [write(), write()];
+    let shot = back_up(&store, None);
+    applied(hide(&store, one, fresh()));
+    applied(set(&store, two, &deny(&["codex"]), false, fresh()));
+    let left = || -> Vec<Ulid> {
+        let all = unsettled(&raw(&root)).into_iter();
+        all.map(|own| own.0).collect()
+    };
+    assert_eq!(left(), []);
+    restore(&store, fresh(), Which::Id(shot.id), false).unwrap();
+    for own in [one, two] {
+        assert_eq!(now(&store, own), Some(deny(&["codex"])));
+    }
+    assert_eq!(left(), [one.id(), two.id()]);
+    applied(set(&store, one, &deny(&["agy"]), true, fresh()));
+    assert_eq!(left(), [two.id()]);
+    let add = kbp_rules::mark::Act::Add;
+    applied(super::mark::put(&store, two.id(), add));
+    assert_eq!(left(), []);
+    let open = "SELECT count(*) || '' FROM proposals WHERE restores = 1 AND state = 'open'";
+    assert_eq!(rows(&store, open), ["2"]);
+}
+
 /// KBP-33。写した控えだけから戻し、改訂し、同じ日のうちに、DBも記録も失って、同じ写しからもう一度戻しても、
 /// 同じ番号は別の内容に付かない。時計が控えより前なら、番号を決められないので、何も変えない
 #[test]
@@ -1758,7 +1793,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 20, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 21, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1823,7 +1858,8 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let near: Vec<Obj> = near.copied().chain([obj(Kind::WmhReport, 1)]).collect();
     let mark = "甲の話、乙の話";
     let open = "SELECT 'kbp:proposal/' || id || '@' || max(version) FROM proposal_versions
-                JOIN proposals USING (id) WHERE state = 'open' GROUP BY id";
+                JOIN proposals USING (id) WHERE state = 'open' GROUP BY id
+                ORDER BY proposals.rowid";
     let open = rows(store, open);
     let last = open.first().filter(|_| !old && roll(5) > 0);
     let Some(last) = last.map(|own| Obj::parse(own).unwrap()) else {
@@ -2072,8 +2108,8 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
-/// 見直しの印を付けたか消した、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 20] {
+/// 見直しの印を付けたか消した、戻した後にまだ尋ねていない知識があった、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 21] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -2097,18 +2133,19 @@ fn history(dir: &TempDir, round: u32) -> [usize; 20] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 20],
+        replaced: BTreeMap::new(),
+        counts: [0; 21],
     };
     let mut writable = true;
     for step in 0..50 {
         let why = format!("{round}-{step}");
         let mut held = Some(super::reader(root));
         let values = values_of(&rows(&store, VALUES));
-        let own: Vec<Obj> = values
-            .keys()
-            .copied()
-            .filter(|own| own.kind().is_own())
-            .collect();
+        // 作った順に並べる。KBPが作るIDの順は、流すたびに変わる
+        let keys = rows(&store, "SELECT key FROM scopes ORDER BY rowid");
+        let keys: Vec<Obj> = keys.iter().filter_map(|own| Obj::parse(own)).collect();
+        let own = keys.iter().copied().filter(|own| own.kind().is_own());
+        let own: Vec<Obj> = own.collect();
         let pick =
             |roll: &mut dyn FnMut(u32) -> u32, all: &[Obj]| all[roll(all.len() as u32) as usize];
         let mut happen = |root, denied, done| {
@@ -2142,8 +2179,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 20] {
             }
             0..3 if roll(3) > 0 => grow(&store, &mut |most| roll(most), &own, truth.swapped),
             0..3 => {
-                let known: Vec<Obj> = values.keys().copied().collect();
-                let basis: Vec<_> = (0..roll(3)).map(|_| pick(roll, &known)).collect();
+                let basis: Vec<_> = (0..roll(3)).map(|_| pick(roll, &keys)).collect();
                 // 本体が古い間は、番号も戻っているので、もうある知識の版は作らない
                 let some = if truth.swapped {
                     1000 + step as u32
@@ -2382,8 +2418,22 @@ fn history(dir: &TempDir, round: u32) -> [usize; 20] {
                 truth.counts[13] += usize::from(done);
             }
         }
+        let revs = || -> BTreeMap<String, u64> {
+            let all = revs(&raw(root)).into_iter();
+            all.map(|(key, own)| (key, own.0)).collect()
+        };
+        if held.is_none() {
+            truth.replaced = revs();
+        }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        // 戻した後は、変わった知識から順に、また尋ねる
+        for (id, problem) in super::visible::unsettled(&raw(root)) {
+            let key = format!("kbp:knowledge/{id}");
+            let same = truth.replaced.get(&key) == revs().get(&key);
+            assert!(same, "{why}: {key} {problem}");
+            truth.counts[20] += 1;
+        }
         super::mark::check(&store, &why);
         truth.counts[15] += usize::from(check_entries(&store, &why) > 0);
     }

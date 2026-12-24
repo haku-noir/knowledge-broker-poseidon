@@ -195,6 +195,15 @@ impl Scope {
             .fold(first.clone(), |sum, v| sum.combine(v))
     }
 
+    /// どちらかで可の所を、可にする
+    #[must_use]
+    pub fn loosest(&self, other: &Self) -> Self {
+        Self {
+            ai: Ai::each([&self.ai, &other.ai], |[a, b]| a.max(b)),
+            external: self.external.max(other.external),
+        }
+    }
+
     /// 厳しくする：元で新しく不可になったものだけを、不可にする。ほかは変えない
     fn tighten(&self, change: &Tightening) -> Self {
         self.combine(&change.0)

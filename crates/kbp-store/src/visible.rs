@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kbp_rules::change::{Change, Item, State};
+use kbp_rules::change::{Item, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::scope::{Hit, How, Pointed};
-use kbp_rules::visibility::{Event, Reader, Scope};
+use kbp_rules::scope::Pointed;
+use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::Connection;
 
-use crate::change::{broken, words};
+use crate::change::broken;
 use crate::scopes::{self, Values};
 use crate::{Reply, StoreError, entry, knowledge, mark, material, proposal, revs};
 
@@ -66,58 +66,13 @@ pub(crate) fn pointed(
     Ok(Some(Pointed { head, state, all }))
 }
 
-/// `events` で値が厳しくなる、有効な知識の今の版。`direct` は、直に変わるもの。値を書く前に求める
-pub(crate) fn hits(
-    conn: &Connection,
-    events: Vec<Event<Obj>>,
-    direct: &BTreeSet<Obj>,
-) -> Result<Vec<Hit>, StoreError> {
-    let roots: Vec<Obj> = direct.iter().copied().collect();
-    let ledger = scopes::ledger(conn, &roots)?;
-    let update = ledger.apply(events).map_err(|_| broken())?;
-    let mut all = Vec::new();
-    for (obj, after) in update.items {
-        let newest =
-            obj.kind() == Kind::Knowledge && current(conn, obj.kind(), obj.id())? == Some(obj);
-        if !newest || state(conn, obj)? != Some(State::Current) {
-            continue;
-        }
-        let own = knowledge::load(conn, obj)?;
-        let sources = ledger.sources_of(&obj);
-        all.push(Hit {
-            title: words(conn, own.title)?,
-            impact: own.impact,
-            before: ledger.value(&obj).ok_or_else(broken)?.clone(),
-            after,
-            how: match direct.contains(&obj) {
-                true => How::Direct,
-                false => How::Derived,
-            },
-            roots: roots
-                .iter()
-                .copied()
-                .filter(|own| sources.contains(own))
-                .collect(),
-            obj,
-        });
-    }
-    Ok(all)
-}
-
-/// `made` が、`changes` で作った「元に戻す」変更案なら、対象の知識
-pub(crate) fn asked(changes: &[Change], made: Obj) -> Option<Obj> {
-    changes.iter().find_map(|own| match own {
-        Change::Proposal { own, .. } if own.obj == made && own.own.scope.restores => own.own.target,
-        _ => None,
-    })
-}
-
 /// 指した対象の後に、値の変わったものを、参照の文字の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
 /// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
 ///
 /// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。
 ///
-/// 終わりに、作った「元に戻す」変更案を並べる。送れるかは、その知識で見る。
+/// 終わりに、作ったか、直したか、取り下げた「元に戻す」変更案 `asked` を、対象の知識と一緒に渡されたとおりに並べる。伝わって値が
+/// 変わっただけのものとしては、並べない。送れるかは、その知識で見る。
 ///
 /// 送れるかは、変わる前の値で決め、送れないものは件数にする。文章だけが変わった持ち主は、変わった文章のどれかも送れるときだけ並べる。返事と一緒に残すので、送り直しでも同じになる
 pub(crate) fn complete(
@@ -125,14 +80,12 @@ pub(crate) fn complete(
     reader: &Reader,
     values: &Values,
     marked: &[Ulid],
-    changes: &[Change],
+    asked: Vec<(Item, Obj)>,
     reply: &mut Reply,
 ) -> Result<(), StoreError> {
-    let (made, items) = std::mem::take(&mut reply.items)
-        .into_iter()
-        .partition(|own| own.made);
-    let made: Vec<Item> = made;
-    reply.items = items;
+    // 直に指した変更案も、この操作で取り下げたなら、終わりに一度だけ並べる
+    let same = |own: Obj| asked.iter().any(|item| item.0.obj == own);
+    reply.items.retain(|own| !same(own.obj));
     let heads: BTreeSet<Obj> = reply.items.iter().map(|own| own.obj).collect();
     let whole = |all: &BTreeSet<Obj>, own: Obj| {
         let mut all = all.iter();
@@ -148,7 +101,7 @@ pub(crate) fn complete(
         let within = own.kind() == Kind::Knowledge && values.is_direct(own) && whole(&heads, own);
         if own.kind() == Kind::Proposal {
             // 直に指した変更案の、変わっていない今の版は足さない
-            let now = current(conn, own.kind(), own.id())?;
+            let now = current(conn, own.kind(), own.id())?.filter(|own| !same(*own));
             more.extend(now.filter(|now| *now == own || !whole(&heads, own)));
         } else if !within {
             more.insert(own);
@@ -192,15 +145,14 @@ pub(crate) fn complete(
             restored_from: None,
         });
     }
-    for item in made {
-        let target = asked(changes, item.obj).ok_or_else(broken)?;
+    for (item, target) in asked {
         if !sent(target, &scopes::value(conn, target)?.ok_or_else(broken)?) {
             reply.withheld += 1;
             continue;
         }
         let ai = scopes::value(conn, item.obj)?.map(|own| own.ai);
+        reply.asked.push((item.obj, target));
         reply.items.push(Item { ai, ..item });
-        reply.hidden.push(target);
     }
     Ok(())
 }

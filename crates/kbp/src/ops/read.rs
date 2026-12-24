@@ -283,7 +283,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         });
         let notes = found.marks.iter().enumerate().map(|(at, own)| {
             let reason = hiding.text(format!("mark_notes.{at}.reason"), &own.reason);
-            json!({"kind": own.kind.name(), "reason": reason, "by": writer(own.by, actors),
+            json!({"kind": own.kind.name(), "reason": reason, "by": own.by.map(|own| writer(own, actors)),
                    "at": rfc3339(own.at)})
         });
         let notes: Vec<_> = notes.collect();

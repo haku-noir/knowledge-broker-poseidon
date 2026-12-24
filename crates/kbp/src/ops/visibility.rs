@@ -68,7 +68,7 @@ pub fn visibility(call: &Call) -> Result<Reply, Refusal> {
         if proxy {
             return Err(scope::for_someone(done).into());
         }
-        Ok(now.with_hidden(ids, done?, &why)?)
+        Ok(done?)
     });
     let done = done.map_err(|own| {
         let mut own = Refusal::from(own);

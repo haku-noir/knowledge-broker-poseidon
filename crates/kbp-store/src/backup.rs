@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde_json::json;
 
 use crate::after::{After, Read, known};
+use crate::asked::Who;
 use crate::change::{
     Key, apply, broken, by_kind, id, id_or_none, millis, read_actors, read_by, seen, write,
 };
@@ -278,7 +279,7 @@ impl Store {
         let names = match (to, place) {
             (Some(to), Some(place)) => {
                 let name = self.copy_name(&tx, to, request.at)?;
-                apply(&tx, request, &key, caller.by, begun, None)?;
+                apply(&tx, request, &key, caller.by, Who::default(), begun, None)?;
                 let sql = "INSERT INTO copies(op_id, kind, place, name, at, generation, who)
                            SELECT ?1, 'backup', ?2, ?3, ?4, generation, ?5 FROM meta";
                 write(&tx, sql, (&op, &place, &name, millis(request.at)?, key.who))?;

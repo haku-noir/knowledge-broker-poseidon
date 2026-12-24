@@ -84,8 +84,9 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
         return Ok(None);
     };
     let whole = whole(view.tx, own)?.ok_or_else(broken)?;
-    let sql = "SELECT author_kind, author_id, source, restores, target, base FROM proposal_versions
-               JOIN operations USING (op_id) WHERE id = ?1 ORDER BY version";
+    let sql = "SELECT author_kind, author_id, source, restores, v.target, base
+               FROM proposal_versions AS v JOIN operations USING (op_id)
+               JOIN proposals AS p ON p.id = v.id WHERE v.id = ?1 ORDER BY version";
     let mut found = view.tx.prepare_cached(sql)?;
     let mut rows = found.query([own.to_string()])?;
     let (mut authors, mut last, mut restores) = (Vec::new(), None, None);
@@ -155,9 +156,10 @@ pub(crate) fn save(
     let text = |own: &Ulid| own.to_string();
     let [target, next] = [own.target, own.replaced_by].map(|own| own.map(|own| text(&own.id())));
     if version == 1 {
-        let sql = "INSERT INTO proposals(id, action, target, state, rev, changed, op_id)
-                   VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)";
-        write(tx, sql, (&id, own.action.name(), &target, state.name(), op))?;
+        let sql = "INSERT INTO proposals(id, action, target, state, restores, rev, changed, op_id)
+                   VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)";
+        let (action, restores) = (own.action.name(), own.scope.restores);
+        write(tx, sql, (&id, action, &target, state.name(), restores, op))?;
     }
     for (field, at, body) in &new.texts {
         let sql = "INSERT INTO proposal_texts(id, version, field, n, body)
@@ -210,9 +212,9 @@ pub(crate) fn save(
         tx,
         "INSERT INTO proposal_versions(id, version, target, base, next, next_version, kind,
                                        support, impact, works, cited, author_kind, author_id,
-                                       op_id, was, wanted, restores)
+                                       op_id, was, wanted)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17)",
+                 ?15, ?16)",
         params![
             id,
             version,
@@ -229,8 +231,7 @@ pub(crate) fn save(
             text(&new.author.id()),
             op,
             was.map(scope_text),
-            wanted.as_ref().map(scope_text),
-            own.scope.restores
+            wanted.as_ref().map(scope_text)
         ],
     )
 }
@@ -637,7 +638,7 @@ impl View<'_> {
             let now = now.filter(|_| examined.is_some());
             let now = now.unwrap_or_else(|| written.clone());
             scope = Some((now.clone(), own.scope.on(&now)));
-        } else if examined.is_some() {
+        } else if examined.is_some() && !masked {
             scope = self.narrowed(&own, obj, &around)?;
         }
         let mut authors = Vec::new();
@@ -677,7 +678,9 @@ impl View<'_> {
         of: Obj,
         around: &Around,
     ) -> Result<Option<(Scope, Scope)>, StoreError> {
-        let Some(before) = value_before(own, around).filter(|own| self.readable(own)) else {
+        let mut held = around.target.iter().chain(&around.replaces);
+        let shown = held.all(|own| self.readable(&own.own.value));
+        let Some(before) = value_before(own, around).filter(|_| shown) else {
             return Ok(None);
         };
         let new = value_after(own, of, around);

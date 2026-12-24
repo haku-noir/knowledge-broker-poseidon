@@ -1,15 +1,15 @@
 //! DBの場所と、作り方、開き方。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kbp_rules::actors::{Actors, By, Caller, Standing};
+use kbp_rules::actors::{ActorKind, Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{Change, EventKind, Operation, Outcome, Request, State};
+use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
@@ -19,9 +19,9 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Edge};
 use kbp_rules::reason::Reason;
 use kbp_rules::review::Recorded;
-use kbp_rules::scope::{self, Cause, Pointed};
+use kbp_rules::scope::Pointed;
 use kbp_rules::setup::First;
-use kbp_rules::visibility::{Event, Ledger, Scope};
+use kbp_rules::visibility::{Ledger, Scope};
 use kbp_rules::written::{Basis, New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -29,14 +29,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::after::{After, Entry, Tightened};
-use crate::change::{self, Key, apply, millis, read_actors, seen};
+use crate::asked::Who;
+use crate::change::{self, Key, Work, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::material;
-use crate::revs::{Counter, Revised, next_number};
+use crate::revs::{Counter, next_number};
 use crate::schema::schema;
-use crate::scopes::{self, Reading, Reads, Reread, Values};
+use crate::scopes::{self, Reading, Reads, Reread};
 use crate::{ChangeError, Done, Found, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
@@ -111,36 +112,6 @@ impl Now<'_> {
         version: Option<u64>,
     ) -> Result<Option<Pointed>, StoreError> {
         crate::visible::pointed(self.tx, kind, id, version)
-    }
-
-    /// 公開範囲を変える操作の結果に、伝わって厳しくなる知識の見直しの印と、「元に戻す」変更案を足す。`why` は、渡された理由
-    pub fn with_hidden(
-        &self,
-        ids: &mut dyn FnMut() -> Ulid,
-        mut done: Outcome,
-        why: &str,
-    ) -> Result<Outcome, StoreError> {
-        let Some(Change::Tighten { to, reason }) = done.changes.last() else {
-            return Ok(done);
-        };
-        let mut direct = BTreeSet::new();
-        for (obj, to) in to {
-            let now = scopes::value(self.tx, *obj)?;
-            let changed = now.is_some_and(|now| now.combine(to) != now);
-            direct.extend(changed.then_some(*obj));
-        }
-        let events = direct
-            .iter()
-            .map(|own| Event::Tighten(*own, to[own].clone()));
-        let hits = crate::visible::hits(self.tx, events.collect(), &direct)?;
-        let cause = Cause {
-            reason: reason.map(|id| (id, why)),
-            ..Cause::new(&self.actors, &self.caller)
-        };
-        let more = scope::hidden(ids, &hits, &cause);
-        done.changes.extend(more.changes);
-        done.items.extend(more.items);
-        Ok(done)
     }
 
     /// 今ある前提、一般化、置き換え
@@ -251,7 +222,8 @@ impl Store {
         let (by, outcome) = kbp_rules::setup::init(ids, request, first)?;
         remove_unfinished(&self.folder, UNFINISHED)?;
         self.create(&generation.to_string(), deadline, |tx| {
-            apply(tx, request, &key, by, outcome, Some(settings)).map(|(reply, _)| reply)
+            let who = Who::default();
+            apply(tx, request, &key, by, who, outcome, Some(settings)).map(|(reply, _)| reply)
         })
         .map(Done::Applied)
         .inspect_err(|_| {
@@ -294,6 +266,11 @@ impl Store {
                 return Ok((Done::Replayed(reply), Tightened::new()));
             }
             let mut outcome = actors.begin(&caller, request)?;
+            let who = Who {
+                author: Some(actors.automation.map_or(by, By::Wmh)),
+                agent: caller.kind == ActorKind::Agent,
+                itself: caller.is_person_itself(),
+            };
             let now = Now { actors, caller, tx };
             let decided = decide(&now).map_err(|own| view.told(own.into(), input))?;
             outcome.changes.extend(decided.changes);
@@ -302,7 +279,7 @@ impl Store {
             outcome.left.extend(decided.left);
             #[cfg(test)]
             crate::stop::at("change:decided");
-            let done = apply(tx, request, &key, by, outcome, None);
+            let done = apply(tx, request, &key, by, who, outcome, None);
             let (mut reply, tightened) = done.map_err(|own| view.told(own, input))?;
             // 送れるかは、変わる前の値で、もう決めてある
             if request.operation != Operation::Visibility {
@@ -332,7 +309,7 @@ impl Store {
         })
     }
 
-    /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。
+    /// 相手の記録を読み直した値を保存し、元にしたすべてへ伝える。見直しの印と「元に戻す」変更案も、ほかの操作と同じにそろえる。
     ///
     /// 尋ねる前に控えた回数から進んでいた対象は、間に別の読み取りが入ったか、控えから戻したので、何も変えずに
     /// [`Reread::again`] で返す。回数を控える所から、尋ね直す。時刻は、順番を決めるのに使わない。
@@ -345,22 +322,27 @@ impl Store {
     pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
         let millis = millis(at)?;
         let ((changed, again), warnings) = self.locked(op, at, |tx| {
-            let mut values = Values::new(tx, op.to_string(), millis);
-            let again = values.reread(read)?;
-            if values.changed() {
-                Revised::default().settle(tx, &op.to_string(), values.own())?;
+            let mut work = Work::new(tx, op, at)?;
+            let again = work.values.reread(read)?;
+            if work.values.changed() {
+                let automation = read_actors(tx)?.automation.map(By::Wmh);
+                let who = Who {
+                    author: automation,
+                    ..Who::default()
+                };
+                work.settle(&[], &[], who)?;
                 let entry = change::Entry {
                     op,
                     operation: "reread",
                     key: None,
-                    by: read_actors(tx)?.automation.map(By::Wmh),
+                    by: automation,
                     channel: None,
                     source: None,
                     at: millis,
                 };
                 entry.write(tx, &Reply::default())?;
             }
-            let (changed, tightened) = values.record()?;
+            let (changed, tightened) = work.values.record()?;
             Ok(((changed, again), tightened))
         })?;
         Ok(Reread {

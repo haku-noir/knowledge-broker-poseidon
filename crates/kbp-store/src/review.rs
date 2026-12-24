@@ -8,13 +8,10 @@ use kbp_rules::knowledge::Relation;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::Action;
 use kbp_rules::review::{Back, Recorded, Since};
-use kbp_rules::scope::{Hit, How};
-use kbp_rules::visibility::Scope;
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 use crate::change::{broken, id, id_or_none, read_by, words};
 use crate::revs::{Counter, next_number};
-use crate::value::read_scope;
 use crate::{StoreError, View, knowledge, proposal, scopes};
 
 /// 採用で変えた知識と、作った版、前の版、採用した操作
@@ -139,21 +136,6 @@ fn stale(conn: &Connection, from: Ulid) -> Result<bool, StoreError> {
     Ok(conn.prepare_cached(sql)?.exists([from.to_string()])?)
 }
 
-/// 操作 `op` のときの、`obj` の値。後で変わっていれば、初めに変わる前の値
-fn value_at(conn: &Connection, obj: Obj, op: &str) -> Result<Scope, StoreError> {
-    let sql = "SELECT before FROM operations AS o CROSS JOIN scope_changes AS c
-                 ON c.op_id = o.op_id AND key = ?1
-               WHERE o.rowid > (SELECT rowid FROM operations WHERE op_id = ?2)
-               ORDER BY o.rowid LIMIT 1";
-    let mut found = conn.prepare_cached(sql)?;
-    let found = found.query_row([&*obj.to_string(), op], |row| row.get::<_, String>(0));
-    let was = found.optional()?.map(|own| read_scope(&own));
-    match was {
-        None => scopes::value(conn, obj)?.ok_or_else(broken),
-        Some(own) => own.ok_or_else(broken),
-    }
-}
-
 fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Since, StoreError> {
     let (target, op) = (own.knowledge, &*own.op);
     let key = target.to_string();
@@ -246,29 +228,6 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
             value: scopes::value(conn, from)?.ok_or_else(broken)?,
         })
     });
-    let before = own.before.map(|own| knowledge::object(target, own));
-    let returned = match action {
-        Action::New => replaced
-            .iter()
-            .filter(|own| own.1)
-            .map(|own| own.0)
-            .collect(),
-        Action::Retire | Action::Revise => before.into_iter().collect::<Result<Vec<_>, _>>()?,
-        Action::Link | Action::Scope => Vec::new(),
-    };
-    let returned = returned.into_iter().map(|obj| -> Result<Hit, StoreError> {
-        let own = knowledge::load(conn, obj)?;
-        Ok(Hit {
-            obj,
-            title: words(conn, own.title)?,
-            impact: own.impact,
-            before: value_at(conn, obj, op)?,
-            after: scopes::value(conn, obj)?.ok_or_else(broken)?,
-            how: How::Returned(of),
-            roots: Vec::new(),
-        })
-    });
-    let returned = returned.collect::<Result<_, _>>()?;
     Ok(Since {
         action,
         now: knowledge::object(target, now.version)?,
@@ -286,6 +245,5 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
         copies: copies.into_iter().collect(),
         copied,
         back: back.transpose()?,
-        returned,
     })
 }
