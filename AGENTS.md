@@ -24,7 +24,7 @@ cargo run --manifest-path tools/repo-guard/Cargo.toml -- install --words <語の
 
 ## 確認
 
-要るのは Rust と Python 3.12 以上です。リポジトリの根元で流します。Unix では `python3` にします。
+要るのは Rust と Python 3.12 以上です。Rustの版は `rust-toolchain.toml` で固定してあり、`rustup` が自動で使います。リポジトリの根元で流します。Unix では `python3` にします。
 
 ```sh
 python -I -B tools/check.py
