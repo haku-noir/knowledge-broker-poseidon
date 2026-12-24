@@ -6,6 +6,7 @@ use alloc::string::String;
 use crate::change::{Change, Operation, Outcome, Request, Source};
 use crate::ids::{Time, Ulid};
 use crate::names::names;
+use crate::objects::Kind;
 use crate::reason::{Place, Reason, Reject};
 use crate::secrets;
 use crate::visibility::Reader;
@@ -207,12 +208,19 @@ pub struct Caller {
     new: bool,
     /// 新しい変更をできない理由。送り直しに最初の返事を返した後で断る
     doubt: Option<Reason>,
+    /// 代わりに記録するときの、判断した人。[`Actors::on_behalf`] だけが決める
+    behalf: Option<By>,
 }
 
 impl Caller {
     /// 初めて来たので、`begin` がこの操作で足した、操作する人自身か
     pub(crate) fn just_added(&self, id: Ulid) -> bool {
         self.new && self.by == By::Wmh(id)
+    }
+
+    /// 代わりに記録しているなら、判断した人
+    pub(crate) fn behalf(&self) -> Option<By> {
+        self.behalf
     }
 
     /// 人が、本人として判断しているか。`--for human` まで要る
@@ -266,35 +274,94 @@ impl Actors {
         settled(a) == settled(b)
     }
 
-    /// 誰の操作かを決める。`checked` は、名乗ったActorについての、WMHの答え。答えがなければ、覚えているもので決める
-    pub fn caller(&self, named: Named, checked: Answer) -> Result<Caller, Reason> {
-        let (by, known) = match named.claim.as_ref().ok_or(Reason::MissingActor)? {
+    /// 名乗りか、挙げられた担当と、覚えている種別。会話は、エージェントとみなす
+    fn claimed(&self, own: &Claim) -> Result<(By, Option<ActorKind>), Reason> {
+        Ok(match own {
             Claim::Name(name) => {
                 let own = self.named(name).ok_or(Reason::NotFound)?;
                 (By::Name(own.id), Some(own.kind))
             }
             Claim::Wmh(id) => (By::Wmh(*id), self.all.get(id).map(|own| own.kind)),
             Claim::Thread(id) => (By::Thread(*id), Some(ActorKind::Agent)),
+        })
+    }
+
+    /// 新しい変更をできないか、判断した人にできない理由
+    fn doubt(&self, by: By, checked: Answer) -> Option<Reason> {
+        // つないでいない領域のWMHのActorは、確かめられても使えない
+        let By::Wmh(id) = by else {
+            return None;
         };
+        if !self.connected() {
+            return None;
+        }
+        let seen = self.all.get(&id).and_then(|own| own.seen);
+        let last = seen.map(|own| own.0);
+        // 尋ねている間に、ほかの操作が、終えたかいないと確かめた。どちらの答えが新しいかは分からない
+        let late = last.is_some_and(|own| own != Standing::Active)
+            && checked.is_ok_and(|own| own.before != seen);
+        match standing(checked).filter(|_| !late).or(last) {
+            Some(Standing::Active) => None,
+            Some(Standing::Retired) => Some(Reason::ActorRetired),
+            Some(Standing::Missing) => Some(Reason::NotFound),
+            None => Some(checked.err().unwrap_or(Reason::KindUnknown)),
+        }
+    }
+
+    /// その書き方の担当を、この領域で使えるか
+    fn fits(&self, by: By) -> Result<(), Reason> {
+        match by {
+            By::Name(_) if self.connected() => Err(Reason::NameAfterConnect),
+            By::Wmh(_) if !self.connected() => Err(Reason::NotConnected),
+            _ => Ok(()),
+        }
+    }
+
+    /// 人の判断を、エージェントが代わりに記録する（KBP-31）。`decided` は判断した人で、`checked` は、その人についての
+    /// WMHの答え。記録する担当と、初めて知った人を足す変更を返す。[`Self::begin`] の後に行う
+    pub fn on_behalf(
+        &self,
+        caller: &Caller,
+        request: &Request,
+        decided: &Claim,
+        checked: Answer,
+    ) -> Result<(Caller, Outcome), Reject> {
+        if caller.kind != ActorKind::Agent {
+            return Err(Reason::ProxyByOther.into());
+        }
+        let (by, known) = self.claimed(decided)?;
+        // エージェントの名前は、つないだ後も、エージェントとして断る
+        let kind = known.or(checked.ok().map(|own| own.kind));
+        if kind.is_some_and(|own| own != ActorKind::Person) {
+            return Err(Reason::ProxyForAgent.into());
+        }
+        self.fits(by)?;
+        if let Some(reason) = self.doubt(by, checked) {
+            return Err(reason.into());
+        }
+        let turn = request.source.as_ref().is_some_and(|own| {
+            let own = own.clone().map(|own| own.body).basis();
+            matches!(own, Ok(Some(own)) if own.first().kind() == Kind::Turn)
+        });
+        if !turn {
+            return Err(Reason::ProxyWithoutSource.into());
+        }
+        let mut outcome = Outcome::default();
+        if let (By::Wmh(id), None, Ok(found)) = (by, known, checked) {
+            outcome.add_actor(request, Actor::from_wmh(id, found, request));
+        }
+        let behalf = Some(by);
+        let own = caller.clone();
+        Ok((Caller { behalf, ..own }, outcome))
+    }
+
+    /// 誰の操作かを決める。`checked` は、名乗ったActorについての、WMHの答え。答えがなければ、覚えているもので決める
+    pub fn caller(&self, named: Named, checked: Answer) -> Result<Caller, Reason> {
+        let claim = named.claim.as_ref().ok_or(Reason::MissingActor)?;
+        let (by, known) = self.claimed(claim)?;
         let found = known.or(checked.ok().map(|own| own.kind));
         let kind = found.unwrap_or(ActorKind::Agent);
-        // つないでいない領域のWMHのActorは、確かめられても使えない
-        let doubt = match by {
-            By::Wmh(id) if self.connected() => {
-                let seen = self.all.get(&id).and_then(|own| own.seen);
-                let last = seen.map(|own| own.0);
-                // 尋ねている間に、ほかの操作が、終えたかいないと確かめた。どちらの答えが新しいかは分からない
-                let late = last.is_some_and(|own| own != Standing::Active)
-                    && checked.is_ok_and(|own| own.before != seen);
-                match standing(checked).filter(|_| !late).or(last) {
-                    Some(Standing::Active) => None,
-                    Some(Standing::Retired) => Some(Reason::ActorRetired),
-                    Some(Standing::Missing) => Some(Reason::NotFound),
-                    None => Some(checked.err().unwrap_or(Reason::KindUnknown)),
-                }
-            }
-            _ => None,
-        };
+        let doubt = self.doubt(by, checked);
         let unsure = doubt.filter(|_| found.is_none());
         if named.by_env && kind == ActorKind::Person {
             return Err(Reason::PersonByEnvironment);
@@ -313,6 +380,7 @@ impl Actors {
                 named,
                 new: known.is_none() && checked.is_ok(),
                 doubt,
+                behalf: None,
             }),
         }
     }
@@ -327,14 +395,11 @@ impl Actors {
 
     /// 新しい操作を始めてよいかを確かめ、初めて来たWMHのActorを足す。再送の照合の後に行う
     pub fn begin(&mut self, caller: &Caller, request: &Request) -> Result<Outcome, Reject> {
-        match caller.by {
-            By::Thread(_) if request.operation != Operation::Capture => {
-                return Err(Reason::ThreadOnlyCaptures.into());
-            }
-            By::Name(_) if self.connected() => return Err(Reason::NameAfterConnect.into()),
-            By::Wmh(_) if !self.connected() => return Err(Reason::NotConnected.into()),
-            _ => {}
+        let thread = matches!(caller.by, By::Thread(_));
+        if thread && request.operation != Operation::Capture {
+            return Err(Reason::ThreadOnlyCaptures.into());
         }
+        self.fits(caller.by)?;
         if let Some(reason) = caller.doubt {
             return Err(reason.into());
         }

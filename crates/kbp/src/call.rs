@@ -1,6 +1,6 @@
 //! 一回の呼び出し。引数と環境変数から、どの操作にも共通のものを読む（約束の3章）。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -23,7 +23,6 @@ use crate::place::{bad_variable, places, variable};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now, rfc3339};
-use crate::unsupported;
 
 /// WMHに尋ねたものの答え
 type Answers = BTreeMap<Ulid, Answer>;
@@ -35,15 +34,14 @@ pub struct Call {
     space: Space,
     /// WMHの答えを使えなかった訳
     unread: Cell<Option<Unread>>,
-    /// 操作する人を、覚えている状態で決めたという知らせ
-    stale: Cell<Option<Value>>,
+    /// 操作する人か判断した人を、覚えている状態で決めたという知らせ
+    stale: RefCell<Vec<Value>>,
 }
 
 impl Call {
     /// 引数を解釈し、領域と操作IDを決める
     pub fn new(args: &[OsString]) -> Result<Self, Refusal> {
         let args = Args::parse(args)?;
-        unsupported::option(&args)?;
         let space = match args.value("space") {
             Some(own) => Some(own.to_owned()),
             None => variable("KBP_SPACE")?,
@@ -67,7 +65,7 @@ impl Call {
             op,
             space,
             unread: Cell::new(None),
-            stale: Cell::new(None),
+            stale: RefCell::default(),
         })
     }
 
@@ -81,7 +79,7 @@ impl Call {
             Run::Read(run) | Run::Change(run) | Run::Restore(run) => run(self),
         };
         let done = done.map(|mut own| {
-            own.warnings.extend(self.stale.take());
+            own.warnings.append(&mut self.stale.borrow_mut());
             own
         });
         done.map_err(|mut own| {
@@ -161,7 +159,7 @@ impl Call {
         // 食い違う名乗りでは、尋ねない（KBP-35）
         given.named()?;
         let checked = match actors {
-            Some(own) => self.claimed_now(&given, at, own)?,
+            Some(own) => self.now_of(claim(&given), "操作する人", at, own)?,
             None => Err(Reason::KindUnknown),
         };
         Ok(Request {
@@ -182,10 +180,17 @@ impl Call {
         })
     }
 
-    /// 変更で名乗ったWMHのActorの、今の状態を尋ね、覚えていたものを新しくする（約束の3章）。答えがなければ、
-    /// 覚えている状態で決めることになるので、そのことを知らせる（KBP-20）
-    fn claimed_now(&self, given: &Given, at: Time, actors: &Actors) -> Result<Answer, Refusal> {
-        let Some(id) = claimed(given, actors) else {
+    /// 変更で名乗ったか、判断した人として挙げられたWMHのActorの、今の状態を尋ね、覚えていたものを新しくする
+    /// （約束の3章）。答えがなければ、覚えている状態で決めることになるので、そのことを知らせる（KBP-20）。
+    /// `whose` は、知らせに出す呼び方
+    pub fn now_of(
+        &self,
+        own: Option<&Claim>,
+        whose: &str,
+        at: Time,
+        actors: &Actors,
+    ) -> Result<Answer, Refusal> {
+        let Some(id) = claimed(own, actors) else {
             return Ok(Err(Reason::KindUnknown));
         };
         let seen = actors.all.get(&id).and_then(|own| own.seen);
@@ -213,11 +218,11 @@ impl Call {
             (Some((_, before)), None) => {
                 let (code, why) = self.unread.get().unwrap_or(Unread::Unreachable).told();
                 let message = format!(
-                    "{why}。操作する人は、{} に確かめた状態で決めた",
+                    "{why}。{whose}は、{} に確かめた状態で決めた",
                     rfc3339(before)
                 );
                 let told = json!({"code": code, "message": message});
-                self.stale.set(Some(told));
+                self.stale.borrow_mut().push(told);
             }
             _ => {}
         }
@@ -308,7 +313,7 @@ impl Call {
     /// 読むだけの操作の、読む相手を確かめる。名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
     pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
         let given = self.given()?;
-        let new = claimed(&given, actors).filter(|id| !actors.all.contains_key(id));
+        let new = claimed(claim(&given), actors).filter(|id| !actors.all.contains_key(id));
         let answer = match new {
             Some(id) => self.one(id, actors)?,
             None => Err(Reason::KindUnknown),
@@ -365,9 +370,13 @@ impl Call {
     }
 }
 
-/// 名乗ったWMHのActor。つないでいない領域では、尋ねる先がないので `None`
-fn claimed(given: &Given, actors: &Actors) -> Option<Ulid> {
-    match given.actor_env.as_ref().or(given.actor_arg.as_ref()) {
+fn claim(given: &Given) -> Option<&Claim> {
+    given.actor_env.as_ref().or(given.actor_arg.as_ref())
+}
+
+/// 挙げられたWMHのActor。つないでいない領域では、尋ねる先がないので `None`
+fn claimed(own: Option<&Claim>, actors: &Actors) -> Option<Ulid> {
+    match own {
         Some(Claim::Wmh(id)) if actors.connected() => Some(*id),
         _ => None,
     }

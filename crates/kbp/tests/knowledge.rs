@@ -1,7 +1,7 @@
 //! 知識を開く操作と逆引きを、約束の例と、`docs/detail.md` の8章で確かめる。
 //!
 //! 公開の操作で知識を作る試験は `accept.rs` にあり、ここでは、多くは採用が呼ぶ部品を直に呼ぶ。例のうち、Gitの文書の
-//! 行と、代理の記録の発端の行は、まだ作れないので除く。
+//! 行は、まだ作れないので除く。
 
 mod common;
 
@@ -252,7 +252,7 @@ fn links_match_the_examples() {
         Ok(set_state(id, State::Retired, None)?)
     });
     named(title, "retired", &k8);
-    // `state` が確認待ちでなければ、別の担当が、差し戻すか採用する
+    // `state` が確認待ちでなければ、別の担当が、差し戻すか採用する。例にあるものは、代わりに記録する
     let mut propose = |at: u32, title: &str, state: &str, more: Value| {
         let mut input = json!({
             "action": "new", "kind": "知見", "title": title, "summary": "要点", "reason": "理由", "about": "変更",
@@ -268,10 +268,21 @@ fn links_match_the_examples() {
             Some(&input.to_string()),
         );
         let made = made["data"]["items"][0]["ref"].as_str().unwrap();
-        let args = [made, "--expect", "1", "--reason", "足りない"];
+        let mut args = vec![made, "--expect", "1"];
+        let spoken = match title {
+            "一覧の色分けは、三つまでにする" => Some(turn(10)),
+            "撮影日は、写真の中の記録から読む" => Some(turn(15)),
+            _ => None,
+        };
+        if let Some(turn) = &spoken {
+            args.extend(["--decided-by", ADMIN, "--source", turn]);
+        }
         match state {
-            "returned" => drop(other.ok("proposal return", &args, None)),
-            "accepted" => drop(other.ok("proposal accept", &args[..3], None)),
+            "returned" => {
+                args.extend(["--reason", "足りない"]);
+                other.ok("proposal return", &args, None);
+            }
+            "accepted" => drop(other.ok("proposal accept", &args, None)),
             _ => {}
         }
         named(title, state, made);
@@ -309,13 +320,6 @@ fn links_match_the_examples() {
             .map(|(from, to)| (from.into(), to.split('@').next().unwrap().into())),
     );
 
-    let mut whole = whole;
-    let rows = &mut whole["stdout"]["data"]["results"][0]["items"];
-    // 代理の記録は、まだ作れないので、その発端の行を除く
-    let proxies = [turn(10), turn(15)];
-    let proxy = |own: &Value| proxies.iter().any(|at| own["to"] == **at);
-    rows.as_array_mut().unwrap().retain(|own| !proxy(own));
-    assert_eq!(rows.as_array().unwrap().len(), 17);
     let caller = place.with(&[]);
     for own in [
         whole,

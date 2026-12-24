@@ -89,8 +89,7 @@ fn one(own: &Operation) -> String {
         }
     };
     let fields = own.texts.iter().chain(own.lists).chain(own.flags);
-    let works = |name: &&str| !unsupported::OPTIONS.contains(name);
-    section("この操作の指定", fields.copied().filter(works).collect());
+    section("この操作の指定", fields.copied().collect());
     let common = args::common(own).chain(GLOBAL);
     section("共通の指定", common.collect());
     let change = matches!(own.run, Run::Change(_) | Run::Restore(_));
@@ -173,6 +172,10 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "file" => ("ファイル", "変更案を書いたMarkdown"),
         "reason" => ("文", "理由"),
         "expect" => ("更新番号", "見ていた変更案の rev。変わっていれば断る"),
+        "decided_by" => (
+            "担当",
+            "会話で答えた人の判断を、代わりに記録する。--source に、その発言（Turn）を付ける",
+        ),
         "note" => ("文", "採用するときの一言か、根拠に付ける補足"),
         "accept" => (
             "",
@@ -203,9 +206,6 @@ mod tests {
             assert!(!own.about.is_empty(), "{}", own.name);
             let fields = own.texts.iter().chain(own.lists).chain(own.flags);
             for name in fields.copied().chain(args::common(own)).chain(GLOBAL) {
-                if unsupported::OPTIONS.contains(&name) {
-                    continue;
-                }
                 let (value, about) = explained(name);
                 assert!(!about.is_empty(), "{name}");
                 assert_eq!(value.is_empty(), args::is_switch(&long(name)), "{name}");

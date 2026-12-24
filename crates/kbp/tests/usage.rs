@@ -4,7 +4,6 @@ mod common;
 
 use std::fs;
 
-use common::world::ADMIN;
 use common::{OWNER, Place, contract};
 use serde_json::{Value, json};
 
@@ -157,18 +156,9 @@ fn help_is_for_people_and_needs_nothing() {
     }
     assert!(help(&["resolve", "--help"]).contains("kbp resolve <参照>..."));
     assert!(help(&["source", "check", "--help"]).contains("まだ扱えない"));
-    // 使い方には、動く指定だけを書く。まだ扱えない指定は、使うと、そう分かるように断る
     let accept = help(&["proposal", "accept", "--help"]);
-    assert!(accept.contains("--expect") && !accept.contains("--decided-by"));
+    assert!(accept.contains("--expect") && accept.contains("--decided-by"));
     assert!(help(&["proposal", "add", "--help"]).contains("--accept"));
-    let plan = "kbp:proposal/01QAP8QZ00YYPN7BZNJT28ZW04@1";
-    for args in [
-        &["proposal", "accept", plan, "--decided-by", ADMIN][..],
-        &["proposal", "reject", plan, "--decided-by", ADMIN],
-    ] {
-        assert_eq!(place.run(args).code, 2);
-        assert!(place.run(args).stderr.contains("unsupported"), "{args:?}");
-    }
     let group = help(&["proposal", "--help"]);
     assert!(group.contains("kbp proposal add") && group.contains("proposal accept"));
     assert!(!group.contains("kbp capture"));

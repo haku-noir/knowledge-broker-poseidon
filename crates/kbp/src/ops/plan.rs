@@ -142,11 +142,12 @@ fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
     let changes = changes(&own, &mut hiding);
     let mut decisions = Vec::new();
     for (at, own) in own.decisions.iter().enumerate() {
-        let by = writer(own.by, actors);
+        let proxy = own.decided.map(|_| "unreviewed");
         decisions.push(json!({
-            "result": own.result.name(), "decided_by": by, "recorded_by": by,
+            "result": own.result.name(), "decided_by": writer(own.decided.unwrap_or(own.by), actors),
+            "recorded_by": writer(own.by, actors),
             "channel": own.channel, "source": own.source.as_ref().map(ToString::to_string),
-            "at": rfc3339(own.at), "op": own.op.to_string(), "withdrawn": null, "proxy": null,
+            "at": rfc3339(own.at), "op": own.op.to_string(), "withdrawn": null, "proxy": proxy,
             "reason": hiding.text(format!("decisions.{at}.reason"), &own.reason),
             "by_author": own.by_author, "record": own.id.to_string(),
         }));

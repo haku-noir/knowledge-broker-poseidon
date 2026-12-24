@@ -1,8 +1,7 @@
 //! 変更案の採否を、実際のコマンドで決める。決める人の細かい決まりは `kbp-rules`、途中の停止は `kbp-store` の試験で
 //! 確かめる。
 //!
-//! 流さない約束の例：`proposal-accept.by-proxy・proxy-*`、`proposal-accept.restore`（代理の記録と、元に戻す変更案が
-//! まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
+//! 流さない約束の例：`proposal-accept.proxy-loosen`、`proposal-accept.restore`（公開範囲を緩める変更案が、まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
 //! 相手の製品の値を読み直すことが、まだない。値の分からないものは、変更案を出すときに `unsupported` で断る）。
 //! `links.thread` は `knowledge.rs` で比べる。
 
@@ -21,6 +20,9 @@ const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
 const DOC: &str = "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV";
 const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+/// 利用者が答えたTurn
+const ANSWER: &str = "acz:thread/01QAP30VM0P3WHJWZ8S2GTZJ0Y#turn=21";
+const PROXY: [&str; 4] = ["--decided-by", ADMIN, "--source", ANSWER];
 
 fn place() -> Place {
     let place = Place::new();
@@ -121,6 +123,8 @@ fn judgments_match_the_examples() {
     run("proposal-reject.persons", &[(P5, &theirs)]);
     run("proposal-reject.ok", &[(P4, &theirs)]);
     run("proposal-accept.conflict", &[(P2, &p2)]);
+    run("proposal-accept.proxy-for-agent", &[(P1, &p1)]);
+    run("proposal-accept.proxy-no-source", &[(P2, &p2)]);
     // 人が要る訳が、断る文から分かる
     let got = run("proposal-accept.needs-person", &[(P2, &p2), (K3, &k3)]);
     let told = got["error"]["message"].as_str().unwrap();
@@ -128,7 +132,160 @@ fn judgments_match_the_examples() {
     let done = run("proposal-accept.agent", &[(P1, &p1), (K1, &k1)]);
     // 送り直しには、同じ結果を返す（KBP-5）
     assert_eq!(run("proposal-accept.agent", &[(P1, &p1), (K1, &k1)]), done);
+    // 同じ変更案を、代理が採用した領域と、本人が採用した領域
+    let copy = Place::new();
+    copy_folder(&place.dir, &copy.dir);
+    let mut own = example("proposal-accept.by-proxy");
+    for (from, to) in [(P2, &p2), (K3, &k3)] {
+        let to = to.split(['/', '@']).nth(1).unwrap();
+        own = replaced(&own, &[(from, to)]);
+    }
+    let done = same_with_file(&copy.with(&[]), &own);
+    assert_eq!(same_with_file(&copy.with(&[]), &own), done);
     run("proposal-accept.person", &[(P2, &p2), (K3, &k3)]);
+}
+
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for own in std::fs::read_dir(from).unwrap() {
+        let own = own.unwrap();
+        let next = to.join(own.file_name());
+        match own.file_type().unwrap().is_dir() {
+            true => copy_folder(&own.path(), &next),
+            false => drop(std::fs::copy(own.path(), next).unwrap()),
+        }
+    }
+}
+
+/// KBP-6、7、31。代わりに記録すれば、自分の案でも、人だけが決める変更でも決まる。だれが判断し、だれが、どの発言から記録したか
+/// が残り、確かめるまで「未確認」と示される。`--dry-run` では残らず、判断した人を変えた送り直しは断る
+#[test]
+fn kbp_31_a_proxy_record_tells_who_decided_and_who_recorded() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let high = version(&place, None, "大きい", Impact::High);
+    let retire = propose(&author, "retire", "", json!({"target": high}));
+    let base = [&*retire, "--expect", "1"];
+    let error = author.refused("proposal accept", &base, None, "not_permitted");
+    assert_eq!(error["rule"], "KBP-6");
+    let all = [&base[..], &PROXY].concat();
+    let state = || author.ok("resolve", &[&retire], None)["data"]["items"][0]["state"].clone();
+    author.ok(
+        "proposal accept",
+        &[&all[..], &["--dry-run"]].concat(),
+        None,
+    );
+    assert_eq!(state(), "open");
+    // 自分、ほかのエージェント、自動処理、会話、いない名前の判断にはできない
+    let thread = ANSWER.split('#').next().unwrap();
+    for (own, code) in [
+        (AGENT, "not_permitted"),
+        (OTHER, "not_permitted"),
+        (world::AUTOMATION, "not_permitted"),
+        (thread, "not_permitted"),
+        ("name:だれか", "not_found"),
+        ("だれか", "invalid_input"),
+        // WMHに尋ねられず、覚えてもいない
+        ("wmh:actor/01QAP8QZ00YYPN7BZNJT28ZW04", "unavailable"),
+    ] {
+        let args = [&base[..], &["--decided-by", own, "--source", ANSWER]].concat();
+        author.refused("proposal accept", &args, None, code);
+    }
+    // 人は、代わりに記録しない
+    let person = place.with(&[]);
+    let args = [&all[..], &PERSON].concat();
+    let error = person.refused("proposal accept", &args, None, "not_permitted");
+    assert_eq!(error["rule"], "KBP-31");
+    for source in [thread, REPORT] {
+        let args = [&base[..], &["--decided-by", ADMIN, "--source", source]].concat();
+        let error = author.refused("proposal accept", &args, None, "invalid_input");
+        assert_eq!(error["missing"][0]["field"], "source");
+    }
+
+    const OP: [&str; 2] = ["--op", "01QAP8QZ00YYPN7BZNJT28ZW04"];
+    let sent = [&all[..], &OP].concat();
+    let done = author.ok("proposal accept", &sent, None);
+    assert_eq!(items(&done)[1].1, "retired");
+    assert_eq!(done["warnings"][0]["code"], "proxy_unreviewed");
+    assert_eq!(author.ok("proposal accept", &sent, None), done);
+    let args = [&base[..], &OP].concat();
+    author.refused("proposal accept", &args, None, "op_mismatch");
+
+    // 差し戻しと却下も同じ。発端は `KBP_SOURCE` でもよい
+    let spoken = agent(&place, OTHER, "ai:claude").set("KBP_SOURCE", ANSWER);
+    let theirs = add(&person, &PERSON, &plan("new", "人の案", json!({})));
+    let args = [&*theirs, "--expect", "1", "--reason", "訳"];
+    spoken.refused("proposal reject", &args, None, "not_permitted");
+    let args = [&args[..], &PROXY[..2]].concat();
+    let done = spoken.ok("proposal reject", &args, None);
+    assert_eq!(done["warnings"][0]["code"], "proxy_unreviewed");
+    let told = |own: &str| {
+        let got = author.ok("proposal show", &[own], None)["data"]["decisions"][0].clone();
+        let names = [
+            "decided_by",
+            "recorded_by",
+            "source",
+            "proxy",
+            "by_author",
+            "withdrawn",
+        ];
+        names.map(|name| got[name].clone())
+    };
+    let expected = |by: &str, author: bool| {
+        let own = json!([ADMIN, by, ANSWER, "unreviewed", author, null]);
+        own.as_array().unwrap().clone()
+    };
+    assert_eq!(told(&retire).to_vec(), expected(AGENT, true));
+    assert_eq!(told(&theirs).to_vec(), expected(OTHER, false));
+
+    // 発端からは、代理の記録も引ける。前の版への記録も残る。本人の判断の発端は返さない
+    let back = add(&author, &[], &plan("new", "戻す案", json!({})));
+    let args = [&[&*back, "--expect", "1", "--reason", "訳"], &PROXY[..]].concat();
+    author.ok("proposal return", &args, None);
+    let next = plan("new", "直した案", json!({})).to_string();
+    author.ok("proposal revise", &[&back], Some(&next));
+    let last = back.replace("@1", "@2");
+    let args = [&[&*last, "--expect", "3", "--source", ANSWER], &PERSON[..]].concat();
+    person.ok("proposal accept", &args, None);
+    let got = author.ok("links", &[thread], None);
+    let rows = got["data"]["results"][0]["items"].as_array().unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|own| (&own["ref"], &own["role"], &own["to"]))
+        .collect();
+    let (role, to) = (json!("source"), json!(ANSWER));
+    let expected = [json!(retire), json!(theirs), json!(back)];
+    assert_eq!(rows, expected.each_ref().map(|own| (own, &role, &to)));
+}
+
+/// KBP-31。WMHにつなぐ前は、名前だけの人の判断を記録できる。結んだ後は、同じ人のWMHのActorの記録として残る
+#[test]
+fn kbp_31_a_named_person_can_be_recorded_before_connecting() {
+    let place = Place::new();
+    place.init();
+    let owner = format!("name:{}", common::OWNER);
+    let person = ["--as", &*owner, "--for", "human"];
+    let own = place.with(&[]);
+    for name in ["甲", "乙"] {
+        let args = [&person[..], &["--name", name, "--kind", "agent"]].concat();
+        own.ok("actor add", &args, None);
+    }
+    let agent = place.with(&[("KBP_ACTOR", "name:甲"), ("KBP_FOR", "ai:claude")]);
+    let made = add(&agent, &[], &plan("new", "案", json!({})));
+    let base = [&*made, "--expect", "1", "--source", ANSWER, "--decided-by"];
+    for (by, code) in [
+        ("name:甲", "not_permitted"),
+        ("name:乙", "not_permitted"),
+        (ADMIN, "not_permitted"),
+    ] {
+        agent.refused("proposal accept", &[&base[..], &[by]].concat(), None, code);
+    }
+    agent.ok("proposal accept", &[&base[..], &[&*owner]].concat(), None);
+    let got = agent.ok("proposal show", &[&made], None)["data"]["decisions"][0].clone();
+    assert_eq!(
+        (&got["decided_by"], &got["recorded_by"], &got["proxy"]),
+        (&json!(owner), &json!("name:甲"), &json!("unreviewed"))
+    );
 }
 
 /// 種類ごとに、書いたとおりに知識が変わる。KBP-1：採用するまで、案の中身は知識として出ない。KBP-15：置き換えと廃止の後も、
@@ -509,6 +666,7 @@ fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
             for (op, more) in [
                 ("proposal accept", vec!["--expect", "2"]),
                 ("proposal accept", vec!["--expect", "1"]),
+                ("proposal accept", [&["--expect", "1"], &PROXY[..]].concat()),
                 ("proposal return", vec!["--expect", "1", "--reason", "理由"]),
                 ("proposal show", vec![]),
                 ("show", vec![]),
@@ -533,8 +691,8 @@ fn kbp_11_a_judgment_does_not_reveal_what_is_withheld() {
         own["error"]["code"].as_str().unwrap_or("ok").to_owned()
     };
     let codes: Vec<String> = one.iter().map(code).collect();
-    let expected = "withheld withheld ok ok ok withheld withheld ok ok ok \
-                    conflict needs_person ok ok ok withheld withheld ok ok ok";
+    let expected = "withheld withheld withheld ok ok ok withheld withheld withheld ok ok ok \
+                    conflict needs_person ok conflict ok ok withheld withheld withheld ok ok ok";
     assert_eq!(codes.join(" "), expected);
 }
 

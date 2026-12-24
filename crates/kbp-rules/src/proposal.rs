@@ -722,6 +722,7 @@ pub fn withdraw(
         to,
         reason,
         by_author: author,
+        decided: None,
         adopted: None,
     }));
     changes.push(changed(of, now.source.clone()));

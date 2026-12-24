@@ -515,8 +515,8 @@ impl View<'_> {
         Ok(())
     }
 
-    /// `asked` を、本文の元、発端、根拠にしている投入、知識と変更案の今の版と、送れずに省いた件数。変更案の
-    /// 発端だけは、前の版からも返す。会話を消す前に、漏れなく確かめるため。結び方ごとに1件とし、同じ版のものを先に
+    /// `asked` を、本文の元、発端、根拠にしている投入、知識と変更案の今の版と、送れずに省いた件数。変更案と
+    /// 代理の記録の発端だけは、前の版からも返す。会話を消す前に、漏れなく確かめるため。結び方ごとに1件とし、同じ版のものを先に
     /// 並べる。取り消した根拠は返さない
     pub fn linked(
         &self,
@@ -534,6 +534,16 @@ impl View<'_> {
                    UNION ALL
                    SELECT 'kbp:proposal/' || id || '@' || version, role, ref, excerpt, 1, n
                    FROM proposal_evidence WHERE target = ?1 AND act = 'add'
+                   UNION ALL
+                   -- 変更案と同じ発端なら、重ねない
+                   SELECT 'kbp:proposal/' || proposal || '@' || version AS own, 'source', source,
+                          NULL, 0, min(decisions.rowid) + 1
+                   FROM decisions JOIN operations USING (op_id)
+                   WHERE decided_id IS NOT NULL
+                     AND substr(source, 1, instr(source, '/') + 26) = ?1
+                     AND NOT EXISTS (SELECT 1 FROM refs WHERE obj = 'kbp:proposal/' || proposal ||
+                                     '@' || version AND role = 'source' AND ref = source)
+                   GROUP BY own, source
                    ORDER BY 1, 2, 6";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([asked.target()])?;

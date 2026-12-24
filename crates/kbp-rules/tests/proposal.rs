@@ -592,9 +592,15 @@ fn kbp_6_a_judgment_is_refused_in_order() {
     use State::*;
     let actors = actors();
     let ai = || Reader::AnyAi;
+    let person = Claim::Wmh(id(70));
+    let behalf = |who| proxied(&actors, who, &person, Err(KindUnknown), Some(TURN)).unwrap();
     // 判断する人、読む相手、読めるか、見ていた更新番号、今の状態、判断、理由
     let turned = |who, reader, readable, rev, state, to| {
-        let caller = called(&actors, who, reader);
+        let caller = match who {
+            // 60が、70の判断を代わりに記録する
+            0 => behalf(60).0,
+            _ => called(&actors, who, reader),
+        };
         let mut last = last(state, readable);
         last.now.as_mut().unwrap().authors[0] = By::Wmh(id(if who == 61 { 70 } else { 50 }));
         let (ids, asked, talk) = (&mut ids(), request(), Some(Conversation::NoFile));
@@ -615,6 +621,10 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (turned(61, ai(), true, 4, Open, Rejected), refused(PersonsProposal)),
         (turned(61, ai(), true, 4, Open, Returned), Ok(())),
         (turned(70, Reader::Human, true, 4, Returned, Rejected), Ok(())),
+        // 代わりに記録するなら、自分の案でも決められる。読めるかは、記録する担当で見る
+        (turned(0, ai(), true, 4, Open, Rejected), Ok(())),
+        (turned(0, ai(), false, 4, Open, Rejected), Err((RefWithheld, false))),
+        (turned(0, ai(), true, 4, Accepted, Rejected), refused(ProposalFinished)),
     ];
     for (at, (found, expected)) in cases.into_iter().enumerate() {
         assert_eq!(found, expected, "{at}");
@@ -650,7 +660,10 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             },
         };
         edit(&mut read);
-        let caller = called(&actors, who, reader);
+        let caller = match who {
+            0 => behalf(60).0,
+            _ => called(&actors, who, reader),
+        };
         let known = |own: &Basis| Ok::<_, Reject>(open(own));
         let (ids, asked, given) = (&mut ids(), request(), (id(40), 2, 4));
         accept(
@@ -665,7 +678,16 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             None,
             known,
         )
-        .map(|own| assert_eq!(own.items.len(), 2))
+        .map(|own| {
+            assert_eq!(own.items.len(), 2);
+            let decided = own.changes.iter().find_map(|own| match own {
+                Change::Decide(own) => Some((own.by_author, own.decided)),
+                _ => None,
+            });
+            let proxy = who == 0;
+            let author = proxy || who == 60;
+            assert_eq!(decided, Some((author, proxy.then(|| By::Wmh(id(70))))));
+        })
         .map_err(|own| (own.reason, own.readable))
     };
     let untie: Edit = |own| {
@@ -679,7 +701,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (own.seen.closed, own.now.state) = (vec![closed], State::Accepted);
     };
     #[rustfmt::skip]
-    let cases: [(u128, Reader, Edit, Answer); 10] = [
+    let cases: [(u128, Reader, Edit, Answer); 13] = [
         // 根拠を足すだけなら、作成者も決められる
         (60, ai(), |_| {}, Ok(())),
         (61, ai(), |_| {}, Ok(())),
@@ -687,6 +709,9 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (60, ai(), untie, refused(OwnProposal)),
         (61, ai(), untie, refused(ConflictNeedsPerson)),
         (70, Reader::Human, untie, Ok(())),
+        (0, ai(), untie, Ok(())),
+        (0, ai(), hidden, Err((RefWithheld, false))),
+        (0, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
         (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), refused(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], refused(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.remove = vec![id(99)], refused(KnowledgeMoved)),
@@ -695,6 +720,114 @@ fn kbp_6_a_judgment_is_refused_in_order() {
     ];
     for (at, (who, reader, edit, expected)) in cases.into_iter().enumerate() {
         assert_eq!(accepted(who, reader, edit), expected, "{at}");
+    }
+}
+
+const TURN: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3";
+
+/// `who` が、`decided` の判断を代わりに記録する。足した担当も返す
+fn proxied(
+    actors: &Actors,
+    who: u128,
+    decided: &Claim,
+    checked: kbp_rules::actors::Answer,
+    source: Option<&str>,
+) -> Result<(Caller, Vec<Ulid>), Reason> {
+    let word = |body| kbp_rules::refs::Worded { id: id(2), body };
+    let request = Request {
+        source: source.map(|own| to(own).map(word)),
+        ..request()
+    };
+    let caller = called(actors, who, Reader::AnyAi);
+    let done = actors.on_behalf(&caller, &request, decided, checked);
+    let (caller, outcome) = done.map_err(|own| own.reason)?;
+    let added = outcome.changes.iter().filter_map(|own| match own {
+        Change::Actor(own) => Some(own.id),
+        _ => None,
+    });
+    let added = added.collect();
+    Ok((caller, added))
+}
+
+/// KBP-6、31。代わりに記録できるのは、エージェントが、活動中の人の、会話のTurnにある判断を記録するときだけ。自分、ほかの
+/// エージェント、自動処理、会話、つなぐ前の名前の判断は、記録できない
+#[test]
+fn kbp_31_only_the_word_of_a_person_is_recorded() {
+    use Reason::*;
+    let mut joined = actors();
+    let named = |number, name: &str, kind, linked| {
+        let name = Some(kbp_rules::actors::Name::new(name).unwrap());
+        let text = id(1);
+        let origin = Origin::Kbp { text, name, linked };
+        let (id, seen, source) = (id(number), None, None);
+        let own = Actor {
+            id,
+            kind,
+            origin,
+            seen,
+            source,
+        };
+        (id, own)
+    };
+    joined.all.extend([
+        named(52, "代わり", ActorKind::Agent, Some(id(60))),
+        named(72, "持ち主", ActorKind::Person, Some(id(70))),
+    ]);
+    for (number, standing) in [(73, Standing::Retired), (74, Standing::Missing)] {
+        let mut own = joined.all[&id(70)].clone();
+        (own.id, own.seen) = (id(number), Some((standing, Time(1))));
+        joined.all.insert(own.id, own);
+    }
+    let mut alone = joined.clone();
+    alone.automation = None;
+    let found = |kind, active| {
+        let before = None;
+        Ok(kbp_rules::actors::Found {
+            kind,
+            active,
+            before,
+        })
+    };
+    let wmh = |number| Claim::Wmh(id(number));
+    let name = |own: &str| Claim::Name(kbp_rules::actors::Name::new(own).unwrap());
+    let (none, person) = (Err(KindUnknown), ActorKind::Person);
+    let turn = Some(TURN);
+    #[rustfmt::skip]
+    let cases = [
+        (&joined, 60, wmh(70), none, turn, Ok(vec![])),
+        (&joined, 60, wmh(70), none, Some("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=3-5"), Ok(vec![])),
+        // 初めて知った人は、一緒に足す
+        (&joined, 60, wmh(90), found(person, true), turn, Ok(vec![id(90)])),
+        (&joined, 60, wmh(90), found(person, false), turn, Err(ActorRetired)),
+        (&joined, 60, wmh(90), none, turn, Err(KindUnknown)),
+        (&joined, 60, wmh(90), Err(NotFound), turn, Err(NotFound)),
+        (&joined, 60, wmh(90), found(ActorKind::Agent, true), turn, Err(ProxyForAgent)),
+        (&joined, 60, wmh(73), none, turn, Err(ActorRetired)),
+        (&joined, 60, wmh(74), none, turn, Err(NotFound)),
+        (&joined, 60, wmh(60), none, turn, Err(ProxyForAgent)),
+        (&joined, 60, wmh(61), none, turn, Err(ProxyForAgent)),
+        (&joined, 60, wmh(80), none, turn, Err(ProxyForAgent)),
+        (&joined, 60, Claim::Thread(id(70)), none, turn, Err(ProxyForAgent)),
+        (&joined, 60, name("代わり"), none, turn, Err(ProxyForAgent)),
+        (&joined, 60, name("持ち主"), none, turn, Err(NameAfterConnect)),
+        (&joined, 60, name("いない"), none, turn, Err(NotFound)),
+        // 人と自動処理は、代わりに記録できない
+        (&joined, 70, wmh(70), none, turn, Err(ProxyByOther)),
+        (&joined, 80, wmh(70), none, turn, Err(ProxyByOther)),
+        // 会話のTurnでない発端
+        (&joined, 60, wmh(70), none, None, Err(ProxyWithoutSource)),
+        (&joined, 60, wmh(70), none, Some("acz:thread/01QAP30VM0NM418HTA2QJPQM4A"), Err(ProxyWithoutSource)),
+        (&joined, 60, wmh(70), none, Some("acz:thread/01QAP30VM0NM418HTA2QJPQM4A#line=3"), Err(ProxyWithoutSource)),
+        (&joined, 60, wmh(70), none, Some(DOC), Err(ProxyWithoutSource)),
+        (&joined, 60, wmh(70), none, Some("wp:goal/1"), Err(ProxyWithoutSource)),
+        // つなぐ前の領域
+        (&alone, 60, name("持ち主"), none, turn, Ok(vec![])),
+        (&alone, 60, name("代わり"), none, turn, Err(ProxyForAgent)),
+        (&alone, 60, wmh(70), none, turn, Err(NotConnected)),
+    ];
+    for (at, (actors, who, decided, checked, source, expected)) in cases.into_iter().enumerate() {
+        let done = proxied(actors, who, &decided, checked, source).map(|own| own.1);
+        assert_eq!(done, expected, "{at}");
     }
 }
 

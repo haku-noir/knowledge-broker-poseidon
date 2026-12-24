@@ -518,14 +518,17 @@ CREATE TABLE proposal_relations(
   FOREIGN KEY (other, other_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
 
--- 変更案の判断。判断した人は、操作した人
+-- 変更案の判断。`decided_id` があれば、その人の判断を、操作したエージェントが代わりに記録したもの。なければ、判断した
+-- 人は、操作した人
 CREATE TABLE decisions(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
   proposal TEXT NOT NULL,
   version  INTEGER NOT NULL,
   result   TEXT NOT NULL CHECK (result IN ('accepted', 'returned', 'rejected', 'withdrawn')),
-  -- 判断した人が、この変更案の版を一つでも書いたか
+  -- 操作した人が、この変更案の版を一つでも書いたか
   by_author INTEGER NOT NULL CHECK (by_author IN (0, 1)),
+  decided_kind TEXT CHECK (decided_kind IN ('wmh', 'name')),
+  decided_id TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- 採用だけにある：要った判断、人が決める訳、変えた知識、作った版、採用の前の版
   needed   TEXT CHECK (needed IN ('author', 'other', 'person')),
   why      TEXT CHECK (why IN ('high_impact', 'conflict')),
@@ -536,6 +539,8 @@ CREATE TABLE decisions(
   reason   TEXT,
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   reason_own TEXT AS ('kbp:text/' || reason),
+  CHECK ((decided_kind IS NULL) = (decided_id IS NULL)
+         AND (decided_id IS NULL OR result <> 'withdrawn')),
   CHECK ((result = 'accepted') = (needed IS NOT NULL)),
   CHECK ((needed IS NULL) = (knowledge IS NULL) AND (needed IS 'person') = (why IS NOT NULL)),
   CHECK ((knowledge IS NULL) = (made IS NULL AND before IS NULL)),

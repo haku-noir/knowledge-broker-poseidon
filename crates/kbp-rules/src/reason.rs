@@ -121,6 +121,12 @@ reasons! {
     PersonsProposal,
     ImpactNeedsPerson,
     ConflictNeedsPerson,
+    /// 人か自動処理の担当が、代わりに記録しようとした
+    ProxyByOther,
+    /// 人でない担当の判断を、代わりに記録しようとした
+    ProxyForAgent,
+    /// 代理の記録に、会話のTurnを指す発端がない
+    ProxyWithoutSource,
     NotAuthor,
     /// 種類か対象の知識を変えて直そうとした
     OtherTarget,
@@ -360,6 +366,21 @@ impl Reason {
                 Some(7),
                 "矛盾の決着（矛盾の関係を外すか、片方を廃止するか置き換えること）は、原文と照合した新しい根拠がなければ、人が本人として決める",
             ),
+            Self::ProxyByOther => (
+                NotPermitted,
+                Some(31),
+                "代わりに記録できるのは、エージェントだけ。人は、本人として決める",
+            ),
+            Self::ProxyForAgent => (
+                NotPermitted,
+                Some(31),
+                "エージェントと自動処理の判断は、代わりに記録できない。人の判断だけを記録できる",
+            ),
+            Self::ProxyWithoutSource => (
+                InvalidInput,
+                Some(31),
+                "代わりに記録するときは、判断した人の発言への参照（acz:thread/<ID>#turn=<番号>）が、発端に要る",
+            ),
             Self::NotAuthor => (
                 NotPermitted,
                 None,
@@ -565,6 +586,7 @@ impl Reason {
             Self::MissingActor => Some("as"),
             Self::MissingBody => Some("body"),
             Self::MissingAutomation => Some("automation"),
+            Self::ProxyWithoutSource => Some("source"),
             _ => None,
         }
     }

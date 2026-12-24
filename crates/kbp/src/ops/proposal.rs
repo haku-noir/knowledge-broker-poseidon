@@ -1,6 +1,7 @@
 //! 変更案のひな形を出す、検査する、書く、直す、取り下げる、並べる、採否を決める。
 
-use kbp_rules::change::State;
+use kbp_rules::actors::Claim;
+use kbp_rules::change::{Outcome, State};
 use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{
@@ -572,6 +573,7 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
     let expect = fields.read("expect", number)?;
     let expect = expect.ok_or_else(|| Refusal::lacking("expect", "見ていた更新番号がない"))?;
     let words = tidy(&fields.text(field)?.unwrap_or_default());
+    let decided = fields.read("decided_by", |own| Claim::parse(own.as_str()?).ok())?;
     fields.finish()?;
     if to != State::Accepted && words.is_empty() {
         let message = match to {
@@ -580,19 +582,31 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
         };
         return Err(Refusal::lacking("reason", message));
     }
-    let store = call.store()?;
-    let request = call.request(Some(&store.actors()?))?;
+    let (store, whose) = (call.store()?, "判断した人");
+    let known = store.actors()?;
+    let request = call.request(Some(&known))?;
+    let checked = call.now_of(decided.as_ref(), whose, request.at, &known)?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
-        let (actors, caller, ids) = (&now.actors, &now.caller, &mut || ids.next());
+        let (actors, ids) = (&now.actors, &mut || ids.next());
+        let (caller, mut first) = match &decided {
+            Some(own) => actors.on_behalf(&now.caller, &request, own, checked)?,
+            None => (now.caller.clone(), Outcome::default()),
+        };
+        let caller = &caller;
+        let mut then = |own: Outcome| {
+            first.changes.extend(own.changes);
+            let changes = std::mem::take(&mut first.changes);
+            Outcome { changes, ..own }
+        };
         if to != State::Accepted {
             let last = looked(now, (id, seen))?;
             let (request, words) = (&request, &words);
             let done =
                 decision::turn_down(ids, request, actors, caller, &last, expect, to, words, talk);
-            return Ok(done?);
+            return Ok(then(done?));
         }
         let read = now.adoption(id)?;
         let own = read.as_ref().map(|own| &own.saved.own);
@@ -610,6 +624,14 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
             talk,
             |own| Ok(now.known(own)?),
         )
+        .map(then)
     })?;
-    Ok(written(done, |_, _, _| false))
+    let mut reply = written(done, |_, _, _| false);
+    if decided.is_some() {
+        let message = "代理の記録。判断した人が確かめるまで「未確認」と示す";
+        let own = reply.data["items"][0]["ref"].clone();
+        let own = json!({"code": "proxy_unreviewed", "message": message, "ref": own});
+        reply.warnings.insert(0, own);
+    }
+    Ok(reply)
 }

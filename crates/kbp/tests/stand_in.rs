@@ -32,7 +32,8 @@ fn main() -> ExitCode {
     if std::env::args().any(|own| own == "--list") {
         return ExitCode::SUCCESS;
     }
-    let tests: [fn(); 10] = [
+    let tests: [fn(); 11] = [
+        a_person_who_decided_is_asked_for_as_they_are_now,
         a_change_asks_for_the_actor_as_it_is_now,
         without_wmh_only_remembered_actors_change_anything,
         init_matches_the_example,
@@ -413,6 +414,44 @@ fn a_change_asks_for_the_actor_as_it_is_now() {
         );
         set_mode(&place, "");
         back_up(None);
+    }
+}
+
+/// KBP-20、31。判断した人も、記録のたびにWMHに尋ねる。いないか終えていれば断り、尋ねられなければ、前に確かめた人だけを、覚えて
+/// いる状態で受ける
+fn a_person_who_decided_is_asked_for_as_they_are_now() {
+    let place = Place::new();
+    let own = connected(&place);
+    let agent = capturing(&own, AGENT);
+    let alone = capturing(&without_stand_in(&place), AGENT);
+    let new = r#"{"action": "new", "kind": "finding", "title": "題", "summary": "要点", "reason": "理由",
+                  "checked_scope": "範囲", "body": "本文", "support": "hypothesis", "impact": "normal"}"#;
+    let record = |own: &Caller, by: &str, more: &[&str]| {
+        let made = agent.ok("proposal add", &[], Some(new));
+        let made = made["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+        let args = [&[&*made, "--expect", "1", "--decided-by", by], more].concat();
+        own.call("proposal accept", &args, None)
+    };
+    let code = |own: Value| own["error"]["code"].as_str().unwrap_or("ok").to_owned();
+    assert_eq!(code(record(&agent, UNKNOWN, &[])), "not_found");
+    let error = record(&alone, UNKNOWN, &["--op", OP])["error"].clone();
+    assert_eq!(error["code"], "unavailable");
+    let next = format!("proposal accept --op {OP}");
+    assert_eq!(error["next"], json!([next]));
+    for (mode, refused) in [("retired", "not_permitted"), ("gone", "not_found")] {
+        assert_eq!(code(record(&agent, ADMIN, &[])), "ok");
+        // 覚えている状態で決めたことは、約束の形と照らす呼び出しでは除かれるので、直に見る
+        let made = agent.ok("proposal add", &[], Some(new));
+        let made = made["data"]["items"][0]["ref"].as_str().unwrap();
+        let args = ["proposal", "accept", made, "--expect", "1", "--decided-by"];
+        let told = alone.run(&[&args[..], &[ADMIN, "--json"]].concat(), None);
+        let told = told.json()["warnings"].to_string();
+        assert!(told.contains("判断した人は") && told.contains("操作する人は"));
+        set_mode(&place, &format!("{mode} {ADMIN}"));
+        assert_eq!(code(record(&agent, ADMIN, &[])), refused);
+        // 終えたことは、WMHが止まっても覚えている
+        assert_eq!(code(record(&alone, ADMIN, &[])), refused);
+        set_mode(&place, "");
     }
 }
 

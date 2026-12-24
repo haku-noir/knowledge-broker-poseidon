@@ -87,8 +87,10 @@ pub struct Decision {
     pub of: Obj,
     pub to: State,
     pub reason: Option<Ulid>,
-    /// 判断した人が、版を一つでも書いたか
+    /// 操作した人が、版を一つでも書いたか
     pub by_author: bool,
+    /// 代わりに記録したなら、判断した人。ほかは、操作した人が判断した
+    pub decided: Option<By>,
     /// 採用だけにある
     pub adopted: Option<Adopted>,
 }
@@ -278,6 +280,8 @@ fn judged<'a>(
         ActorKind::Automation => Some(Reason::AutomationJudges),
         ActorKind::Person if !caller.is_person_itself() => Some(Reason::JudgeAsPerson),
         ActorKind::Person => None,
+        // 判断したのは人なので、エージェントの決まりは当てない
+        ActorKind::Agent if caller.behalf().is_some() => None,
         ActorKind::Agent if by_author && to != State::Accepted => Some(Reason::OwnJudged),
         ActorKind::Agent if to == State::Rejected && now.authors.iter().any(person) => {
             Some(Reason::PersonsProposal)
@@ -344,6 +348,7 @@ pub fn turn_down(
         to,
         reason,
         by_author,
+        decided: caller.behalf(),
         adopted: None,
     }));
     changes.push(changed(of, now.source.clone()));
@@ -407,7 +412,8 @@ pub fn accept<E: From<Reject>>(
     let (of, now, by_author) = judged(actors, caller, &last, expect, to)?;
     let own = &read.saved.own;
     let judgment = needed(own, &read.around);
-    if caller.kind == ActorKind::Agent && judgment.needed != Needed::Author {
+    let alone = caller.kind == ActorKind::Agent && caller.behalf().is_none();
+    if alone && judgment.needed != Needed::Author {
         let (reason, refs) = match judgment.why {
             _ if by_author => (Some(Reason::OwnProposal), [of].into()),
             Some(Why::Conflict) => (Some(Reason::ConflictNeedsPerson), judgment.of),
@@ -456,6 +462,7 @@ pub fn accept<E: From<Reject>>(
         to,
         reason,
         by_author,
+        decided: caller.behalf(),
         adopted: Some(Adopted {
             needed: judgment.needed,
             why: judgment.why,

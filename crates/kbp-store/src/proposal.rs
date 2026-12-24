@@ -229,6 +229,8 @@ pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), S
         own.of.part(),
         own.to.name(),
         own.by_author,
+        own.decided.map(by_kind),
+        own.decided.map(|own| text(own.id())),
         adopted.map(|own| own.needed.name()),
         adopted.and_then(|own| own.why).map(|own| own.name()),
         adopted.map(|own| text(own.knowledge)),
@@ -237,9 +239,10 @@ pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), S
         own.reason.map(text),
         op
     ];
-    let sql = "INSERT INTO decisions(id, proposal, version, result, by_author, needed, why,
-                                     knowledge, made, before, reason, op_id)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+    let sql = "INSERT INTO decisions(id, proposal, version, result, by_author, decided_kind,
+                                     decided_id, needed, why, knowledge, made, before, reason,
+                                     op_id)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
     write(tx, sql, row)
 }
 
@@ -465,6 +468,8 @@ pub struct Decided {
     pub by_author: bool,
     pub reason: Apart,
     pub op: Ulid,
+    /// 代わりに記録したなら、判断した人
+    pub decided: Option<By>,
     pub by: By,
     pub channel: String,
     pub source: Option<Shown>,
@@ -619,7 +624,7 @@ impl View<'_> {
 
     fn decisions(&self, own: Ulid) -> Result<Vec<Decided>, StoreError> {
         let sql = "SELECT id, result, by_author, reason, op_id, by_kind, by_id, channel, source,
-                          at, needed, why, version
+                          at, needed, why, version, decided_kind, decided_id
                    FROM decisions JOIN operations USING (op_id) WHERE proposal = ?1
                    ORDER BY decisions.rowid";
         let mut found = self.tx.prepare_cached(sql)?;
@@ -628,6 +633,7 @@ impl View<'_> {
         while let Some(row) = rows.next()? {
             let text = |at: usize| row.get::<_, Option<String>>(at);
             let (source, why) = (text(8)?, text(11)?);
+            let decided = text(13)?.map(|kind| read_by(&kind, id(row, 14)?).ok_or_else(broken));
             let needed = text(10)?.map(|own| Needed::from_name(&own).ok_or_else(broken));
             let needed = needed.transpose()?;
             // 判断からは、判断した版の中身が分かることがある。人が書いた理由には制限がないので、版の値を合わせる
@@ -643,6 +649,7 @@ impl View<'_> {
                 by_author: row.get(2)?,
                 reason: reason.map(|own| own.zip(of.as_ref()).map(both)),
                 op: id(row, 4)?,
+                decided: decided.transpose()?,
                 by: read_by(&row.get::<_, String>(5)?, id(row, 6)?).ok_or_else(broken)?,
                 channel: row.get(7)?,
                 source: source.map(|own| self.reference(&own)).transpose()?,

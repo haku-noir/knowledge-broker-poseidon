@@ -79,6 +79,7 @@ impl Refusal {
 fn hint(field: &str) -> &'static str {
     match field {
         "body" => "投入する本文",
+        "source" => "発端の発言",
         "expect" => "読んだときの、変更案の rev",
         "reason" => "作成者が直せるように、理由が要る",
         "class" => "tool、skill、paper、video、audio、image、file のどれか",
