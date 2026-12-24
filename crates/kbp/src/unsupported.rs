@@ -7,7 +7,6 @@ pub const OPERATIONS: &[&str] = &[
     "match",
     "open",
     "kinds",
-    "inbox",
     "source check",
     "visibility",
     "redact",

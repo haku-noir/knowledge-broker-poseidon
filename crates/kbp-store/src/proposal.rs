@@ -511,7 +511,7 @@ pub struct Reviewed {
 
 impl View<'_> {
     /// 対象と置き換える知識の、今の版。`shown` なら、今の版を送れない知識は、見ていた版にし、そうしたかも返す
-    fn around(&self, own: &Proposal, shown: bool) -> Result<(Around, bool), StoreError> {
+    pub(crate) fn around(&self, own: &Proposal, shown: bool) -> Result<(Around, bool), StoreError> {
         let mut masked = false;
         let mut held = |own: &Obj| {
             let newest = knowledge::newest(self.tx, own.id())?.ok_or_else(broken)?;

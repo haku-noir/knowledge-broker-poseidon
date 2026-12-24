@@ -126,7 +126,8 @@ impl Hiding {
     }
 }
 
-fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
+/// `bare` は、[`Hiding`] と同じ
+pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
     let masked = ["needed", "why"].into_iter().filter(|_| own.masked);
     let mut hiding = Hiding::new(&own.head.value.ai, bare);
     hiding.hidden.extend(masked.map(String::from));

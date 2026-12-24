@@ -13,6 +13,7 @@ mod config;
 mod entry;
 mod error;
 mod export;
+mod inbox;
 mod knowledge;
 mod lock;
 mod mark;
@@ -45,6 +46,7 @@ pub use config::{
 };
 pub use error::StoreError;
 pub use export::{Exported, Sum};
+pub use inbox::{Awaited, Unreviewed};
 pub use mark::Noted;
 pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
 pub use restore::{Origin, Preview, Restored, Which};

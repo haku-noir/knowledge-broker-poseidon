@@ -2,6 +2,7 @@
 
 mod backup;
 mod capture;
+mod inbox;
 mod mark;
 mod page;
 mod plan;
@@ -236,6 +237,12 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(proposal::reject),
         texts: &["expect", "reason", "decided_by"],
         target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "inbox",
+        about: "人の番を並べる。人だけが決める変更案と、自分の判断として記録され、確かめていないもの。人だけができる",
+        run: Run::Read(inbox::inbox),
         ..PLAIN
     },
     Operation {

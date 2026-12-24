@@ -28,6 +28,7 @@ kbp proposal accept <proposal@current version> --expect <rev> --as "name:<your n
 kbp proposal return <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp proposal reject <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp evidence add <knowledge@current version> --ref <reference> --role support --depth checked --as "name:<your name>" --for human
+kbp inbox --as "name:<your name>" --for human
 kbp mark add <knowledge> --reason "<why>" --as "name:<your name>"
 kbp mark clear <knowledge> --reason "<why>" --as "name:<your name>"
 kbp show <entry, source, knowledge or proposal>...
@@ -55,6 +56,8 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 When a person answered in a conversation, an agent can record that decision for them: add `--decided-by <person>` and `--source acz:thread/<id>#turn=<n>` to `proposal accept`, `return` or `reject`. `decisions` then shows who decided, who recorded it and where it was said, and `proxy` stays `unreviewed` until the person checks it. Only a person's decision can be recorded this way.
 
 The person checks these records with `review --input <file>`, where the file holds `{"items": [{"record": "<record in decisions>", "action": "cancel", "reason": "<why>"}]}`; `confirm` accepts the record as it is. Up to 50 records can be confirmed at once; a cancellation is sent alone. Cancelling an adoption puts the knowledge back as it was and returns the proposal. If later changes prevent that, nothing is removed, and the `not_restored` warning says what has changed, and the knowledge gets a review mark.
+
+`inbox` lists what waits for you: proposals only a person can accept, and decisions recorded in your name that you have not checked. Each item is at most 2 KB, so long text is cut with "…"; `proposal show` has all of it.
 
 Review marks show that knowledge needs another look. Adding counter-evidence (`counter`) or a conflict between two pieces of knowledge (`conflict`) marks it automatically, and `mark add` lets anyone mark it with a reason (`manual`). `show` lists the kinds in `marks`, and the reason, who and when in `mark_notes`. `mark clear` removes them, all or one `--kind`; revising the knowledge does not.
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 
-use kbp_rules::actors::{ActorKind, Actors, Answer, Claim, Found, Given, standing};
+use kbp_rules::actors::{ActorKind, Actors, Answer, By, Claim, Found, Given, Named, standing};
 use kbp_rules::change::{self, Channel, Request, Source};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
@@ -312,13 +312,29 @@ impl Call {
 
     /// 読むだけの操作の、読む相手を確かめる。名乗ったのが、まだ覚えていないWMHのActorなら、種別を尋ねる
     pub fn reader(&self, actors: &Actors) -> Result<Reader, Refusal> {
+        let (named, answer) = self.named(actors)?;
+        Ok(actors.reader(named, answer)?)
+    }
+
+    /// 人が、本人として読む操作の、読む人と、読む相手
+    pub fn person(&self, actors: &Actors) -> Result<(By, Reader), Refusal> {
+        let (named, answer) = self.named(actors)?;
+        if named.reader != Reader::Human {
+            return Err(Reason::NeedsPerson.into());
+        }
+        let own = actors.caller(named, answer)?;
+        Ok((own.by, own.named.reader))
+    }
+
+    /// 名乗りと、まだ覚えていないWMHのActorなら、その種別
+    fn named(&self, actors: &Actors) -> Result<(Named, Answer), Refusal> {
         let given = self.given()?;
         let new = claimed(claim(&given), actors).filter(|id| !actors.all.contains_key(id));
         let answer = match new {
             Some(id) => self.one(id, actors)?,
             None => Err(Reason::KindUnknown),
         };
-        Ok(actors.reader(given.named()?, answer)?)
+        Ok((given.named()?, answer))
     }
 
     /// 読むだけの操作の、領域、担当の一覧、読む相手
