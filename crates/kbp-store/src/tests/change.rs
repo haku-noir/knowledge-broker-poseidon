@@ -329,6 +329,7 @@ fn a_newcomer_adding_itself_is_saved_once() {
         rev: None,
         made: true,
         ai: None,
+        restored_from: None,
     };
     assert_eq!(reply.items, [item]);
     assert_eq!(add_self(), Ok(Done::Replayed(reply)));
@@ -466,6 +467,7 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
                 rev: (at % 2 == 0).then_some(LARGEST),
                 made: at % 3 == 0,
                 ai: (at % 2 == 1).then(|| Ai::new(Permit::Deny, [(codex(), Permit::Allow)])),
+                restored_from: Some(Obj::new(Kind::Knowledge, fresh(), Some(3)).unwrap()),
             }
         })
         .collect();

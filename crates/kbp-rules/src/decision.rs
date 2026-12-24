@@ -295,7 +295,7 @@ fn judged<'a>(
 }
 
 /// 一言か理由の文章。書かれていなければ `None`。会話の値のファイルが要るのは、書くときだけ
-fn told(
+pub(crate) fn told(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
     field: Field,
@@ -318,6 +318,7 @@ pub(crate) fn item(obj: Obj, state: State) -> Item {
         rev: Some(1),
         made: false,
         ai: None,
+        restored_from: None,
     }
 }
 

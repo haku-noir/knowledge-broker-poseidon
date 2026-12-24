@@ -12,6 +12,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
+use kbp_rules::review::Left;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ pub struct Reply {
     pub items: Vec<Item>,
     /// 書き手が決めた値より、厳しくしたこと
     pub stricter: Vec<Stricter>,
+    /// 取り消しで元に戻せなかったものと、その訳
+    pub left: Vec<(Obj, Vec<Left>)>,
     /// `stricter` のそれぞれの、元の参照。残さずに、読む相手に合わせて作る
     pub cited: Vec<Option<Shown>>,
     /// 読む相手に送れないので、`items` から省いた投入の件数。残さない
@@ -280,6 +283,7 @@ pub(crate) fn apply(
     let mut reply = Reply {
         items: outcome.items,
         stricter: outcome.stricter,
+        left: outcome.left,
         settings,
         ..Reply::default()
     };
@@ -338,9 +342,10 @@ pub(crate) fn apply(
                 knowledge: own,
                 kind,
                 to,
+                copied_from,
             } => {
                 revised.changed(Kind::Knowledge, *own);
-                knowledge::relate(tx, (*id, *own, *kind, *to), &op)?;
+                knowledge::relate(tx, (*id, *own, *kind, *to), *copied_from, &op)?;
                 Ok(())
             }
             Change::Unrelate(id) => {
@@ -366,6 +371,17 @@ pub(crate) fn apply(
             Change::Decide(own) => {
                 revised.state(Kind::Proposal, own.of.id(), own.to, None);
                 proposal::decide(tx, own, &op)
+            }
+            Change::Review(own) => {
+                revised.changed(Kind::Proposal, own.proposal);
+                if let Some(to) = own.to {
+                    revised.state(Kind::Proposal, own.proposal, to, None);
+                }
+                proposal::review(tx, own, &op)
+            }
+            Change::Reopen(entry) => {
+                revised.changed(Kind::Entry, *entry);
+                Ok(())
             }
             Change::Material { obj, own } => crate::material::save(tx, *obj, own, &op),
             Change::Refs { obj, role, all } => {
@@ -565,12 +581,17 @@ fn settings_name(own: CosmosFile) -> &'static str {
 pub(crate) fn reply_text(reply: &Reply) -> String {
     let items = reply.items.iter().map(|own| {
         json!({"obj": own.obj.to_string(), "state": own.state.map(State::name), "rev": own.rev,
-               "made": own.made, "ai": own.ai.as_ref().map(ai_text)})
+               "made": own.made, "ai": own.ai.as_ref().map(ai_text),
+               "from": own.restored_from.map(|own| own.to_string())})
     });
     let items: Vec<_> = items.collect();
     let stricter = reply.stricter.iter();
     let stricter = stricter.map(|own| json!([own.basis, scope_text(&own.denied)]));
-    json!({"items": items, "settings": reply.settings.map(settings_name),
+    let left = reply.left.iter().map(|(obj, all)| {
+        let all: Vec<_> = all.iter().map(|own| own.name()).collect();
+        json!([obj.to_string(), all])
+    });
+    json!({"items": items, "left": left.collect::<Vec<_>>(), "settings": reply.settings.map(settings_name),
            "stricter": stricter.collect::<Vec<_>>()})
     .to_string()
 }
@@ -591,6 +612,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
             rev: optional(&own["rev"], Value::as_u64)?,
             made: own["made"].as_bool()?,
             ai: optional(&own["ai"], |own| read_ai(own.as_str()?))?,
+            restored_from: optional(&own["from"], |own| Obj::parse(own.as_str()?))?,
         })
     };
     let settings = |own: &Value| {
@@ -603,11 +625,18 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
             denied: read_scope(own[1].as_str()?)?,
         })
     };
+    let left = |own: &Value| {
+        let all = own[1].as_array()?.iter();
+        let all = all.map(|own| Left::from_name(own.as_str()?));
+        Some((Obj::parse(own[0].as_str()?)?, all.collect::<Option<_>>()?))
+    };
     let items = value["items"].as_array()?.iter().map(item);
+    let lefts = value["left"].as_array().into_iter().flatten().map(left);
     let all = value["stricter"].as_array().into_iter().flatten();
     Some(Reply {
         items: items.collect::<Option<_>>()?,
         stricter: all.map(stricter).collect::<Option<_>>()?,
+        left: lefts.collect::<Option<_>>()?,
         settings: optional(&value["settings"], settings)?,
         ..Reply::default()
     })

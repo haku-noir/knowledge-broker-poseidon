@@ -90,6 +90,7 @@ pub fn adopt(
             rev: Some(1),
             made: obj.part() == Some(1),
             ai: None,
+            restored_from: None,
         });
         Ok::<_, ChangeError>(Outcome {
             items: items.collect(),
@@ -148,8 +149,12 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
     let held = values(
         "key IN (SELECT 'kbp:text/' || value FROM proposal_evidence AS e, json_each(json_array(excerpt, note, reason))
                   WHERE e.id = p.id AND value IS NOT NULL
-                 UNION SELECT reason_own FROM decisions WHERE proposal = p.id)",
+                 UNION SELECT reason_own FROM decisions WHERE proposal = p.id
+                 UNION SELECT r.reason_own FROM decision_reviews AS r
+                   JOIN decisions AS d ON d.id = r.decision WHERE proposal = p.id)",
     );
+    let reviews = "(SELECT group_concat(decision, ' ' ORDER BY decision) FROM decision_reviews
+                    JOIN decisions AS d ON d.id = decision WHERE proposal = p.id)";
     let sql = format!(
         "SELECT 'kbp:knowledge/' || id || '|' || rev || '|' || concat_ws(' ', state, replaced_by,
            (SELECT group_concat(id || ifnull(cancelled, ''), ' ' ORDER BY id) FROM evidence
@@ -157,7 +162,7 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
            (SELECT group_concat(id || ifnull(removed, ''), ' ' ORDER BY id) FROM relations
             WHERE knowledge = k.id), {own}, {apart}) FROM knowledge AS k
          UNION ALL SELECT 'kbp:proposal/' || id || '|' || rev || '|' ||
-           concat_ws(' ', state, {plan}, {held}) FROM proposals AS p
+           concat_ws(' ', state, {plan}, {held}, {reviews}) FROM proposals AS p
          UNION ALL SELECT 'kbp:entry/' || id || '|' || rev || '|' || {state} ||
            {entry} || ifnull({dropped}, '') FROM entries"
     );

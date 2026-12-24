@@ -18,6 +18,7 @@ mod lock;
 mod material;
 mod proposal;
 mod restore;
+mod review;
 mod revs;
 mod schema;
 mod scopes;
@@ -43,7 +44,7 @@ pub use config::{
 };
 pub use error::StoreError;
 pub use export::{Exported, Sum};
-pub use proposal::{Apart, Cancelled, Decided, Plan, Proved};
+pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use store::{Now, Store};

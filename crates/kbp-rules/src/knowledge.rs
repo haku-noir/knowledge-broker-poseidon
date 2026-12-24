@@ -15,6 +15,7 @@ use crate::names::names;
 use crate::objects::{Kind, Obj};
 use crate::reason::{Place, Reason, Reject};
 use crate::refs::{Ref, Role, Worded};
+use crate::review::Back;
 use crate::secrets;
 use crate::visibility::{Ai, Conversation, External, Permit, Scope};
 use crate::written::{Basis, New};
@@ -422,6 +423,34 @@ fn write(
         basis,
     };
     let obj = object(id, version)?;
+    Ok((obj, lay(ids, obj, content, &own.basis, new, own.author)))
+}
+
+/// 前の版の中身で、次の版を作る。値は前の版の今の値で、つなぐのも前の版だけ（KBP-8）。何も新しく書いていないので、中身の検査
+/// も、会話の値を合わせることもしない
+pub(crate) fn restore(
+    ids: &mut dyn FnMut() -> Ulid,
+    own: &Back,
+) -> Result<(Obj, Vec<Change>), Reject> {
+    let obj = object(own.from.id(), own.next)?;
+    let new = New {
+        own: Scope::OPEN,
+        conversation: Conversation::NoFile,
+        basis: [Basis::one(own.from)].into(),
+    };
+    let changes = lay(ids, obj, own.own.clone(), &own.basis, new, own.author);
+    Ok((obj, changes))
+}
+
+/// 一つの版を書く変更
+fn lay(
+    ids: &mut dyn FnMut() -> Ulid,
+    obj: Obj,
+    content: Knowledge,
+    basis: &[Ref],
+    new: New,
+    author: By,
+) -> Vec<Change> {
     let mut changes = Vec::new();
     let Ok(content) = content.try_map(|place, body| {
         let id = ids();
@@ -430,11 +459,10 @@ fn write(
         }
         Ok::<_, Infallible>(id)
     });
-    let all: Vec<_> = own.basis.iter().map(|own| worded(ids, own)).collect();
+    let all: Vec<_> = basis.iter().map(|own| worded(ids, own)).collect();
     let words = all.iter().flat_map(Ref::words);
     changes.extend(words.map(|own| text(own.id, obj, Field::Reference, own.body)));
     let role = Role::Basis;
-    let author = own.author;
     changes.extend([
         Change::Refs { obj, role, all },
         Change::Knowledge {
@@ -445,7 +473,7 @@ fn write(
         // 値の行があれば、元と参照は、もう足せない
         Change::Create([(obj, new)].into()),
     ]);
-    Ok((obj, changes))
+    changes
 }
 
 pub(crate) fn text(id: Ulid, obj: Obj, field: Field, body: String) -> Change {
@@ -491,6 +519,8 @@ pub struct Evidence {
     pub depth: Depth,
     pub excerpt: Option<Ulid>,
     pub note: Option<Ulid>,
+    /// 統合か取り消しで写したなら、写した元の根拠
+    pub copied_from: Option<Ulid>,
 }
 
 /// 知識の今の状態
@@ -542,6 +572,7 @@ pub fn copy_text(
 /// もうある根拠の中身。抜粋と補足は、元の文章のIDと一緒に持つ
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
+    pub id: Ulid,
     pub to: Ref,
     pub role: Proof,
     pub depth: Depth,
@@ -572,6 +603,7 @@ pub fn copy_evidence(ids: &mut dyn FnMut() -> Ulid, of: Obj, own: &Kept) -> Vec<
         depth: own.depth,
         excerpt,
         note,
+        copied_from: Some(own.id),
     }));
     changes
 }
@@ -668,6 +700,7 @@ pub(crate) fn evidence(
             depth: own.depth,
             excerpt,
             note,
+            copied_from: None,
         });
     }
     Ok((changes, all))
@@ -743,6 +776,7 @@ pub fn relate(
             knowledge: of.id(),
             kind: *kind,
             to: *to,
+            copied_from: None,
         });
     }
     Ok(changes)

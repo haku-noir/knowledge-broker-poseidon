@@ -153,7 +153,7 @@ fn known(own: &str) -> Option<Obj> {
 }
 
 /// 決まった項目だけのオブジェクト
-fn parts<'a>(own: &'a Value, names: &[&str]) -> Option<&'a Map<String, Value>> {
+pub fn parts<'a>(own: &'a Value, names: &[&str]) -> Option<&'a Map<String, Value>> {
     let own = own.as_object()?;
     let full = names[..2].iter().all(|name| own.contains_key(*name));
     (full && own.keys().all(|own| names.contains(&&**own))).then_some(own)

@@ -21,6 +21,7 @@ pub mod quote;
 pub mod reason;
 pub mod refs;
 pub mod restore;
+pub mod review;
 mod secrets;
 pub mod setup;
 pub mod visibility;

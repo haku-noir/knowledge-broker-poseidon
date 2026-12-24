@@ -15,8 +15,9 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
 use kbp_rules::material::Current;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal;
+use kbp_rules::proposal::{self, Edge};
 use kbp_rules::reason::Reason;
+use kbp_rules::review::Recorded;
 use kbp_rules::setup::First;
 use kbp_rules::visibility::{Ledger, Scope};
 use kbp_rules::written::{Basis, New, Written};
@@ -88,6 +89,16 @@ impl Now<'_> {
     /// 直すか取り下げる変更案の、今の状態。変更案がなければ `None`
     pub fn proposal(&self, id: Ulid) -> Result<Option<proposal::Current>, StoreError> {
         crate::proposal::current(&self.view(), id)
+    }
+
+    /// 確かめる代理の記録。判断がなければ `None`
+    pub fn recorded(&self, record: Ulid) -> Result<Option<Recorded>, StoreError> {
+        crate::review::recorded(&self.view(), record)
+    }
+
+    /// 今ある前提、一般化、置き換え
+    pub fn edges(&self) -> Result<Vec<Edge>, StoreError> {
+        crate::knowledge::edges(self.tx)
     }
 
     /// 採用を決めるときに読むもの。変更案がなければ `None`
@@ -239,6 +250,7 @@ impl Store {
             outcome.changes.extend(decided.changes);
             outcome.items.extend(decided.items);
             outcome.stricter.extend(decided.stricter);
+            outcome.left.extend(decided.left);
             #[cfg(test)]
             crate::stop::at("change:decided");
             let (mut reply, tightened) = apply(tx, request, &key, by, outcome, None)?;

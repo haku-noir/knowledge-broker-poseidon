@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use kbp_rules::actors::Claim;
 use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
@@ -9,7 +10,7 @@ use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Proposal, Revised};
 use kbp_rules::reason::Reason;
-use kbp_rules::visibility::Reader;
+use kbp_rules::visibility::{Provider, Reader};
 use kbp_rules::written::Basis;
 use serde_json::json;
 
@@ -96,23 +97,61 @@ pub fn withdraw(store: &Store, own: Obj) -> Result<Done, ChangeError> {
     })
 }
 
-/// 採用する。`next` は、改訂でだけ使われる
+/// 採用する
 pub fn accept(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
-    let asked = Request {
-        op,
-        ..request(Operation::ProposalAccept, Some(owner()))
+    decide(store, own, State::Accepted, op, None)
+}
+
+/// 差し戻すか、却下する
+pub fn turn_down(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
+    decide(store, own, to, fresh(), None)
+}
+
+/// 採否を決める。`proxy` があれば、その担当が、持ち主の判断を代わりに記録する
+pub fn decide(
+    store: &Store,
+    own: Obj,
+    to: State,
+    op: Ulid,
+    proxy: Option<Claim>,
+) -> Result<Done, ChangeError> {
+    let operation = match to {
+        State::Accepted => Operation::ProposalAccept,
+        _ => Operation::ProposalReturn,
     };
-    judge(store, asked, |now, asked| {
+    let mut asked = request(operation, Some(proxy.clone().unwrap_or_else(owner)));
+    (asked.op, asked.given.reader_arg) = (op, Some(Reader::Human));
+    if proxy.is_some() {
+        let claude = Provider::new("claude").unwrap();
+        asked.given.reader_arg = Some(Reader::Provider(claude));
+    }
+    let asked = &asked;
+    store.change(asked, &json!({}), |now| {
+        let (actors, ids) = (&now.actors, &mut fresh);
+        let caller = match proxy {
+            None => now.caller.clone(),
+            Some(_) => {
+                let unknown = Err(Reason::KindUnknown);
+                actors.on_behalf(&now.caller, asked, &owner(), unknown)?.0
+            }
+        };
+        let (caller, why) = (&caller, "甲の話、乙の話");
+        if to != State::Accepted {
+            let last = looked(now, own)?;
+            let rev = last.now.as_ref().unwrap().rev;
+            let done = decision::turn_down(ids, asked, actors, caller, &last, rev, to, why, talk());
+            return Ok(done?);
+        }
         let read = now.adoption(own.id())?;
         let saved = read.as_ref().unwrap();
         let expect = (own.id(), own.part().unwrap(), saved.now.rev);
+        // 改訂でだけ使われる
         let next = match saved.saved.own.action {
             Action::Revise => Some(now.next_version(saved.now.target.unwrap())?),
             _ => None,
         };
-        let (actors, caller, read) = (&now.actors, &now.caller, read.as_ref());
-        let ids = &mut fresh;
-        let known = |own: &Basis| Ok(now.known(own)?);
+        let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
+        let read = read.as_ref();
         decision::accept(
             ids,
             asked,
@@ -144,28 +183,6 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
         let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
         let (read, actors) = (now.adopting(state, saved)?, &now.actors);
         decision::accept_new(ids, asked, actors, caller, made, &read, None, known)
-    })
-}
-
-/// 差し戻すか、却下する
-pub fn turn_down(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
-    let asked = request(Operation::ProposalReturn, Some(owner()));
-    judge(store, asked, |now, asked| {
-        let last = looked(now, own)?;
-        let (rev, why) = (last.now.as_ref().unwrap().rev, "甲の話、乙の話");
-        let (actors, caller) = (&now.actors, &now.caller);
-        let ids = &mut fresh;
-        Ok(decision::turn_down(
-            ids,
-            asked,
-            actors,
-            caller,
-            &last,
-            rev,
-            to,
-            why,
-            talk(),
-        )?)
     })
 }
 
@@ -217,7 +234,7 @@ fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
 }
 
 /// `task` を、途中のすべての所で止め、送り直す。`expected` は、送り直した後の状態。止めた所の数を返す
-fn stopped_anywhere(
+pub fn stopped_anywhere(
     dir: &TempDir,
     base: &Path,
     (task, own): (&str, Obj),
@@ -253,7 +270,7 @@ fn stopped_anywhere(
                     assert_eq!(matches!(again, Done::Replayed(_)), saved, "{point}");
                     let items = applied_or_replayed(again).items;
                     let first = items[0].rev.unwrap();
-                    assert!(expected.contains(&format!(" {first}accepted")) && items.len() > 1);
+                    assert!(expected.contains(&format!(" {first}")) && items.len() > 1);
                     let made = expected.starts_with(&items[1].obj.part().unwrap().to_string());
                     assert!(made && items[1].rev > Some(1));
                     assert_eq!(rows(&store, state), [expected], "{point}");

@@ -134,7 +134,7 @@ fn judgments_match_the_examples() {
     assert_eq!(run("proposal-accept.agent", &[(P1, &p1), (K1, &k1)]), done);
     // 同じ変更案を、代理が採用した領域と、本人が採用した領域
     let copy = Place::new();
-    copy_folder(&place.dir, &copy.dir);
+    common::copy_folder(&place.dir, &copy.dir);
     let mut own = example("proposal-accept.by-proxy");
     for (from, to) in [(P2, &p2), (K3, &k3)] {
         let to = to.split(['/', '@']).nth(1).unwrap();
@@ -143,18 +143,6 @@ fn judgments_match_the_examples() {
     let done = same_with_file(&copy.with(&[]), &own);
     assert_eq!(same_with_file(&copy.with(&[]), &own), done);
     run("proposal-accept.person", &[(P2, &p2), (K3, &k3)]);
-}
-
-fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for own in std::fs::read_dir(from).unwrap() {
-        let own = own.unwrap();
-        let next = to.join(own.file_name());
-        match own.file_type().unwrap().is_dir() {
-            true => copy_folder(&own.path(), &next),
-            false => drop(std::fs::copy(own.path(), next).unwrap()),
-        }
-    }
 }
 
 /// KBP-6、7、31。代わりに記録すれば、自分の案でも、人だけが決める変更でも決まる。だれが判断し、だれが、どの発言から記録したか

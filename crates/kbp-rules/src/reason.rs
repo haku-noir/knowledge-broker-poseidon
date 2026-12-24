@@ -127,6 +127,13 @@ reasons! {
     ProxyForAgent,
     /// 代理の記録に、会話のTurnを指す発端がない
     ProxyWithoutSource,
+    /// 判断したとされた本人でない担当が、代理の記録を確かめようとした
+    ReviewNeedsPerson,
+    /// 代理の記録がない。本人が決めた判断も含む
+    NoRecord,
+    AlreadyReviewed,
+    /// 順によって結果が変わる取り消しか、同じ記録を、一緒に出した
+    ReviewTogether,
     NotAuthor,
     /// 種類か対象の知識を変えて直そうとした
     OtherTarget,
@@ -380,6 +387,18 @@ impl Reason {
                 InvalidInput,
                 Some(31),
                 "代わりに記録するときは、判断した人の発言への参照（acz:thread/<ID>#turn=<番号>）が、発端に要る",
+            ),
+            Self::ReviewNeedsPerson => (
+                NeedsPerson,
+                Some(31),
+                "代理の記録を確かめられるのは、判断したとされた本人が、本人として行うとき（--for human）だけ",
+            ),
+            Self::NoRecord => (NotFound, None, "その代理の記録はない"),
+            Self::AlreadyReviewed => (Blocked, Some(31), "もう確かめた代理の記録がある"),
+            Self::ReviewTogether => (
+                InvalidInput,
+                None,
+                "同じ記録か、同じ知識か変更案に関わる取り消しは、一度に1件だけ。順によって結果が変わるので、分けて行う",
             ),
             Self::NotAuthor => (
                 NotPermitted,

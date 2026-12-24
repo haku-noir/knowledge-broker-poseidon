@@ -8,9 +8,13 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use crate::StoreError;
 use crate::change::{broken, id, id_or_none, words, write};
 
-/// `entries` の行の、今の状態。使ったものは、不要にしたことがあっても、使用済み
-pub(crate) const STATE: &str = "(SELECT CASE WHEN count(decision) > 0 THEN 'used'
-                                            WHEN count(*) > 0 THEN 'dropped' ELSE 'unhandled' END
+/// `entries` の行の、今の状態。使ったものは、不要にしたことがあっても、使用済み。取り消して元に戻した採用は、数えない
+pub(crate) const STATE: &str =
+    "(SELECT CASE WHEN count(CASE WHEN act = 'used' AND decision NOT IN (
+                                                SELECT decision FROM decision_reviews
+                                                WHERE restored = 1) THEN 1 END) > 0 THEN 'used'
+                                            WHEN count(reason) > 0 THEN 'dropped'
+                                            ELSE 'unhandled' END
                                  FROM entry_results WHERE entry = entries.id)";
 
 /// ない投入なら `None`
@@ -32,7 +36,10 @@ pub(crate) fn results(
     let state = state(conn, own)?.ok_or_else(broken)?;
     let sql = "SELECT 'kbp:proposal/' || proposal || '@' || version, entry_results.reason
                FROM entry_results LEFT JOIN decisions ON decisions.id = decision
-               WHERE entry = ?1 AND act = ?2 ORDER BY n LIMIT 1";
+               WHERE entry = ?1 AND act = ?2
+                 AND ifnull(decision, '') NOT IN (SELECT decision FROM decision_reviews
+                                                  WHERE restored = 1)
+               ORDER BY n LIMIT 1";
     let mut found = conn.prepare_cached(sql)?;
     let read = |row: &Row| Ok((row.get(0)?, id_or_none(row, 1)));
     let found = found.query_row([&own.to_string(), state.name()], read);

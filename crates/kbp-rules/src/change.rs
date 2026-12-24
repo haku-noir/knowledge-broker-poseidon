@@ -16,6 +16,7 @@ use crate::objects::Obj;
 use crate::proposal::Version;
 use crate::reason::Reason;
 use crate::refs::{Ref, Role, Worded};
+use crate::review::{Left, Review};
 use crate::visibility::{Ai, Scope};
 use crate::written::New;
 
@@ -36,6 +37,7 @@ names! {
         EvidenceAdd = "evidence add",
         ProposalReturn = "proposal return",
         ProposalReject = "proposal reject",
+        Review = "review",
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
@@ -205,6 +207,8 @@ pub enum Change {
         knowledge: Ulid,
         kind: Relation,
         to: Obj,
+        /// 取り消しで足し直したなら、外した元の関係
+        copied_from: Option<Ulid>,
     },
     Unrelate(Ulid),
     /// 知識の有効性と、置き換え先
@@ -220,6 +224,10 @@ pub enum Change {
     },
     /// 変更案の判断。状態も、これで変わる
     Decide(Decision),
+    /// 代理の記録を確かめた結果。戻したなら、変更案の状態も、これで変わる
+    Review(Review),
+    /// 採用の取り消しで、使用済みでなくなった投入
+    Reopen(Ulid),
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く
     Refs {
         obj: Obj,
@@ -238,6 +246,8 @@ pub struct Item {
     /// 新しく作ったか
     pub made: bool,
     pub ai: Option<Ai>,
+    /// 前の版の中身に戻したなら、写した版
+    pub restored_from: Option<Obj>,
 }
 
 /// 書き手が決めた値より、厳しくしたこと
@@ -255,6 +265,8 @@ pub struct Outcome {
     pub changes: Vec<Change>,
     pub items: Vec<Item>,
     pub stricter: Vec<Stricter>,
+    /// 取り消しで元に戻せなかった知識か変更案と、その訳
+    pub left: Vec<(Obj, Vec<Left>)>,
 }
 
 impl Outcome {
@@ -275,6 +287,7 @@ impl Outcome {
             rev: None,
             made,
             ai: None,
+            restored_from: None,
         });
     }
 }

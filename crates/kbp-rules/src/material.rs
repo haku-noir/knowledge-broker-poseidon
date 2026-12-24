@@ -333,6 +333,7 @@ fn write(
         rev: None,
         made,
         ai: Some(written.ai),
+        restored_from: None,
     });
     outcome
 }

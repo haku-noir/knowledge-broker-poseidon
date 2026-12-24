@@ -1,5 +1,6 @@
 //! 投入と資料を書いた後の返事。
 
+use kbp_rules::review::Left;
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
 use kbp_store::Done;
 use serde_json::json;
@@ -24,6 +25,15 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
         }
         told.push(warning);
     }
+    for (own, left) in &done.left {
+        let why: Vec<_> = left.iter().map(|own| own.message()).collect();
+        let head = match left[..] {
+            [Left::Copies] => "取り消して元に戻したが、消していないものがある",
+            _ => "取り消したが、元に戻していない",
+        };
+        let message = format!("{head}：{}", why.join("、"));
+        told.push(json!({"code": "not_restored", "message": message, "ref": own.to_string()}));
+    }
     let items = done.items.iter().map(|own| {
         let mut item = json!({
             "ref": own.obj.to_string(), "state": own.state.map(|own| own.name()),
@@ -32,6 +42,9 @@ pub fn written(done: Done, before: impl Fn(&Ai, &Ai, &Provider) -> bool) -> Repl
         // 公開範囲が決まったものにだけ付ける
         if let Some(ai) = &own.ai {
             item["ai"] = ai_json(ai);
+        }
+        if let Some(from) = own.restored_from {
+            item["restored_from"] = from.to_string().into();
         }
         item
     });

@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 27] = [
+const KEPT: [(&str, &str); 28] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -28,6 +28,7 @@ const KEPT: [(&str, &str); 27] = [
     ("proposal_evidence", "(id, version, act, n)"),
     ("proposal_relations", "(id, version, act, n)"),
     ("decisions", "id"),
+    ("decision_reviews", "decision"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -65,7 +66,7 @@ const PARTS: [(&str, &str); 8] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 17] = [
+const FIXED: [&str; 18] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -79,6 +80,7 @@ const FIXED: [&str; 17] = [
     "proposal_evidence",
     "proposal_relations",
     "decisions",
+    "decision_reviews",
     "basis",
     "refs",
     "scope_changes",
@@ -275,7 +277,7 @@ CREATE TABLE entries(
 ) STRICT;
 
 -- 投入を片付けた記録。足すだけで、今の状態は、行から決める。使ったものは、採用ごとに1行で、どの判断で使ったかを
--- 持つので、採用の取り消しも、行を足して表せる。`reason` は、別の値を持つ文章
+-- 持つので、元に戻した採用の行は、数えない。`reason` は、別の値を持つ文章
 CREATE TABLE entry_results(
   entry    TEXT NOT NULL REFERENCES entries DEFERRABLE INITIALLY DEFERRED,
   n        INTEGER NOT NULL CHECK (n >= 1),
@@ -381,6 +383,8 @@ CREATE TABLE relations(
   version   INTEGER NOT NULL,
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   removed   TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- 取り消しで足し直したなら、外した元の関係
+  copied_from TEXT REFERENCES relations DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (other, version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 CREATE UNIQUE INDEX relations_once ON relations(knowledge, kind, other) WHERE removed IS NULL;
@@ -397,6 +401,8 @@ CREATE TABLE evidence(
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   cancelled TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   reason    TEXT UNIQUE,
+  -- 統合か取り消しで写したなら、写した元の根拠
+  copied_from TEXT REFERENCES evidence DEFERRABLE INITIALLY DEFERRED,
   target    TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
                        WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
                        ELSE '' END),
@@ -410,6 +416,7 @@ CREATE TABLE evidence(
 ) STRICT;
 CREATE INDEX evidence_knowledge ON evidence(knowledge);
 CREATE INDEX evidence_target ON evidence(target);
+CREATE INDEX evidence_copied ON evidence(copied_from) WHERE copied_from IS NOT NULL;
 
 -- 変更案の、版によらない所。第1版と一緒に作る。種類と対象の知識は変えられない
 CREATE TABLE proposals(
@@ -550,6 +557,25 @@ CREATE TABLE decisions(
   FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
+-- 代理の記録を、本人が確かめた結果。`restored` は、元に戻したか。`made` は、前の版の中身で作った、同じ知識の版。`reason` は、
+-- 別の値を持つ文章
+CREATE TABLE decision_reviews(
+  decision TEXT PRIMARY KEY REFERENCES decisions DEFERRABLE INITIALLY DEFERRED,
+  act      TEXT NOT NULL CHECK (act IN ('confirm', 'cancel')),
+  restored INTEGER NOT NULL CHECK (restored IN (0, 1)),
+  made     INTEGER,
+  reason   TEXT,
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  reason_own TEXT AS ('kbp:text/' || reason),
+  CHECK (act = 'cancel' OR restored = 0),
+  CHECK (act = 'confirm' OR reason IS NOT NULL),
+  CHECK (restored = 1 OR made IS NULL),
+  FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE TRIGGER decision_reviews_proxy BEFORE INSERT ON decision_reviews
+WHEN NOT EXISTS (SELECT 1 FROM decisions WHERE id = NEW.decision AND decided_id IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, '代理の記録ではない'); END;
+
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない
 CREATE TABLE source_versions(
@@ -648,12 +674,14 @@ CREATE TRIGGER relations_removed BEFORE UPDATE ON relations
 WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
   OR (NEW.id, NEW.knowledge, NEW.kind, NEW.other, NEW.version, NEW.op_id)
      <> (OLD.id, OLD.knowledge, OLD.kind, OLD.other, OLD.version, OLD.op_id)
+  OR NEW.copied_from IS NOT OLD.copied_from
 BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
 CREATE TRIGGER evidence_cancelled BEFORE UPDATE ON evidence
 WHEN OLD.cancelled IS NOT NULL OR NEW.cancelled IS NULL
   OR (NEW.id, NEW.knowledge, NEW.ref, NEW.role, NEW.depth, NEW.op_id)
      <> (OLD.id, OLD.knowledge, OLD.ref, OLD.role, OLD.depth, OLD.op_id)
   OR NEW.excerpt IS NOT OLD.excerpt OR NEW.note IS NOT OLD.note
+  OR NEW.copied_from IS NOT OLD.copied_from
 BEGIN SELECT RAISE(ABORT, '一度だけ、取り消せる'); END;
 CREATE TRIGGER entries_fixed BEFORE UPDATE OF id, body, op_id ON entries
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;

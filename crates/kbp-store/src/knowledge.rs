@@ -90,12 +90,17 @@ pub(crate) fn evidence(
     Ok(all)
 }
 
-/// 取り消していない根拠の中身を、足した順に。読む相手によらず、全部を入れる
-pub(crate) fn kept(conn: &Connection, own: Ulid) -> Result<Vec<Kept>, StoreError> {
-    let sql = "SELECT ref, role, depth, excerpt, note FROM evidence
-               WHERE knowledge = ?1 AND cancelled IS NULL ORDER BY id";
+/// 根拠の中身を、足した順に。`op` がなければ取り消していないもの、あれば、その操作で取り消したもの。読む相手によらず、全部を
+/// 入れる
+pub(crate) fn kept(
+    conn: &Connection,
+    own: Ulid,
+    op: Option<&str>,
+) -> Result<Vec<Kept>, StoreError> {
+    let sql = "SELECT ref, role, depth, excerpt, note, id FROM evidence
+               WHERE knowledge = ?1 AND cancelled IS ?2 ORDER BY id";
     let mut found = conn.prepare_cached(sql)?;
-    let mut rows = found.query([own.to_string()])?;
+    let mut rows = found.query((own.to_string(), op))?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         let text = |at| -> Result<Option<Worded>, StoreError> {
@@ -107,6 +112,7 @@ pub(crate) fn kept(conn: &Connection, own: Ulid) -> Result<Vec<Kept>, StoreError
             .transpose()
         };
         all.push(Kept {
+            id: id(row, 5)?,
             to: cited(conn, &row.get::<_, String>(0)?)?.map(|own| own.body),
             role: Proof::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?,
             depth: Depth::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?,
@@ -235,8 +241,8 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
     }
     write(
         tx,
-        "INSERT INTO evidence(id, knowledge, ref, role, depth, excerpt, note, op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO evidence(id, knowledge, ref, role, depth, excerpt, note, copied_from, op_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             own.id.to_string(),
             own.knowledge.to_string(),
@@ -245,6 +251,7 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
             own.depth.name(),
             own.excerpt.map(|own| own.to_string()),
             own.note.map(|own| own.to_string()),
+            own.copied_from.map(|own| own.to_string()),
             op
         ],
     )?;
@@ -271,6 +278,7 @@ pub(crate) fn check_evidence(conn: &Connection, own: Ulid) -> Result<(), ChangeE
 pub(crate) fn relate(
     tx: &Transaction,
     (id, own, kind, to): (Ulid, Ulid, Relation, Obj),
+    copied_from: Option<Ulid>,
     op: &str,
 ) -> Result<(), ChangeError> {
     if scopes::value(tx, to)?.is_none() {
@@ -283,13 +291,14 @@ pub(crate) fn relate(
     {
         return Err(Reason::BadRelation.into());
     }
-    let sql = "INSERT INTO relations(id, knowledge, kind, other, version, op_id)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    let sql = "INSERT INTO relations(id, knowledge, kind, other, version, copied_from, op_id)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    let from = copied_from.map(|own| own.to_string());
     let [id, own, other] = [id, own, to.id()].map(|own| own.to_string());
     Ok(write(
         tx,
         sql,
-        (id, own, kind.name(), other, to.part(), op),
+        (id, own, kind.name(), other, to.part(), from, op),
     )?)
 }
 
@@ -372,20 +381,36 @@ pub(crate) fn load(conn: &Connection, obj: Obj) -> Result<Knowledge<Ulid>, Store
     found.optional()?.ok_or_else(broken)?
 }
 
+/// 版 `?2` と、取り消しで中身を写したなら、その元をたどった版
+pub(crate) const SAME: &str = "WITH RECURSIVE same(version) AS (
+      VALUES (?2) UNION SELECT before FROM same
+        JOIN decision_reviews AS r ON r.made = same.version
+        JOIN decisions ON decisions.id = r.decision AND knowledge = ?1)";
+
+/// 版の、本文の元。読む相手によらず、全部を入れる
+pub(crate) fn basis(conn: &Connection, obj: Obj) -> Result<Vec<Ref>, StoreError> {
+    let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = 'basis' ORDER BY n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([obj.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        all.push(cited(conn, &row.get::<_, String>(0)?)?.map(|own| own.body));
+    }
+    Ok(all)
+}
+
 /// 版の中身と、版によらない今の状態。読む相手によらず、全部を入れる
 pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
     let exists = |sql: &str, given: &[&dyn ToSql]| conn.prepare_cached(sql)?.exists(given);
     let id = obj.id().to_string();
-    let refs = "SELECT ref FROM refs WHERE obj = ?1 AND role = 'basis'";
-    let mut found = conn.prepare_cached(refs)?;
-    let mut rows = found.query([obj.to_string()])?;
-    let mut basis = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        basis.insert(cited(conn, &row.get::<_, String>(0)?)?.to_string());
-    }
+    let basis = basis(conn, obj)?.iter().map(Ref::to_string).collect();
     let opposed = "SELECT 1 FROM relations WHERE other = ?1 AND kind = 'conflict'
                                              AND removed IS NULL";
-    let slip = "SELECT 1 FROM decisions WHERE knowledge = ?1 AND made = ?2 AND needed = 'author'";
+    // 取り消しで戻した版は、中身を写した元の版と同じに見る
+    let slip = format!(
+        "{SAME} SELECT 1 FROM decisions JOIN same ON made = same.version
+         WHERE knowledge = ?1 AND needed = 'author'"
+    );
     Ok(Held {
         obj,
         own: Target {
@@ -394,20 +419,21 @@ pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
             basis,
         },
         opposed: exists(opposed, &[&id])?,
-        slip: exists(slip, &[&id, &obj.part()])?,
+        slip: exists(&slip, &[&id, &obj.part()])?,
     })
 }
 
-/// 第1版を書いた人と、作った日時
-pub(crate) fn first(conn: &Connection, own: Ulid) -> Result<(By, u64), StoreError> {
+/// 版を書いた人と、日時
+pub(crate) fn written(conn: &Connection, own: Obj) -> Result<(By, u64), StoreError> {
     let sql = "SELECT author_kind, author_id, at FROM knowledge_versions
-               JOIN operations USING (op_id) WHERE id = ?1 AND version = 1";
+               JOIN operations USING (op_id) WHERE id = ?1 AND version = ?2";
     let read = |row: &Row| {
         let by = read_by(&row.get::<_, String>(0)?, id(row, 1)?).ok_or_else(broken)?;
         Ok((by, unsigned(row, 2)?))
     };
     let mut found = conn.prepare_cached(sql)?;
-    let found = found.query_row([own.to_string()], |row| Ok(read(row)));
+    let key = (own.id().to_string(), own.part());
+    let found = found.query_row(key, |row| Ok(read(row)));
     found.optional()?.ok_or_else(broken)?
 }
 

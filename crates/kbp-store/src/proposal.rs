@@ -15,6 +15,7 @@ use kbp_rules::proposal::{Action, Current, Examined, Proposal, Seen, Target, Ver
 use kbp_rules::quote::{Original, Words};
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Ref, Role};
+use kbp_rules::review::{Act, Review};
 use kbp_rules::visibility::{Ai, Permit, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -246,6 +247,22 @@ pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), S
     write(tx, sql, row)
 }
 
+/// 代理の記録を確かめた結果を残す
+pub(crate) fn review(tx: &Transaction, own: &Review, op: &str) -> Result<(), StoreError> {
+    let sql = "INSERT INTO decision_reviews(decision, act, restored, made, reason, op_id)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    let reason = own.reason.map(|own| own.to_string());
+    let row = (
+        own.record.to_string(),
+        own.act.name(),
+        own.to.is_some(),
+        own.made,
+        reason,
+        op,
+    );
+    write(tx, sql, row)
+}
+
 /// 書いたときのままの、一つの版。文章も参照も、送れるかを見ずに入れる
 pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError> {
     let key = (obj.id().to_string(), obj.part());
@@ -288,6 +305,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
             depth: Depth::from_name(&depth).ok_or_else(broken)?,
             excerpt: id_or_none(row, 4)?,
             note: id_or_none(row, 5)?,
+            copied_from: None,
         };
         let text = |own: Option<Ulid>| own.map(|own| words(conn, own)).transpose();
         let copied = false;
@@ -394,7 +412,7 @@ pub(crate) fn adoption(view: &View, own: Ulid) -> Result<Option<Adoption>, Store
 pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adoption, StoreError> {
     let mut kept = Vec::new();
     for own in &saved.own.replaces {
-        kept.extend(knowledge::kept(view.tx, own.id())?);
+        kept.extend(knowledge::kept(view.tx, own.id(), None)?);
     }
     let mut used = Vec::new();
     for own in saved.own.entries() {
@@ -470,12 +488,25 @@ pub struct Decided {
     pub op: Ulid,
     /// 代わりに記録したなら、判断した人
     pub decided: Option<By>,
+    /// 代理の記録を、本人が確かめた結果
+    pub review: Option<Reviewed>,
     pub by: By,
     pub channel: String,
     pub source: Option<Shown>,
     pub at: Time,
     /// 採用で要った判断
     adopted: Option<(Needed, Option<Why>)>,
+}
+
+/// 代理の記録を確かめた操作
+pub struct Reviewed {
+    pub act: Act,
+    pub reason: Apart,
+    pub op: Ulid,
+    pub by: By,
+    pub channel: String,
+    pub source: Option<Shown>,
+    pub at: Time,
 }
 
 impl View<'_> {
@@ -643,11 +674,18 @@ impl View<'_> {
             };
             let reason = self.apart(id_or_none(row, 3)?)?;
             let both = |((body, ai), of): ((String, Ai), &Ai)| (body, ai.combine(of));
+            // 理由には、判断した版の値を合わせる
+            let within = |own: Apart| own.map(|own| own.zip(of.as_ref()).map(both));
+            let review = self.reviewed(id(row, 0)?)?.map(|own| Reviewed {
+                reason: within(own.reason),
+                ..own
+            });
             all.push(Decided {
+                review,
                 id: id(row, 0)?,
                 result: State::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?,
                 by_author: row.get(2)?,
-                reason: reason.map(|own| own.zip(of.as_ref()).map(both)),
+                reason: within(reason),
                 op: id(row, 4)?,
                 decided: decided.transpose()?,
                 by: read_by(&row.get::<_, String>(5)?, id(row, 6)?).ok_or_else(broken)?,
@@ -660,6 +698,26 @@ impl View<'_> {
             });
         }
         Ok(all)
+    }
+
+    fn reviewed(&self, record: Ulid) -> Result<Option<Reviewed>, StoreError> {
+        let sql = "SELECT act, reason, op_id, by_kind, by_id, channel, source, at
+                   FROM decision_reviews JOIN operations USING (op_id) WHERE decision = ?1";
+        let read = |row: &Row| {
+            let source: Option<String> = row.get(6)?;
+            Ok(Reviewed {
+                act: Act::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
+                reason: self.apart(id_or_none(row, 1)?)?,
+                op: id(row, 2)?,
+                by: read_by(&row.get::<_, String>(3)?, id(row, 4)?).ok_or_else(broken)?,
+                channel: row.get(5)?,
+                source: source.map(|own| self.reference(&own)).transpose()?,
+                at: Time(unsigned(row, 7)?),
+            })
+        };
+        let mut found = self.tx.prepare_cached(sql)?;
+        let found = found.query_row([record.to_string()], |row| Ok(read(row)));
+        found.optional()?.transpose()
     }
 
     /// 変更案に挙げられたものの、今の状態。**送れるかを先に見て、送れないものは、何も入れない**（KBP-11）

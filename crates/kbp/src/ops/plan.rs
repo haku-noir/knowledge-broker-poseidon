@@ -5,6 +5,7 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::proposal::Action;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
+use kbp_rules::review::Act;
 use kbp_rules::visibility::Ai;
 use kbp_store::{Apart, Found, Plan, Proposed, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
@@ -142,12 +143,26 @@ fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
     let changes = changes(&own, &mut hiding);
     let mut decisions = Vec::new();
     for (at, own) in own.decisions.iter().enumerate() {
-        let proxy = own.decided.map(|_| "unreviewed");
+        let proxy = own
+            .decided
+            .map(|_| match own.review.as_ref().map(|own| own.act) {
+                None => "unreviewed",
+                Some(Act::Confirm) => "confirmed",
+                Some(Act::Cancel) => "rejected",
+            });
+        let cancel = own.review.as_ref().filter(|own| own.act == Act::Cancel);
+        let withdrawn = cancel.map(|own| {
+            let by = writer(own.by, actors);
+            let reason = hiding.text(format!("decisions.{at}.withdrawn.reason"), &own.reason);
+            json!({"decided_by": by, "recorded_by": by, "channel": own.channel,
+                   "source": own.source.as_ref().map(ToString::to_string), "at": rfc3339(own.at),
+                   "op": own.op.to_string(), "reason": reason})
+        });
         decisions.push(json!({
             "result": own.result.name(), "decided_by": writer(own.decided.unwrap_or(own.by), actors),
             "recorded_by": writer(own.by, actors),
             "channel": own.channel, "source": own.source.as_ref().map(ToString::to_string),
-            "at": rfc3339(own.at), "op": own.op.to_string(), "withdrawn": null, "proxy": proxy,
+            "at": rfc3339(own.at), "op": own.op.to_string(), "withdrawn": withdrawn, "proxy": proxy,
             "reason": hiding.text(format!("decisions.{at}.reason"), &own.reason),
             "by_author": own.by_author, "record": own.id.to_string(),
         }));

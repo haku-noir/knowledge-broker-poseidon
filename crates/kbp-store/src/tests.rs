@@ -30,6 +30,7 @@ mod knowledge;
 mod material;
 mod proposal;
 mod restore;
+mod review;
 mod scopes;
 use change::init;
 
@@ -169,6 +170,13 @@ fn child_process() {
             let own = Obj::parse(&value).unwrap();
             let done = proposal::once(&patient(root), own, change::id(change::OP));
             println!("{done:?}");
+        }
+        "review" => {
+            let own = Obj::parse(&value).unwrap();
+            println!(
+                "{:?}",
+                review::cancel(&patient(root), own, change::id(change::OP))
+            );
         }
         "link" => change::child(&patient(root), "link"),
         _ => change::child(&patient(root), &value),

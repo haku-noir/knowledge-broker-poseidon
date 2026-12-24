@@ -240,7 +240,7 @@ impl View<'_> {
                     let newest = knowledge::newest(self.tx, to)?.ok_or_else(broken)?;
                     knowledge::object(to, newest)
                 });
-                let (by, created) = knowledge::first(self.tx, id)?;
+                let (by, created) = knowledge::written(self.tx, knowledge::object(id, 1)?)?;
                 let mut proofs = BTreeMap::new();
                 for (_, to, role) in knowledge::evidence(self.tx, id)? {
                     if self.evidence(&to)?.is_some() {

@@ -14,6 +14,7 @@ use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::proposal::Action;
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
+use kbp_rules::review::Act;
 use kbp_rules::setup::{NewActor, add};
 use kbp_rules::visibility::{Permit, Provider, Reader, Scope};
 use rusqlite::TransactionBehavior;
@@ -26,7 +27,7 @@ use super::knowledge::{
     write,
 };
 use super::material::{given, made as made_one, put as put_source, status as opened};
-use super::proposal::{accept, draft_of, propose, turn_down, withdraw};
+use super::proposal::{decide, draft_of, propose, turn_down, withdraw};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -64,7 +65,7 @@ fn restore(store: &Store, op: Ulid, which: Which, accept: bool) -> Result<Restor
     store.restore(&asked(op), fresh(), which, accept)
 }
 
-fn back_up(store: &Store, to: Option<&Path>) -> Backup {
+pub fn back_up(store: &Store, to: Option<&Path>) -> Backup {
     let own = request(Operation::BackupCreate, Some(owner()));
     let own = Request { at: tick(), ..own };
     store.back_up(&own, to).unwrap().backup
@@ -287,7 +288,7 @@ struct Truth {
     doubtful: bool,
     /// 本体が古い写しに替わったまま。戻すまでは、消した文章も見え、番号も戻っている
     swapped: bool,
-    counts: [usize; 16],
+    counts: [usize; 17],
 }
 
 /// DBの本体と、そのときの内容
@@ -1042,7 +1043,7 @@ fn small(dir: &TempDir, name: &str) -> (Store, PathBuf) {
     (store, root)
 }
 
-fn again(store: &Store, own: &Backup) -> Restored {
+pub fn again(store: &Store, own: &Backup) -> Restored {
     restore(store, fresh(), Which::Id(own.id), false).unwrap()
 }
 
@@ -1734,7 +1735,7 @@ fn kbp_34_only_a_broken_database_is_moved() {
     }
 }
 
-/// KBP-33、34。作る、資料を登録して改訂する、変更案を書き、採否を決める、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
+/// KBP-33、34。作る、資料を登録して改訂する、変更案を書き、採否を決める、代理の採用を取り消す、読み直す、厳しくする、人が緩める、消す、控えを作る、写す、戻す、DBが読めなくなる、本体が古い写しに替わる、
 /// 写しのほかをすべて失う、記録を書けない、記録が失われる、途中で落ちる、を無作為に行う
 #[test]
 fn kbp_34_random_histories_survive_any_restore() {
@@ -1757,7 +1758,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 16, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 17, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1783,14 +1784,16 @@ fn tidy(store: &Store, roll: &mut dyn FnMut(u32) -> u32) -> bool {
 
 /// 使用済みなのは、採用した版の元か根拠に挙げた投入のすべてで、使った変更案は、初めに採用したもの。片付けた記録とは別に、
 /// 判断からたどって比べる。使用済みの件数を返す
-fn check_entries(store: &Store, why: &str) -> usize {
+pub fn check_entries(store: &Store, why: &str) -> usize {
     let sql = "SELECT ref || ' kbp:proposal/' || d.proposal || '@' || d.version
                FROM decisions AS d JOIN operations USING (op_id) JOIN (
                  SELECT id, version, ref FROM proposal_evidence WHERE act = 'add' UNION
                  SELECT id, version, ref FROM proposal_versions
                    JOIN refs ON obj = own AND role = 'basis' AND n <= cited
                ) AS c ON c.id = d.proposal AND c.version = d.version
-               WHERE result = 'accepted' AND ref GLOB 'kbp:entry/*' ORDER BY d.rowid DESC";
+               WHERE result = 'accepted'
+                 AND d.id NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)
+                 AND ref GLOB 'kbp:entry/*' ORDER BY d.rowid DESC";
     let split = |own: &String| own.split_once(' ').map(|own| (own.0.into(), own.1.into()));
     let expected: BTreeMap<String, String> = rows(store, sql).iter().filter_map(split).collect();
     let page = |state| {
@@ -1870,15 +1873,43 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         }
         1 => drop(applied(turn_down(store, last, State::Rejected))),
         2 => drop(applied(turn_down(store, last, State::Returned))),
-        _ => return adopted(store, last),
+        _ => return adopted(store, last, roll(4) > 0),
     }
     false
 }
 
+/// まだ確かめていない、代理の記録
+fn unreviewed(store: &Store) -> Vec<String> {
+    let open = "SELECT id FROM decisions WHERE decided_id IS NOT NULL
+                AND id NOT IN (SELECT decision FROM decision_reviews) ORDER BY id";
+    rows(store, open)
+}
+
+/// 代理の採用を一つ、取り消す。前の版の中身で作った版は、前の版と同じ値になる
+fn undo(store: &Store, roll: &mut dyn FnMut(u32) -> u32) {
+    let open = unreviewed(store);
+    let record = id(&open[roll(open.len() as u32) as usize]);
+    let done = applied(super::review::review(
+        store,
+        &[(record, Act::Cancel)],
+        fresh(),
+    ));
+    for own in &done.items {
+        if let Some(from) = own.restored_from {
+            assert_eq!(now(store, own.obj), now(store, from));
+        }
+    }
+}
+
 /// 採用する。作った版の値は、変更案、本文の元、元の版のどれよりも緩くない。挙げた根拠とも、変更案だけを人が緩めて
 /// いなければ、同じ
-fn adopted(store: &Store, own: Obj) -> bool {
-    let done = match accept(store, own, fresh()) {
+fn adopted(store: &Store, own: Obj, proxy: bool) -> bool {
+    let by = proxy.then(super::review::recorder);
+    let done = match decide(store, own, State::Accepted, fresh(), by) {
+        // 記録する担当に送れなければ、本人が決める
+        Err(ChangeError::Refused(error)) if proxy && error.reason == Reason::RefWithheld => {
+            return adopted(store, own, false);
+        }
         // 出した後に、知識が変わったか、戻して失われた
         Err(ChangeError::Refused(own)) => {
             let moved = [
@@ -2037,13 +2068,14 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 記録から当てた対象、承知で失った対象、読めないまま戻した、読めて戻した、読めなくなった、
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
-/// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、
+/// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
 /// のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 16] {
+fn history(dir: &TempDir, round: u32) -> [usize; 17] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
     let (store, mut dice) = (patient(root), dice(642 + round));
+    super::review::join(&store);
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
@@ -2062,10 +2094,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 16] {
         stale: false,
         doubtful: false,
         swapped: false,
-        counts: [0; 16],
+        counts: [0; 17],
     };
     let mut writable = true;
-    for step in 0..45 {
+    for step in 0..50 {
         let why = format!("{round}-{step}");
         let mut held = Some(super::reader(root));
         let values = values_of(&rows(&store, VALUES));
@@ -2310,6 +2342,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 16] {
                 let crash = roll(3) == 0 && truth.newest == truth.epoch;
                 let crash = crash.then(|| points[roll(7) as usize]);
                 truth.restore(root, at, crash, left, &why);
+            }
+            _ if !truth.swapped && !unreviewed(&store).is_empty() && roll(5) > 0 => {
+                undo(&store, roll);
+                truth.counts[16] += 1;
             }
             // ほかに何もしない番
             _ if !truth.swapped && roll(4) == 0 => {

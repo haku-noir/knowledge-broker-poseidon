@@ -1,0 +1,619 @@
+//! 代理の記録を取り消す試験。戻した後の中身を、採用ごとに、変わった所の前と後を別に控えたものと比べる。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kbp_rules::actors::{ActorKind, Claim, Name};
+use kbp_rules::change::{Operation, State};
+use kbp_rules::ids::Ulid;
+use kbp_rules::knowledge::{Draft, Proof, Relation};
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::proposal::Action;
+use kbp_rules::review::{Act, Asked, Left, review as decide_review};
+use kbp_rules::setup::{NewActor, add};
+use kbp_rules::visibility::{Reader, Scope};
+use serde_json::json;
+
+use super::change::{applied, fresh, owner, request};
+use super::knowledge::{evidence, made, prove, talk, write};
+use super::proposal::{decide, draft_of, propose, stopped_anywhere, whole};
+use super::scopes::{deny, dice, loosen, now, obj, reread, rows, rows_of, tighten};
+use super::*;
+use crate::{ChangeError, Done, Found, Reply};
+
+/// 代わりに記録するエージェント
+pub fn recorder() -> Claim {
+    Claim::Name(Name::new("架空の記録係").unwrap())
+}
+
+/// 代わりに記録するエージェントを足す
+pub fn join(store: &Store) {
+    let own = request(Operation::ActorAdd, Some(owner()));
+    let new = NewActor::Name(Name::new("架空の記録係").unwrap(), ActorKind::Agent);
+    applied(store.change(&own, &json!({}), |now| {
+        add(&mut fresh, &own, &now.actors, &now.caller, &new)
+    }));
+}
+
+/// 持ち主の判断を、代わりに記録する
+pub fn record(store: &Store, own: Obj, to: State) -> Result<Done, ChangeError> {
+    decide(store, own, to, fresh(), Some(recorder()))
+}
+
+/// 持ち主が、本人として確かめる
+pub fn review(store: &Store, all: &[(Ulid, Act)], op: Ulid) -> Result<Done, ChangeError> {
+    let mut own = request(Operation::Review, Some(owner()));
+    (own.op, own.given.reader_arg) = (op, Some(Reader::Human));
+    store.change(&own, &json!({}), |now| -> Result<_, ChangeError> {
+        let all = all.iter().map(|(record, act)| {
+            let reason = "甲の話、乙の話".into();
+            let (record, act) = (*record, *act);
+            let asked = Asked {
+                record,
+                act,
+                reason,
+            };
+            Ok((asked, now.recorded(record)?))
+        });
+        let all = all.collect::<Result<Vec<_>, StoreError>>()?;
+        let (ids, edges) = (&mut fresh, now.edges()?);
+        let (actors, caller) = (&now.actors, &now.caller);
+        Ok(decide_review(
+            ids,
+            &own,
+            actors,
+            caller,
+            &all,
+            &edges,
+            talk(),
+        )?)
+    })
+}
+
+/// 変更案の、最後の判断の番号
+fn last_record(store: &Store, own: Obj) -> Ulid {
+    let sql = format!(
+        "SELECT id FROM decisions WHERE proposal = '{}' ORDER BY rowid DESC",
+        own.id()
+    );
+    Ulid::parse(&rows(store, &sql)[0]).unwrap()
+}
+
+/// 変更案の、最後の代理の記録を取り消す
+pub fn cancel(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
+    review(store, &[(last_record(store, own), Act::Cancel)], op)
+}
+
+/// 知識ごとの、比べる部分。根拠は参照と役割、関係は種類と相手を名前にする。本文と抜粋は、採用ごとに違う文章なので、値が同じ
+/// なら同じもの。関係には文章がないので、写した元のIDを値に入れて見分ける
+type Parts = BTreeMap<(Ulid, String), String>;
+
+fn parts(store: &Store) -> Parts {
+    let sql = "WITH RECURSIVE root(id, first) AS (
+                 SELECT id, id FROM relations WHERE copied_from IS NULL
+                 UNION ALL SELECT r.id, first FROM relations AS r JOIN root ON copied_from = root.id)
+               SELECT id || '|state|' || state || ifnull(replaced_by, '') FROM knowledge
+               UNION ALL SELECT knowledge || '|e ' || ref || ' ' || role || '|' || concat_ws(' ', depth,
+                 (SELECT body FROM texts WHERE id = excerpt), (SELECT body FROM texts WHERE id = note))
+                 FROM evidence WHERE cancelled IS NULL
+               UNION ALL SELECT knowledge || '|r ' || kind || ' ' || other || '|' || version || first
+                 FROM relations JOIN root USING (id) WHERE removed IS NULL";
+    // 何度も呼ぶので、一度だけ開く
+    let read = store.view(&Reader::Human, |view| {
+        let split = |own: String| {
+            let own: Vec<_> = own.splitn(3, '|').map(String::from).collect();
+            let [id, name, value] = own.try_into().unwrap();
+            ((Ulid::parse(&id).unwrap(), name), value)
+        };
+        let mut all: Parts = rows_of(view.tx, sql).into_iter().map(split).collect();
+        for id in rows_of(view.tx, "SELECT id FROM knowledge") {
+            let id = Ulid::parse(&id).unwrap();
+            let Found::Shown(known) = view.knowledge(id, None)? else {
+                panic!("開けない");
+            };
+            let basis = view.basis(known.obj)?;
+            let body = format!("{:?} {:?} {basis:?}", known.own, known.by);
+            all.insert((id, "body".into()), body);
+        }
+        Ok(all)
+    });
+    read.unwrap()
+}
+
+/// 変わった部分の、前と後
+type Moves = BTreeMap<(Ulid, String), [Option<String>; 2]>;
+
+fn moves(before: &Parts, after: &Parts) -> Moves {
+    let keys: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+    let both = keys.into_iter().map(|key| {
+        let both = [before, after].map(|own| own.get(&key).cloned());
+        (key, both)
+    });
+    both.filter(|own| own.1[0] != own.1[1]).collect()
+}
+
+/// 採用の控え
+struct Past {
+    /// 代理の記録で、まだ確かめていないなら、番号
+    record: Option<Ulid>,
+    action: Action,
+    knowledge: Ulid,
+    /// 採用の前の版
+    before: Obj,
+    moves: Moves,
+    undone: bool,
+}
+
+/// 変えた所だけを、採用の前に戻した姿。作った知識は消えないので、置き換えの関係を外して、廃止にする
+fn reversed(now: &Parts, own: &Past) -> Parts {
+    let mut all = now.clone();
+    for (key, [before, _]) in &own.moves {
+        let made = own.action == Action::New && key.0 == own.knowledge;
+        match before {
+            Some(before) => drop(all.insert(key.clone(), before.clone())),
+            None if made && key.1 == "state" => drop(all.insert(key.clone(), "retired".into())),
+            None if made && !key.1.starts_with("r supersedes") => {}
+            None => drop(all.remove(key)),
+        }
+    }
+    all
+}
+
+/// 前提と一般化が、循環しているか。矢の先のないものを、順に外す
+fn looped(own: &Parts) -> bool {
+    ["premise", "general"].iter().any(|kind| {
+        let edges = own.keys().filter_map(|(id, name)| {
+            let to = name.strip_prefix(&format!("r {kind} "))?;
+            Some((*id, Ulid::parse(to).unwrap()))
+        });
+        let mut left: Vec<_> = edges.collect();
+        loop {
+            let from: BTreeSet<_> = left.iter().map(|own| own.0).collect();
+            let size = left.len();
+            left.retain(|own| from.contains(&own.1));
+            if left.len() == size {
+                return size > 0;
+            }
+        }
+    })
+}
+
+/// 控えから決めた、`at` 番目の採用を戻せるか：変えた所が、どれも、採用の直後のままか
+fn free(now: &Parts, all: &[Past], at: usize) -> bool {
+    let own = &all[at];
+    if own
+        .moves
+        .iter()
+        .any(|(key, both)| now.get(key) != both[1].as_ref())
+    {
+        return false;
+    }
+    // 作った知識は、後から採用された変更が、一つもないとき
+    let later = all[at + 1..].iter().filter(|own| !own.undone);
+    let mut later = later.flat_map(|own| own.moves.keys());
+    if own.action == Action::New && later.any(|key| key.0 == own.knowledge) {
+        return false;
+    }
+    let writes = matches!(own.action, Action::New | Action::Revise);
+    let current = now[&(own.knowledge, "state".into())] == "current";
+    (current || !writes) && !looped(&reversed(now, own))
+}
+
+/// 無作為の変更案。断られるものは `None`
+fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize) -> Option<Obj> {
+    let mark = format!("印{n}の");
+    let mut states = now.iter().filter(|own| own.0.1 == "state");
+    let version = |id: Ulid| {
+        let sql = format!("SELECT max(version) || '' FROM knowledge_versions WHERE id = '{id}'");
+        let version = rows(store, &sql)[0].parse().unwrap();
+        Obj::new(Kind::Knowledge, id, Some(version)).unwrap()
+    };
+    let current = states.clone().filter(|own| own.1 == "current");
+    let current: Vec<Obj> = current.map(|own| version(own.0.0)).collect();
+    let all: Vec<Obj> = states.by_ref().map(|own| version(own.0.0)).collect();
+    let mut pick = |all: &[Obj]| all.get(roll(all.len().max(1) as u32) as usize).copied();
+    let (target, any, other) = (pick(&current), pick(&all), pick(&all).unwrap());
+    let next = pick(&current).filter(|own| Some(*own) != target);
+    let entries = "SELECT 'kbp:entry/' || id FROM entries ORDER BY id";
+    let entries: Vec<Obj> = rows(store, entries)
+        .iter()
+        .filter_map(|own| Obj::parse(own))
+        .collect();
+    let basis = pick(&entries)
+        .into_iter()
+        .filter(|_| roll(2) == 0)
+        .collect::<Vec<_>>();
+    let role = [Proof::Case, Proof::Counter][roll(2) as usize];
+    let proof = evidence(obj(Kind::WmhReport, 1 + u128::from(roll(3))), &mark, role);
+    let proofs = Vec::from_iter((roll(3) > 0).then_some(proof));
+
+    let action = [
+        Action::New,
+        Action::Revise,
+        Action::Link,
+        Action::Link,
+        Action::Retire,
+    ];
+    let action = action[roll(5) as usize];
+    let target = if action == Action::Link { any } else { target };
+    let target = target.filter(|_| action != Action::New);
+    let mut own = draft_of(&mark, target, &basis, &proofs);
+    own.action = action;
+    match action {
+        Action::New => {
+            let old = current.into_iter().filter(|_| roll(3) == 0).take(2);
+            own.replaces = old.collect();
+        }
+        Action::Retire => {
+            (own.draft, own.basis, own.evidence) = (Draft::default(), vec![], vec![]);
+            own.replaced_by = next.filter(|_| roll(2) == 0);
+        }
+        Action::Revise | Action::Link => {
+            if action == Action::Link {
+                (own.draft, own.basis) = (Draft::default(), vec![]);
+            }
+            let id = target?.id();
+            let mut first = |table: &str, rest: &str| {
+                let sql = format!("SELECT id FROM {table} WHERE knowledge = '{id}' AND {rest}");
+                let all = rows(store, &sql);
+                let own = all.get(roll(all.len() as u32 + 1) as usize)?;
+                Ulid::parse(own)
+            };
+            let cut = first("evidence", "cancelled IS NULL");
+            own.cancel = cut.map(|own| (own, "誤り".into())).into_iter().collect();
+            let cut = first("relations", "removed IS NULL AND kind <> 'supersedes'");
+            own.remove = cut.into_iter().collect();
+            let kind = [Relation::Premise, Relation::General, Relation::Conflict];
+            let tie = (roll(3) > 0).then(|| (kind[roll(3) as usize], other));
+            own.relations = tie.into_iter().collect();
+        }
+    }
+    match propose(store, &own, None) {
+        Ok(done) => Some(applied(Ok(done)).items[0].obj),
+        Err(ChangeError::Refused(_)) => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 取り消し、控えと比べる。戻したら真。戻せない訳を `met` に足す
+fn undo(
+    store: &Store,
+    all: &mut [Past],
+    at: usize,
+    met: &mut BTreeMap<Left, u32>,
+    why: &str,
+) -> bool {
+    let record = all[at].record.take().unwrap();
+    let was = parts(store);
+    let reply = applied(review(store, &[(record, Act::Cancel)], fresh()));
+    let lefts = reply.left.iter().flat_map(|own| &own.1);
+    lefts
+        .clone()
+        .for_each(|own| *met.entry(*own).or_default() += 1);
+    let expected = free(&was, all, at);
+    let done = lefts.clone().all(|own| *own == Left::Copies);
+    assert_eq!(
+        done, expected,
+        "{why}: {:?} {:?}",
+        all[at].action, reply.left
+    );
+    let found = parts(store);
+    let state = if done {
+        State::Returned
+    } else {
+        State::Accepted
+    };
+    assert_eq!(reply.items[0].state, Some(state), "{why}");
+    if !done {
+        assert!(found == was, "{why}");
+        return false;
+    }
+    let own = &mut all[at];
+    let action = own.action;
+    let restored = reply.items.iter().find_map(|own| own.restored_from);
+    assert_eq!(
+        restored,
+        (action == Action::Revise).then_some(own.before),
+        "{why}"
+    );
+    // 写しが残ったと知らせるのは、足した根拠と同じ文章を持つ、統合した先だけ
+    let mut copied: BTreeSet<Ulid> = BTreeSet::new();
+    for (key, [_, new]) in own.moves.iter().filter(|own| own.0.1.starts_with("e ")) {
+        let same = found
+            .iter()
+            .filter(|own| own.0.0 != key.0 && Some(own.1) == new.as_ref());
+        let live = same.filter(|own| found[&(own.0.0, "state".into())] != "retired");
+        copied.extend(live.map(|own| own.0.0));
+    }
+    let told: BTreeSet<_> = reply.left.iter().map(|own| own.0.id()).collect();
+    // 新規の根拠は、置き換えた知識から写したもので、取り消さない
+    assert!(action == Action::New || told == copied, "{why}");
+    // 変えた所だけが戻り、ほかの採用の変更は、そのまま残る（KBP-32）
+    assert_eq!(
+        moves(&reversed(&was, own), &found),
+        Moves::new(),
+        "{why}: {action:?}"
+    );
+    own.undone = true;
+    true
+}
+
+/// KBP-32。採用の間にほかの採用を挟み、代理の記録を、終わりに新しい方から取り消す。初めの組では、代理だけを重ねるので、すべてが
+/// 戻る。戻せるのは、変えた所が採用の直後のままのときだけで、戻すと、変えた所だけが採用の前と同じになる
+#[test]
+fn kbp_32_other_adoptions_survive_cancelling_from_the_newest() {
+    histories([0, 3, 6]);
+}
+
+/// 同じく、古い方から取り消す
+#[test]
+fn kbp_32_other_adoptions_survive_cancelling_from_the_oldest() {
+    histories([1, 4, 7]);
+}
+
+/// 同じく、無作為な順に取り消す
+#[test]
+fn kbp_32_other_adoptions_survive_cancelling_in_any_order() {
+    histories([2, 5, 8]);
+}
+
+fn histories(rounds: [u32; 3]) {
+    let dir = &TempDir::new(&format!("review-{}", rounds[0]));
+    let counts = std::thread::scope(|scope| {
+        let rounds = rounds.map(|round| scope.spawn(move || history(dir, round)));
+        rounds.map(|own| own.join().unwrap())
+    });
+    let (mut met, mut undone) = (BTreeMap::new(), BTreeMap::new());
+    for (left, done) in counts {
+        left.into_iter()
+            .for_each(|own| *met.entry(own.0).or_insert(0) += own.1);
+        done.into_iter()
+            .for_each(|own| *undone.entry(own.0).or_insert(0) += own.1);
+    }
+    // 戻したものも、戻せなかったものもある。まれな訳は、`kbp-rules` と実際のコマンドの試験で確かめる
+    let [done, left]: [u32; 2] = [undone.values().sum(), met.values().sum()];
+    assert!(done > 10 && left > 0, "{undone:?} {met:?}");
+}
+
+fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, u32>) {
+    let store = patient(&super::made(dir, &format!("history-{round}")));
+    join(&store);
+    for at in 1..4 {
+        reread(&store, 1, obj(Kind::WmhReport, at), deny(&[]));
+    }
+    for _ in 0..3 {
+        made(&store, &write("元", deny(&[]), &[]));
+        applied(super::entry::put_on(&store, &[]));
+    }
+    let (start, mut roll) = (parts(&store), dice(77 + round));
+    let (mut all, mut met): (Vec<Past>, _) = (vec![], BTreeMap::new());
+    let mut undone: BTreeMap<Action, u32> = BTreeMap::new();
+    // 初めの三つの組では、代理だけを、間を挟まずに重ねる
+    let pure = round < 3;
+    for step in 0..if pure { 14 } else { 20 } {
+        let why = format!("{round}-{step}");
+        let open: Vec<_> = (0..all.len())
+            .filter(|at| all[*at].record.is_some())
+            .collect();
+        if !pure && !open.is_empty() && roll(4) == 0 {
+            let at = open[roll(open.len() as u32) as usize];
+            let action = all[at].action;
+            if undo(&store, &mut all, at, &mut met, &why) {
+                *undone.entry(action).or_default() += 1;
+            }
+            continue;
+        }
+        let was = parts(&store);
+        let Some(own) = random(&store, &mut roll, &was, step) else {
+            continue;
+        };
+        let proxy = pure || roll(3) > 0;
+        let by = proxy.then(recorder);
+        applied(decide(&store, own, State::Accepted, fresh(), by));
+        let id = last_record(&store, own);
+        let sql = format!(
+            "SELECT action || ' kbp:knowledge/' || knowledge || '@' || ifnull(before, made)
+             FROM decisions JOIN proposals ON proposals.id = proposal WHERE decisions.id = '{id}'"
+        );
+        let row = rows(&store, &sql).remove(0);
+        let (action, before) = row.split_once(' ').unwrap();
+        let before = Obj::parse(before).unwrap();
+        all.push(Past {
+            record: proxy.then_some(id),
+            action: Action::from_name(action).unwrap(),
+            knowledge: before.id(),
+            before,
+            moves: moves(&was, &parts(&store)),
+            undone: false,
+        });
+        super::restore::check_entries(&store, &why);
+    }
+    let mut open: Vec<_> = (0..all.len())
+        .filter(|at| all[*at].record.is_some())
+        .collect();
+    match round % 3 {
+        0 => open.reverse(),
+        1 => {}
+        _ => open.sort_by_key(|_| roll(100)),
+    }
+    for at in open {
+        let (why, action) = (format!("{round} 終わり {at}"), all[at].action);
+        let done = undo(&store, &mut all, at, &mut met, &why);
+        // 代理だけを重ねたものは、新しい方から取り消せば、すべて戻る
+        assert!(done || !(pure && round == 0), "{why}");
+        *undone.entry(action).or_default() += u32::from(done);
+        super::restore::check_entries(&store, &why);
+    }
+    if pure && round == 0 {
+        let now = parts(&store).into_iter();
+        let now: Parts = now.filter(|own| start.contains_key(&own.0)).collect();
+        assert!(now == start);
+    }
+    (met, undone)
+}
+
+fn only(reply: &Reply) -> Vec<Left> {
+    reply.left.iter().flat_map(|own| own.1.clone()).collect()
+}
+
+/// KBP-8、10。戻した版の値は、前の版の今の値で、取り消した版の値も、本文の元の今の値も合わせない。前の版が後から厳しくなれば
+/// 伝わる。写した抜粋と補足は、元の文章と同じ値を持ち、元が厳しくなれば伝わる
+#[test]
+fn kbp_8_a_restored_version_is_as_strict_as_the_one_before() {
+    let dir = TempDir::new("review-values");
+    let root = super::made(&dir, "root");
+    let store = patient(&root);
+    join(&store);
+    let [report, proof, other] = [1, 2, 3].map(|at| obj(Kind::WmhReport, at));
+    for own in [report, proof] {
+        reread(&store, 1, own, deny(&[]));
+    }
+    reread(&store, 1, other, deny(&["agy"]));
+    let k = made(&store, &write("元", deny(&[]), &[report]));
+    applied(prove(&store, k, &[evidence(proof, "古い", Proof::Case)]));
+    let texts = |state: &str| -> Vec<Obj> {
+        let sql = format!(
+            "SELECT own FROM (SELECT excerpt_own AS own, id FROM evidence WHERE cancelled {state}
+             UNION ALL SELECT note_own, id FROM evidence WHERE cancelled {state}) ORDER BY id, own"
+        );
+        rows(&store, &sql)
+            .iter()
+            .map(|own| Obj::parse(own).unwrap())
+            .collect()
+    };
+    let note = texts("IS NULL")[1];
+    applied(super::scopes::change(
+        &store,
+        fresh(),
+        tighten([(note, deny(&["x"]))]),
+    ));
+    // 元の報告に合わせて厳しくなった後、人が、第1版だけを緩める
+    reread(&store, 1, report, deny(&["codex"]));
+    loosen(&root, k, &deny(&[]));
+
+    let mut own = draft_of("次", Some(k), &[other], &[]);
+    let held = rows(&store, "SELECT id FROM evidence").remove(0);
+    own.cancel = vec![(Ulid::parse(&held).unwrap(), "誤り".into())];
+    let own = applied(propose(&store, &own, None)).items[0].obj;
+    let two = applied(record(&store, own, State::Accepted)).items[1].obj;
+    let ai = |own: Obj| now(&store, own).unwrap().ai;
+    assert_eq!(ai(two), deny(&["agy"]).ai);
+    let was = texts("IS NOT NULL").map_values(&store);
+    let reply = applied(cancel(&store, own, fresh()));
+    assert_eq!(only(&reply), []);
+    let three = reply.items[1].obj;
+    assert_eq!(
+        (three.part(), reply.items[1].restored_from),
+        (Some(3), Some(k))
+    );
+    assert_eq!(now(&store, three), Some(deny(&[])));
+    let copies = texts("IS NULL");
+    assert_eq!(copies.map_values(&store), was);
+    assert!(was.iter().any(|own| own.ai == deny(&["x"]).ai));
+
+    reread(&store, 1, proof, deny(&["codex"]));
+    let codex = |own: Vec<Scope>| {
+        own.iter()
+            .filter(|own| own.ai == deny(&["codex"]).ai)
+            .count()
+    };
+    assert_eq!(codex(copies.map_values(&store)), 1);
+    applied(super::scopes::change(
+        &store,
+        fresh(),
+        tighten([(k, deny(&["codex"]))]),
+    ));
+    assert_eq!(ai(three), deny(&["codex"]).ai);
+    assert_eq!(ai(two), deny(&["agy", "codex"]).ai);
+}
+
+trait Values {
+    fn map_values(&self, store: &Store) -> Vec<Scope>;
+}
+
+impl Values for Vec<Obj> {
+    fn map_values(&self, store: &Store) -> Vec<Scope> {
+        self.iter().map(|own| now(store, *own).unwrap()).collect()
+    }
+}
+
+/// 差し戻しと却下の取り消しは、判断の前の状態に戻す。取り消された差し戻しは、なかったものとする。直した版が出ているか、ほかの
+/// 判断があれば、そのままにする
+#[test]
+fn a_cancelled_refusal_returns_to_the_state_before_it() {
+    use State::{Accepted, Open, Rejected, Returned};
+    let dir = TempDir::new("review-states");
+    let store = patient(&super::made(&dir, "root"));
+    join(&store);
+    let new = || applied(propose(&store, &draft_of("案", None, &[], &[]), None)).items[0].obj;
+    let judge = |own: Obj, to: State| {
+        applied(record(&store, own, to));
+        last_record(&store, own)
+    };
+    let undo = |own: Ulid| {
+        let reply = applied(review(&store, &[(own, Act::Cancel)], fresh()));
+        (reply.items[0].state.unwrap(), only(&reply))
+    };
+    for to in [Returned, Rejected] {
+        assert_eq!(undo(judge(new(), to)), (Open, vec![]));
+    }
+    // 新しい方から
+    let own = new();
+    let [one, two] = [judge(own, Returned), judge(own, Rejected)];
+    assert_eq!((undo(two), undo(one)), ((Returned, vec![]), (Open, vec![])));
+    // 古い方から
+    let own = new();
+    let [one, two] = [judge(own, Returned), judge(own, Rejected)];
+    assert_eq!(undo(one), (Rejected, vec![Left::Proposal]));
+    assert_eq!(undo(two), (Open, vec![]));
+    // 戻した採用は、差し戻しになっている
+    let own = new();
+    let one = judge(own, Accepted);
+    assert_eq!(undo(one).0, Returned);
+    let two = judge(own, Rejected);
+    assert_eq!(undo(two), (Returned, vec![]));
+    // 直した版
+    let own = new();
+    let one = judge(own, Returned);
+    applied(propose(&store, &draft_of("直", None, &[], &[]), Some(own)));
+    assert_eq!(undo(one), (Open, vec![Left::Proposal]));
+}
+
+/// KBP-4、5、33。取り消しの途中のどこで強制終了しても、何も残らず、送り直せば一度だけ反映される
+#[test]
+fn kbp_4_a_cancellation_stopped_midway_is_saved_once() {
+    let dir = TempDir::new("review-stop");
+    let base = super::made(&dir, "base");
+    let store = patient(&base);
+    join(&store);
+    let own = whole(&store);
+    applied(record(&store, own, State::Accepted));
+    let last = stopped_anywhere(
+        &dir,
+        &base,
+        ("review", own),
+        cancel,
+        "3 1 1 3returned 1 2 3",
+    );
+    assert!(last > 30);
+}
+
+/// KBP-33。控えから戻すと、取り消しも戻る。もう一度取り消せ、中身は採用の前と同じになり、版の番号は前に使ったものと重ならない
+#[test]
+fn kbp_33_a_record_can_be_cancelled_again_after_a_restore() {
+    let dir = TempDir::new("review-restore");
+    let store = patient(&super::made(&dir, "root"));
+    join(&store);
+    let own = whole(&store);
+    let before = parts(&store);
+    applied(record(&store, own, State::Accepted));
+    let backup = super::restore::back_up(&store, None);
+    let one = applied(cancel(&store, own, fresh())).items[1].obj;
+    assert!(moves(&before, &parts(&store)).is_empty());
+    super::restore::again(&store, &backup);
+    let two = applied(cancel(&store, own, fresh())).items[1].obj;
+    assert!(moves(&before, &parts(&store)).is_empty());
+    assert!(one.id() == two.id() && one < two);
+    let again = cancel(&store, own, fresh()).unwrap_err();
+    let reason = kbp_rules::reason::Reason::AlreadyReviewed;
+    assert!(matches!(again, ChangeError::Refused(own) if own.reason == reason));
+}

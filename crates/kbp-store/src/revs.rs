@@ -94,6 +94,8 @@ impl Revised {
                        UNION SELECT NULL, id, NULL FROM proposal_evidence
                          WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
                        UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1
+                       UNION SELECT NULL, proposal, NULL FROM decision_reviews AS r
+                         JOIN decisions ON decisions.id = decision WHERE r.reason = ?1
                        UNION SELECT NULL, NULL, entry FROM entry_results WHERE reason = ?1";
             let mut found = tx.prepare_cached(sql)?;
             let mut rows = found.query([obj.id().to_string()])?;

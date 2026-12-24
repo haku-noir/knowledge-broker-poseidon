@@ -140,11 +140,13 @@ pub fn capture<E: From<Reject>>(
         rev: Some(1),
         made: true,
         ai,
+        restored_from: None,
     };
     Ok(Outcome {
         changes,
         items: [item].into(),
         stricter,
+        ..Outcome::default()
     })
 }
 

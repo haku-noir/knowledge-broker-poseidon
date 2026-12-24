@@ -67,6 +67,9 @@ pub struct Proposal {
     pub hide: Vec<String>,
 }
 
+/// 循環を見る関係：種類、持つ知識、相手
+pub type Edge = (Relation, Ulid, Ulid);
+
 /// 挙げられたものの、今の状態。読む相手に送れるものだけが入る
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
@@ -76,7 +79,7 @@ pub struct Seen {
     /// 対象、置き換える知識、置き換え先の、今の版と有効性
     pub newest: BTreeMap<Ulid, (u64, State)>,
     /// 今ある前提、一般化、置き換え
-    pub edges: Vec<(Relation, Ulid, Ulid)>,
+    pub edges: Vec<Edge>,
     /// 引用と抜粋の指す先を読んだもの。鍵は、書かれたままの参照（[`Proposal::quoted`]）
     pub originals: BTreeMap<String, Original>,
 }
@@ -147,11 +150,12 @@ fn outcome(changes: Vec<Change>, obj: Obj, state: State, made: bool, ai: Option<
         rev: Some(1),
         made,
         ai,
+        restored_from: None,
     };
     Outcome {
         changes,
         items: [item].into(),
-        stricter: Vec::new(),
+        ..Outcome::default()
     }
 }
 
@@ -500,15 +504,7 @@ impl Proposal {
         let Some(target) = self.target.map(|own| own.id()) else {
             return;
         };
-        let reaches = |kind, from: Ulid, to: Ulid| {
-            let (mut met, mut left) = (BTreeSet::from([from]), Vec::from([from]));
-            while let Some(own) = left.pop() {
-                let next = seen.edges.iter();
-                let next = next.filter(|edge| (edge.0, edge.1) == (kind, own));
-                left.extend(next.map(|edge| edge.2).filter(|own| met.insert(*own)));
-            }
-            met.contains(&to)
-        };
+        let reaches = |kind, from, to| reaches(&seen.edges, kind, from, to);
         for ((kind, to), at_) in self.relations.iter().zip(1..) {
             let known = matches!(kind, Relation::Premise | Relation::General);
             if known && to.id() != target && reaches(*kind, to.id(), target) {
@@ -523,6 +519,17 @@ impl Proposal {
             fail(Check::Cycle, at(place, Reason::Cycle));
         }
     }
+}
+
+/// `from` から、同じ種類の関係をたどって、`to` に着くか
+pub(crate) fn reaches(edges: &[Edge], kind: Relation, from: Ulid, to: Ulid) -> bool {
+    let (mut met, mut left) = (BTreeSet::from([from]), Vec::from([from]));
+    while let Some(own) = left.pop() {
+        let next = edges.iter();
+        let next = next.filter(|edge| (edge.0, edge.1) == (kind, own));
+        left.extend(next.map(|edge| edge.2).filter(|own| met.insert(*own)));
+    }
+    met.contains(&to)
 }
 
 /// 直すか取り下げる変更案と、見ていた版、今の状態。変更案がなければ `now` は `None`

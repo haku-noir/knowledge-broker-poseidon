@@ -407,6 +407,7 @@ fn kbp_33_every_number_is_within_the_noted_limit() {
         rev: Some(20_000),
         made: false,
         ai: None,
+        restored_from: None,
     };
     let rev = store.change(&own, &json!({}), |_| {
         Ok::<_, Reason>(Outcome {

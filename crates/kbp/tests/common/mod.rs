@@ -124,6 +124,19 @@ impl Drop for Place {
     }
 }
 
+/// 領域を、フォルダごと写す
+pub fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for own in fs::read_dir(from).unwrap() {
+        let own = own.unwrap();
+        let next = to.join(own.file_name());
+        match own.file_type().unwrap().is_dir() {
+            true => copy_folder(&own.path(), &next),
+            false => drop(fs::copy(own.path(), next).unwrap()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Caller<'a> {
     pub place: &'a Place,

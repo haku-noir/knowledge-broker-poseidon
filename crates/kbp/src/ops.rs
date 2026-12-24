@@ -6,6 +6,7 @@ mod page;
 mod plan;
 mod proposal;
 mod read;
+mod review;
 mod source;
 mod written;
 
@@ -234,6 +235,12 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(proposal::reject),
         texts: &["expect", "reason", "decided_by"],
         target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "review",
+        about: "自分の判断として代わりに記録されたものを、認めるか取り消す。--input に、items（record、action、reason）を渡す",
+        run: Run::Change(review::review),
         ..PLAIN
     },
     Operation {

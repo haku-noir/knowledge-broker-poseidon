@@ -1,7 +1,7 @@
 //! 変更案の全体を、実際のコマンドで開く。採否の返事との漏れの比べは `accept.rs`、値の違うものを多く作る試験は `read.rs`、
 //! 行ごとの差の細かい所は `src/diff.rs` にある。
 //!
-//! 流さない約束の例：`proposal-show.withdrawn`（代理の記録がまだない）、`proposal-show.commit-evidence`（Gitの値を読む、
+//! `proposal-show.withdrawn` は `review.rs` で流す。流さない約束の例：`proposal-show.commit-evidence`（Gitの値を読む、
 //! 取り込み元の登録がまだない）。流す例でも、照合例の検査（`examples`）は、まだないので比べない。
 
 mod common;
