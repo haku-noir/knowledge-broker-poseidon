@@ -352,8 +352,8 @@ impl Proposal {
         let now = now.as_ref();
         let held = now.map_or(&[][..], |own| &own.evidence);
         for own in knowledge::evidence_faults(held, &self.evidence) {
-            use Reason::{BadBasis, SourceUnknown, WholeCommit};
-            let refs = matches!(own.reason, WholeCommit | BadBasis | SourceUnknown);
+            use Reason::{BadBasis, GitUnread, SourceUnknown, WholeCommit};
+            let refs = [WholeCommit, BadBasis, SourceUnknown, GitUnread].contains(&own.reason);
             fail(if refs { Check::Refs } else { Check::Fields }, own);
         }
         // 新しい知識には、まだIDがない
@@ -507,8 +507,8 @@ pub fn write<E: From<Reject>>(
     }
     let mut basis = Vec::new();
     for own in &cited {
-        let own = own.basis().map_err(Reject::from)?;
-        basis.push(own.ok_or(Reject::from(Reason::SourceUnknown))?);
+        let known = own.basis().map_err(Reject::from)?;
+        basis.push(known.ok_or_else(|| Reject::from(own.unknown_source()))?);
     }
     let proofs: Vec<Ref> = own.evidence.iter().map(|own| own.to.clone()).collect();
     let place = |at| Place::Part(Field::Reference, at);

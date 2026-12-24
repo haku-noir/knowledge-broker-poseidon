@@ -271,7 +271,7 @@ fn a_capture_is_refused_by_size_and_by_loose_basis() {
                  acz:profile/ID new:kind/1 wmh:new/1 git:名前@2222bbbb:a.md git:docs@main:a.md";
     let first = "kbp:entry/01QAP30VM0WSGZ9J9NX2JTGCT9";
     let value = [(Obj::parse(first).unwrap(), scope(deny("codex")))];
-    for (all, expected) in [(good, Reason::SourceUnknown), (loose, Reason::BadBasis)] {
+    for (all, bad) in [(good, false), (loose, true)] {
         for own in all.split_whitespace() {
             let own = own.replace("ID", ID);
             let reject = run(
@@ -281,6 +281,13 @@ fn a_capture_is_refused_by_size_and_by_loose_basis() {
                 &value,
             );
             let reject = reject.unwrap_err();
+            let expected = match own.split(':').next().unwrap() {
+                _ if bad => Reason::BadBasis,
+                "wmh" => Reason::WmhUnread,
+                "acz" => Reason::AczUnread,
+                "git" => Reason::GitUnread,
+                _ => Reason::SourceUnknown,
+            };
             assert_eq!(reject.reason, expected, "{own}");
         }
     }

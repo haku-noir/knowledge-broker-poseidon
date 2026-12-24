@@ -229,9 +229,9 @@ pub(crate) fn save(
 /// 根拠を足す。抜粋がなくても、指す先のすべての値が分からなければ断る（KBP-8）
 pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), ChangeError> {
     let to = own.to.clone().map(|own| own.body);
-    let basis = to.basis()?.ok_or(Reason::SourceUnknown)?;
+    let basis = to.basis()?.ok_or_else(|| to.unknown_source())?;
     if let Some(obj) = basis.unknown(&scopes::known(tx, &basis)?) {
-        return Err(refused(Reason::SourceUnknown, obj));
+        return Err(refused(Reason::unknown_source(obj.kind().name()), obj));
     }
     write(
         tx,

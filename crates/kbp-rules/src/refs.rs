@@ -167,6 +167,11 @@ impl Ref {
         }
     }
 
+    /// 値が分からないときに、元にも根拠にもできない理由
+    pub fn unknown_source(&self) -> Reason {
+        Reason::unknown_source(&self.to_string())
+    }
+
     /// 本文の元にするときの、値を引く対象。どれのことか、まだ分からないものは `None`。
     ///
     /// 指す中身が後から変わる形は断る。版のある種類には版が、会話にはTurnが、Gitにはコミットが要る

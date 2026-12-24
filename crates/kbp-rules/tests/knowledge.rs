@@ -236,7 +236,7 @@ fn a_revision_is_tied_to_the_version_it_came_from() {
     for loose in ["wmh:doc/01QAP30VM0NM418HTA2QJPQM4A", COMMIT] {
         for own in [write(&[loose], &[]), write(&[], &[loose])] {
             let error = create(&mut ids(), &request(), &own, talk()).unwrap_err();
-            let known = [Reason::BadBasis, Reason::SourceUnknown];
+            let known = [Reason::BadBasis, Reason::GitUnread];
             assert!(known.contains(&error.reason), "{loose}");
         }
     }
@@ -312,7 +312,7 @@ fn evidence_relations_and_states_are_checked() {
     };
     assert_eq!(
         refused(add(&[other.clone(), unknown])),
-        (Reason::SourceUnknown, second)
+        (Reason::GitUnread, second)
     );
     let long = NewEvidence {
         excerpt: excerpt("長".repeat(601)),

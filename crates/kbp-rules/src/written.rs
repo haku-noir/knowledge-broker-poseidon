@@ -94,7 +94,7 @@ pub fn written<E: From<Reject>>(
             let found = known(basis)?;
             if let Some(source) = basis.unknown(&found) {
                 let refs = [source].into();
-                let own = Reason::SourceUnknown.into();
+                let own = Reason::unknown_source(source.kind().name()).into();
                 return Err(Reject { refs, ..own }.into());
             }
             let found = found.into_iter().filter(|own| sources.insert(own.0));

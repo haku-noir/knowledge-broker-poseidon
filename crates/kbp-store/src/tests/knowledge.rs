@@ -380,7 +380,7 @@ fn one_operation_raises_a_number_once() {
     // 値を知らない相手とは、結べない
     let far = [evidence(obj(Kind::WmhReport, 9), "遠", Proof::Case)];
     let error = prove(&store, next, &far).unwrap_err();
-    assert!(matches!(error, ChangeError::Refused(own) if own.reason == Reason::SourceUnknown));
+    assert!(matches!(error, ChangeError::Refused(own) if own.reason == Reason::WmhUnread));
     let lost = Obj::new(Kind::Knowledge, old.id(), Some(9)).unwrap();
     let error = adopt(&store, |_, _| {
         Ok(relate(
@@ -424,14 +424,14 @@ fn kbp_8_evidence_needs_a_known_value() {
     let lost = k.to_string().replace("@1", "@4");
     let report = obj(Kind::WmhReport, 9).to_string();
     let before = dump(&store);
-    for to in [&*report, &lost, &thread] {
+    for (to, reason) in [
+        (&*report, Reason::WmhUnread),
+        (&lost, Reason::SourceUnknown),
+        (&thread, Reason::AczUnread),
+    ] {
         let [plain, quoted] =
             [false, true].map(|excerpt| refused(prove(&store, k, &[at(to, Proof::Case, excerpt)])));
-        assert_eq!(
-            (plain.reason, plain.refs.len()),
-            (Reason::SourceUnknown, 1),
-            "{to}"
-        );
+        assert_eq!((plain.reason, plain.refs.len()), (reason, 1), "{to}");
         assert_eq!(plain, quoted, "{to}");
     }
     assert!(dump(&store) == before);

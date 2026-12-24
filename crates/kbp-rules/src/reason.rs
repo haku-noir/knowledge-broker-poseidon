@@ -20,6 +20,8 @@ names! {
         OpMismatch = "op_mismatch",
         Resync = "resync",
         Unavailable = "unavailable",
+        /// この版では扱えない
+        Unsupported = "unsupported",
     }
 }
 
@@ -142,6 +144,10 @@ reasons! {
     CannotReadWmh,
     /// 元にした資料の値を知らない
     SourceUnknown,
+    /// 同じく、値を読む所がまだない
+    WmhUnread,
+    AczUnread,
+    GitUnread,
     OpMismatch,
     Resync,
     /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
@@ -391,6 +397,21 @@ impl Reason {
                 Some(8),
                 "元にした資料の公開範囲を確かめられないので、書けない",
             ),
+            Self::WmhUnread => (
+                Unsupported,
+                None,
+                "この版では、WMHの記録の公開範囲を読めないので、元にも根拠にも挙げられない",
+            ),
+            Self::AczUnread => (
+                Unsupported,
+                None,
+                "この版では、ACZの会話の公開範囲を読めないので、元にも根拠にも挙げられない",
+            ),
+            Self::GitUnread => (
+                Unsupported,
+                None,
+                "この版では、Gitの文書の公開範囲を読めないので、元にも根拠にも挙げられない",
+            ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
             Self::NumbersRunOut => (
@@ -484,6 +505,17 @@ impl Reason {
 
     pub fn message(self) -> &'static str {
         self.facts().2
+    }
+
+    /// 値の分からない元を断る理由。`whose` は、参照か、対象の種類の名前。ほかの製品とGitの値は、読む所がまだなく、
+    /// 送り直しても通らないので、分けて断る
+    pub fn unknown_source(whose: &str) -> Self {
+        match whose.split(':').next() {
+            Some("wmh") => Self::WmhUnread,
+            Some("acz") => Self::AczUnread,
+            Some("git" | "document") => Self::GitUnread,
+            _ => Self::SourceUnknown,
+        }
     }
 
     /// 足りない項目の名前

@@ -2,8 +2,9 @@
 //! 確かめる。
 //!
 //! 流さない約束の例：`proposal-accept.by-proxy・proxy-*`、`proposal-accept.restore`（代理の記録と、元に戻す変更案が
-//! まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（相手の製品を
-//! 読み直すことが、まだない）。`links.thread` は `knowledge.rs` で比べる。
+//! まだない）、`proposal-accept.examples*`（照合例の検査がまだない）、`proposal-accept.source-unknown`（採用の前に
+//! 相手の製品の値を読み直すことが、まだない。値の分からないものは、変更案を出すときに `unsupported` で断る）。
+//! `links.thread` は `knowledge.rs` で比べる。
 
 mod common;
 

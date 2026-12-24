@@ -1,7 +1,7 @@
 //! 投入を、約束の例と、`docs/detail.md` の12章の決まりで確かめる。
 //!
 //! `capture.*` の例のうち、`capture.actor-*` は、`stand_in.rs` で比べる。`capture.commit` だけは流さない。
-//! 取り込み元の値が要るが、取り込み元の表がまだない。ACZの会話の値は、読んだものとして、保存の側で直に入れる。
+//! コミットの値を読む、取り込み元の登録がまだないので、今は `unsupported` で断る。ACZの会話の値は、読んだものとして、保存の側で直に入れる。
 
 mod common;
 
@@ -146,19 +146,24 @@ fn kbp_8_a_capture_takes_the_strictest_value() {
     // 送れないものも、元に挙げられる。値を知らないものは、挙げられない
     let codex = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:codex")]);
     codex.ok("capture", &["--body", "a", "--basis", entry], None);
-    for unknown in [
-        "kbp:entry/01QAP30VM0NM418HTA2QJPQM4A",
-        "git:1111aaaa@2222bbbb",
-        "wp:goal/g-1",
-        "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17-18",
+    for (unknown, told) in [
+        ("kbp:entry/01QAP30VM0NM418HTA2QJPQM4A", None),
+        ("wp:goal/g-1", None),
+        ("git:1111aaaa@2222bbbb", Some("Git")),
+        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", Some("WMH")),
+        (
+            "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17-18",
+            Some("ACZ"),
+        ),
     ] {
-        let error = own.refused(
-            "capture",
-            &["--body", "a", "--basis", unknown],
-            None,
-            "unavailable",
-        );
-        assert_eq!(error["rule"], "KBP-8", "{unknown}");
+        // ほかの製品とGitの値は、読む所がまだない。送り直せば通るようには見せない
+        let code = told.map_or("unavailable", |_| "unsupported");
+        let args = ["--body", "a", "--basis", unknown];
+        let error = own.refused("capture", &args, None, code);
+        match told {
+            Some(own) => assert!(error["message"].as_str().unwrap().contains(own), "{error}"),
+            None => assert_eq!(error["rule"], "KBP-8", "{unknown}"),
+        }
     }
 }
 

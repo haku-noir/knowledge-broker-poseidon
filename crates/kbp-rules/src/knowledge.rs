@@ -378,7 +378,7 @@ fn source_faults<'a>(
     let many = too_many(name, all.len(), MOST);
     let bad = all.zip(1..).filter_map(|(own, n)| match own.basis() {
         Ok(Some(_)) => None,
-        Ok(None) => Some(at(place(n), Reason::SourceUnknown)),
+        Ok(None) => Some(at(place(n), own.unknown_source())),
         Err(reason) => Some(at(place(n), reason)),
     });
     many.into_iter().chain(bad).collect()

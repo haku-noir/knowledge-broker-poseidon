@@ -270,12 +270,12 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     let endless = format!("{turn}-9007199254740991");
     for basis in [&both, &endless] {
         own["basis"] = json!([basis]);
-        assert_eq!(ask(&own), ("refs".into(), json!("unavailable")));
+        assert_eq!(ask(&own), ("refs".into(), json!("unsupported")));
         codex.refused(
             "capture",
             &["--body", "a", "--basis", basis],
             None,
-            "unavailable",
+            "unsupported",
         );
         codex.ok("links", &[basis], None);
     }
@@ -284,6 +284,15 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     assert_eq!(ask(&own), ("refs".into(), json!("withheld")));
     own["evidence"] = json!([{"ref": both, "role": "case", "depth": "unchecked"}]);
     own["reason"] = json!("");
+    // 根拠でも、値を読めない相手のものは、同じに断る
+    let mut far = finding();
+    for to in [
+        "wmh:report/01QAP30VM0NM418HTA2QJPQM4A",
+        "git:1111aaaa@2222bbbb:a.md",
+    ] {
+        far["evidence"] = json!([{"ref": to, "role": "case", "depth": "unchecked"}]);
+        assert_eq!(ask(&far), ("refs".into(), json!("unsupported")), "{to}");
+    }
     // 送れないものだけを先に出し、残りは検査の順に並べる
     own["basis"] = json!([both]);
     assert_eq!(ask(&own), ("refs fields refs".into(), json!("withheld")));

@@ -641,8 +641,8 @@ impl View<'_> {
             // 送れないものを元に挙げても、断らずに、値を厳しくする
             let closed = match self.closed(basis)? {
                 (_, None) => continue,
-                (_, Some(Reason::BadBasis)) => Reason::BadBasis,
-                (_, Some(_)) => Reason::SourceUnknown,
+                (_, Some(Reason::RefMissing)) => Reason::SourceUnknown,
+                (_, Some(own)) => own,
             };
             seen.closed.push((Place::Basis(at), closed, None));
         }
@@ -724,13 +724,13 @@ impl View<'_> {
     fn closed(&self, to: &Ref) -> Result<(bool, Option<Reason>), StoreError> {
         let basis = match to.basis() {
             Err(reason) => return Ok((false, Some(reason))),
-            Ok(None) => return Ok((false, Some(Reason::SourceUnknown))),
+            Ok(None) => return Ok((false, Some(to.unknown_source()))),
             Ok(Some(own)) => own,
         };
         let known = scopes::known(self.tx, &basis)?;
         let reason = basis.unknown(&known).map(|own| match own.kind().is_own() {
             true => Reason::RefMissing,
-            false => Reason::SourceUnknown,
+            false => Reason::unknown_source(own.kind().name()),
         });
         Ok((!known.values().all(|own| self.readable(own)), reason))
     }

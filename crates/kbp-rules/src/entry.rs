@@ -87,7 +87,8 @@ pub fn capture<E: From<Reject>>(
             place: Some(Place::Basis(at)),
             ..reason.into()
         };
-        basis.push(own.basis().map_err(of)?.ok_or(of(Reason::SourceUnknown))?);
+        let known = own.basis().map_err(of)?;
+        basis.push(known.ok_or_else(|| of(own.unknown_source()))?);
     }
     let obj = Obj::entry(ids());
     let new = New {

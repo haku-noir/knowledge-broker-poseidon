@@ -748,7 +748,7 @@ fn kbp_8_an_unknown_source_is_refused() {
         let refused = create(&store, [(entry, own)]);
         let reject = Reject {
             missing: vec![],
-            reason: Reason::SourceUnknown,
+            reason: Reason::unknown_source(unknown.kind().name()),
             refs: vec![unknown],
             readable: false,
             place: None,
