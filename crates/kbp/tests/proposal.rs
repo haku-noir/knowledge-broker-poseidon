@@ -6,14 +6,14 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 
-use common::example::write_ai_file;
+use common::example::{ai_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, adopt, deny_codex, draft, knows, prove, write};
 use common::{Caller, Place};
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Proof, Relation, relate, set_state};
+use kbp_rules::knowledge::{Draft, Proof, Relation, Sort, Work, relate, set_state};
 use kbp_rules::objects::Obj;
-use kbp_rules::visibility::{Ai, Permit};
+use kbp_rules::visibility::{Ai, Permit, Provider};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -121,7 +121,7 @@ fn the_example_in_the_design_is_saved_the_same_from_either_format() {
         let got = own.ok("proposal check", &[from, name], None);
         assert_eq!(failed(&got), [""; 0], "{got}");
         assert_eq!(got["data"]["not_checked"], json!(["quote", "examples"]));
-        assert!(got["data"].get("similar").is_none());
+        assert_eq!(got["data"]["similar"], json!([]));
         own.ok("proposal add", &[from, name], None);
     }
     let all: Vec<Vec<String>> = exported(&place).into_values().collect();
@@ -274,7 +274,9 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     let mut own = finding();
     own["evidence"] = json!([{"ref": both, "role": "case", "depth": "unchecked"}]);
     own["reason"] = json!("");
-    assert_eq!(ask(&own), ("refs fields".into(), json!("withheld")));
+    // 送れないものだけを先に出し、残りは検査の順に並べる
+    own["basis"] = json!([both]);
+    assert_eq!(ask(&own), ("refs fields refs".into(), json!("withheld")));
 }
 
 /// 領域と、codex に送れない知識、今の版だけを送れない知識、送れる知識。`other` なら、送れないものの中身を変える
@@ -353,6 +355,11 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
             with(&retire, json!({"replaced_by": k})),
             with(&link, json!({"evidence": proof(k)})),
             with(&finding(), json!({"basis": [k]})),
+            // 似た知識を探す文。送れない知識と、題、要点、語が同じ
+            with(
+                &finding(),
+                json!({"title": "甲の題", "summary": "甲の要点", "topics": ["甲の対象"]}),
+            ),
         ];
         for kind in ["premise", "general", "conflict"] {
             for (target, to) in [(k, v), (v, k)] {
@@ -380,6 +387,8 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
                 let got = format!("{name} {input}\n  {got}\n  {more}");
                 all.push(ulid.replace_all(&got, "U").into_owned());
             }
+            let got = codex.call("proposal template", &["--target", k], None);
+            all.push(ulid.replace_all(&got.to_string(), "U").into_owned());
         }
         all
     };
@@ -388,8 +397,281 @@ fn kbp_11_replies_do_not_depend_on_what_is_withheld() {
         let [one, two] = [false, true].map(|other| scope.spawn(move || replies(other)));
         (one.join().unwrap(), two.join().unwrap())
     });
-    assert_eq!(one.len(), 45);
+    assert_eq!(one.len(), 51);
     for (one, two) in one.iter().zip(&two) {
         assert_eq!(one, two);
+    }
+}
+
+/// 似た知識は、対象の語、題と要点の重なりの順に、5件まで。対象の知識と、有効でないものは入らない。送れないものは、
+/// あってもなくても、返事が同じ
+#[test]
+fn kbp_11_similar_knowledge_is_the_same_with_or_without_what_is_withheld() {
+    let place = place();
+    let open = || Ai::new(Permit::Allow, []);
+    let made = |title: &str, topic: &str, ai: Ai| {
+        let own = Draft {
+            title: title.into(),
+            summary: "架空".into(),
+            topics: vec![topic.into()],
+            ..draft("外")
+        };
+        knows(&place, None, &write(&own, ai, &[]))
+    };
+    let near = made("索引を作り直す", "別", open());
+    let topic = made("無関係", "FTS5", open());
+    let nearer = made("検索の索引を作り直す", "別", open());
+    let old = made("検索の索引を作り直すとき", "fts5", open());
+    adopt(&place, |_, _| {
+        let id = Obj::parse(&old).unwrap().id();
+        Ok(set_state(id, State::Retired, None)?)
+    });
+    made("ほか", "ほか", open());
+    let codex = agent(&place, "ai:codex");
+    let mut input = finding();
+    input["title"] = json!("検索の索引を作り直す");
+    input["topics"] = json!(["fts5 "]);
+    let ask = |own: &Caller, input: &Value, args: &[&str]| {
+        fs::write(place.dir.join("a.json"), input.to_string()).unwrap();
+        let args = [&["--input", "a.json"], args].concat();
+        own.ok("proposal check", &args, None)
+    };
+    let refs = |got: &Value, part: &str| -> Vec<String> {
+        let all = got["data"][part].as_array().unwrap().iter();
+        all.map(|own| own["ref"].as_str().unwrap().into()).collect()
+    };
+    let before = ask(&codex, &input, &[]);
+    assert_eq!(refs(&before, "similar"), [&*topic, &nearer, &near]);
+    let deny = || {
+        let codex = Provider::new("codex").unwrap();
+        Ai::new(Permit::Allow, [(codex, Permit::Deny)])
+    };
+    let hidden = made("検索の索引を作り直す", "FTS5", deny());
+    for _ in 0..5 {
+        made("検索の索引を作り直す", "別", deny());
+    }
+    assert_eq!(ask(&codex, &input, &[]), before);
+    let done = codex.ok("proposal add", &[], Some(&input.to_string()));
+    assert_eq!(done["data"]["similar"], before["data"]["similar"]);
+
+    // 会話の値を厳しくするものは、題を出さずに分け、ファイルには、題を出したものだけを書く
+    let own = agent(&place, "ai:claude").set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    let got = ask(&own, &input, &[]);
+    assert_eq!(refs(&got, "similar"), [&*topic, &nearer]);
+    let apart = &got["data"]["restricted"];
+    assert_eq!(
+        (&apart[0]["ref"], apart[0].as_object().unwrap().len()),
+        (&json!(hidden), 2)
+    );
+    assert_eq!(ai_file(&own).len(), 3);
+    let got = ask(&own, &input, &["--show-restricted"]);
+    assert_eq!(
+        (refs(&got, "similar").len(), refs(&got, "restricted").len()),
+        (5, 0)
+    );
+
+    // 改訂では、対象を除く。根拠だけの変更では、探さない
+    input["action"] = json!("revise");
+    input["target"] = json!(topic);
+    assert_eq!(
+        refs(&ask(&codex, &input, &[]), "similar"),
+        [&*nearer, &near]
+    );
+    let link = json!({"action": "link", "target": topic, "about": "a", "reason": "b"});
+    assert!(ask(&codex, &link, &[])["data"].get("similar").is_none());
+}
+
+/// 取り出したものは、何を変えるかと理由だけを埋めれば、「変わる所がない」のほかは通る
+#[test]
+fn a_template_of_knowledge_is_accepted_as_it_is() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let odd = Draft {
+        sort: Some(Sort::Method),
+        title: "[Quote] の \"題\"".into(),
+        summary: "\"a\": b | c # d".into(),
+        applies_when: "- 場面".into(),
+        not_when: "'ほか'".into(),
+        env_note: "| 1.0 以降".into(),
+        exceptions: vec!["- 一つ".into(), " \"二つ\" ".into()],
+        checked_scope: "一\n\n---\n# 二".into(),
+        body: "## 本文\n\n  ```\n---\n## 例外\n- x\n```".into(),
+        works: vec![Work::Fix, Work::Build],
+        topics: vec!["a, b".into(), "[c]".into(), "d | e".into()],
+        cues: vec!["\"f".into()],
+        ..draft("例")
+    };
+    let basis = format!("{REPORT}#sec=見出し, \"一\" | 二");
+    let made = |last: Option<&str>| {
+        knows(
+            &place,
+            last,
+            &write(&odd, Ai::new(Permit::Allow, []), &[&basis]),
+        )
+    };
+    let one = made(None);
+    let two = made(Some(&one));
+    let template = |own: &Caller, args: &[&str]| {
+        let got = own.ok("proposal template", args, None);
+        got["data"]["text"].as_str().unwrap().to_owned()
+    };
+    let check = |text: &str| {
+        fs::write(place.dir.join("a.md"), text).unwrap();
+        own.ok("proposal check", &["--file", "a.md"], None)
+    };
+    let told = |got: &Value| {
+        let all = got["data"]["checks"].as_array().unwrap().iter();
+        let all = all.filter(|own| own["ok"] == false);
+        all.map(|own| own["message"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let filled = |text: &str| {
+        text.replace("about:\n", "about: 何を\n")
+            .replace("reason:\n", "reason: なぜ\n")
+    };
+    for action in ["revise", "link", "retire"] {
+        let text = template(&own, &["--target", &two, "--action", action]);
+        let got = check(&text);
+        let missing = got["data"]["checks"][0]["missing"].as_array().unwrap();
+        let missing: Vec<_> = missing
+            .iter()
+            .map(|own| own["field"].as_str().unwrap())
+            .collect();
+        assert_eq!(missing, ["about", "reason"], "{text}");
+        let same = if action == "retire" {
+            vec![]
+        } else {
+            vec!["変わる所がない"]
+        };
+        assert_eq!(told(&check(&filled(&text))), same, "{text}");
+    }
+    let text = template(&own, &["--target", &two]);
+    let changed = filled(&text).replace("- - 一つ", "- - 三つ");
+    assert_eq!(told(&check(&changed)), [""; 0]);
+    // 人向けの表示は、そのままファイルにできる
+    let out = own.run(&["proposal", "template", "--target", &two], None);
+    assert_eq!((out.code, &*out.stdout), (0, &*text));
+    // 前の版も取り出せる。渡すと、版の食い違いになる
+    let old = filled(&template(&own, &["--target", &one]));
+    assert!(told(&check(&old))[0].contains("改訂されている"));
+
+    for action in ["new", "revise", "link", "retire"] {
+        let text = template(&own, &["--action", action]);
+        assert!(!told(&check(&text)).is_empty(), "{text}");
+    }
+    assert_eq!(template(&own, &[]), template(&own, &["--action", "new"]));
+    for (args, code) in [
+        (vec!["--target", &*two, "--action", "new"], "invalid_input"),
+        (vec!["--target", REPORT], "invalid_input"),
+        (vec!["--action", "scope"], "invalid_input"),
+        (vec!["--target", &two.replace("@2", "@3")], "not_found"),
+    ] {
+        own.refused("proposal template", &args, None, code);
+    }
+    // 送れない版は返さない。返すときは、会話の値のファイルに書く
+    deny_codex(&place, ADMIN, &two);
+    let codex = agent(&place, "ai:codex");
+    codex.refused("proposal template", &["--target", &two], None, "withheld");
+    let told = own.clone().set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(&told, &[json!({"ai": {"all": "allow"}})]);
+    template(&told, &["--target", &two]);
+    assert_eq!(ai_file(&told)[1]["ref"], json!(two));
+    fs::write(place.dir.join("run/thread-K/ai.jsonl"), "{").unwrap();
+    told.refused(
+        "proposal template",
+        &["--target", &two],
+        None,
+        "unavailable",
+    );
+}
+
+/// 一覧は、確認待ちと差し戻しを、新しい順に。送れない件数は、絞っても、続きを読んでも変わらない
+#[test]
+fn proposals_are_listed_from_the_newest() {
+    let place = place();
+    let own = agent(&place, "ai:claude");
+    let k = knows(
+        &place,
+        None,
+        &write(&draft("対象"), Ai::new(Permit::Allow, []), &[]),
+    );
+    let hidden = knows(
+        &place,
+        None,
+        &write(&draft("狭い"), Ai::new(Permit::Allow, []), &[]),
+    );
+    deny_codex(&place, ADMIN, &hidden);
+    let retire = json!({"action": "retire", "target": k, "about": "廃止する", "reason": "b"});
+    let mut all = Vec::new();
+    for at in 0..12 {
+        let mut input = finding();
+        match at {
+            3 => input = retire.clone(),
+            5 | 7 => input["basis"] = json!([hidden]),
+            _ => {}
+        }
+        all.insert(
+            0,
+            item(&own.ok("proposal add", &[], Some(&input.to_string()))).0,
+        );
+    }
+    own.ok("proposal withdraw", &[&all[0]], None);
+    own.ok("proposal withdraw", &[&all[4]], None);
+    let codex = agent(&place, "ai:codex");
+    let list = |own: &Caller, args: &[&str]| {
+        let got = own.ok("proposal list", args, None);
+        let refs = got["data"]["items"].as_array().unwrap().iter();
+        let refs: Vec<_> = refs
+            .map(|own| own["ref"].as_str().unwrap().to_owned())
+            .collect();
+        (refs, got)
+    };
+    let id = |own: &str| own.split(['/', '@']).nth(1).unwrap().to_owned();
+    let (first, got) = list(&codex, &["--limit", "5"]);
+    assert_eq!(first, [&all[1..4], &all[5..6], &all[7..8]].concat());
+    assert_eq!(
+        (&got["more"]["limited"], &got["more"]["next"]),
+        (&json!(4), &json!(id(&all[7])))
+    );
+    let (rest, got) = list(&codex, &["--after", &id(&all[7])]);
+    assert_eq!(
+        (rest, &got["more"]["next"]),
+        (all[8..].to_vec(), &Value::Null)
+    );
+    assert_eq!(list(&codex, &["--action", "retire"]).0, [&*all[8]]);
+    assert_eq!(list(&codex, &["--state", "withdrawn"]).0, [&*all[0]]);
+    for args in [
+        &[][..],
+        &["--limit", "1"],
+        &["--action", "retire"],
+        &["--state", "withdrawn"],
+        &["--state", "accepted"],
+        &["--after", &id(&all[0])],
+        &["--after", &id(&all[11])],
+    ] {
+        assert_eq!(list(&codex, args).1["more"]["withheld"], 2, "{args:?}");
+    }
+    let (_, got) = list(&own, &["--action", "retire"]);
+    let mut found = got["data"]["items"][0].clone();
+    assert!(found["updated_at"].take().is_string());
+    let open = json!({"all": "allow", "except": {}});
+    assert_eq!(
+        found,
+        json!({"ref": all[8], "action": "retire", "title": "対象の題", "summary": "廃止する", "state": "open",
+               "rev": 1, "target": k, "updated_at": null, "ai": open})
+    );
+    // 会話の値を厳しくするものは、題を出さずに分ける
+    let told = own.clone().set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(&told, &[json!({"ai": {"all": "allow"}})]);
+    let (_, got) = list(&told, &[]);
+    assert_eq!(got["data"]["restricted"][0]["ref"], json!(all[6]));
+    for wrong in [
+        ["--state", "used"],
+        ["--action", "words"],
+        ["--limit", "0"],
+        ["--after", "x"],
+    ] {
+        own.refused("proposal list", &wrong, None, "invalid_input");
     }
 }

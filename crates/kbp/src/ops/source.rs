@@ -10,17 +10,15 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input::{self, Fields};
+use crate::ops::page;
 use crate::ops::written::written;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, ai_json};
 use crate::stamp::NewIds;
-use crate::value_file::{ValueFile, limited};
+use crate::value_file::ValueFile;
 
 /// 改訂する資料の、引数の呼び名。発端の指定（`source`）とは別のもの
 pub const REVISED: &str = "revised";
-/// 一覧で返す件数。省いたときと、上限
-const PAGE: (usize, usize) = (10, 50);
-
 pub fn add(call: &Call) -> Result<Reply, Refusal> {
     save(call, None)
 }
@@ -134,38 +132,15 @@ fn class(own: &Value) -> Option<Class> {
 
 pub fn list(call: &Call) -> Result<Reply, Refusal> {
     let class = call.args.read("class", Class::from_name)?;
-    let after = call.args.read("after", Ulid::parse)?;
-    let count = |own: &str| own.parse().ok().filter(|own| (1..=PAGE.1).contains(own));
-    let limit = call.args.read("limit", count)?.unwrap_or(PAGE.0);
-    let all = call.args.has("show_restricted");
-    let (store, _, reader) = call.opened()?;
-    let page = store.view(&reader, |view| view.sources(class, after, limit))?;
-    let file = ValueFile::read(&reader);
-    let split = |apart: &dyn Fn(&Ai) -> bool| -> (Vec<&Listed>, Vec<&Listed>) {
-        let items = page.items.iter();
-        items.partition(|own| !apart(&own.value.ai))
-    };
-    let mut parts = split(&|ai| file.sets_apart(ai, all));
-    let names: Vec<String> = parts.0.iter().map(|own| own.obj.to_string()).collect();
-    let shown = names.iter().zip(&parts.0);
-    let shown = shown.map(|(name, own)| (&**name, &own.value.ai));
-    let mut warnings = Vec::new();
-    if !file.tell(shown, &mut warnings) {
-        parts = split(&|ai| limited(ai) || file.sets_apart(ai, all));
-    }
-    let items = parts.0.iter().map(|Listed { obj, value, own }| {
-        json!({"ref": obj.to_string(), "class": own.class.name(), "title": own.title,
-               "summary": own.summary, "terms": own.terms, "ai": ai_json(&value.ai)})
-    });
-    let apart = parts.1.iter();
-    let apart = apart.map(|own| json!({"ref": own.obj.to_string(), "ai": ai_json(&own.value.ai)}));
-    let last = page.items.last().filter(|_| page.limited > 0);
-    Ok(Reply {
-        warnings,
-        limited: page.limited,
-        withheld: page.withheld,
-        next: last.map(|own| own.obj.id().to_string()),
-        ..Reply::new(json!({"items": items.collect::<Vec<_>>(),
-                            "restricted": apart.collect::<Vec<_>>()}))
-    })
+    page::list(
+        call,
+        |view, after, limit| view.sources(class, after, limit),
+        |Listed { obj, value, own }| {
+            let item = json!({
+                "ref": obj.to_string(), "class": own.class.name(), "title": own.title,
+                "summary": own.summary, "terms": own.terms, "ai": ai_json(&value.ai),
+            });
+            (*obj, &value.ai, item)
+        },
+    )
 }

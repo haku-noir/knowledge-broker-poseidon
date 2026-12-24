@@ -1,11 +1,11 @@
-//! 変更案の書き方（`docs/detail.md` の4章「書き方」）。Markdownを、`--input` のJSONと同じ項目に読む。
-//! YAMLのうち、設計書にある書き方だけを読み、ほかは、行の番号を示して断る。
+//! 変更案の書き方（`docs/detail.md` の4章「書き方」）。Markdownを、`--input` のJSONと同じ項目に読み、
+//! 同じ形に書く。YAMLのうち、設計書にある書き方だけを読み、ほかは、行の番号を示して断る。
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::refusal::Refusal;
 
-/// 見出しの部分に書ける項目
+/// 見出しの部分に書ける項目。書き出すときも、この並び
 const SINGLES: [&str; 11] = [
     "action",
     "target",
@@ -69,12 +69,17 @@ const LABELS: [(&str, &str); 7] = [
     ),
 ];
 
-/// 日本語の名前なら、記号にする
-pub fn symbol<'a>(field: &str, own: &'a str) -> &'a str {
+/// 日本語の名前と記号の組
+fn labels(field: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
     let all = LABELS.iter().find(|(name, _)| *name == field);
     let all = all.map_or("", |own| own.1).split(' ');
-    let mut all = all.filter_map(|pair| pair.split_once('='));
-    all.find(|(name, _)| *name == own).map_or(own, |own| own.1)
+    all.filter_map(|pair| pair.split_once('='))
+}
+
+/// 日本語の名前なら、記号にする
+pub fn symbol<'a>(field: &str, own: &'a str) -> &'a str {
+    let found = labels(field).find(|(name, _)| *name == own);
+    found.map_or(own, |own| own.1)
 }
 
 /// CRLFとCRを、LFにそろえる
@@ -257,6 +262,73 @@ fn split(name: &str, all: Vec<Value>) -> Option<Vec<Value>> {
     all.into_iter().map(each).collect()
 }
 
+/// 書ける項目のすべてと、並びで書くか
+pub fn names() -> impl Iterator<Item = (&'static str, bool)> {
+    let singles = SINGLES.into_iter().map(|own| (own, false));
+    let lists = LISTS.into_iter().map(|own| (own, true));
+    let sections = SECTIONS.map(|own| (own.1, own.1 == "exceptions"));
+    singles.chain(lists).chain(sections)
+}
+
+/// `own` にある項目だけを、この形に書く。並びの中身は、文字だけ
+pub fn write(own: &Map<String, Value>) -> String {
+    let quoted = |field: &str, own: &str, more: &[char]| {
+        let own = labels(field)
+            .find(|(_, symbol)| *symbol == own)
+            .map_or(own, |own| own.0);
+        let odd = own.trim() != own
+            || own.starts_with('"')
+            || own.starts_with(SPECIAL)
+            || own.contains(char::is_control)
+            || own.contains(more);
+        match odd {
+            true => json!(own).to_string(),
+            false => own.to_owned(),
+        }
+    };
+    let mut out = String::from("---\n");
+    let texts = |own: &Value| -> Vec<String> {
+        let all = own.as_array().into_iter().flatten();
+        all.filter_map(|own| own.as_str().map(Into::into)).collect()
+    };
+    for name in SINGLES {
+        if let Some(text) = own.get(name).and_then(Value::as_str) {
+            out += format!("{name}: {}", quoted(name, text, &[])).trim_end();
+            out.push('\n');
+        }
+    }
+    for name in LISTS {
+        match own.get(name).map(texts) {
+            None => {}
+            // 参照は長いので、1行ずつにする
+            Some(all) if name == "basis" && !all.is_empty() => {
+                out += "basis:\n";
+                let all = all.iter().map(|own| format!("  - {}\n", json!(own)));
+                out.extend(all);
+            }
+            Some(all) => {
+                let all = all
+                    .iter()
+                    .map(|own| quoted(name, own, &[',', '[', ']', '"']));
+                let all: Vec<_> = all.collect();
+                out += &format!("{name}: [{}]\n", all.join(", "));
+            }
+        }
+    }
+    out += "---\n";
+    for (head, name) in SECTIONS {
+        let Some(own) = own.get(name) else {
+            continue;
+        };
+        out += &format!("## {head}\n");
+        out.extend(texts(own).iter().map(|own| format!("- {own}\n")));
+        if let Some(own) = own.as_str().filter(|own| !own.is_empty()) {
+            out += &format!("{own}\n");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -322,6 +394,73 @@ mod tests {
             let (at, told) = parse(&own).unwrap_err();
             assert_eq!(at, line, "{own}");
             assert!(told.contains(why), "{own}: {told}");
+        }
+    }
+
+    /// 書いたものを読むと、元に戻る。書き方に使う文字を混ぜた、無作為の文で確かめる
+    #[test]
+    fn whatever_is_written_is_read_back() {
+        let mut seed = 5_u64;
+        let mut roll = |most: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % most
+        };
+        let words = [
+            "あ",
+            "a",
+            " ",
+            "　",
+            "[",
+            "]",
+            ",",
+            "\"",
+            "'",
+            "|",
+            "\\",
+            ":",
+            "#",
+            "- ",
+            "## ",
+            "---",
+            "{",
+            "&",
+            "実装",
+            "知見",
+            "\t",
+            "## 本文",
+        ];
+        let mut text = |lines: bool| {
+            let mut own = String::new();
+            for _ in 0..1 + roll(6) {
+                own += words[roll(words.len())];
+                own += if lines && roll(3) == 0 { "\n" } else { "" };
+            }
+            // 空の文字は渡さなかったのと同じで、前後の空行は除かれる
+            let own = tidy(&own);
+            if own.is_empty() {
+                "空".to_owned()
+            } else {
+                own
+            }
+        };
+        let scene = |own: String| own.replace("## ", "＃");
+        for _ in 0..3000 {
+            let given = json!({
+                "action": "revise", "target": "x", "kind": "知見", "title": text(false), "summary": text(false),
+                "about": "", "reason": text(true), "support": "仮説", "impact": "大", "env_note": text(false),
+                "works": ["実装"], "topics": [text(false), text(false)], "cues": [], "basis": [text(false)],
+                "applies_when": scene(text(false)), "not_when": "", "exceptions": [text(false), text(false)],
+                "checked_scope": scene(text(true)), "body": text(true),
+            });
+            let given = given.as_object().unwrap();
+            assert_eq!(parse(&write(given)).as_ref(), Ok(given), "{}", write(given));
+            // 抜粋の中の `|` は、区切りにならない
+            let excerpt = text(true);
+            let line = json!(format!("wp:a | 由来 | 未照合 | {excerpt}"));
+            let read = parse(&file(&format!("evidence:\n  - {line}"), "")).unwrap();
+            assert_eq!(read["evidence"][0]["excerpt"], excerpt.trim());
         }
     }
 

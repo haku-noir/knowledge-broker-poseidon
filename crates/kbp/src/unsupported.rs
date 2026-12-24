@@ -50,11 +50,13 @@ mod tests {
         let all: BTreeSet<&str> = all.map(|own| own["op"].as_str().unwrap()).collect();
         let ours = ops::OPERATIONS.iter().map(|own| own.name);
         let ours = ours.filter(|name| {
-            let write = ["check", "add", "revise", "withdraw"].map(|own| format!("proposal {own}"));
-            !["actor ", "source "]
+            let write = "template list check add revise withdraw".split(' ');
+            let write = write.map(|own| format!("proposal {own}"));
+            let mut ours = ["actor ", "source "]
+                .map(String::from)
                 .into_iter()
-                .chain(write.iter().map(|own| &**own))
-                .any(|own| name.starts_with(own))
+                .chain(write);
+            !ours.any(|own| name.starts_with(&own))
         });
         let listed: Vec<&str> = ours.chain(OPERATIONS.iter().copied()).collect();
         assert_eq!(listed.len(), all.len());

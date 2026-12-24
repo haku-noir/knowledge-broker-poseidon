@@ -15,10 +15,12 @@ kbp capture --as "name:<your name>" --body "<note>" --basis <entry or source it 
 kbp source add --as "name:<your name>" --class tool --title "<name>" --summary "<purpose>" --place "<where it is>"
 kbp source version <source@current version> --as "name:<your name>" --input <file>
 kbp source list --class tool
+kbp proposal template --target <knowledge@version>
 kbp proposal check --file <proposal file>
 kbp proposal add --as "name:<your name>" --file <proposal file>
 kbp proposal revise <proposal@current version> --as "name:<your name>" --file <proposal file>
 kbp proposal withdraw <proposal@current version> --as "name:<your name>"
+kbp proposal list
 kbp show <entry or source>...
 kbp resolve <reference>...
 kbp links <reference>...
@@ -31,11 +33,11 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 
-`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. `resolve` gives the title and state of a proposal. Showing its full content, listing, templates, similar knowledge, accepting and rejecting are not there yet, and `links` does not return proposals yet.
+`proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title and state of one. Showing its full content, accepting and rejecting are not there yet.
 
-`show` and `resolve` also open knowledge (`kbp:knowledge/<id>`; without a version, the current one). `links` returns the entries and the knowledge that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
+`show` and `resolve` also open knowledge (`kbp:knowledge/<id>`; without a version, the current one). `links` returns the entries, knowledge and proposals that use a reference, one row for each way it is used; for knowledge, only the current version and evidence that has not been cancelled. Evidence that points at something the reader may not see is left out, and not counted.
 
-`show`, `resolve`, `links` and `source list` return only what every AI provider may see, unless you name the reader with `--for` (for example `ai:claude`, or `human` together with `--as`). `--dry-run` works with every changing operation except `init`: it shows the result and saves nothing. For a restore, it shows what would be lost. A version lost by a restore is reported as `lost`, and its number is never used again. `export` writes every row of every table to a new file as JSON Lines, whatever each entry may be sent to, so only a person can use it. Add `--json` to get a single JSON object on standard output.
+`show`, `resolve`, `links`, `source list` and `proposal list` return only what every AI provider may see, unless you name the reader with `--for` (for example `ai:claude`, or `human` together with `--as`). `--dry-run` works with every changing operation except `init`: it shows the result and saves nothing. For a restore, it shows what would be lost. A version lost by a restore is reported as `lost`, and its number is never used again. `export` writes every row of every table to a new file as JSON Lines, whatever each entry may be sent to, so only a person can use it. Add `--json` to get a single JSON object on standard output.
 
 To connect to Work Manager Hades, pass its administrator and an automation actor: `kbp init --admin wmh:actor/<id> --automation wmh:actor/<id>`. KBP asks `wmh` for the kind of each actor. It uses the absolute path in `wmh` of `kbp.toml`, or else looks in `PATH`.
 

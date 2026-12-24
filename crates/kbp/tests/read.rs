@@ -1,19 +1,18 @@
 //! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs`、知識は `knowledge.rs` で確かめる。
 //!
-//! 知識、`links` の変更案の行、取り込み元、旧い参照の対応表は、まだない。それらの要る例は流さない。
-//! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`：取り込み元
-//! - `resolve.lost-version`：知識。`resolve.old-refs`：旧い参照の対応表
-//! - `links.ok`、`links.other-version`、`links.restricted`、`links.codex`、`links.commit`：知識と変更案
-//! - `show.value-file-failed`：知識
+//! 取り込み元と、旧い参照の対応表は、まだない。それらの要る例は流さない。
+//! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`、`links.commit`：取り込み元
+//! - `resolve.old-refs`：旧い参照の対応表
+//! - `show.value-file-failed`：Gitの根拠のある知識
 //!
-//! `resolve.ok`、`links.range`、`links.thread` は、投入と、ほかの製品の分だけを残して流す。
+//! 知識と変更案の要る例は `knowledge.rs` で流す。`resolve.ok` は、投入と、ほかの製品の分だけを残して流す。
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
 
-use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
+use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION};
 use common::{Caller, Place};
 use kbp_rules::knowledge::Proof;
@@ -58,14 +57,6 @@ fn only(name: &str, keep: &[&str]) -> Value {
     if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
         items.retain(|own| kept(&own["ref"]));
     }
-    let results = data.get_mut("results").and_then(Value::as_array_mut);
-    for result in results.into_iter().flatten() {
-        result["items"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|own| kept(&own["ref"]));
-        result["restricted"] = json!([]);
-    }
     own["stdout"]["more"]["withheld"] = json!(0);
     if let Some(lines) = own["ai_file"]["after"].as_array_mut() {
         lines.retain(|own| own["ref"].is_null() || kept(&own["ref"]));
@@ -92,14 +83,6 @@ fn reading_matches_the_examples() {
     same_with_file(
         &own,
         &replaced(&only("resolve.ok", &["kbp:entry", "wmh:", missing]), &entry),
-    );
-    same_with_file(
-        &own,
-        &replaced(&only("links.range", &["kbp:entry", "acz:"]), &entry),
-    );
-    same(
-        &own,
-        &replaced(&only("links.thread", &["kbp:entry", "acz:"]), &entry),
     );
 }
 
@@ -430,7 +413,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             let input = json!({
                 "action": "new", "kind": "知見", "title": format!("{mark}の題"), "about": mark,
                 "summary": "裏の要点", "checked_scope": "裏の範囲", "body": "裏の本文", "reason": "裏の理由",
-                "support": "仮説", "impact": "大", "basis": [format!("{basis}#sec=裏")],
+                "support": "仮説", "impact": "大", "basis": [format!("{basis}#sec={mark}")],
                 "evidence": [{"ref": proof, "role": "由来", "depth": "未照合", "excerpt": "裏の抜粋"}],
             });
             let last = plans.last().filter(|_| at % 4 != 0).cloned();
@@ -477,7 +460,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         json!({"all": "allow", "except": {"codex": "deny"}}),
         json!({"all": "deny", "except": {"claude": "allow"}}),
     ];
-    let (mut hidden, mut seen) = (0, 0);
+    let (mut hidden, mut seen, mut near) = (0, 0, 0);
     for _ in 0..60 {
         let reader = ["ai:claude", "ai:codex", "ai:agy", "ai:new", "ai", "index"][roll(6)];
         let may = |allowed: &[bool; 4]| may(reader, allowed);
@@ -489,13 +472,20 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         if roll(4) > 0 {
             own = own.set(AI_FILE.0, AI_FILE.1);
         }
-        let op = ["show", "resolve", "links", "list", "check"][roll(5)];
+        let op = [
+            "show", "resolve", "links", "list", "check", "template", "plans",
+        ][roll(7)];
         let mut args = vec![op];
         // 知識の今の版への改訂。送れなければ、対象と比べた答えを、何も返さない
         let target = &known[roll(known.len())].0;
-        let input = json!({"action": "revise", "target": target, "basis": refs}).to_string();
+        // 似た知識は、送れるものの題だけが出る。どの題とも、文字が重なる
+        let input = json!({"action": "revise", "target": target, "basis": refs, "title": "目印の題",
+                           "summary": "0123456789", "topics": ["目印02の対象"]});
+        let input = input.to_string();
         match op {
             "check" => args = vec!["proposal", "check", "--input", "-"],
+            "template" => args = vec!["proposal", "template", "--target", target],
+            "plans" => args = vec!["proposal", "list", "--limit", "50"],
             "resolve" => {
                 args.extend(&refs);
                 args.extend(plans.iter().map(|own| &*own.0));
@@ -507,24 +497,29 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             }
             _ => args.extend(&refs),
         }
-        let listed = ["links", "list", "check"].contains(&op);
-        if listed && op != "check" && roll(2) == 0 {
+        let listed = !["show", "resolve"].contains(&op);
+        if listed && op != "template" && roll(2) == 0 {
             args.push("--show-restricted");
         }
         if roll(2) == 0 {
             args.push("--json");
         }
         let out = own.run(&args, Some(input.as_bytes()));
-        assert_eq!(out.code, 0, "{}", out.stderr);
+        let (.., own) = entries.iter().find(|own| own.0 == *target).unwrap();
+        let refused = op == "template" && !may(own);
+        assert_eq!(out.code, i32::from(refused), "{}", out.stderr);
         let told = out.stdout + &out.stderr;
         assert!(!told.contains('裏'), "{told}");
-        if op == "check" {
-            let (.., allowed) = entries.iter().find(|own| own.0 == *target).unwrap();
-            assert_eq!(told.contains("送れない"), !may(allowed), "{reader} {told}");
+        if op == "check" || op == "template" {
+            assert_eq!(told.contains("送れないもの"), !may(own), "{reader} {told}");
+            near += usize::from(op == "check" && told.contains("の題"));
         }
         for (_, mark, allowed) in &plans {
             let shown = op == "resolve" && may(allowed);
-            assert_eq!(told.contains(mark), shown, "{reader} {args:?} {told}");
+            // 一覧と逆引きには、会話の値と合うときなどに、一部だけが出る
+            if !["plans", "links"].contains(&op) || !may(allowed) {
+                assert_eq!(told.contains(mark), shown, "{reader} {args:?} {told}");
+            }
         }
         for (entry, mark, allowed) in &entries {
             match may(allowed) {
@@ -540,7 +535,10 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
             }
         }
     }
-    assert!(hidden > 300 && seen > 300, "{hidden} {seen}");
+    assert!(
+        hidden > 300 && seen > 300 && near > 3,
+        "{hidden} {seen} {near}"
+    );
     // 根拠の件数にも、送れないものは入らない
     let known_refs: Vec<&str> = known.iter().map(|own| &*own.0).collect();
     let (mut all, mut told) = (0, 0);

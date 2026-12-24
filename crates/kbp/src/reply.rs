@@ -52,7 +52,7 @@ impl Reply {
     /// 人向けの文章。返事と同じだけの情報を出す
     pub fn text(&self, op: Option<Ulid>) -> String {
         if let Some(text) = &self.text {
-            return text.clone();
+            return plain(text);
         }
         let mut out = String::new();
         lines(&self.data, 0, &mut out);

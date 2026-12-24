@@ -12,6 +12,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::proposal::{Action, likeness};
 use kbp_rules::refs::{Match, Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
@@ -83,9 +84,9 @@ pub struct Listed {
     pub own: Material,
 }
 
-/// 台帳の一覧の、返す分
-pub struct Page {
-    pub items: Vec<Listed>,
+/// 一覧の、返す分
+pub struct Page<T> {
+    pub items: Vec<T>,
     /// 上限で省いた件数と、送れずに省いた件数
     pub limited: usize,
     pub withheld: usize,
@@ -116,6 +117,9 @@ pub struct Proposed {
     pub obj: Obj,
     pub newest: u32,
     pub value: Scope,
+    pub action: Action,
+    /// 対象の知識と、見ていた版
+    pub target: Option<Obj>,
     pub title: String,
     /// 何を変えるか
     pub about: String,
@@ -125,7 +129,14 @@ pub struct Proposed {
     pub at: Time,
 }
 
-/// 引いた参照を使っている投入か知識と、使い方の一つ
+/// 似た知識。有効なものの、今の版
+pub struct Similar {
+    pub obj: Obj,
+    pub value: Scope,
+    pub title: String,
+}
+
+/// 引いた参照を使っている投入、知識、変更案と、使い方の一つ
 pub struct Linked {
     pub obj: Obj,
     /// 結んでいる側の値。根拠なら、指す先の値も合わせる
@@ -134,7 +145,7 @@ pub struct Linked {
     pub stricter: Option<Scope>,
     pub title: String,
     pub state: State,
-    /// 投入では `None`
+    /// 知識だけにある
     pub impact: Option<Impact>,
     /// 根拠の役割か、[`Role`] の名前
     pub role: &'static str,
@@ -298,10 +309,28 @@ impl View<'_> {
         class: Option<Class>,
         after: Option<Ulid>,
         limit: usize,
-    ) -> Result<Page, StoreError> {
-        let sql = "SELECT id, version, class FROM source_versions AS own
-                   WHERE version = (SELECT max(version) FROM source_versions WHERE id = own.id)
-                   ORDER BY id DESC";
+    ) -> Result<Page<Listed>, StoreError> {
+        let sql = "SELECT 'kbp:source/' || id || '@' || max(version), class
+                   FROM source_versions GROUP BY id ORDER BY id DESC";
+        let asked = |row: &Row| {
+            let own: String = row.get(1)?;
+            Ok(class.is_none_or(|class| class.name() == own))
+        };
+        self.page(sql, asked, after, limit, |obj, value| {
+            let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
+            Ok(Listed { obj, value, own })
+        })
+    }
+
+    /// `sql` の1列目の対象を、新しい順に。`asked` は、頼まれた行か
+    fn page<T>(
+        &self,
+        sql: &str,
+        asked: impl Fn(&Row) -> Result<bool, StoreError>,
+        after: Option<Ulid>,
+        limit: usize,
+        load: impl Fn(Obj, Scope) -> Result<T, StoreError>,
+    ) -> Result<Page<T>, StoreError> {
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([])?;
         let mut page = Page {
@@ -310,16 +339,13 @@ impl View<'_> {
             withheld: 0,
         };
         while let Some(row) = rows.next()? {
-            let obj = material::object(id(row, 0)?, row.get(1)?)?;
-            let own: String = row.get(2)?;
-            let asked = class.is_none_or(|class| class.name() == own)
-                && after.is_none_or(|after| obj.id() < after);
+            let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            let asked = asked(row)? && after.is_none_or(|after| obj.id() < after);
             let own = self.pass(obj, |value| {
                 if !asked || page.items.len() == limit {
                     return Ok(None);
                 }
-                let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
-                Ok(Some(Listed { obj, value, own }))
+                load(obj, value).map(Some)
             })?;
             match own {
                 Found::Shown(Some(own)) => page.items.push(own),
@@ -337,6 +363,73 @@ impl View<'_> {
         self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
             proposal::load(self.tx, obj, value)
         })
+    }
+
+    /// 変更案の今の版を、新しく作った順に。送れない件数は、[`Self::sources`] と同じに、いつも全部を数える
+    pub fn proposals(
+        &self,
+        states: &[State],
+        action: Option<Action>,
+        after: Option<Ulid>,
+        limit: usize,
+    ) -> Result<Page<Proposed>, StoreError> {
+        let sql = "SELECT 'kbp:proposal/' || id || '@' || max(version), state, action
+                   FROM proposals JOIN proposal_versions USING (id)
+                   GROUP BY id ORDER BY id DESC";
+        let asked = |row: &Row| {
+            let [state, own] = [1, 2].map(|at| row.get::<_, String>(at));
+            let (state, own) = (state?, own?);
+            Ok(states.iter().any(|own| own.name() == state)
+                && action.is_none_or(|action| action.name() == own))
+        };
+        self.page(sql, asked, after, limit, |obj, value| {
+            proposal::load(self.tx, obj, value)
+        })
+    }
+
+    /// 有効な知識のうち、対象の語が同じものと、題と要点が近いものを、似ている順に5件まで。送れないものは、
+    /// あることも示さない。`but` は、除く知識
+    pub fn similar(
+        &self,
+        topics: &[String],
+        text: &str,
+        but: Option<Ulid>,
+    ) -> Result<Vec<Similar>, StoreError> {
+        let sql = "SELECT 'kbp:knowledge/' || id || '@' || max(version)
+                   FROM knowledge JOIN knowledge_versions USING (id)
+                   WHERE state = 'current' GROUP BY id";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let mut rows = found.query([])?;
+        let mut all = Vec::new();
+        while let Some(row) = rows.next()? {
+            let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            if but == Some(obj.id()) {
+                continue;
+            }
+            let own = self.pass(obj, |value| {
+                let own = knowledge::load(self.tx, obj)?;
+                let word = |id: &Ulid| words(self.tx, *id);
+                let theirs = own.topics.iter().map(word);
+                let theirs = theirs.collect::<Result<Vec<_>, _>>()?;
+                let title = word(&own.title)?;
+                let near = format!("{title}\n{}", word(&own.summary)?);
+                let near = likeness((topics, text), (&theirs, &near));
+                Ok(near.map(|near| (near, Similar { obj, value, title })))
+            })?;
+            if let Found::Shown(own) = own {
+                all.extend(own);
+            }
+        }
+        all.sort_by_key(|(near, own)| (std::cmp::Reverse(*near), own.obj));
+        Ok(all.into_iter().take(5).map(|(_, own)| own).collect())
+    }
+
+    /// 知識の、本文の元
+    pub fn basis(&self, obj: Obj) -> Result<Vec<Shown>, StoreError> {
+        match self.pass(obj, |_| self.refs(obj, Role::Basis))? {
+            Found::Shown(own) => Ok(own),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// 対象が使った参照を、書かれた順に
@@ -386,21 +479,25 @@ impl View<'_> {
         Ok(())
     }
 
-    /// `asked` を、本文の元、発端、根拠にしている投入と知識の今の版と、送れずに省いた件数。結び方ごとに
-    /// 1件とし、同じ版のものを先に並べる。取り消した根拠は返さない。変更案の行は、まだ返さない
+    /// `asked` を、本文の元、発端、根拠にしている投入、知識と変更案の今の版と、送れずに省いた件数。変更案の
+    /// 発端だけは、前の版からも返す。会話を消す前に、漏れなく確かめるため。結び方ごとに1件とし、同じ版のものを先に
+    /// 並べる。取り消した根拠は返さない
     pub fn linked(
         &self,
         asked: &Ref,
         same_version: bool,
     ) -> Result<(Vec<Linked>, usize), StoreError> {
         let sql = "SELECT obj, role, ref, NULL AS excerpt, 0 AS proof, n FROM refs
-                   WHERE target = ?1 AND role <> 'cited' AND obj NOT GLOB 'kbp:proposal/*'
+                   WHERE target = ?1 AND role <> 'cited'
                    UNION ALL
                    SELECT 'kbp:knowledge/' || knowledge || '@' ||
                           (SELECT max(version) FROM knowledge_versions AS own
                            WHERE own.id = knowledge),
                           role, ref, excerpt, 1, id
                    FROM evidence WHERE target = ?1 AND cancelled IS NULL
+                   UNION ALL
+                   SELECT 'kbp:proposal/' || id || '@' || version, role, ref, excerpt, 1, n
+                   FROM proposal_evidence WHERE target = ?1 AND act = 'add'
                    ORDER BY 1, 2, 6";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([asked.target()])?;
@@ -408,8 +505,14 @@ impl View<'_> {
         while let Some(row) = rows.next()? {
             let [obj, role, column] = [0, 1, 2].map(|at| row.get::<_, String>(at));
             let (obj, role, column) = (Obj::parse(&obj?).ok_or_else(broken)?, role?, column?);
-            let known = obj.kind() == Kind::Knowledge;
-            if known && obj.part() != knowledge::newest(self.tx, obj.id())? {
+            let newest = match obj.kind() {
+                Kind::Knowledge => knowledge::newest(self.tx, obj.id())?,
+                Kind::Proposal if role != Role::Source.name() => {
+                    proposal::newest(self.tx, obj.id())?
+                }
+                _ => obj.part(),
+            };
+            if obj.part() != newest {
                 continue;
             }
             let raw = cited(self.tx, &column)?.map(|own| own.body);
@@ -438,14 +541,18 @@ impl View<'_> {
             let role = role.ok_or_else(broken)?;
             let excerpt = id_or_none(row, 3)?;
             let own = self.pass(obj, |value| {
-                let (title, state, impact) = match known {
-                    true => {
+                let (title, state, impact) = match obj.kind() {
+                    Kind::Proposal => {
+                        let own = proposal::load(self.tx, obj, value.clone())?;
+                        (own.title, own.state, None)
+                    }
+                    Kind::Knowledge => {
                         let own = knowledge::load(self.tx, obj)?;
                         let whole = knowledge::whole(self.tx, obj.id())?.ok_or_else(broken)?;
                         let title = words(self.tx, own.title)?;
                         (title, whole.state, Some(own.impact))
                     }
-                    false => {
+                    _ => {
                         let sql = "SELECT body FROM entries WHERE id = ?1";
                         let mut found = self.tx.prepare_cached(sql)?;
                         let key = [obj.id().to_string()];

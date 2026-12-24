@@ -138,6 +138,25 @@ fn outcome(changes: Vec<Change>, obj: Obj, state: State, made: bool, ai: Option<
     }
 }
 
+/// 題と要点の、2文字ずつの並び
+fn pairs(text: &str) -> BTreeSet<(char, char)> {
+    let own = text.chars().flat_map(char::to_lowercase);
+    let own = own.filter(|c| c.is_alphanumeric());
+    let own: Vec<char> = own.collect();
+    own.windows(2).map(|own| (own[0], own[1])).collect()
+}
+
+/// 似ている度合い：同じ対象の語の数、題と要点の2文字ずつの重なりの数。大きいほど似ている。どちらもなければ
+/// `None`
+pub fn likeness(own: (&[String], &str), other: (&[String], &str)) -> Option<(usize, usize)> {
+    let words = |all: &[String]| -> BTreeSet<String> {
+        all.iter().map(|own| own.trim().to_lowercase()).collect()
+    };
+    let same = words(own.0).intersection(&words(other.0)).count();
+    let near = pairs(own.1).intersection(&pairs(other.1)).count();
+    (same + near > 0).then_some((same, near))
+}
+
 impl Proposal {
     /// 変更案の文章。別の値を持つもの（抜粋、補足、取り消す理由）は入れない
     fn texts(&self) -> Vec<(Place, &str)> {

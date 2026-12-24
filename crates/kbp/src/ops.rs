@@ -2,6 +2,7 @@
 
 mod backup;
 mod capture;
+mod page;
 mod proposal;
 mod read;
 mod source;
@@ -126,22 +127,37 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "proposal template",
+        run: Run::Read(proposal::template),
+        texts: &["target", "action"],
+        ..PLAIN
+    },
+    Operation {
+        name: "proposal list",
+        run: Run::Read(proposal::list),
+        texts: &["state", "action", "limit", "after"],
+        flags: &["show_restricted"],
+        ..PLAIN
+    },
+    Operation {
         name: "proposal check",
         run: Run::Read(proposal::check),
         texts: &["file", "input"],
-        flags: &["secret_checked"],
+        flags: &["secret_checked", "show_restricted"],
         ..PLAIN
     },
     Operation {
         name: "proposal add",
         run: Run::Change(proposal::add),
         texts: &["file"],
+        flags: &["show_restricted"],
         ..PLAIN
     },
     Operation {
         name: "proposal revise",
         run: Run::Change(proposal::revise),
         texts: &["file"],
+        flags: &["show_restricted"],
         target: Some(proposal::REVISED),
         ..PLAIN
     },

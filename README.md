@@ -17,10 +17,12 @@ kbp capture --as "name:<自分の名前>" --body "<気づき>" --basis <元に�
 kbp source add --as "name:<自分の名前>" --class tool --title "<名前>" --summary "<用途>" --place "<場所>"
 kbp source version <資料@今の版> --as "name:<自分の名前>" --input <ファイル>
 kbp source list --class tool
+kbp proposal template --target <知識@版>
 kbp proposal check --file <変更案のファイル>
 kbp proposal add --as "name:<自分の名前>" --file <変更案のファイル>
 kbp proposal revise <変更案@今の版> --as "name:<自分の名前>" --file <変更案のファイル>
 kbp proposal withdraw <変更案@今の版> --as "name:<自分の名前>"
+kbp proposal list
 kbp show <投入か資料か知識>...
 kbp resolve <参照>...
 kbp links <参照>...
@@ -45,14 +47,16 @@ kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対
 - `source version` は、項目の全部を渡し直して、新しい版を作ります。前の版は残り、`<資料>@1` のように版を付ければ開けます。渡した版が今の版でなければ断ります。`--ai` を省くと前の版の値を引き継ぎ、前より緩くできるのは、人が本人として行うとき（`--for human`）だけです。
 - `source list` は、今の版を、新しく登録した順に10件ずつ返します。`--limit` で50件まで増やし、続きは `--after` で取ります。
 - 変更案は、[詳細設計の4章](docs/detail.md#書き方)の形のMarkdown（`--file`）か、同じ項目のJSON（`--input`）で書きます。種類は、新規（`new`）、改訂（`revise`）、根拠と関係の変更（`link`）、廃止（`retire`）です。
-- `proposal check` は、何も保存せずに、機械検査の結果を全部返します。`proposal add` は、一つでも外れれば断ります。引用文と照合例は、まだ検査しません（`not_checked`）。直すと新しい版ができ、前の版は残ります。
-- 変更案の題と状態は `resolve` で分かります。中身の全体（`show`）、一覧、ひな形、似た知識、採用と却下は、まだありません。`links` も、変更案の行はまだ返しません。
+- `proposal check` は、何も保存せずに、機械検査の結果を全部返します。`proposal add` は、一つでも外れれば断ります。どちらも、似た知識を `similar` に5件まで添えます。引用文と照合例は、まだ検査しません（`not_checked`）。直すと新しい版ができ、前の版は残ります。
+- `proposal template` は、書き方のひな形を返します。`--target` を付けると、その版の内容が入るので、直して、何を変えるか（`about`）と理由（`reason`）を埋めれば、改訂の変更案になります。`--action link`、`--action retire` では、対象だけが入ります。
+- `proposal list` は、確認待ちと差し戻しの変更案を、新しい順に10件ずつ返します。`--state` と `--action` で絞り、続きは `--after` で取ります。
+- 変更案の題と状態は `resolve` でも分かります。中身の全体（`show`）、採用と却下は、まだありません。
 - 鍵の形をした文字列があれば、場所だけを知らせて断ります。秘密でなければ、`--secret-checked` を付けて送り直します。
 - `show` は投入か資料か知識の全体を、`resolve` は題と今の状態を、50件まで返します。知識（`kbp:knowledge/<ID>`）では、有効性、置き換え先、関係、役割ごとの根拠の件数も分かります。版を省くと、今の版を開きます。
-- `links` は、その参照を、本文の元か発端にしている投入と、本文の元か根拠にしている知識を、結び方ごとに返します。知識は、今の版と、取り消していない根拠だけが対象です。
+- `links` は、その参照を、本文の元、発端、根拠にしている投入、知識、変更案を、結び方ごとに返します。知識は、今の版と、取り消していない根拠だけが対象です。変更案は、発端だけは前の版の分も返します。
 - 指す先を送れない根拠は、そのリンクだけを伏せ、件数にも入れません。
 - 読む相手は `--for` か環境変数 `KBP_FOR` で示し（`ai:claude`、`human` など）、省くと、すべてのAIに送ってよいものだけを返します。`human` には `--as` も要ります。
-- `KBP_AI` に `@<ファイル>` を渡すと、AIに返したものの値を、返す前に書き足します。`links` と `source list` では、会話の今の値を厳しくするものは、題を出さずに `restricted` に分けます。`--show-restricted` で題も返します。
+- `KBP_AI` に `@<ファイル>` を渡すと、AIに返したものの値を、返す前に書き足します。`links`、`source list`、`proposal list`、似た知識では、会話の今の値を厳しくするものは、題を出さずに `restricted` に分けます。`--show-restricted` で題も返します。
 - `init` のほかの変更の操作は、`--dry-run` を付けると、結果だけを返し、何も保存しません。
 - 控えは、その日の最初の変更の前にも自動で作ります。`backup create --to <フォルダ>` で、ほかの場所へも写せます。写した控えから戻すときは、`--backup` の代わりに `--place <ファイル>` を渡します。
 - `backup restore --dry-run` は、戻すと失われるものと、当て直せないものを示すだけで、何も変えません。`--dry-run` を外すと戻します。戻す前の内容は、控えとして残ります。戻して失われた版は、`resolve` と `show` で `lost` になり、その番号を別の内容に使うことはありません。

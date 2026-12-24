@@ -91,10 +91,17 @@ pub(crate) fn load(conn: &Connection, obj: Obj, value: Scope) -> Result<Proposed
         let body = found.query_row((&key.0, key.1, field), |row| Ok(id(row, 0)))??;
         words(conn, body)
     };
+    let sql = "SELECT 'kbp:knowledge/' || target || '@' || base FROM proposal_versions
+               WHERE id = ?1 AND version = ?2";
+    let mut found = conn.prepare_cached(sql)?;
+    let target: Option<String> = found.query_row((&key.0, key.1), |row| row.get(0))?;
+    let target = target.map(|own| Obj::parse(&own).ok_or_else(broken));
     Ok(Proposed {
         obj,
         newest: newest(conn, obj.id())?.ok_or_else(broken)?,
         value,
+        action: own.action,
+        target: target.transpose()?,
         title: text("title")?,
         about: text("about")?,
         state: own.state,

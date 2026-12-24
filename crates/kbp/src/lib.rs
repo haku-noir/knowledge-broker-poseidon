@@ -40,7 +40,14 @@ pub fn main() -> ExitCode {
     let exit = result.as_ref().map_or_else(|own| own.exit_code(), |_| 0);
     let written = match result {
         Ok(reply) if as_json => writeln!(std::io::stdout(), "{}", reply.json(op)),
-        Ok(reply) => writeln!(std::io::stdout(), "{}", reply.text(op)),
+        Ok(reply) => {
+            // そのままファイルにできる文には、知らせを混ぜない
+            let told = reply.warnings.iter().filter(|_| reply.text.is_some());
+            for own in told.filter_map(|own| own["message"].as_str()) {
+                let _ = writeln!(std::io::stderr(), "知らせ: {own}");
+            }
+            writeln!(std::io::stdout(), "{}", reply.text(op))
+        }
         Err(refusal) if as_json => {
             let decided = !refusal.before_space && args::names_our_space(&args);
             let space = decided.then_some(SPACE);
