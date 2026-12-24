@@ -319,7 +319,7 @@ fn kbp_7_only_a_person_can_revise_to_a_looser_value() {
             external,
             ..given()
         };
-        let run = |caller, version, now: Option<u32>| {
+        let run = |caller, version, now: Option<u64>| {
             let now = now.map(|version| Current {
                 version,
                 value: last.clone(),

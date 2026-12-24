@@ -70,7 +70,7 @@ pub struct Seen {
     pub closed: Vec<(Place, Reason, Option<Obj>)>,
     pub target: Option<Target>,
     /// 対象、置き換える知識、置き換え先の、今の版と有効性
-    pub newest: BTreeMap<Ulid, (u32, State)>,
+    pub newest: BTreeMap<Ulid, (u64, State)>,
     /// 今ある前提、一般化、置き換え
     pub edges: Vec<(Relation, Ulid, Ulid)>,
 }
@@ -88,7 +88,7 @@ pub struct Target {
 /// 直すか取り下げる変更案の、今の状態
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
-    pub version: u32,
+    pub version: u64,
     pub state: State,
     pub action: Action,
     pub target: Option<Ulid>,
@@ -407,7 +407,7 @@ impl Proposal {
 #[derive(Clone, Debug)]
 pub struct Revised {
     pub id: Ulid,
-    pub seen: u32,
+    pub seen: u64,
     pub now: Option<Current>,
 }
 
@@ -437,7 +437,7 @@ pub fn write<E: From<Reject>>(
     request: &Request,
     author: By,
     own: &Proposal,
-    revised: Option<(&Revised, u32)>,
+    revised: Option<(&Revised, u64)>,
     seen: &Seen,
     conversation: Option<Conversation>,
     mut known: impl FnMut(Obj) -> Result<Option<Scope>, E>,

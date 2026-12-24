@@ -2,7 +2,7 @@
 
 use kbp_rules::change::{Operation, Request};
 use kbp_rules::material::{self, Class, File, Given, Material};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::visibility::{Conversation, Reader, Scope};
 use serde_json::json;
 
@@ -151,9 +151,10 @@ fn kbp_33_versions_can_be_read_when_numbers_run_out() {
     let store = patient(&root);
     let own = given("道具", &Scope::OPEN);
     let one = made(put(&store, None, &own));
-    let end = "UPDATE meta SET number = 4294967295; UPDATE numbers SET last = 4294967295;";
+    let end =
+        "UPDATE meta SET number = 9007199254740991; UPDATE numbers SET last = 9007199254740991;";
     raw(&root).execute_batch(end).unwrap();
-    let [two, last] = [2, u32::MAX].map(|at| Obj::new(one.kind(), one.id(), Some(at)).unwrap());
+    let [two, last] = [2, LARGEST].map(|at| Obj::new(one.kind(), one.id(), Some(at)).unwrap());
     let expected = [Ok(own.material.clone()), Err("lost"), Err("lost")];
     assert_eq!(read(&store, &[one, two, last]), expected);
     let before = dump(&store);

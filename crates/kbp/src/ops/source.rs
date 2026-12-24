@@ -39,7 +39,7 @@ pub fn version(call: &Call) -> Result<Reply, Refusal> {
 }
 
 /// `revised` は、改訂する資料と、見ていた版。登録では `None`
-fn save(call: &Call, revised: Option<(Ulid, u32)>) -> Result<Reply, Refusal> {
+fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
     let mut fields = call.fields()?;
     let mut input = fields.value();
     if let Some(own) = revised.and_then(|(id, version)| Obj::new(Kind::Source, id, Some(version))) {

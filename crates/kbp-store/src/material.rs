@@ -10,12 +10,12 @@ use crate::changes::unsigned;
 use crate::revs::{Counter, next_number};
 use crate::{StoreError, scopes};
 
-pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, StoreError> {
+pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Source, id, Some(version)).ok_or_else(broken)
 }
 
 /// 今の版。資料がなければ `None`
-pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u32>, StoreError> {
+pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreError> {
     let sql = "SELECT max(version) FROM source_versions WHERE id = ?1";
     let mut found = conn.prepare_cached(sql)?;
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)

@@ -11,7 +11,7 @@ use kbp_rules::change::{
     Change, Channel, EventKind, Item, Operation, Outcome, Request, Source, State, Stricter,
 };
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, link};
@@ -447,12 +447,12 @@ fn kbp_5_every_field_of_a_reply_is_read_back() {
         .chain([None; 6])
         .enumerate()
         .map(|(at, state)| {
-            let (kind, part) = (kinds.next().unwrap(), at as u32 + 1);
+            let (kind, part) = (kinds.next().unwrap(), at as u64 + 1);
             let version = Obj::new(kind, fresh(), Some(part));
             Item {
                 obj: version.or_else(|| Obj::new(kind, fresh(), None)).unwrap(),
                 state,
-                rev: (at % 2 == 0).then_some(u32::MAX),
+                rev: (at % 2 == 0).then_some(LARGEST),
                 made: at % 3 == 0,
                 ai: (at % 2 == 1).then(|| Ai::new(Permit::Deny, [(codex(), Permit::Allow)])),
             }

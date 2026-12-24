@@ -569,7 +569,7 @@ impl Store {
             unseen,
             doubtful,
             unwritten: unwritten.unwrap_or_default(),
-            limit: limits.fold(backup.limit.max(kept.limit), u32::max),
+            limit: limits.fold(backup.limit.max(kept.limit), u64::max),
             made: backup.at,
             now: request.at,
         };

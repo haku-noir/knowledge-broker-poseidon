@@ -113,7 +113,7 @@ fn kbp_10_a_denial_reaches_every_version_of_a_proposal() {
         reread(&store, 1, own, deny(&[name]));
         denied.insert(0, name);
         assert_eq!(now(&store, two.obj).unwrap().ai, deny(&denied).ai);
-        assert_eq!(rev(), 3 + at as u32);
+        assert_eq!(rev(), 3 + at as u64);
     }
     assert_eq!(now(&store, one).unwrap().ai, deny(&["codex"]).ai);
     let stale = propose(&store, &again, Some(one)).unwrap_err();

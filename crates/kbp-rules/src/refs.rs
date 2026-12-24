@@ -101,7 +101,7 @@ pub enum Ref<T = String> {
     Object {
         kind: Target,
         id: Ulid,
-        version: Option<u32>,
+        version: Option<u64>,
         spot: Option<Spot<T>>,
     },
     Git {
@@ -207,7 +207,7 @@ impl Ref {
                     .and_then(|own| span(own.to_string().as_bytes()))
                 {
                     Some((Unit::Turn, from, to)) => {
-                        let whole = |own: u128| u32::try_from(own / SCALE).ok();
+                        let whole = |own: u128| u64::try_from(own / SCALE).ok();
                         whole(from).zip(whole(to))
                     }
                     _ => None,
@@ -243,7 +243,7 @@ impl Ref {
 
     /// 指している対象の種類とIDと版。形の分からない参照でも、対象のIDで始まっていれば返す。KBPのものなら、
     /// パーセント符号と大文字、小文字の違いも読み、版も、読み取れれば返す
-    pub fn object(&self) -> Option<(Target, Ulid, Option<u32>)> {
+    pub fn object(&self) -> Option<(Target, Ulid, Option<u64>)> {
         match self {
             Self::Object {
                 kind, id, version, ..
@@ -360,7 +360,7 @@ impl Ref {
 }
 
 /// 形の分からない参照の始まりが指す、KBPのもの
-fn own_object(text: &str) -> Option<(Target, Ulid, Option<u32>)> {
+fn own_object(text: &str) -> Option<(Target, Ulid, Option<u64>)> {
     let (kind, rest) = text.split_once('/')?;
     let kind = Target::from_name(&kind.to_ascii_lowercase())?;
     if !Kind::from_name(kind.name())?.is_own() {

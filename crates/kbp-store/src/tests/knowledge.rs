@@ -130,7 +130,7 @@ pub fn prove(store: &Store, of: Obj, all: &[NewEvidence]) -> Result<Done, Change
 }
 
 /// 更新番号のあるものの、番号と、番号が上がるはずの中身
-pub fn revs(conn: &Connection) -> BTreeMap<String, (u32, String)> {
+pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
     let values = |keys: &str| {
         format!(
             "(SELECT group_concat(key || ai || external, ' ' ORDER BY key) FROM scopes WHERE {keys})"
@@ -166,7 +166,7 @@ pub fn revs(conn: &Connection) -> BTreeMap<String, (u32, String)> {
     rows_of(conn, &sql).into_iter().map(split).collect()
 }
 
-fn rev(root: &Path, own: Obj) -> u32 {
+fn rev(root: &Path, own: Obj) -> u64 {
     let key = format!("{}/{}", own.kind().name(), own.id());
     revs(&raw(root))[&key].0
 }
@@ -523,8 +523,8 @@ fn kbp_33_evidence_can_be_added_when_versions_run_out() {
     let report = obj(Kind::WmhReport, 1);
     reread(&store, 1, report, deny(&[]));
     let k = made(&store, &write("元", deny(&[]), &[]));
-    let end = "UPDATE meta SET number = 4294967295;
-               UPDATE numbers SET last = 4294967295 WHERE key LIKE '%@';";
+    let end = "UPDATE meta SET number = 9007199254740991;
+               UPDATE numbers SET last = 9007199254740991 WHERE key LIKE '%@';";
     raw(&root).execute_batch(end).unwrap();
     applied(prove(
         &store,

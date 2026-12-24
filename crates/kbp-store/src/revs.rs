@@ -5,7 +5,7 @@ use std::fmt;
 
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -30,15 +30,15 @@ impl fmt::Display for Counter {
 }
 
 /// 最後に使った番号。これ以下なのに行がない版は、失われた（KBP-33）
-pub(crate) fn last_number(conn: &Connection, own: Counter) -> Result<u32, StoreError> {
+pub(crate) fn last_number(conn: &Connection, own: Counter) -> Result<u64, StoreError> {
     let sql = "SELECT coalesce((SELECT last FROM numbers WHERE key = ?1), floor) FROM meta";
     let mut found = conn.prepare_cached(sql)?;
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)
 }
 
 /// 次に付ける番号。書くときだけに使う。番号を使い切っても、今あるものは読める
-pub(crate) fn next_number(conn: &Connection, own: Counter) -> Result<u32, StoreError> {
-    let next = last_number(conn, own)?.checked_add(1);
+pub(crate) fn next_number(conn: &Connection, own: Counter) -> Result<u64, StoreError> {
+    let next = Some(last_number(conn, own)? + 1).filter(|own| *own <= LARGEST);
     next.ok_or_else(|| internal("番号が尽きた"))
 }
 
@@ -161,7 +161,7 @@ impl Revised {
 }
 
 /// 対象の今の更新番号
-pub(crate) fn rev(conn: &Connection, obj: Obj) -> Result<Option<u32>, StoreError> {
+pub(crate) fn rev(conn: &Connection, obj: Obj) -> Result<Option<u64>, StoreError> {
     let Some(table) = table(obj.kind()) else {
         return Ok(None);
     };

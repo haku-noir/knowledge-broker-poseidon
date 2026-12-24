@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::visibility::{External, Scope};
@@ -36,7 +36,7 @@ const AFTER: &str = "after.jsonl";
 /// 記録の形の版
 const FORM: u64 = 1;
 /// 上限を伸ばす先。残りがこの半分を切ったら伸ばす
-const AHEAD: u32 = 1000;
+const AHEAD: u64 = 1000;
 
 /// DBに残っている操作
 pub(crate) type Done = BTreeSet<Ulid>;
@@ -112,7 +112,7 @@ pub(crate) struct Line {
     pub(crate) op: Option<Ulid>,
     pub(crate) at: u64,
     /// ここまでの番号を使ってよい
-    pub(crate) limit: u32,
+    pub(crate) limit: u64,
     pub(crate) tightened: Tightened,
     /// 控えから戻したことで不可になった分。その対象だけに効き、先へは伝えない
     pub(crate) alone: Tightened,
@@ -161,7 +161,7 @@ impl Line {
                 op => Some(Ulid::parse(op.as_str()?)?),
             },
             at: own["at"].as_u64()?,
-            limit: own["limit"].as_u64()?.try_into().ok()?,
+            limit: own["limit"].as_u64().filter(|own| *own <= LARGEST)?,
             tightened: read("tighten")?,
             alone: read("alone")?,
             redacted: redacted?,
@@ -293,7 +293,7 @@ pub(crate) struct Kept {
     /// 途中が壊れた記録の、読める行。ふつうの記録か、ファイルがなければ `None`
     broken: Option<Broken>,
     /// 残っている記録の上限。使い続けているものでなくても、番号を飛ばすときに使う
-    pub(crate) limit: u32,
+    pub(crate) limit: u64,
 }
 
 impl Kept {
@@ -419,7 +419,7 @@ impl Broken {
     }
 
     /// 途中が欠けていても、読める行の上限より前の番号は、使ったかもしれない
-    fn limit(&self) -> u32 {
+    fn limit(&self) -> u64 {
         let all = self.lines.iter().map(|(line, _)| line.limit);
         all.max().unwrap_or(0)
     }
@@ -449,8 +449,8 @@ fn digest(text: &[u8]) -> String {
 /// DBが覚えていること。どれも、ディスクに届いたと確かめた後の値
 pub(crate) struct Known {
     /// KBPのものに使った、最も大きい番号
-    pub(crate) number: u32,
-    pub(crate) limit: u32,
+    pub(crate) number: u64,
+    pub(crate) limit: u64,
     pub(crate) note: Option<Note>,
     generation: Ulid,
     /// DBに反映していない行の始めの位置
@@ -492,15 +492,15 @@ pub(crate) fn known(conn: &Connection) -> Result<Known, StoreError> {
 }
 
 /// 番号を使う。`meta` が覚える番号より大きい番号の行は、DBが断る
-pub(crate) fn use_number(tx: &Transaction, number: u32) -> Result<(), StoreError> {
+pub(crate) fn use_number(tx: &Transaction, number: u64) -> Result<(), StoreError> {
     tx.execute("UPDATE meta SET number = ?1 WHERE number < ?1", [number])?;
     Ok(())
 }
 
 /// 残りが半分を切ったら、先へ伸ばす
-fn extended(number: u32, limit: u32) -> u32 {
+fn extended(number: u64, limit: u64) -> u64 {
     match limit.saturating_sub(number) < AHEAD / 2 {
-        true => limit.max(number.saturating_add(AHEAD)),
+        true => limit.max((number + AHEAD).min(LARGEST)),
         false => limit,
     }
 }
@@ -516,7 +516,7 @@ pub(crate) struct After {
     /// 別のものに替わっていて、よけることも、新しく始めることもできない
     replaced: bool,
     /// この変更の前に使っていた、最も大きい番号
-    number: u32,
+    number: u64,
     pub(crate) warnings: Vec<Warning>,
 }
 
@@ -671,7 +671,7 @@ impl After {
             at: self.at.0,
             limit: known
                 .limit
-                .max(known.number.saturating_add(AHEAD))
+                .max((known.number + AHEAD).min(LARGEST))
                 .max(left),
             tightened: Tightened::new(),
             alone: Tightened::new(),
@@ -791,7 +791,7 @@ impl After {
         tx: &Transaction,
         op: Option<Ulid>,
         own: Later,
-        number: u32,
+        number: u64,
     ) -> Result<bool, StoreError> {
         let limit = known(tx)?.limit;
         let written = self.read.as_mut().is_some_and(|read| {

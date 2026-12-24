@@ -18,12 +18,12 @@ use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, w
 use crate::changes::unsigned;
 use crate::{ChangeError, StoreError, scopes};
 
-pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, StoreError> {
+pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or_else(broken)
 }
 
 /// 今の版。知識がなければ `None`
-pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u32>, StoreError> {
+pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreError> {
     let sql = "SELECT max(version) FROM knowledge_versions WHERE id = ?1";
     let mut found = conn.prepare_cached(sql)?;
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)
@@ -33,7 +33,7 @@ pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u32>, StoreE
 pub(crate) struct Whole {
     pub(crate) state: State,
     pub(crate) replaced_by: Option<Ulid>,
-    pub(crate) rev: u32,
+    pub(crate) rev: u64,
     /// 最後に変えた操作の日時
     pub(crate) at: u64,
 }

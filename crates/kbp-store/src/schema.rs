@@ -103,10 +103,10 @@ CREATE TABLE meta(
                  CHECK (length(generation) = 26 AND generation NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),
   automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   -- KBPのものに使った最も大きい番号と、控えの後の記録で、ディスクに届いたと確かめた所まで
-  number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 4294967295),
+  number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 9007199254740991),
   -- `numbers` にない対象では、ここまでの番号を、もう使ったものとする。控えから戻したときに決める
   floor          INTEGER NOT NULL DEFAULT 0 CHECK (floor BETWEEN 0 AND number),
-  note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 4294967295),
+  note_limit     INTEGER NOT NULL DEFAULT 0 CHECK (note_limit BETWEEN 0 AND 9007199254740991),
   note_id        TEXT CHECK (length(note_id) = 26),
   note_n         INTEGER CHECK (note_n >= 1),
   note_chain     TEXT CHECK (length(note_chain) = 32),
@@ -123,7 +123,7 @@ CREATE TABLE meta(
 -- 進む。控えから戻して対象ごと失われても、ここには残す
 CREATE TABLE numbers(
   key  TEXT PRIMARY KEY CHECK (key GLOB 'kbp:*/*'),
-  last INTEGER NOT NULL CHECK (last BETWEEN 1 AND 4294967295)
+  last INTEGER NOT NULL CHECK (last BETWEEN 1 AND 9007199254740991)
 ) STRICT, WITHOUT ROWID;
 
 -- 控えの後の記録に、まだ書けていないもの

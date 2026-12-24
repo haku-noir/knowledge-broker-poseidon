@@ -347,7 +347,7 @@ pub fn revise(call: &Call) -> Result<Reply, Refusal> {
 }
 
 /// 引数の、変更案と、見ていた版
-fn revised(call: &Call) -> Result<(Ulid, u32), Refusal> {
+fn revised(call: &Call) -> Result<(Ulid, u64), Refusal> {
     let given = call.args.value(REVISED).unwrap_or_default();
     match input::refs("引数", &[given.into()])?.pop() {
         Some(Ref::Object {
@@ -363,12 +363,12 @@ fn revised(call: &Call) -> Result<(Ulid, u32), Refusal> {
 }
 
 /// 直すか取り下げる変更案の、今の状態
-fn looked(now: &Now, (id, seen): (Ulid, u32)) -> Result<Revised, ChangeError> {
+fn looked(now: &Now, (id, seen): (Ulid, u64)) -> Result<Revised, ChangeError> {
     let now = now.proposal(id)?;
     Ok(Revised { id, seen, now })
 }
 
-fn save(call: &Call, revised: Option<(Ulid, u32)>) -> Result<Reply, Refusal> {
+fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
     let (mut input, own) = given(call)?;
     if let Some((id, seen)) = revised {
         input = json!({"revised": format!("{id}@{seen}"), "to": input});

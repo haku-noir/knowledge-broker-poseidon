@@ -13,12 +13,12 @@ use crate::change::{broken, by_kind, id, id_or_none, internal, read_by, source, 
 use crate::changes::unsigned;
 use crate::{Found, Proposed, StoreError, View, knowledge, scopes};
 
-fn object(id: Ulid, version: u32) -> Result<Obj, StoreError> {
+fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Proposal, id, Some(version)).ok_or_else(broken)
 }
 
 /// 今の版。変更案がなければ `None`
-pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u32>, StoreError> {
+pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreError> {
     let sql = "SELECT max(version) FROM proposal_versions WHERE id = ?1";
     let mut found = conn.prepare_cached(sql)?;
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)
@@ -29,7 +29,7 @@ pub(crate) struct Whole {
     action: Action,
     target: Option<Ulid>,
     pub(crate) state: State,
-    rev: u32,
+    rev: u64,
     /// 最後に変えた操作の日時
     at: u64,
 }

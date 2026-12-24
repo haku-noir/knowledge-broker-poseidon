@@ -29,7 +29,7 @@ pub enum Found<T> {
     Withheld,
     Missing,
     /// 控えから戻したときに失われた版。値も分からない。今の版の番号だけを返す
-    Lost(u32),
+    Lost(u64),
 }
 
 impl<T> Found<T> {
@@ -64,14 +64,14 @@ pub struct Entry {
     pub at: Time,
     /// 更新番号が最後に上がった日時
     pub changed: Time,
-    pub rev: u32,
+    pub rev: u64,
 }
 
 /// 資料の、一つの版
 pub struct Sourced {
     pub obj: Obj,
     /// 今の版の番号と、それを書いた日時
-    pub newest: u32,
+    pub newest: u64,
     pub at: Time,
     pub value: Scope,
     pub own: Material,
@@ -95,11 +95,11 @@ pub struct Page<T> {
 /// 知識の、一つの版と、版によらない今の状態
 pub struct Known {
     pub obj: Obj,
-    pub newest: u32,
+    pub newest: u64,
     pub value: Scope,
     pub own: Knowledge,
     pub state: State,
-    pub rev: u32,
+    pub rev: u64,
     /// 置き換え先の、今の版
     pub replaced_by: Option<Obj>,
     /// 更新番号が最後に上がった日時
@@ -115,7 +115,7 @@ pub struct Known {
 /// 変更案の、一つの版の見出しと、版によらない今の状態
 pub struct Proposed {
     pub obj: Obj,
-    pub newest: u32,
+    pub newest: u64,
     pub value: Scope,
     pub action: Action,
     /// 対象の知識と、見ていた版
@@ -124,7 +124,7 @@ pub struct Proposed {
     /// 何を変えるか
     pub about: String,
     pub state: State,
-    pub rev: u32,
+    pub rev: u64,
     /// 更新番号が最後に上がった日時
     pub at: Time,
 }
@@ -204,9 +204,9 @@ impl View<'_> {
         &self,
         kind: Kind,
         id: Ulid,
-        version: Option<u32>,
-        newest: Option<u32>,
-        load: impl FnOnce(Obj, u32, Scope) -> Result<T, StoreError>,
+        version: Option<u64>,
+        newest: Option<u64>,
+        load: impl FnOnce(Obj, u64, Scope) -> Result<T, StoreError>,
     ) -> Result<Found<T>, StoreError> {
         let Some(newest) = newest else {
             return Ok(Found::Missing);
@@ -220,7 +220,7 @@ impl View<'_> {
         })
     }
 
-    pub fn knowledge(&self, id: Ulid, version: Option<u32>) -> Result<Found<Known>, StoreError> {
+    pub fn knowledge(&self, id: Ulid, version: Option<u64>) -> Result<Found<Known>, StoreError> {
         let newest = knowledge::newest(self.tx, id)?;
         self.version(
             Kind::Knowledge,
@@ -287,7 +287,7 @@ impl View<'_> {
     }
 
     /// 資料。`version` を省けば、今の版
-    pub fn source(&self, id: Ulid, version: Option<u32>) -> Result<Found<Sourced>, StoreError> {
+    pub fn source(&self, id: Ulid, version: Option<u64>) -> Result<Found<Sourced>, StoreError> {
         let newest = material::newest(self.tx, id)?;
         self.version(Kind::Source, id, version, newest, |obj, newest, value| {
             Ok(Sourced {
@@ -358,7 +358,7 @@ impl View<'_> {
     }
 
     /// 変更案。`version` を省けば、今の版
-    pub fn proposal(&self, id: Ulid, version: Option<u32>) -> Result<Found<Proposed>, StoreError> {
+    pub fn proposal(&self, id: Ulid, version: Option<u64>) -> Result<Found<Proposed>, StoreError> {
         let newest = proposal::newest(self.tx, id)?;
         self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
             proposal::load(self.tx, obj, value)

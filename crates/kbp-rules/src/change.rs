@@ -226,7 +226,7 @@ pub struct Item {
     pub obj: Obj,
     pub state: Option<State>,
     /// 更新番号。`Some` なら、保存の側が、上げた後の番号に替える
-    pub rev: Option<u32>,
+    pub rev: Option<u64>,
     /// 新しく作ったか
     pub made: bool,
     pub ai: Option<Ai>,

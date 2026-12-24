@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kbp_rules::actors::By;
 use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::visibility::{
     Ai, Conversation, Event, External, Ledger, LedgerBuilder, Permit, Provider, Scope,
@@ -730,6 +730,7 @@ fn kbp_8_an_unknown_source_is_refused() {
         reread(&store, 1, turn(at), own);
     }
     assert_eq!(Basis::turns(thread, 3, 2), None);
+    assert_eq!(Basis::turns(thread, 3, LARGEST + 1), None);
     let before = dump(&store);
     let range = |from, to| New {
         basis: vec![Basis::turns(thread, from, to).unwrap()],
@@ -739,7 +740,7 @@ fn kbp_8_an_unknown_source_is_refused() {
     let actor = Obj::actor(*store.actors().unwrap().all.keys().next().unwrap());
     let doc = obj(Kind::WmhDoc, 1);
     for (own, unknown) in [
-        (range(2, u32::MAX), turn(4)),
+        (range(2, LARGEST), turn(4)),
         (range(1, 3), turn(1)),
         (new(deny(&[]), &[turn(2), doc]), doc),
         (new(deny(&[]), &[actor]), actor),
@@ -933,7 +934,7 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                     }
                     let mut made = new(scope(roll), &sources.iter().copied().collect::<Vec<_>>());
                     if roll(3) == 0 {
-                        let (from, more) = (1 + roll(4), roll(4));
+                        let [from, more] = [1 + roll(4), roll(4)].map(u64::from);
                         let to = (from + more).min(4);
                         made.basis.push(Basis::turns(thread, from, to).unwrap());
                         sources.extend(&peers[3 + from as usize..4 + to as usize]);

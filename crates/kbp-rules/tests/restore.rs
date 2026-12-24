@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::*;
 use kbp_rules::visibility::*;
@@ -28,7 +28,7 @@ fn report() -> Obj {
     Obj::new(Kind::WmhReport, Ulid::from_bits(1), None).unwrap()
 }
 
-fn knowledge(version: u32) -> Obj {
+fn knowledge(version: u64) -> Obj {
     Obj::new(Kind::Knowledge, Ulid::from_bits(2), Some(version)).unwrap()
 }
 
@@ -36,7 +36,7 @@ fn proposal() -> Obj {
     Obj::new(Kind::Proposal, Ulid::from_bits(3), Some(1)).unwrap()
 }
 
-fn contents(report_is: Scope, items: &[(Obj, Scope, Obj)], number: u32) -> Contents {
+fn contents(report_is: Scope, items: &[(Obj, Scope, Obj)], number: u64) -> Contents {
     let mut builder = LedgerBuilder::default();
     builder
         .insert_record(report(), report_is.clone(), &report_is)
@@ -151,7 +151,7 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
 }
 
 /// 今のDBも記録もない場面
-fn nothing_left(limit: u32, made: u64, now: u64) -> Given {
+fn nothing_left(limit: u64, made: u64, now: u64) -> Given {
     let items = [(knowledge(1), deny(&[]), report())];
     Given {
         backup: contents(deny(&[]), &items, 2),
@@ -185,9 +185,14 @@ fn kbp_33_the_start_comes_from_the_clock() {
     ] {
         assert_eq!(start(limit, passed), Ok(expected), "{limit} {passed}");
     }
-    // 番号が尽きるのは、2039年の途中
-    assert!(start(1000, 13 * 365 * DAY).is_ok());
-    assert_eq!(start(1000, 14 * 365 * DAY), Err(Reason::NumbersRunOut));
+    // 32ビットには、2039年から入らない
+    assert_eq!(start(1000, 14 * 365 * DAY), Ok(4_415_040_000));
+    // 大きすぎれば、小さく折り返さずに断る
+    assert_eq!(start(0, LARGEST * 100 + 99), Ok(LARGEST));
+    assert_eq!(start(LARGEST, 0), Ok(LARGEST));
+    for (limit, passed) in [(0, (LARGEST + 1) * 100), (LARGEST + 1, 0)] {
+        assert_eq!(start(limit, passed), Err(Reason::NumbersRunOut));
+    }
     for (made, now) in [(START - DAY, START - 1), (START + DAY, START + DAY - 1)] {
         let mut given = nothing_left(1000, made, now);
         assert_eq!(plan(&given), Err(Reason::ClockBehind));
@@ -200,10 +205,10 @@ fn kbp_33_the_start_comes_from_the_clock() {
 }
 
 /// 控え：使ってよい番号の上限と、作った日時
-type Copied = (u32, u64);
+type Copied = (u64, u64);
 
 /// `floor` の次の番号を使い、その後の手元の控えを返す
-fn use_one(floor: u32, limit: u32, now: u64, used: &mut Vec<u32>) -> Copied {
+fn use_one(floor: u64, limit: u64, now: u64, used: &mut Vec<u64>) -> Copied {
     used.push(floor + 1);
     (limit.max(floor + 1000), now)
 }
@@ -315,7 +320,7 @@ fn config() -> ProptestConfig {
 /// KBP-33。今のDBが読めれば、対象ごとに大きい方を引き継ぐ。今のDBで分からない対象だけが飛ぶ
 #[test]
 fn kbp_33_numbers_are_carried_for_each_object() {
-    let numbers = |all: &[(&str, u32)]| -> BTreeMap<String, u32> {
+    let numbers = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
         all.iter()
             .map(|(key, last)| ((*key).into(), *last))
             .collect()

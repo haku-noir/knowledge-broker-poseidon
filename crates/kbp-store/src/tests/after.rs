@@ -42,13 +42,13 @@ fn noted(root: &Path, n: u64) -> Vec<(Obj, Scope)> {
     all.flat_map(|own| own.tightened).collect()
 }
 
-fn number(store: &Store) -> [u32; 2] {
+fn number(store: &Store) -> [u64; 2] {
     let all = rows(store, "SELECT number || ' ' || note_limit FROM meta").remove(0);
     let (number, limit) = all.split_once(' ').unwrap();
     [number, limit].map(|own| own.parse().unwrap())
 }
 
-fn version(number: u32) -> Obj {
+fn version(number: u64) -> Obj {
     let id = obj(Kind::Knowledge, 1).id();
     Obj::new(Kind::Knowledge, id, Some(number)).unwrap()
 }
@@ -461,7 +461,7 @@ fn kbp_34_a_replaced_record_is_noticed_and_a_moved_one_is_not() {
             Some(bytes) => fs::write(file(&moved), bytes).unwrap(),
             None => fs::remove_file(file(&moved)).unwrap(),
         }
-        let reply = done(&store, vec![make(version(10 + 2 * at as u32))]);
+        let reply = done(&store, vec![make(version(10 + 2 * at as u64))]);
         assert_eq!(reply.warnings, RESTARTED, "{at}");
         assert!(ids.insert(read(&moved).head.id), "{at}");
         assert_eq!(lines(&moved).len(), 1);
@@ -470,7 +470,7 @@ fn kbp_34_a_replaced_record_is_noticed_and_a_moved_one_is_not() {
             assert_eq!(fs::read(file(&moved).with_file_name(aside)).unwrap(), bytes);
         }
         assert_eq!(
-            done(&store, vec![make(version(11 + 2 * at as u32))]).warnings,
+            done(&store, vec![make(version(11 + 2 * at as u64))]).warnings,
             []
         );
     }
@@ -667,7 +667,7 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
     for peer in peers {
         reread(&patient(&root), 1, peer, deny(&[]));
     }
-    let (mut items, mut last): (Vec<Obj>, u32) = (Vec::new(), 0);
+    let (mut items, mut last): (Vec<Obj>, u64) = (Vec::new(), 0);
     let (mut held, mut counts): (Vec<Held>, _) = (Vec::new(), [0; 5]);
     let (mut writable, mut fork, mut old): (_, Option<PathBuf>, _) =
         (true, None, fs::read(file(&root)).unwrap());
@@ -682,8 +682,7 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
             });
         }
         let own = some.iter().copied().find(|own| own.kind().is_own());
-        let next = Obj::new(Kind::Knowledge, version(1).id(), Some(last + 1 + roll(400)));
-        let next = next.unwrap();
+        let next = version(last + 1 + u64::from(roll(400)));
         let create = vec![Change::Create([(next, new(scope(roll), &some))].into())];
         // 番号が上限に届いて断られるのも、あってよい
         let mut made = |changes| match change(&store, fresh(), changes) {
@@ -797,7 +796,7 @@ fn replay(dir: &TempDir, round: u32) -> [usize; 5] {
         let [number, limit, n, late]: [u64; 4] = known.collect::<Vec<_>>().try_into().unwrap();
         let read = read(&root);
         assert!(
-            u64::from(read.last.limit) >= limit && limit >= number,
+            read.last.limit >= limit && limit >= number,
             "{round} {step}"
         );
         counts[4] += usize::from(n != read.last.n);

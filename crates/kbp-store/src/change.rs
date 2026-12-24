@@ -249,7 +249,7 @@ pub(crate) fn millis(at: Time) -> Result<i64, StoreError> {
 }
 
 /// 版か更新番号のうち、最も大きいもの。値だけがあって返事に出ないものも、番号は使っている
-fn largest_number(outcome: &Outcome) -> u32 {
+fn largest_number(outcome: &Outcome) -> u64 {
     let made = outcome.changes.iter().filter_map(|own| match own {
         Change::Create(new) => Some(new.keys()),
         _ => None,
@@ -561,7 +561,7 @@ pub(crate) fn read_reply(text: &str) -> Option<Reply> {
         Some(Item {
             obj: Obj::parse(own["obj"].as_str()?)?,
             state: optional(&own["state"], |own| State::from_name(own.as_str()?))?,
-            rev: optional(&own["rev"], |own| own.as_u64()?.try_into().ok())?,
+            rev: optional(&own["rev"], Value::as_u64)?,
             made: own["made"].as_bool()?,
             ai: optional(&own["ai"], |own| read_ai(own.as_str()?))?,
         })

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use crate::actors::{Actor, ActorKind, Actors, By, Named, Origin};
 use crate::change::Request;
 use crate::ids::{Time, Ulid};
-use crate::objects::Obj;
+use crate::objects::{LARGEST, Obj};
 use crate::reason::{Reason, Reject};
 use crate::visibility::{Ledger, Scope};
 
@@ -32,9 +32,9 @@ pub struct Contents {
     pub ledger: Ledger<Obj>,
     pub texts: BTreeMap<Ulid, Text>,
     /// 使った最も大きい番号
-    pub number: u32,
+    pub number: u64,
     /// 対象ごとの、最後に使った番号。鍵の意味は、保存の側が決める
-    pub numbers: BTreeMap<String, u32>,
+    pub numbers: BTreeMap<String, u64>,
 }
 
 /// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
@@ -80,7 +80,7 @@ pub struct Given {
     /// 今のDBにだけ残る、記録に書けなかった不可
     pub unwritten: BTreeMap<Obj, Scope>,
     /// 控えと、残っている記録から分かる、最も大きい、使ってよい番号の上限
-    pub limit: u32,
+    pub limit: u64,
     /// 控えを作った日時と、今
     pub made: Time,
     pub now: Time,
@@ -109,9 +109,9 @@ pub struct Plan {
     /// 直す文章だけ
     pub texts: BTreeMap<Ulid, Fix>,
     /// `numbers` にない対象では、ここまでの番号を、もう使ったものとする
-    pub floor: u32,
+    pub floor: u64,
     /// 対象ごとの、最後に使った番号。控えにない対象のものも残す
-    pub numbers: BTreeMap<String, u32>,
+    pub numbers: BTreeMap<String, u64>,
     /// 番号を、今のDBから正確に引き継いだか
     pub carried: bool,
     /// 戻すこと自体で不可になる分。書き戻す前に、記録へ書く。その対象だけに効く
@@ -125,11 +125,12 @@ pub struct Plan {
 
 /// 記録で確かめられないときの、番号の始まり。引き継いだ上限と、時刻から決まる番号の、大きい方。控えを作った
 /// 日時からの差で決めると、日時の違う控えを順に使ったときに、番号が前へ戻る（KBP-33）
-fn started(limit: u32, made: Time, now: Time) -> Result<u32, Reason> {
+fn started(limit: u64, made: Time, now: Time) -> Result<u64, Reason> {
     let passed = now.0.checked_sub(START).filter(|_| now >= made);
     let own = passed.ok_or(Reason::ClockBehind)? / (1000 / PER_SECOND);
-    let own = u32::try_from(own).map_err(|_| Reason::NumbersRunOut)?;
-    Ok(own.max(limit))
+    Some(own.max(limit))
+        .filter(|own| *own <= LARGEST)
+        .ok_or(Reason::NumbersRunOut)
 }
 
 /// 何をどこから直すかを決める。断るのは、番号が足りなくなるときと、時計が戻っていて番号を決められないときだけ

@@ -351,7 +351,7 @@ pub fn create(
 pub fn revise(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
-    (id, version, from): (Ulid, u32, u32),
+    (id, version, from): (Ulid, u64, u64),
     own: &Write,
     conversation: Option<Conversation>,
 ) -> Result<(Obj, Vec<Change>), Reject> {
@@ -359,7 +359,7 @@ pub fn revise(
     write(ids, request, (id, version), Some(from), own, conversation)
 }
 
-pub(crate) fn object(id: Ulid, version: u32) -> Result<Obj, Reject> {
+pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, Reject> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or(Reason::NoKnowledge.into())
 }
 
@@ -392,7 +392,7 @@ pub(crate) fn sources(
 fn write(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
-    (id, version): (Ulid, u32),
+    (id, version): (Ulid, u64),
     from: Option<Obj>,
     own: &Write,
     conversation: Option<Conversation>,
@@ -490,8 +490,8 @@ pub struct Evidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
     /// 今の版
-    pub version: u32,
-    pub rev: u32,
+    pub version: u64,
+    pub rev: u64,
     pub state: State,
     /// 取り消していない根拠の、ID、参照、役割
     pub evidence: Vec<(Ulid, Ref, Proof)>,

@@ -231,11 +231,11 @@ pub fn is_under(text: &str, home: &str) -> bool {
 /// 改訂する資料の、今の版
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
-    pub version: u32,
+    pub version: u64,
     /// 今の値。後から厳しくなった分も入る
     pub value: Scope,
     /// 次に付ける番号
-    pub next: u32,
+    pub next: u64,
 }
 
 /// 登録する。`conversation` は、会話の値のファイルを読めなければ `None`
@@ -260,7 +260,7 @@ pub fn revise(
     ids: &mut dyn FnMut() -> Ulid,
     request: &Request,
     caller: &Caller,
-    (id, version): (Ulid, u32),
+    (id, version): (Ulid, u64),
     now: Option<Current>,
     given: &Given,
     conversation: Option<Conversation>,
@@ -290,7 +290,7 @@ pub fn revise(
 
 fn write(
     ids: &mut dyn FnMut() -> Ulid,
-    (id, version): (Ulid, u32),
+    (id, version): (Ulid, u64),
     own: Material,
     value: Scope,
     conversation: Conversation,

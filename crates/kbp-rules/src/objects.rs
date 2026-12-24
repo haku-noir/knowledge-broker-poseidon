@@ -64,18 +64,22 @@ impl Kind {
     }
 }
 
+/// 版、Turn、更新番号の、最も大きい値。JSONの整数として、どの言語でも正しく読める範囲
+pub const LARGEST: u64 = (1 << 53) - 1;
+
 /// 対象
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Obj {
     kind: Kind,
     id: Ulid,
-    part: Option<u32>,
+    part: Option<u64>,
 }
 
 impl Obj {
-    /// `part` は、版かTurn。種類に合わなければ `None`
-    pub fn new(kind: Kind, id: Ulid, part: Option<u32>) -> Option<Self> {
-        let fits = part.is_some() == kind.part().is_some() && part != Some(0);
+    /// `part` は、版かTurn。種類に合わないか、大きすぎれば `None`
+    pub fn new(kind: Kind, id: Ulid, part: Option<u64>) -> Option<Self> {
+        let fits = part.is_some() == kind.part().is_some()
+            && part.is_none_or(|own| (1..=LARGEST).contains(&own));
         fits.then_some(Self { kind, id, part })
     }
 
@@ -106,7 +110,7 @@ impl Obj {
     }
 
     /// 版かTurn
-    pub fn part(&self) -> Option<u32> {
+    pub fn part(&self) -> Option<u64> {
         self.part
     }
 
@@ -124,10 +128,10 @@ impl Obj {
     }
 }
 
-/// 1から始まる番号。前に0や符号を付けたものは受けない
-pub(crate) fn number(text: &str) -> Option<u32> {
+/// 1から始まる番号。前に0や符号を付けたものと、大きすぎるものは受けない
+pub(crate) fn number(text: &str) -> Option<u64> {
     let plain = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
-    plain.then(|| text.parse().ok())?
+    plain.then(|| text.parse().ok().filter(|own| *own <= LARGEST))?
 }
 
 impl fmt::Display for Obj {

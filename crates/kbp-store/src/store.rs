@@ -73,7 +73,7 @@ impl Now<'_> {
     }
 
     /// 知識の次の版の番号。版を作るときだけに求める。番号を使い切っても、ほかの変更はできる
-    pub fn next_version(&self, id: Ulid) -> Result<u32, StoreError> {
+    pub fn next_version(&self, id: Ulid) -> Result<u64, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Knowledge, id))
     }
 
@@ -83,7 +83,7 @@ impl Now<'_> {
     }
 
     /// 変更案の次の版の番号
-    pub fn next_proposal(&self, id: Ulid) -> Result<u32, StoreError> {
+    pub fn next_proposal(&self, id: Ulid) -> Result<u64, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Proposal, id))
     }
 

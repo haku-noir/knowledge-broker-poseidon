@@ -10,7 +10,7 @@ use kbp_rules::knowledge::{
     Proof, Relation, add_evidence, cancel_evidence, relate, revise, set_state, unrelate,
 };
 use kbp_rules::material::{Given, Material};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::setup::{NewActor, add};
@@ -68,11 +68,11 @@ fn back_up(store: &Store, to: Option<&Path>) -> Backup {
     store.back_up(&own, to).unwrap().backup
 }
 
-fn knowledge(number: u128, version: u32) -> Obj {
+fn knowledge(number: u128, version: u64) -> Obj {
     Obj::new(Kind::Knowledge, Ulid::from_bits(number), Some(version)).unwrap()
 }
 
-fn numbers_of(all: Vec<String>) -> BTreeMap<String, u32> {
+fn numbers_of(all: Vec<String>) -> BTreeMap<String, u64> {
     let split = |own: String| {
         let (key, last) = own.split_once(' ').unwrap();
         (key.to_owned(), last.parse().unwrap())
@@ -191,8 +191,8 @@ struct Shot {
     values: BTreeMap<Obj, Levels>,
     links: BTreeMap<Obj, Vec<Obj>>,
     texts: BTreeSet<String>,
-    numbers: BTreeMap<String, u32>,
-    revs: BTreeMap<String, (u32, String)>,
+    numbers: BTreeMap<String, u64>,
+    revs: BTreeMap<String, (u64, String)>,
 }
 
 /// 版の番号と、更新番号
@@ -263,9 +263,9 @@ struct Truth {
     /// 対象と番号の組と、それを作った操作
     used: BTreeMap<Obj, String>,
     /// 対象ごとの、最後に使った番号。戻しても、減りも、飛びもしない
-    numbers: BTreeMap<String, u32>,
+    numbers: BTreeMap<String, u64>,
     /// 前の操作の後の、更新番号と中身。DBを直に変えた後は、`None`
-    revs: Option<BTreeMap<String, (u32, String)>>,
+    revs: Option<BTreeMap<String, (u64, String)>>,
     /// 消した、文章の一部
     erased: BTreeSet<(String, String)>,
     /// 相手から最後に読んだ値
@@ -407,7 +407,7 @@ impl Truth {
         let next = |tx: &rusqlite::Transaction| crate::revs::next_number(tx, of);
         let next = store.read_until(deadline, next).unwrap();
         let own = knowledge(number, next);
-        let last = self.used.range(..knowledge(number, u32::MAX)).next_back();
+        let last = self.used.range(..knowledge(number, LARGEST)).next_back();
         assert!(
             last.is_none_or(|(last, _)| last.id() != id || *last < own),
             "{own:?} {last:?}"
@@ -557,7 +557,7 @@ impl Truth {
         assert_eq!(values_of(&rows(&store, sql)), self.theirs, "{why}");
         self.restored = self.theirs.keys().copied().collect();
         // 今のDBを引き継げば、番号は飛ばない。飛ぶのは、今のDBで分からない対象だけ
-        let floor: u32 = rows(&store, "SELECT floor || '' FROM meta")[0]
+        let floor: u64 = rows(&store, "SELECT floor || '' FROM meta")[0]
             .parse()
             .unwrap();
         if !readable {
@@ -1140,7 +1140,7 @@ fn kbp_33_a_second_restore_from_the_same_copy_uses_new_numbers() {
     let early = restore_at(&store, own.at.0 - 1, which, true);
     assert_eq!(early, Err(Reason::ClockBehind.into()));
     assert_eq!(store.position(), Err(StoreError::Missing));
-    let mut used: BTreeMap<String, u32> = BTreeMap::new();
+    let mut used: BTreeMap<String, u64> = BTreeMap::new();
     for minute in [1, 2, 3] {
         // DBも、控えの場所の記録と控えも、すべて失う
         let _ = fs::remove_dir_all(folder(&place));
@@ -1190,7 +1190,8 @@ fn kbp_33_copies_made_at_different_times_share_one_scale() {
     });
     let place = dir.join("fresh");
     let store = patient(&place);
-    let start = copies[1].at.0 + DAY;
+    // 番号が32ビットに入らない年まで進める
+    let start = copies[1].at.0 + 20 * 365 * DAY;
     let mut last = 0;
     for (at, own) in [0, 1, 0].into_iter().enumerate() {
         let _ = fs::remove_dir_all(folder(&place));
@@ -1198,6 +1199,8 @@ fn kbp_33_copies_made_at_different_times_share_one_scale() {
         restore_at(&store, time, Which::File(&copies[own].path), true).unwrap();
         let now = revised_knowledge(&store, k, &written).items[0].obj;
         assert!(now.part().unwrap() > last, "{at}: {now} {last}");
+        assert!(now.part().unwrap() > u64::from(u32::MAX), "{now}");
+        assert_eq!(opened(&store, &[now]), [None]);
         last = now.part().unwrap();
     }
 }
@@ -1453,7 +1456,7 @@ fn kbp_34_lines_not_in_the_database_are_remembered() {
             assert!(restore(&store, fresh(), from, false).is_err());
         }
         let done = restore(&store, op, from, lost).unwrap();
-        let floor: u32 = rows(&store, "SELECT floor || '' FROM meta")[0]
+        let floor: u64 = rows(&store, "SELECT floor || '' FROM meta")[0]
             .parse()
             .unwrap();
         assert!(!done.carried && floor >= 1000, "{how} {floor}");

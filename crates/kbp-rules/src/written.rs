@@ -13,7 +13,7 @@ use crate::visibility::{Conversation, Scope, written_value};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Basis {
     first: Obj,
-    last: Option<u32>,
+    last: Option<u64>,
 }
 
 impl Basis {
@@ -25,9 +25,9 @@ impl Basis {
     }
 
     /// 会話の、`from` から `to` までのTurn。範囲になっていなければ `None`
-    pub fn turns(thread: Ulid, from: u32, to: u32) -> Option<Self> {
+    pub fn turns(thread: Ulid, from: u64, to: u64) -> Option<Self> {
         let first = Obj::new(Kind::Turn, thread, Some(from))?;
-        let last = Some(to);
+        let last = Obj::new(Kind::Turn, thread, Some(to))?.part();
         (from <= to).then_some(Self { first, last })
     }
 

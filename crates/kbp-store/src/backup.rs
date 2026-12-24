@@ -52,7 +52,7 @@ pub struct Backup {
     /// 記録を使えないときに作ったものなら `None`
     pub note: Option<Note>,
     /// そのときの、使ってよい番号の上限
-    pub limit: u32,
+    pub limit: u64,
 }
 
 /// 控えの壊れ方

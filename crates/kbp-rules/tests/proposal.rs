@@ -21,7 +21,7 @@ fn id(number: u128) -> Ulid {
     Ulid::from_bits(number)
 }
 
-fn known(number: u128, version: u32) -> Obj {
+fn known(number: u128, version: u64) -> Obj {
     Obj::new(Kind::Knowledge, id(number), Some(version)).unwrap()
 }
 
@@ -155,7 +155,7 @@ fn long(size: usize) -> String {
     "長".repeat(size)
 }
 
-fn newest(seen: &mut Seen, number: u128, version: u32, state: State) {
+fn newest(seen: &mut Seen, number: u128, version: u64, state: State) {
     seen.newest.insert(id(number), (version, state));
 }
 

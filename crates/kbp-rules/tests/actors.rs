@@ -3,7 +3,7 @@
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Claim, Given, Name};
 use kbp_rules::change::{Channel, Operation, Outcome, Request};
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::{Code, Reason};
 use kbp_rules::restore::restorer;
 use kbp_rules::setup::{Checked, First, Link, NewActor, add, init, link};
@@ -770,11 +770,15 @@ fn an_object_has_one_spelling() {
         "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@02",
         "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@+2",
         "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@",
+        // 2^53
+        "kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@9007199254740992",
         "acz:thread/01QAP30VM0WSGZ9J9NX2JTGCT9#turn=2-3",
     ];
     for text in wrong {
         assert_eq!(Obj::parse(text), None, "{text}");
     }
+    let last = Obj::parse("kbp:knowledge/01QAP30VM0WSGZ9J9NX2JTGCT9@9007199254740991");
+    assert_eq!(last.unwrap().part(), Some(LARGEST));
 }
 
 /// 読むだけなら、操作する人の指定はなくてもよい。`human` と `index` は、使える人かを確かめる
