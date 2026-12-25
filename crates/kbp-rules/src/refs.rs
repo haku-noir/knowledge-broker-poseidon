@@ -69,7 +69,12 @@ const LONGEST: usize = 2000;
 pub struct Repo(String);
 
 impl Repo {
-    fn parse(text: &str) -> Option<Self> {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 英小文字、数字、`-`、`_`、`.` の64文字まで
+    pub fn parse(text: &str) -> Option<Self> {
         let fits = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-' | b'_' | b'.');
         let own = (1..=64).contains(&text.len()) && text.bytes().all(fits);
         (own && !has_key(text)).then(|| Self(text.into()))

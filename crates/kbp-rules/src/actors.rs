@@ -227,7 +227,8 @@ impl Caller {
         self.named.reader == Reader::Human && self.person().is_ok()
     }
 
-    pub(crate) fn person(&self) -> Result<(), Reason> {
+    /// 人だけが行う操作をしてよいか
+    pub fn person(&self) -> Result<(), Reason> {
         self.named.may_be_person()?;
         match self.kind {
             ActorKind::Person => Ok(()),

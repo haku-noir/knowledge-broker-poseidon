@@ -567,6 +567,12 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::CannotReapply, 34),
         (Reason::MayBeRestored, 5),
         (Reason::BackupsLeft, 34),
+        (Reason::AlreadyCollected, 41),
+        (Reason::CollectionNameTaken, 41),
+        (Reason::OtherRepository, 41),
+        (Reason::NoCommit, 41),
+        (Reason::ManyRoots, 41),
+        (Reason::ShallowClone, 41),
     ];
     assert_eq!(blocked, expected.map(|(own, rule)| (own, Some(rule))));
 }

@@ -24,6 +24,7 @@ use crate::{claim_data_root, data_root};
 mod after;
 mod backup;
 mod change;
+mod collection;
 mod entry;
 mod examples;
 mod export;
@@ -194,6 +195,11 @@ fn child_process() {
             );
         }
         "link" => change::child(&patient(root), "link"),
+        "collection" => drop(collection::register(
+            &patient(root),
+            change::id(change::OP),
+            "a",
+        )),
         _ => change::child(&patient(root), &value),
     }
 }

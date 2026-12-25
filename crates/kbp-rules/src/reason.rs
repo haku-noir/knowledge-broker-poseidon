@@ -254,6 +254,27 @@ reasons! {
     MayBeRestored,
     /// DBがないのに、控えの場所に何かある
     BackupsLeft,
+    /// 取り込み元の名前、場所、枝の書き方が違う
+    BadCollection,
+    BadPattern,
+    RuleCount,
+    /// 取り込み元の公開範囲がない
+    ScopeNotGiven,
+    NoCollection,
+    AlreadyCollected,
+    CollectionNameTaken,
+    /// 場所と枝を調べた後に、ほかの操作で登録が変わった
+    CollectionMoved,
+    /// 変えた後の場所と枝が、登録したものと別のリポジトリ
+    OtherRepository,
+    GitMissing,
+    NotRepository,
+    NoCommit,
+    NoBranch,
+    ManyRoots,
+    ShallowClone,
+    GitTimedOut,
+    GitBroken,
 }
 
 impl Reason {
@@ -708,6 +729,71 @@ impl Reason {
                 Some(34),
                 "DBがないのに、控えの場所に控えか記録が残っている。控えから戻すか、残っているものを移してから作る",
             ),
+            Self::BadCollection => (
+                InvalidInput,
+                None,
+                "取り込み元の項目の書き方が違う。どれも1行で、前後に空白を置けない。名前は80字、枝は200字、場所は1,000字まで",
+            ),
+            Self::BadPattern => (
+                InvalidInput,
+                None,
+                "型の書き方が違う。リポジトリの根元からのパスを `/` で区切り、200字までで書く。`**` は、区切りの間に一つだけで書く。`..`、絶対パス、`\\` は使えない",
+            ),
+            Self::RuleCount => (InvalidInput, None, "型は、1個から50個まで"),
+            Self::ScopeNotGiven => (
+                InvalidInput,
+                Some(19),
+                "取り込み元の公開範囲を決めていない。決まった値はないので、必ず渡す",
+            ),
+            Self::NoCollection => (NotFound, None, "その名前の取り込み元はない"),
+            Self::AlreadyCollected => (
+                Blocked,
+                Some(41),
+                "同じリポジトリが、もう登録してある。複製とworktreeも、同じリポジトリとみなす",
+            ),
+            Self::CollectionNameTaken => (Blocked, Some(41), "同じ名前の取り込み元がもうある"),
+            Self::CollectionMoved => (
+                Conflict,
+                None,
+                "調べている間に、取り込み元の登録が変わった。今の登録を見てから、送り直す",
+            ),
+            Self::OtherRepository => (
+                Blocked,
+                Some(41),
+                "変えた後の場所と枝が、登録したものと別のリポジトリになる。割り当てたIDなら、同じ --repo-id を渡す",
+            ),
+            Self::GitMissing => (
+                Unavailable,
+                None,
+                "git が見つからないか、起こせない。PATH に入れるか、kbp.toml の git に場所を書く",
+            ),
+            Self::NotRepository => (
+                InvalidInput,
+                None,
+                "場所が、Gitのリポジトリの根元ではない。ほかの利用者が持ち主のものも、読めない",
+            ),
+            Self::NoCommit => (
+                Blocked,
+                Some(41),
+                "リポジトリにコミットがないので、IDを決められない。--repo-id で割り当てる",
+            ),
+            Self::NoBranch => (InvalidInput, None, "その枝はない"),
+            Self::ManyRoots => (
+                Blocked,
+                Some(41),
+                "初めのコミットが二つ以上あるので、リポジトリIDを決められない。--repo-id で割り当てる",
+            ),
+            Self::ShallowClone => (
+                Blocked,
+                Some(41),
+                "浅い複製で、初めのコミットが分からないので、リポジトリIDを決められない。履歴を全部取るか、--repo-id で割り当てる",
+            ),
+            Self::GitTimedOut => (
+                Unavailable,
+                None,
+                "リポジトリを、時間の上限までに読み終えない",
+            ),
+            Self::GitBroken => (Unavailable, None, "リポジトリが壊れているか、読めない"),
         }
     }
 
@@ -742,6 +828,7 @@ impl Reason {
             Self::MissingBody => Some("body"),
             Self::MissingAutomation => Some("automation"),
             Self::ProxyWithoutSource => Some("source"),
+            Self::ScopeNotGiven => Some("ai"),
             _ => None,
         }
     }

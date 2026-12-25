@@ -10,6 +10,7 @@ mod asked;
 mod backup;
 mod change;
 mod changes;
+mod collection;
 mod config;
 mod entry;
 mod error;

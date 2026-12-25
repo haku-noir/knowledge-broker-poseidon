@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 32] = [
+const KEPT: [(&str, &str); 35] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -37,6 +37,9 @@ const KEPT: [(&str, &str); 32] = [
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
     ("refs", "(obj, role, n)"),
+    ("collections", "id"),
+    ("collection_versions", "(id, version)"),
+    ("collection_rules", "(id, version, n)"),
 ];
 
 /// 版か更新番号を持つ列と、`numbers` の鍵、番号。鍵が空の行には、番号がない。
@@ -58,7 +61,7 @@ const NUMBERED: [(&str, &str, &str, &str); 4] = [
 ];
 
 /// 版の一部になる表と、その版の表。どちらも `id` と `version` で指す。版の行を書いた後は、足せない
-const PARTS: [(&str, &str); 8] = [
+const PARTS: [(&str, &str); 9] = [
     ("version_works", "knowledge_versions"),
     ("version_words", "knowledge_versions"),
     ("version_exceptions", "knowledge_versions"),
@@ -67,10 +70,11 @@ const PARTS: [(&str, &str); 8] = [
     ("proposal_texts", "proposal_versions"),
     ("proposal_evidence", "proposal_versions"),
     ("proposal_relations", "proposal_versions"),
+    ("collection_rules", "collection_versions"),
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 19] = [
+const FIXED: [&str; 22] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -90,6 +94,9 @@ const FIXED: [&str; 19] = [
     "refs",
     "scope_changes",
     "events",
+    "collections",
+    "collection_versions",
+    "collection_rules",
 ];
 
 /// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
@@ -196,7 +203,7 @@ CREATE TABLE operations(
 
 CREATE TABLE texts(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
-  obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*'
+  obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'collection/*'
                                 OR (obj = 'operation/' || op_id AND field = 'reference')),
   field    TEXT NOT NULL CHECK ((field = 'name') = (obj GLOB 'actor/*')),
   body     TEXT NOT NULL,
@@ -206,8 +213,11 @@ CREATE TABLE texts(
            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   own      TEXT AS (CASE WHEN obj GLOB 'kbp:*' THEN obj END)
            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  collection TEXT AS (CASE WHEN obj GLOB 'collection/*' THEN substr(obj, 12) END)
+           REFERENCES collections DEFERRABLE INITIALLY DEFERRED,
   UNIQUE (id, actor),
-  UNIQUE (id, own)
+  UNIQUE (id, own),
+  UNIQUE (id, collection)
 ) STRICT;
 
 CREATE TABLE actors(
@@ -229,7 +239,8 @@ CREATE TABLE events(
   seq    INTEGER PRIMARY KEY CHECK (seq >= 1),
   kind   TEXT NOT NULL,
   obj    TEXT NOT NULL
-         CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'operation/*'),
+         CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'operation/*'
+                OR obj GLOB 'collection/*'),
   source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
@@ -253,7 +264,7 @@ CREATE TABLE scopes(
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
-  CHECK (key NOT GLOB 'actor/*' AND key NOT GLOB 'operation/*'),
+  CHECK (key NOT GLOB 'actor/*' AND key NOT GLOB 'operation/*' AND key NOT GLOB 'collection/*'),
   CHECK ((side = 'peer') = (their_ai IS NOT NULL)),
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
   CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
@@ -841,6 +852,53 @@ WHEN OLD.automation IS NOT NULL
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.automation AND home = 'wmh' AND kind = 'automation')
 BEGIN SELECT RAISE(ABORT, '自動処理の担当にできない'); END;
+
+-- 取り込み元。取り外しても残し、同じリポジトリをもう一度登録するときに使う
+CREATE TABLE collections(
+  id    TEXT PRIMARY KEY CHECK (length(id) = 26),
+  repo  TEXT NOT NULL UNIQUE
+        CHECK (length(repo) BETWEEN 1 AND 64 AND repo NOT GLOB '*[^a-z0-9._-]*'),
+  op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  first INTEGER AS (1),
+  FOREIGN KEY (id, first) REFERENCES collection_versions(id, version)
+    DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- 登録の内容。変えるたびに行を足し、最後の行が今のもの。`version` は外へ出さず、控えから戻すと、控えの続きから
+-- 数えるので、`numbers` には入れない。型を先に、この行を最後に書く
+CREATE TABLE collection_versions(
+  id       TEXT NOT NULL REFERENCES collections DEFERRABLE INITIALLY DEFERRED,
+  version  INTEGER NOT NULL CHECK (version >= 1),
+  active   INTEGER NOT NULL CHECK (active IN (0, 1)),
+  -- リポジトリIDを、人が割り当てたか
+  assigned INTEGER NOT NULL CHECK (assigned IN (0, 1)),
+  name     TEXT NOT NULL,
+  place    TEXT NOT NULL,
+  branch   TEXT NOT NULL,
+  scope    TEXT NOT NULL CHECK (json_valid(scope)),
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (id, version),
+  FOREIGN KEY (name, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (place, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (branch, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE TRIGGER collection_versions_next BEFORE INSERT ON collection_versions
+WHEN NEW.version <> 1 + (SELECT count(*) FROM collection_versions WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, '続きの番号ではない'); END;
+
+-- パスの型。`ai` と `external` を省いた所は、全体の値になる
+CREATE TABLE collection_rules(
+  id       TEXT NOT NULL,
+  version  INTEGER NOT NULL,
+  n        INTEGER NOT NULL CHECK (n >= 1),
+  pattern  TEXT NOT NULL,
+  class    TEXT NOT NULL CHECK (class IN ('design', 'report', 'document')),
+  ai       TEXT CHECK (json_valid(ai)),
+  external TEXT CHECK (external IN ('none', 'limited', 'public')),
+  PRIMARY KEY (id, version, n),
+  FOREIGN KEY (id, version) REFERENCES collection_versions DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (pattern, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
 ";
 
 /// あるはずの表の名前

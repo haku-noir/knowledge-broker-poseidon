@@ -11,11 +11,12 @@ use std::time::Instant;
 
 use kbp_rules::actors::{self, Actor, Actors, By, Name, Named};
 use kbp_rules::change::{EventKind, Request};
+use kbp_rules::collection::{Back, Collection, restored};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::restore::{Contents, Fix, Given, Later, Plan, Text, plan, restorer};
-use kbp_rules::visibility::Reader;
+use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::types::Value as Cell;
 use rusqlite::{
@@ -28,6 +29,7 @@ use crate::after::{After, Done, Kept, Known, Tightened, known, unwritten, use_nu
 use crate::backup::{Progress, UNFINISHED, damage, date, problems};
 use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, seen_text, write};
 use crate::changes::position;
+use crate::collection::carry;
 use crate::config::sync_folder;
 use crate::lock::Lock;
 use crate::revs::Revised;
@@ -71,6 +73,8 @@ pub struct Preview {
     pub unknown: Vec<Obj>,
     pub unknown_texts: Vec<Ulid>,
     pub carried: bool,
+    /// 当て直す不可を、全体と、すべての型に当てる取り込み元の名前。厳しすぎることがある
+    pub spread: Vec<String>,
 }
 
 /// 戻した結果
@@ -84,6 +88,8 @@ pub struct Restored {
     /// 控えの値から、厳しくしたKBPのものと、消した所を直した文章の数
     pub tightened: u64,
     pub redacted: u64,
+    /// 当て直した不可を、全体と、すべての型に当てた取り込み元
+    pub spread: Vec<Ulid>,
     /// 戻す前の内容の控えか、読めなかったDBのファイルを移したフォルダ。DBがなかったなら `None`
     pub previous: Option<PathBuf>,
     /// 再送では、今のDBが読めないまま戻したことだけを知らせる
@@ -113,6 +119,7 @@ struct Side {
     generation: Ulid,
     progress: Progress,
     unwritten: Tightened,
+    collections: Vec<Collection>,
     /// 残っている操作。反映していない行があり得るときだけ読む
     done: Done,
 }
@@ -163,6 +170,7 @@ impl Side {
             generation: position(conn)?.generation,
             progress: Progress::read(conn)?,
             unwritten: unwritten(conn)?.unwrap_or_default(),
+            collections: crate::collection::all(conn)?,
             known,
             done,
         })
@@ -179,6 +187,13 @@ struct Weighed {
     kept: Kept,
     by: By,
     plan: Plan,
+    collections: Vec<Back>,
+}
+
+impl Weighed {
+    fn spread(&self) -> impl Iterator<Item = &Back> {
+        self.collections.iter().filter(|own| own.spread)
+    }
 }
 
 impl Store {
@@ -210,6 +225,7 @@ impl Store {
         let values = own.plan.values.iter();
         let tightened = values.filter(|(obj, to)| ledger.value(obj) != Some(&to.ours));
         Ok(Preview {
+            spread: own.spread().map(|own| own.name.clone()).collect(),
             readable: own.current.is_some(),
             lost_actors,
             tightened: tightened.map(|(obj, _)| *obj).collect(),
@@ -348,6 +364,9 @@ impl Store {
         }
         let (tightened, redacted, erased) = self.fix(&tx, op, at, own, live.as_ref())?;
 
+        let mut alone = own.plan.alone.clone();
+        alone.extend(carry(&tx, op, at, &own.collections)?);
+
         let after = match &mut after {
             Some(after) => after,
             None => after.insert(After::resume(&tx, self, op, at, own.kept.read.clone())?),
@@ -355,7 +374,7 @@ impl Store {
         // 控えに残っていた、前に書けなかった分も、ここで書く
         let noted = Later {
             tightened: own.held.unwritten.clone(),
-            alone: own.plan.alone.clone(),
+            alone,
             redacted: erased,
         };
         if !after.append(&tx, Some(op), noted, known(&tx)?.number)? {
@@ -369,6 +388,7 @@ impl Store {
             carried: own.plan.carried,
             tightened,
             redacted,
+            spread: own.spread().map(|own| own.id).collect(),
             previous,
             warnings: live
                 .is_none()
@@ -583,6 +603,18 @@ impl Store {
         });
         let (unseen, doubtful) = seen.unwrap_or_default();
         let unwritten = current.as_ref().map(|own| own.unwritten.clone());
+        let mut noted = Later::default();
+        for own in later.iter().chain(&unseen) {
+            noted.add(&own.tightened, &own.alone, []);
+        }
+        let all_noted = [noted.tightened, noted.alone].map(|own| own.into_iter());
+        let mut denied = Tightened::new();
+        for (obj, own) in all_noted.into_iter().flatten() {
+            let sum = denied.entry(obj).or_insert(Scope::OPEN);
+            *sum = sum.combine(&own);
+        }
+        let now = current.as_ref().map(|own| &*own.collections);
+        let collections = restored(&held.collections, now, &denied, unseen.is_some());
         let limits = all.iter().map(|own| own.limit);
         let limits = limits.chain(current.as_ref().map(|own| own.known.limit));
         let given = Given {
@@ -600,6 +632,7 @@ impl Store {
         };
         Ok(Weighed {
             plan: plan(&given)?,
+            collections,
             conn,
             backup,
             held,
@@ -714,6 +747,7 @@ impl Restored {
         let restored = json!({"backup": origin, "position": self.position.to_string(),
             "carried": self.carried, "tightened": self.tightened, "redacted": self.redacted,
             "previous": self.previous,
+            "spread": self.spread.iter().map(Ulid::to_string).collect::<Vec<_>>(),
             "unread": self.warnings.contains(&Warning::RestoredUnread)});
         json!({"items": [], "settings": null, "restored": restored}).to_string()
     }
@@ -750,6 +784,11 @@ impl Restored {
             tightened: all["tightened"].as_u64()?,
             redacted: all["redacted"].as_u64()?,
             previous: all["previous"].as_str().map(PathBuf::from),
+            spread: {
+                let all = all["spread"].as_array()?.iter();
+                all.map(|own| Ulid::parse(own.as_str()?))
+                    .collect::<Option<_>>()?
+            },
             warnings: all["unread"]
                 .as_bool()?
                 .then_some(Warning::RestoredUnread)

@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod actors;
 pub mod backup;
 pub mod change;
+pub mod collection;
 pub mod decision;
 pub mod entry;
 pub mod ids;

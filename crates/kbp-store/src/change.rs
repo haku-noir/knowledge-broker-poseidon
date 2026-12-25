@@ -17,7 +17,7 @@ use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::review::Left;
 use kbp_rules::scope;
-use kbp_rules::visibility::Reader;
+use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -243,7 +243,7 @@ impl Entry<'_> {
     }
 }
 
-fn write_words(tx: &Transaction, own: &NewText, op: Ulid) -> Result<(), StoreError> {
+pub(crate) fn write_words(tx: &Transaction, own: &NewText, op: Ulid) -> Result<(), StoreError> {
     write(
         tx,
         "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -488,6 +488,7 @@ impl<'a> Work<'a> {
             Change::Automation(id) => {
                 write(tx, "UPDATE meta SET automation = ?1", [id.to_string()])
             }
+            Change::Collection { own, .. } => crate::collection::save(tx, own, op),
             Change::Event(own) if own.kind == EventKind::Visibility => {
                 Err(internal("公開範囲の変化は、値を書く所だけが残す"))
             }
@@ -624,7 +625,15 @@ pub(crate) fn apply(
         item.rev = revs::rev(tx, item.obj)?.or(item.rev);
     }
     entry.write(tx, &reply)?;
-    let (_, tightened) = values.record()?;
+    let (_, mut tightened) = values.record()?;
+    for change in &outcome.changes {
+        // 取り込み元の値は、登録の行にあるので、控えの後の記録に書く分だけを足す
+        if let Change::Collection { own, denied } = change
+            && *denied != Scope::OPEN
+        {
+            tightened.insert(Obj::collection(own.id), denied.clone());
+        }
+    }
     for item in &reply.items {
         let saved = scopes::value(tx, item.obj)?.map(|own| own.ai);
         if item.ai.is_some() && item.ai != saved {

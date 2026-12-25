@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
 use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
+use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge;
@@ -136,6 +137,11 @@ impl Now<'_> {
     /// 変更案の次の版の番号
     pub fn next_proposal(&self, id: Ulid) -> Result<u64, StoreError> {
         next_number(self.tx, Counter::Version(Kind::Proposal, id))
+    }
+
+    /// 取り込み元の登録のすべて
+    pub fn collections(&self) -> Result<Vec<Collection>, StoreError> {
+        crate::collection::all(self.tx)
     }
 
     /// 操作する人が読む相手として、同じ取引の中を読む

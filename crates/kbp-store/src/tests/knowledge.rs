@@ -569,6 +569,7 @@ fn rows_are_not_replaced_through_other_unique_columns() {
     applied(adopt(&store, |_, _| Ok(relate(&mut fresh, k, None, &tie)?)));
     super::review::join(&store);
     applied(super::visible::hide(&store, k, fresh()));
+    applied(super::collection::register(&store, fresh(), "a"));
     let conn = raw(&root);
     crate::store::configure(&conn).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
@@ -639,6 +640,13 @@ fn rows_are_not_replaced_through_other_unique_columns() {
             "INSERT OR REPLACE INTO events(kind, obj, op_id)
              SELECT kind, obj, op_id FROM events WHERE kind = 'visibility'"
                 .into(),
+        ),
+        (
+            "collections(repo)",
+            format!(
+                "INSERT OR REPLACE INTO collections(id, repo, op_id)
+             SELECT {new}, repo, op_id FROM collections"
+            ),
         ),
     ]
     .into();

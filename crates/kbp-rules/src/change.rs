@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::{Actor, Answer, By, Given};
+use crate::collection::Collection;
 use crate::decision::Decision;
 use crate::entry::Handled;
 use crate::ids::{Time, Ulid};
@@ -46,6 +47,9 @@ names! {
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
+        CollectionAdd = "collection add",
+        CollectionEdit = "collection edit",
+        CollectionRemove = "collection remove",
     }
     /// 経路
     Channel {
@@ -101,6 +105,9 @@ names! {
         About = "about",
         Show = "show",
         Hide = "hide",
+        // 取り込み元。名前は `title`、場所は `place`
+        Branch = "branch",
+        Pattern = "pattern",
     }
     /// 返事に出す、対象の状態（`contracts/KBP-IO.md`）
     State {
@@ -274,6 +281,11 @@ pub enum Change {
         role: Role,
         all: Vec<Ref<Worded>>,
     },
+    /// 取り込み元の登録の、新しい行。文章は、先に [`Self::Text`] で置く。`denied` は、前の行から新しく不可になった分
+    Collection {
+        own: Box<Collection<Ulid>>,
+        denied: Scope,
+    },
 }
 
 /// 返事に出す、変わった対象（約束の `data.items`）。担当では、状態、更新番号、値はない
@@ -323,8 +335,13 @@ impl Outcome {
     }
 
     pub(crate) fn reply_actor(&mut self, id: Ulid, made: bool) {
+        self.reply_whole(Obj::actor(id), made);
+    }
+
+    /// 状態、更新番号、値のない対象
+    pub(crate) fn reply_whole(&mut self, obj: Obj, made: bool) {
         self.items.push(Item {
-            obj: Obj::actor(id),
+            obj,
             state: None,
             rev: None,
             made,
