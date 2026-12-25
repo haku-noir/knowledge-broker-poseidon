@@ -87,7 +87,11 @@ impl Repo {
 pub struct Hex(String);
 
 impl Hex {
-    fn parse(text: &str) -> Option<Self> {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
         let hex = text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         (hex && (7..=64).contains(&text.len())).then(|| Self(text.into()))
     }
@@ -290,6 +294,37 @@ impl Ref {
                 (Some(a), Some(b)) => self.is_same_version(&a, &b),
                 (a, b) => a == b,
             }
+    }
+
+    /// Gitの参照の、コミットの番号を替えたもの
+    #[must_use]
+    pub fn with_commit(&self, to: &Hex) -> Self {
+        let mut own = self.clone();
+        if let Self::Git { commit, .. } = &mut own {
+            commit.clone_from(to);
+        }
+        own
+    }
+
+    /// Gitの参照の、箇所を除いたもの。パスは残す
+    #[must_use]
+    pub fn without_spot(&self) -> Self {
+        let mut own = self.clone();
+        if let Self::Git { spot, .. } = &mut own {
+            *spot = None;
+        }
+        own
+    }
+
+    /// Gitの参照で、コミットの番号が、全体で書かれているか
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Git { commit, .. } if matches!(commit.0.len(), 40 | 64))
+    }
+
+    /// 見出しの指定
+    pub(crate) fn section(&self) -> Option<String> {
+        let own = String::from_utf8(decoded(&self.parts().2?.to_string())).ok()?;
+        own.strip_prefix("sec=").map(String::from)
     }
 
     /// 行の指定。両端を含む

@@ -11,6 +11,7 @@ use kbp_store::{ChangeError, StoreError};
 use serde_json::{Value, json};
 
 use crate::call::Call;
+use crate::documents::{self, look};
 use crate::input::{self, Fields};
 use crate::ops::page;
 use crate::ops::read::MOST;
@@ -39,21 +40,31 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
     fields.finish()?;
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
-    let mut ids = NewIds::new(request.at)?;
+    let looked = look(
+        call,
+        &store,
+        &request.given.named()?.reader,
+        &own.basis,
+        false,
+    )?;
+    let basis = own.basis.iter().map(|own| looked.full(own)).collect();
+    let own = Capture { basis, ..own };
+    let (mut ids, mut unread) = (NewIds::new(request.at)?, Vec::new());
     let done = store.change(&request, &input, |now| {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let file = ValueFile::read(&now.caller.named.reader);
-        if let Some(own) = now.view().refused_basis(&own.basis)? {
-            return Err(own.into());
-        }
-        now.use_documents(&own.basis)?;
+        unread = now.view().with(&looked).unread_basis(&own.basis)??;
+        now.use_documents(&own.basis, &looked)?;
         let mut next = || ids.next();
         entry::capture(&mut next, &request, &own, file.conversation, |own| {
             now.known(own).map_err(ChangeError::from)
         })
     })?;
     let before = |_: &Ai, _: &Ai, name: &Provider| own.own.ai.of(name) == Permit::Deny;
-    Ok(written(done, before))
+    let mut reply = written(done, before);
+    let told = documents::unread(&looked, &own.basis, &unread);
+    reply.warnings.extend(told);
+    Ok(reply)
 }
 
 fn refs(fields: &mut Fields, name: &'static str) -> Result<Vec<Ref>, Refusal> {

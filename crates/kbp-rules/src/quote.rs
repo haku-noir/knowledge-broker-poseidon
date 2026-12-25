@@ -1,9 +1,10 @@
 //! 引用と抜粋の照合（`docs/detail.md` の4章「機械検査」の4）。原本の文字は、呼ぶ側が読んで渡す。
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::knowledge::EXCERPT;
+use crate::reading::Body;
 use crate::reason::Place;
 use crate::refs::Ref;
 use crate::secrets;
@@ -52,8 +53,8 @@ impl Original {
             Self::Unread => return Match::Unread,
         };
         let text = even(text);
-        let found = match to.lines() {
-            Some(lines) => even(&own.lines(lines)).contains(&text),
+        let found = match own.place(to) {
+            Some((heading, part)) => [heading, part].iter().any(|own| even(own).contains(&text)),
             None => {
                 let mut all = own.others.iter().chain([&own.body]);
                 all.any(|own| even(own).contains(&text))
@@ -66,13 +67,13 @@ impl Original {
         }
     }
 
-    /// 行の指定があれば、その行を、抜粋の長さまで写す。鍵の形の文字列があれば写さない。切った後には鍵に見えないことが
-    /// あるので、切る前に見る
+    /// 行か見出しの指定があれば、その箇所を、抜粋の長さまで写す。見出しは除く。鍵の形の文字列があれば写さない。切った後には
+    /// 鍵に見えないことがあるので、切る前に見る
     pub(crate) fn copy(&self, to: &Ref) -> Option<String> {
         let Self::Open(own) = self else {
             return None;
         };
-        let text = own.lines(to.lines()?);
+        let (_, text) = own.place(to)?;
         let text = text.trim();
         if text.is_empty() || secrets::text(text, Place::Body).is_err() {
             return None;
@@ -83,6 +84,23 @@ impl Original {
 }
 
 impl Words {
+    /// 行か見出しの指定が示す箇所の、見出しと文。`open` で開くものと同じ。見出しがないか、二つ以上あって選べなければ、空。
+    /// 指定がなければ `None`
+    fn place(&self, to: &Ref) -> Option<(String, String)> {
+        if let Some(lines) = to.lines() {
+            return Some((String::new(), self.lines(lines)));
+        }
+        // 台帳の資料の見出しは、KBPにない中身のもの
+        to.section().filter(|_| !self.partial)?;
+        let own = to.to_string();
+        let name = own.split('#').next().unwrap_or_default();
+        let found = Body::new(name, &self.body).pick(to);
+        Some(found.map_or_else(
+            |_| Default::default(),
+            |own| (own.heading.unwrap_or_default(), own.text),
+        ))
+    }
+
     fn lines(&self, (from, to): (u64, u64)) -> String {
         let all = self.body.lines().zip(1..);
         let all = all.filter(|(_, at)| (from..=to).contains(at));

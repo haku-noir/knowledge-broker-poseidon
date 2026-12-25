@@ -122,7 +122,9 @@ fn plan(own: &mut Value, wanted: &mut Value) {
     own["changes"] = changes.into();
     // ほかの製品の記録が今も同じかは、まだ読み直せない
     for own in wanted["evidence"].as_array_mut().unwrap() {
-        own["now"] = "unknown".into();
+        if !own["ref"].as_str().unwrap().starts_with("git:") {
+            own["now"] = "unknown".into();
+        }
     }
     // 例にない項目
     for own in own["similar"].as_array_mut().unwrap() {

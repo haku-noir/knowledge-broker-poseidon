@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::call::Call;
 use crate::diff::unified;
+use crate::documents::look;
 use crate::input;
 use crate::ops::page::Hidden;
 use crate::ops::proposal::{checks, fill, similar, told, with_similar};
@@ -50,7 +51,11 @@ pub fn show(call: &Call) -> Result<Reply, Refusal> {
     };
     let (store, actors, reader) = call.opened()?;
     let file = ValueFile::read(&reader);
-    let found = store.view(&reader, |view| read(view, &actors, &file, id, version))?;
+    let refs = store.view(&reader, |view| view.git_refs(id, version))?;
+    let looked = look(call, &store, &reader, &refs, true)?;
+    let found = store.view_with(&reader, &looked, |view| {
+        read(view, &actors, &file, id, version)
+    })?;
     let own = match found {
         Found::Shown(own) => own,
         Found::Withheld => return Err(Reason::RefWithheld.into()),

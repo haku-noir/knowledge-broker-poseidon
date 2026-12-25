@@ -86,6 +86,15 @@ impl Oid {
     }
 }
 
+/// コミットの番号の指す先
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Named {
+    Commit(Oid),
+    Missing,
+    /// 短い番号が、二つ以上のコミットに当たる
+    Ambiguous,
+}
+
 /// 枝の最新のコミット
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tip {
@@ -99,6 +108,7 @@ pub enum Kind {
     File,
     Link,
     Submodule,
+    Folder,
 }
 
 /// コミットの中の、一つのファイル
@@ -223,8 +233,47 @@ impl Git {
 
     /// コミットの中の、すべてのファイル
     pub fn files(&self, commit: &Oid) -> Result<Vec<Entry>, Unread> {
-        let args = ["ls-tree", "-r", "-l", "-z", "--full-tree", &commit.0];
-        let all = self.ask(&args, None, LARGEST)?;
+        self.tree(&["ls-tree", "-r", "-l", "-z", "--full-tree", &commit.0])
+    }
+
+    /// `paths` のうち、コミットにある、普通のファイル。フォルダ、リンク、サブモジュールは返さない
+    pub fn find(&self, commit: &Oid, paths: &[&str]) -> Result<Vec<Entry>, Unread> {
+        // パスの中の `*` や `:` に、特別な意味を持たせない
+        let first = ["--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree"];
+        let mut all = Vec::new();
+        // 引数の全体には、OSの上限がある
+        for paths in paths.chunks(10) {
+            all.extend(self.tree(&[&first[..], &["--", &commit.0], paths].concat())?);
+        }
+        all.retain(|own| own.kind == Kind::File);
+        Ok(all)
+    }
+
+    /// 番号ごとの、指すコミット。返す並びは `names` と同じ
+    pub fn commits(&self, names: &[&str]) -> Result<Vec<Named>, Unread> {
+        // コミットに限って尋ねると、二つ以上に当たることが、ないのと見分けられないので、限らずにも尋ねる
+        let input = names.iter().map(|own| format!("{own}^{{commit}}\n{own}\n"));
+        let input: String = input.collect();
+        let args = ["cat-file", "--batch-check"];
+        let all = self.ask(&args, Some(input.into()), LARGEST)?;
+        let all = String::from_utf8(all).map_err(|_| Unread::Broken)?;
+        let mut lines = all.lines();
+        let read = |name: &&str| {
+            let (own, any) = lines.next().zip(lines.next()).ok_or(Unread::Broken)?;
+            let id = own.split(' ').next().and_then(Oid::parse);
+            // 番号に似た名前の枝と、タグの番号は、コミットの番号ではない
+            let id = id.filter(|own| own.0.starts_with(name));
+            Ok(match id {
+                Some(own) => Named::Commit(own),
+                None if any.ends_with(" ambiguous") => Named::Ambiguous,
+                None => Named::Missing,
+            })
+        };
+        names.iter().map(read).collect()
+    }
+
+    fn tree(&self, args: &[&str]) -> Result<Vec<Entry>, Unread> {
+        let all = self.ask(args, None, LARGEST)?;
         let read = |own: &[u8]| {
             let tab = own.iter().position(|b| *b == b'\t')?;
             let mut head = str::from_utf8(&own[..tab]).ok()?.split_ascii_whitespace();
@@ -232,6 +281,7 @@ impl Git {
                 ("120000", _) => Kind::Link,
                 (_, "commit") => Kind::Submodule,
                 (_, "blob") => Kind::File,
+                (_, "tree") => Kind::Folder,
                 _ => return None,
             };
             Some(Entry {

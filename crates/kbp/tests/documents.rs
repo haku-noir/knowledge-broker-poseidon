@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::fs;
+
 use common::example::{example, replaced, same, same_with_file};
 use common::repos::{commit, configure, file, git};
 use common::world::{self, ADMIN, AGENT, OTHER, add, plan};
@@ -104,6 +106,16 @@ fn commits_match_the_examples() {
     let author = agent(&place, AGENT, "ai:claude");
     let made = add(&author, &[], &plan("new", "例", more));
     let id = made.split(['/', '@']).nth(1).unwrap();
+    person(&place, "sync", &[], &Value::Null);
+    let mut whole = run(
+        "proposal-show.commit-evidence",
+        &[("01QAP8M9T00ZJDWYXAWA6G201J", id)],
+    );
+    // 例の `basis` の値は、同じ参照を指す `evidence` の値と食い違っている。`evidence` の方に合わせて比べる
+    let data = &mut whole["stdout"]["data"];
+    data["basis"][0]["ai"] = data["evidence"][0]["ai"].clone();
+    // 例にない検査の結果と、本文の見出し
+    same_with_file(&place.with(&[]), &whole);
     same(
         &place.with(&[]),
         &run("links.commit", &[("01QAP8M9T00ZJDWYXAWA6G201J", id)]),
@@ -170,11 +182,12 @@ fn seen_by_codex(place: &Place, made: &[String]) -> Vec<String> {
     ] {
         all.push(own.ok(op, &args, None).to_string());
     }
-    for one in made {
-        all.push(own.call("links", &[one], None).to_string());
-        if one.starts_with("kbp:proposal") {
-            all.push(own.call("proposal show", &[one], None).to_string());
-        }
+    // 一つでも送れなければ、全体を断る
+    for one in made.chunks(5) {
+        let known = own.call("open", &[&one[1], "--level", "4", "--all"], None);
+        all.push(known.to_string());
+        let one: Vec<&str> = one.iter().map(|own| &**own).collect();
+        all.push(own.call("links", &one, None).to_string());
     }
     all
 }
@@ -347,4 +360,475 @@ fn kbp_11_references_to_unsendable_documents_are_hidden() {
     // 人と、送れる相手には、そのまま返す
     let whole = author.ok("show", &[&entry], None);
     assert_eq!(whole["data"]["items"][0]["detail"]["refs"], json!(refs));
+}
+
+/// `git` の場所の設定を、ないものに替える
+fn lose_git(place: &Place) {
+    let config = place.root_of("APPDATA").join("kbp.toml");
+    let none = json!(place.path("ない/git.exe"));
+    fs::write(config, format!("git = {none}\n")).unwrap();
+}
+
+fn proof(to: &str, excerpt: Option<&str>) -> Value {
+    let mut own = json!({"ref": to, "role": "事例", "depth": "原文と照合"});
+    if let Some(text) = excerpt {
+        own["excerpt"] = text.into();
+    }
+    own
+}
+
+/// 検査の結果のうち、外れたものの記号と、確かめられなかったものの場所
+fn checked(own: &Caller, input: &Value) -> (Vec<String>, Value) {
+    let done = own.ok("proposal check", &[], Some(&input.to_string()));
+    let bad = done["data"]["checks"].as_array().unwrap().iter();
+    let bad = bad
+        .filter(|own| own["ok"] == false)
+        .map(|own| own["code"].as_str().unwrap().into());
+    (bad.collect(), done["data"]["not_checked_at"].clone())
+}
+
+/// 行と見出しで示した箇所を写し、渡された抜粋と引用を、その箇所だけと照らす。投入の本文でも同じ
+#[test]
+fn excerpts_and_quotes_are_compared_with_the_place_they_name() {
+    let place = place();
+    let body = "\u{feff}# 題\r\n\r\n一つの文。\r\n\r\n## 節\r\n\r\n節の文。\r\n\r\n### 下\r\n\r\n下の文。\r\n\r\n\
+                ## 同じ\r\n\r\n甲\r\n\r\n## 同じ\r\n\r\n乙\r\n";
+    commit(
+        &place,
+        "甲",
+        "main",
+        "refs/heads/main",
+        &[file("docs/c.md", body)],
+    );
+    register(&place, open_rules());
+    let own = agent(&place, AGENT, "ai:claude");
+    let entry = made(&capture(&own, body, &[]));
+    let git = format!("git:a@{}:docs/c.md", head(&place));
+    for of in [&git, &entry] {
+        let at = |spot: &str| format!("{of}#{spot}");
+        let quote = format!("[Quote] 「節の文。」（{}）", at("sec=節"));
+        let good = json!({"basis": [of], "body": quote, "evidence": [
+            proof(&at("sec=節"), None), proof(&at("line=3"), None), proof(&at("sec=%E5%90%8C%E3%81%98"), None),
+            proof(of, Some("下の文。")), proof(&at("sec=%E4%B8%8B"), Some("下の文。"))]});
+        let good = plan("new", "例", good);
+        assert_eq!(checked(&own, &good), (vec![], json!({})), "{of}");
+        let shown = own.ok("proposal show", &[&add(&own, &[], &good)], None);
+        let texts = shown["data"]["evidence"].as_array().unwrap().iter();
+        let texts: Vec<_> = texts
+            .map(|own| own["excerpt"].as_str().unwrap_or("-").replace('\r', ""))
+            .collect();
+        let expected = [
+            "節の文。\n\n### 下\n\n下の文。",
+            "一つの文。",
+            "-",
+            "下の文。",
+            "下の文。",
+        ];
+        assert_eq!(texts, expected);
+        let bad = [
+            ("sec=節", "一つの文。", "事例"),
+            ("sec=節", "節の 文。", "由来"),
+            ("sec=同じ", "甲", "事例"),
+            ("sec=ない", "一つの文。", "事例"),
+            ("line=1-2", "一つの文。", "事例"),
+        ];
+        let evidence = bad.map(|(spot, text, role)| {
+            let mut own = proof(&at(spot), Some(text));
+            own["role"] = role.into();
+            own
+        });
+        let body = bad.map(|(spot, text, _)| format!("[Quote] 「{text}」（{}）", at(spot)));
+        let more = json!({"basis": [of], "body": body.join("\n"), "evidence": evidence});
+        let found = checked(&own, &plan("new", "例", more));
+        assert_eq!(found.0, ["quote"; 10], "{of}");
+    }
+    let code = format!("git:a@{}:src/a.rs#sec=a", head(&place));
+    let bad = plan("new", "例", json!({"evidence": [proof(&code, None)]}));
+    assert_eq!(checked(&own, &bad).0, ["refs"]);
+}
+
+/// 番号が `7b2d87d` で始まる、二つのコミットを作る
+fn twins(place: &Place) {
+    for number in ["27800", "41401"] {
+        let who = "架空 <a@example.invalid> 1900000000 +0900";
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let body = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\n{number}\n");
+        fs::write(place.dir.join("twin"), body).unwrap();
+        let args = ["-C", "甲", "hash-object", "-w", "-t", "commit", "../twin"];
+        assert!(git(place, &args).starts_with("7b2d87d"));
+    }
+}
+
+/// コミットにないものは断る。短い番号は、全体に直して残す。中身を比べられないだけのファイルは、使える
+#[test]
+fn only_files_in_the_commit_can_be_used() {
+    let place = place();
+    let (first, large) = (head(&place), "大きい\n".repeat(300_000));
+    let files = [
+        ("120000", "docs/link.md", Some(&b"b.md"[..])),
+        ("160000", "docs/module", Some(first.as_bytes())),
+        ("100644", "docs/bytes.md", Some(&b"# \xff\n"[..])),
+        file("docs/large.md", &large),
+        file("docs/:(top)*.md", "# 記号\n\n記号の文。\n"),
+    ];
+    commit(&place, "甲", "main", "refs/heads/main", &files);
+    twins(&place);
+    git(&place, &["-C", "甲", "tag", "-a", "-m", "印", "印"]);
+    let tag = git(&place, &["-C", "甲", "rev-parse", "印"]);
+    register(&place, open_rules());
+    let (own, head) = (agent(&place, AGENT, "ai:claude"), head(&place));
+    let at = |path: &str| format!("git:a@{head}:{path}");
+    let absent = [
+        at("docs/none.md"),
+        at("docs"),
+        at("docs/link.md"),
+        at("docs/module"),
+        at("docs/B.md"),
+        at("docs/./b.md"),
+        format!("git:a@{first}:docs/large.md"),
+        format!("git:a@{}", "1".repeat(9)),
+        format!("git:a@{tag}"),
+        "git:a@7b2d87d".into(),
+    ];
+    let all = absent
+        .each_ref()
+        .map(|to| json!({"ref": to, "role": "事例", "depth": "未照合"}));
+    let input = plan("new", "例", json!({"evidence": all})).to_string();
+    let done = own.ok("proposal check", &[], Some(&input));
+    let checks = done["data"]["checks"].as_array().unwrap().iter();
+    let refs = checks
+        .filter(|own| own["code"] == "refs")
+        .map(|own| own["message"].as_str().unwrap());
+    let refs: Vec<&str> = refs.collect();
+    for (at, message) in refs.iter().enumerate() {
+        let what = if at == 9 {
+            "二つ以上のコミット"
+        } else {
+            "ファイルがない"
+        };
+        let place = format!("evidence の{}番目の ref", at + 1);
+        assert!(
+            message.contains(what) && message.contains(&place),
+            "{message}"
+        );
+    }
+    assert_eq!(refs.len(), absent.len());
+    for (at, code) in [(0, "not_found"), (9, "invalid_input")] {
+        let input = json!({"body": "a", "basis": [absent[at]]}).to_string();
+        let error = own.refused("capture", &[], Some(&input), code);
+        assert!(!error.to_string().contains("kbp-cli-"), "{error}");
+    }
+    // 中身を比べられないものは、場所を示して、使える
+    let odd = at("docs/%3A(top)%2A.md");
+    let more = json!({"basis": [at("docs/bytes.md"), at("docs/large.md")], "evidence": [
+        proof(&at("docs/bytes.md"), Some("何か")), proof(&at("docs/large.md"), Some("大きい")),
+        proof(&odd, Some("記号の文。")), proof(&format!("git:a@{}:{OPEN}", &first[..9]), None)]});
+    let input = plan("new", "例", more);
+    let places = json!({"quote": ["evidence の1番目の excerpt", "evidence の2番目の excerpt"]});
+    assert_eq!(checked(&own, &input), (vec![], places));
+    let made = add(&own, &[], &input);
+    let shown = own.ok("proposal show", &[&made], None);
+    assert_eq!(
+        shown["data"]["evidence"][3]["ref"],
+        format!("git:a@{first}:{OPEN}")
+    );
+    person(
+        &place,
+        "proposal accept",
+        &[&made, "--expect", "1"],
+        &Value::Null,
+    );
+}
+
+/// KBP-11。送れない文書は、あるかも読まない。ない文書でも、`git` を起こせなくても、返事は同じ
+#[test]
+fn kbp_11_whether_an_unsendable_document_exists_is_not_told() {
+    let place = place();
+    register(&place, rules());
+    let head = head(&place);
+    let codex = agent(&place, OTHER, "ai:codex");
+    let ask = |path: &str| {
+        let to = format!("git:a@{head}:{path}");
+        let same = |own: Value| {
+            let own = own.to_string().replace(path, "P");
+            // 投入のIDと操作IDは、呼ぶたびに新しい
+            regex::Regex::new("[0-9A-HJKMNP-TV-Z]{26}")
+                .unwrap()
+                .replace_all(&own, "U")
+                .into_owned()
+        };
+        let capture = same(capture(&codex, "a", &[&to]));
+        assert!(capture.contains("collection_unreadable"), "{capture}");
+        let short =
+            json!({"body": "a", "basis": [format!("git:a@{}:{path}", &head[..9])]}).to_string();
+        let short = codex.refused("capture", &[], Some(&short), "unavailable");
+        let input = plan("new", "例", json!({"basis": [to]}));
+        let done = codex.ok("proposal check", &[], Some(&input.to_string()));
+        assert_eq!(
+            done["data"]["not_checked_at"],
+            json!({"refs": ["basis の1番目"]})
+        );
+        let input = plan("new", "例", json!({"evidence": [proof(&to, None)]})).to_string();
+        let evidence = codex.refused("proposal add", &[], Some(&input), "withheld");
+        let quote = format!("[Quote] 「閉じた」（{to}）");
+        let input = plan("new", "例", json!({"basis": [to], "body": quote})).to_string();
+        let quote = codex.refused("proposal add", &[], Some(&input), "withheld");
+        [
+            capture,
+            same(short),
+            same(done),
+            same(evidence),
+            same(quote),
+        ]
+    };
+    let known = ask(CLOSED);
+    assert_eq!(ask("docs/secret/none.md"), known);
+    lose_git(&place);
+    assert_eq!(ask(CLOSED), known);
+    configure(&place, "");
+    // 対象の知識が挙げている文書かも、答えの違いから分からない
+    let author = agent(&place, AGENT, "ai:claude");
+    let cited = format!("git:a@{head}:{CLOSED}");
+    let first = add(&author, &[], &plan("new", "例", json!({"basis": [cited]})));
+    let accept = [&*first, "--expect", "1"];
+    let done = person(&place, "proposal accept", &accept, &Value::Null);
+    let of = done["data"]["items"][1]["ref"].as_str().unwrap().to_owned();
+    world::loosen(&place, &of);
+    let revise = |path: &str| {
+        let to = format!("git:a@{head}:{path}");
+        let input = plan(
+            "revise",
+            "例",
+            json!({"target": of, "basis": [to], "summary": "次"}),
+        );
+        checked(&codex, &input)
+    };
+    assert_eq!(revise(CLOSED), revise("docs/secret/none.md"));
+}
+
+/// 読めない間は、確かめずに保存でき、採用は待つ。直れば採用でき、その後で読めなくなるか外しても、知識は改訂できる
+fn waits(spoil: fn(&Place), mend: fn(&Place)) {
+    let place = place();
+    let own = json!({"name": "甲", "place": place.path("甲"), "ai": {"all": "allow"}, "rules": open_rules()});
+    let done = person(&place, "collection add", &[], &own);
+    let repo = done["data"]["items"][0]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (own, head) = (agent(&place, AGENT, "ai:claude"), head(&place));
+    let to = format!("git:{repo}@{head}:{OPEN}");
+    spoil(&place);
+    let done = capture(&own, "a", &[&to]);
+    assert_eq!(done["warnings"][0]["code"], "collection_unreadable");
+    let short = json!({"body": "a", "basis": [format!("git:{repo}@{}", &head[..9])]}).to_string();
+    let short = own.refused("capture", &[], Some(&short), "unavailable");
+    let quote = format!("[Quote] 「開いた目印の文。」（{to}）");
+    let more = json!({"basis": [to], "body": quote, "evidence": [proof(&to, Some("開いた目印"))]});
+    let input = plan("new", "例", more);
+    place.with(&[]).refused(
+        "proposal add",
+        &["--accept", "--as", ADMIN, "--for", "human"],
+        Some(&input.to_string()),
+        "unavailable",
+    );
+    let made = add(&own, &[], &input);
+    let shown = own.ok("proposal show", &[&made], None);
+    let places = json!({"refs": ["basis の1番目", "evidence の1番目の ref"],
+                        "quote": ["body の1行目", "evidence の1番目の excerpt"]});
+    assert_eq!(shown["data"]["not_checked_at"], places);
+    let accept = [&made, "--expect", "1", "--as", ADMIN, "--for", "human"];
+    let error = place
+        .with(&[])
+        .refused("proposal accept", &accept, None, "unavailable");
+    let text = [done, short, shown, error]
+        .map(|own| own.to_string())
+        .concat();
+    assert!(!text.contains("kbp-cli-"), "{text}");
+    mend(&place);
+    let shown = own.ok("show", &[&made], None);
+    assert_eq!(
+        shown["data"]["items"][0]["detail"]["not_checked_at"],
+        json!({})
+    );
+    let done = person(&place, "proposal accept", &accept[..3], &Value::Null);
+    let known = done["data"]["items"][1]["ref"].as_str().unwrap().to_owned();
+
+    // もう挙げている参照は、断らない。新しく足したものだけを確かめる
+    let revise = |mark: &str, basis: &[&str]| {
+        plan(
+            "revise",
+            "例",
+            json!({"target": known, "basis": basis, "body": quote, "summary": mark}),
+        )
+    };
+    let late = add(&own, &[], &revise("外す前", &[&to]));
+    spoil(&place);
+    assert_eq!(checked(&own, &revise("壊れた", &[&to])).0, [""; 0]);
+    person(&place, "collection remove", &["甲"], &Value::Null);
+    let more = format!("git:{repo}@{head}:src/a.rs");
+    let error = revise("足す", &[&to, &more]).to_string();
+    let error = own.refused("proposal add", &[], Some(&error), "not_found");
+    assert!(
+        error["message"].as_str().unwrap().contains("basis の2番目"),
+        "{error}"
+    );
+    add(&own, &[], &revise("外した", &[&to]));
+    person(
+        &place,
+        "proposal accept",
+        &[&late, "--expect", "1"],
+        &Value::Null,
+    );
+}
+
+fn renamed(place: &Place, from: &str, to: &str) {
+    fs::rename(place.dir.join(from), place.dir.join(to)).unwrap();
+}
+
+#[test]
+fn a_document_waits_while_the_folder_is_gone() {
+    waits(
+        |own| renamed(own, "甲", "乙"),
+        |own| renamed(own, "乙", "甲"),
+    );
+}
+
+#[test]
+fn a_document_waits_while_the_branch_is_gone() {
+    fn branch(own: &Place, from: &str, to: &str) {
+        git(own, &["-C", "甲", "branch", "-m", from, to]);
+    }
+    waits(
+        |own| branch(own, "main", "other"),
+        |own| branch(own, "other", "main"),
+    );
+}
+
+#[test]
+fn a_document_waits_while_git_is_gone() {
+    waits(lose_git, |own| configure(own, ""));
+}
+
+/// 同じ場所が、別のリポジトリに替わったとき
+#[test]
+fn a_document_waits_while_another_repository_is_there() {
+    waits(
+        |own| {
+            renamed(own, "甲", "乙");
+            commit(own, "甲", "main", "", &[file("docs/b.md", "別のもの\n")]);
+        },
+        |own| {
+            renamed(own, "甲", "別");
+            renamed(own, "乙", "甲");
+        },
+    );
+}
+
+/// 新しいコミットのある文書を挙げた変更案と、`old` のコミットの文書を指す根拠
+fn aged() -> (Place, String) {
+    let place = place();
+    let large = "大きい\n".repeat(300_000);
+    let first = [
+        file("docs/same.md", "同じ\n"),
+        file("docs/gone.md", "消える\n"),
+        file("docs/large.md", &large),
+    ];
+    commit(&place, "甲", "main", "refs/heads/main", &first);
+    register(&place, open_rules());
+    let old = head(&place);
+    let next = [file(OPEN, "変わった\n"), ("100644", "docs/gone.md", None)];
+    commit(&place, "甲", "main", "refs/heads/main", &next);
+    let own = agent(&place, AGENT, "ai:claude");
+    let paths = [
+        "docs/same.md",
+        OPEN,
+        "docs/gone.md",
+        "src/a.rs",
+        "docs/large.md",
+    ];
+    let refs = paths.map(|own| format!("git:a@{old}:{own}")).into_iter();
+    let refs = refs.chain([format!("git:a@{old}"), format!("git:a@{}", head(&place))]);
+    let all = refs.map(|to| json!({"ref": to, "role": "事例", "depth": "未照合"}));
+    let made = add(
+        &own,
+        &[],
+        &plan("new", "例", json!({"evidence": all.collect::<Vec<_>>()})),
+    );
+    (place, made)
+}
+
+/// 根拠ごとの、今も同じか
+fn now(place: &Place, made: &str) -> Vec<String> {
+    let shown = agent(place, AGENT, "ai:claude").ok("proposal show", &[made], None);
+    let all = shown["data"]["evidence"].as_array().unwrap().iter();
+    all.map(|own| own["now"].as_str().unwrap().into()).collect()
+}
+
+const UNKNOWN: [&str; 7] = ["unknown"; 7];
+const AGED: [&str; 7] = [
+    "same", "changed", "missing", "unknown", "unknown", "changed", "same",
+];
+
+/// 根拠が今も同じかは、索引とだけ比べ、`git` は呼ばない
+#[test]
+fn what_is_newer_is_told_from_the_index() {
+    let (place, made) = aged();
+    assert_eq!(now(&place, &made), UNKNOWN);
+    person(&place, "sync", &[], &Value::Null);
+    assert_eq!(now(&place, &made), AGED);
+    lose_git(&place);
+    assert_eq!(now(&place, &made), AGED);
+    fs::write(place.db().with_file_name("index.sqlite3"), "壊れた").unwrap();
+    assert_eq!(now(&place, &made), UNKNOWN);
+}
+
+/// 比べられるのは、今の登録の型で読んだものだけ。公開範囲だけを変えたなら、比べられる
+#[test]
+fn an_index_made_with_other_patterns_is_not_compared() {
+    let (place, made) = aged();
+    person(&place, "sync", &[], &Value::Null);
+    let same = json!([{"pattern": "**", "class": "document", "ai": codex()}]);
+    edit(&place, json!({"rules": same, "external": "public"}));
+    assert_eq!(now(&place, &made), AGED);
+    edit(
+        &place,
+        json!({"rules": [{"pattern": "docs/**", "class": "document"}]}),
+    );
+    assert_eq!(now(&place, &made), UNKNOWN);
+    person(&place, "sync", &[], &Value::Null);
+    assert_eq!(now(&place, &made), AGED);
+}
+
+/// KBP-10。`git` を読んだ後、鍵を待つ間に登録が変わっても、緩い値は残らない
+#[test]
+fn kbp_10_a_registration_changed_while_writing_is_not_missed() {
+    let place = place();
+    register(&place, open_rules());
+    let to = format!("git:a@{}:{CLOSED}", head(&place));
+    let lock = fs::File::options()
+        .write(true)
+        .open(place.db().with_file_name("lock"))
+        .unwrap();
+    for own in [open_rules(), rules()] {
+        lock.lock().unwrap();
+        let entries = std::thread::scope(|scope| {
+            let (place, to) = (&place, &to);
+            let writing = [(); 2].map(|()| {
+                scope
+                    .spawn(move || made(&capture(&agent(place, AGENT, "ai:claude"), "待つ", &[to])))
+            });
+            let change = json!({"rules": own, "external": "public"});
+            let changing = scope.spawn(move || edit(place, change));
+            // どちらが先に鍵を取っても、終わりには不可になる
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            lock.unlock().unwrap();
+            changing.join().unwrap();
+            writing.map(|own| own.join().unwrap())
+        });
+        let codex = agent(&place, OTHER, "ai:codex");
+        let shown = codex.ok("resolve", &[&entries[0], &entries[1]], None);
+        let closed = shown["data"]["items"].as_array().unwrap().iter();
+        let closed = closed.filter(|own| own["status"] == "withheld").count();
+        assert_eq!(closed, if own == rules() { 2 } else { 0 });
+    }
 }

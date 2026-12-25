@@ -9,6 +9,7 @@ use kbp_rules::decision::{
     Adoption, Around, Decision, Needed, Why, needed, value_after, value_before,
 };
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::in_git::{InGit, Sought};
 use kbp_rules::knowledge::{
     Depth, Draft, Evidence, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort,
     Support, Work,
@@ -870,8 +871,11 @@ impl View<'_> {
         }))
     }
 
-    /// KBPのものは、今の版と比べる。ほかは、読み直しがまだないので、分からない
+    /// KBPのものは、今の版と、Gitのものは、索引と比べる。ほかは、読み直しがまだないので、分からない
     pub(crate) fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
+        if to.is_git() {
+            return documents::still(self, to);
+        }
         let Some((target, id, version)) = to.object() else {
             return Ok("unknown");
         };
@@ -973,7 +977,17 @@ impl View<'_> {
             saved,
             ..Seen::default()
         };
+        let held = self.held(own)?;
         for (basis, at) in own.basis.iter().zip(1..) {
+            if basis.is_git() {
+                let place = Place::Basis(at);
+                match self.verified(basis, &held)? {
+                    Ok(true) => {}
+                    Ok(false) => seen.unread.push(place),
+                    Err(own) => seen.closed.push((place, own, None)),
+                }
+                continue;
+            }
             // 送れないものを元に挙げても、断らずに、値を厳しくする
             let closed = match self.closed(basis)? {
                 (_, None) => continue,
@@ -984,7 +998,17 @@ impl View<'_> {
         }
         for (own, at) in own.evidence.iter().zip(1..) {
             let place = Place::Part(Field::Reference, at);
-            let closed = self.unusable(&own.to)?;
+            let closed = match own.to.is_git() {
+                false => self.unusable(&own.to)?,
+                true if self.evidence(&own.to)?.is_none() && self.pointed(&own.to)?.is_some() => {
+                    Some(Reason::RefWithheld)
+                }
+                true => {
+                    let found = self.verified(&own.to, &held)?;
+                    seen.unread.extend((found == Ok(false)).then_some(place));
+                    found.err()
+                }
+            };
             seen.closed.extend(closed.map(|own| (place, own, None)));
         }
         for (place, obj) in own.current() {
@@ -1083,9 +1107,77 @@ impl View<'_> {
         Ok(seen)
     }
 
-    /// 引用と抜粋を照らす、原本の文字。WMH、ACZ、Gitを読めるようにするときは、ここに足す。別の値を持つ文章
+    /// 対象の知識の今の版が、もう挙げているGitの参照
+    fn held(&self, own: &Proposal) -> Result<Vec<Ref>, StoreError> {
+        let target = own.target.map(|own| own.id());
+        let newest = target.map(|own| Ok::<_, StoreError>((own, knowledge::newest(self.tx, own)?)));
+        let Some((id, Some(version))) = newest.transpose()? else {
+            return Ok(Vec::new());
+        };
+        let mut all = Vec::new();
+        for own in self.columns(knowledge::object(id, version)?, Role::Basis)? {
+            all.push(cited(self.tx, &own)?.map(|own| own.body));
+        }
+        let evidence = knowledge::evidence(self.tx, id)?.into_iter();
+        all.extend(evidence.map(|own| own.1));
+        all.retain(Ref::is_git);
+        // 送れないものは、挙げてあることも分からないようにする
+        let mut shown = Vec::new();
+        for own in all {
+            if !self.hides(&own)? {
+                shown.push(own);
+            }
+        }
+        Ok(shown)
+    }
+
+    /// 挙げたGitの参照を使えるか。確かめられなければ偽。送れない文書では、あるかを見ずに偽にする。答えの違いから、あるかが分かる
+    /// ため（KBP-11）。`held` にあるものは、前に確かめて使っているので、後で読めなくなっていてもよい
+    fn verified(&self, to: &Ref, held: &[Ref]) -> Result<Result<bool, Reason>, StoreError> {
+        if to.is_pinned() && held.iter().any(|own| own.same_source(to)) {
+            return Ok(Ok(true));
+        }
+        Ok(match self.closed(to)? {
+            (_, Some(reason)) => Err(reason),
+            (true, None) => InGit::default().verify(to),
+            (false, None) => self.looked.verify(to),
+        })
+    }
+
+    /// 変更案の一つの版が挙げ、引用したGitの参照。終わったものと、送れないものでは空
+    pub fn git_refs(&self, id: Ulid, version: Option<u64>) -> Result<Vec<Ref>, StoreError> {
+        let state = state(self.tx, id)?;
+        if !matches!(state, Some(State::Open | State::Returned)) {
+            return Ok(Vec::new());
+        }
+        let newest = newest(self.tx, id)?;
+        let found = self.version(Kind::Proposal, id, version, newest, |obj, _, _| {
+            Ok(self::version(self.tx, obj)?.own.git_refs())
+        })?;
+        Ok(match found {
+            Found::Shown(own) => own,
+            _ => Vec::new(),
+        })
+    }
+
+    /// 引用と抜粋を照らす、原本の文字。WMHとACZを読めるようにするときは、ここに足す。別の値を持つ文章
     /// （抜粋、補足、理由）は入れない
     fn original(&self, to: &Ref) -> Result<Original, StoreError> {
+        if to.is_git() {
+            return Ok(match self.pointed(to)? {
+                None => Original::Unread,
+                Some(own) if !self.readable(&own) => Original::Withheld,
+                Some(_) => match self.looked.of(to) {
+                    Some(Sought::Found {
+                        text: Some(body), ..
+                    }) => Original::Open(Words {
+                        body: body.clone(),
+                        ..Words::default()
+                    }),
+                    _ => Original::Unread,
+                },
+            });
+        }
         let Ref::Object {
             kind, id, version, ..
         } = to
@@ -1144,18 +1236,24 @@ impl View<'_> {
         })
     }
 
-    /// 本文の元に挙げたGitの文書のうち、使えないものの初め。送れないだけなら、断らない
-    pub fn refused_basis(&self, basis: &[Ref]) -> Result<Option<Reject>, StoreError> {
+    /// 投入の元に挙げたGitの文書の、確かめられなかった場所。使えないものがあれば、断る理由。送れないだけなら、断らない
+    pub fn unread_basis(&self, basis: &[Ref]) -> Result<Result<Vec<Place>, Reject>, StoreError> {
+        let mut unread = Vec::new();
         for (own, at) in basis.iter().zip(1..).filter(|own| own.0.is_git()) {
-            if let (_, Some(reason)) = self.closed(own)? {
-                let place = Some(Place::Basis(at));
-                return Ok(Some(Reject {
-                    place,
-                    ..reason.into()
-                }));
+            let place = Place::Basis(at);
+            match self.verified(own, &[])? {
+                Ok(true) => {}
+                Ok(false) => unread.push(place),
+                Err(reason) => {
+                    let place = Some(place);
+                    return Ok(Err(Reject {
+                        place,
+                        ..reason.into()
+                    }));
+                }
             }
         }
-        Ok(None)
+        Ok(Ok(unread))
     }
 
     fn knows(&self, obj: Obj) -> Result<Option<Reason>, StoreError> {

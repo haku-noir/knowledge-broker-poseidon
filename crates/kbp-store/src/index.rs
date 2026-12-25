@@ -12,7 +12,9 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::markdown::Document;
 use kbp_rules::search::{Found, Kinds, Part, Query};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use sha2::{Digest, Sha256};
 
 use crate::change::millis;
@@ -256,6 +258,15 @@ fn left<T>(own: Result<T, StoreError>) -> Result<T, StoreError> {
 impl Documents {
     pub fn states(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
         left(told(states(&self.0)))
+    }
+
+    /// 文書の中身の照合値。索引になければ `None`
+    pub fn blob(&self, of: Ulid, path: &str) -> Result<Option<String>, StoreError> {
+        let sql = "SELECT blob FROM documents WHERE collection = ?1 AND path = ?2";
+        let row = self
+            .0
+            .query_row(sql, [&*of.to_string(), path], |row| row.get(0));
+        left(told(row.optional()))
     }
 
     pub fn listed(&self) -> Result<Vec<Listed>, StoreError> {

@@ -1,8 +1,7 @@
 //! 変更案の全体を、実際のコマンドで開く。採否の返事との漏れの比べは `accept.rs`、値の違うものを多く作る試験は `read.rs`、
 //! 行ごとの差の細かい所は `src/diff.rs` にある。
 //!
-//! `proposal-show.withdrawn` は `review.rs` で流す。流さない約束の例：`proposal-show.commit-evidence`（Gitの値を読む、
-//! 取り込み元の登録がまだない）。
+//! `proposal-show.withdrawn` は `review.rs`、`proposal-show.commit-evidence` は `documents.rs` で流す。
 
 mod common;
 
@@ -12,6 +11,7 @@ use common::world::{
 };
 use common::{Caller, Place};
 use kbp_rules::ids::Ulid;
+use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, relate};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::{Ai, Permit};
@@ -416,7 +416,10 @@ fn partly_hidden(place: &Place, mark: &str, other: bool) -> Vec<(String, String)
     let deny = |plan: &str, at: usize| {
         let mut texts = Vec::new();
         world::adopt(place, |now, _| {
-            let own = now.adoption(Obj::parse(plan).unwrap().id())?.unwrap().saved;
+            let own = now
+                .adoption(Obj::parse(plan).unwrap().id(), &InGit::default())?
+                .unwrap()
+                .saved;
             let proof = own.evidence.iter().flat_map(|own| [own.excerpt, own.note]);
             texts.extend(proof.flatten().chain(own.cancel.iter().map(|own| own.1)));
             Ok(vec![])

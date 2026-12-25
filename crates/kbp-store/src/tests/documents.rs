@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use kbp_rules::change::{Change, Operation, Outcome};
 use kbp_rules::collection::{Class, Collection, Edit, Rule, Settings, edit};
 use kbp_rules::ids::Ulid;
+use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Impact, create};
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::Ref;
@@ -36,9 +37,9 @@ pub fn begin(store: &Store) -> Used {
     let own = request(Operation::Capture, Some(owner()));
     let refs = PATHS.map(to);
     applied(store.change(&own, &json!({}), |now| {
-        now.use_documents(&refs)?;
+        now.use_documents(&refs, &InGit::default())?;
         // もう覚えていれば、増えない
-        now.use_documents(&refs)?;
+        now.use_documents(&refs, &InGit::default())?;
         Ok::<_, ChangeError>(Outcome::default())
     }));
     let sql = "SELECT documents.own || ' ' || ifnull(body, '') FROM documents LEFT JOIN texts ON texts.id = path";
@@ -192,7 +193,7 @@ fn known(store: &Store, path: &str) -> Obj {
     write.draft.impact = Some(Impact::High);
     let mut made = None;
     applied(super::knowledge::adopt(store, |now, asked| {
-        now.use_documents(&write.basis)?;
+        now.use_documents(&write.basis, &InGit::default())?;
         let (obj, all) = create(&mut fresh, asked, &write, super::knowledge::talk())?;
         made = Some(obj);
         Ok::<Vec<Change>, ChangeError>(all)

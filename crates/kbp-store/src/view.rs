@@ -11,6 +11,7 @@ use kbp_rules::change::{State, Stricter};
 use kbp_rules::collection::Collection;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
 use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
@@ -181,6 +182,10 @@ pub struct View<'a> {
     pub(crate) reader: &'a Reader,
     /// 読んだ辞書
     pub(crate) words: OnceCell<Dictionary>,
+    /// 変更の鍵を取る前か、読む前に、Gitで調べた結果
+    pub(crate) looked: InGit,
+    /// 索引を読む所。変更の途中では読まない
+    pub(crate) store: Option<&'a Store>,
     /// 読んだ、取り込み元の登録
     collections: OnceCell<Vec<Collection>>,
 }
@@ -191,8 +196,17 @@ impl<'a> View<'a> {
             tx,
             reader,
             words: OnceCell::new(),
+            looked: InGit::default(),
+            store: None,
             collections: OnceCell::new(),
         }
+    }
+
+    /// Gitで調べた結果を付ける
+    #[must_use]
+    pub fn with(self, looked: &InGit) -> Self {
+        let looked = looked.clone();
+        Self { looked, ..self }
     }
 }
 
@@ -203,7 +217,23 @@ impl Store {
         reader: &Reader,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.read_until(self.deadline(), |tx| read(&View::new(tx, reader)))
+        self.view_with(reader, &InGit::default(), read)
+    }
+
+    /// [`Self::view`] と同じ。変更案に挙げたGitの文書は、`looked` で確かめる
+    pub fn view_with<T>(
+        &self,
+        reader: &Reader,
+        looked: &InGit,
+        read: impl FnOnce(&View) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let store = Some(self);
+            read(&View {
+                store,
+                ..View::new(tx, reader).with(looked)
+            })
+        })
     }
 }
 
@@ -577,7 +607,7 @@ impl View<'_> {
         all.iter().map(|own| self.reference(own)).collect()
     }
 
-    fn columns(&self, obj: Obj, role: Role) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn columns(&self, obj: Obj, role: Role) -> Result<Vec<String>, StoreError> {
         let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
         let mut found = self.tx.prepare_cached(sql)?;
         let rows = found.query_map([&*obj.to_string(), role.name()], |row| row.get(0))?;

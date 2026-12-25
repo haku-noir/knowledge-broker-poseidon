@@ -3,7 +3,8 @@
 
 use kbp_rules::change::{Field, NewText};
 use kbp_rules::collection::{Collection, Document, Settings};
-use kbp_rules::ids::Ulid;
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::in_git::{InGit, Sought};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::Scope;
@@ -13,7 +14,7 @@ use crate::change::{broken, id, id_or_none, millis, write, write_words};
 use crate::changes::position;
 use crate::scopes::{Reading, Reads, Values, reads};
 use crate::store::{Now, hashed_id};
-use crate::{StoreError, collection};
+use crate::{StoreError, View, collection, indexing};
 
 fn object(id: Ulid) -> Result<Obj, StoreError> {
     Obj::new(Kind::Document, id, None).ok_or_else(broken)
@@ -78,16 +79,65 @@ pub(crate) fn readings(conn: &Connection, of: Ulid) -> Result<Vec<Reading>, Stor
     Ok(read)
 }
 
+/// 使ったときに確かめた、コミットの中の文書の照合値
+fn content(conn: &Connection, own: Obj, commit: &str) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT blob FROM document_commits WHERE document = ?1 AND commit_id = ?2";
+    let mut found = conn.prepare_cached(sql)?;
+    let row = found.query_row([&*own.id().to_string(), commit], |row| row.get(0));
+    Ok(row.optional()?)
+}
+
+/// 指した文書が、索引にある今のものと同じか。`git` は呼ばない。索引を開けないか、今の登録で読んだものでなければ、分からない
+pub(crate) fn still(view: &View, to: &Ref) -> Result<&'static str, StoreError> {
+    let (Some(store), Some(own), Ref::Git { commit, .. }) = (view.store, to.document(), to) else {
+        return Ok("unknown");
+    };
+    let mut all = view.collections()?.iter();
+    let Some(of) = all.find(|one| one.active && one.repo == own.repo) else {
+        return Ok("unknown");
+    };
+    // 索引が使えなくても、根拠は示す
+    let Ok(Some(index)) = store.documents() else {
+        return Ok("unknown");
+    };
+    let state = index.states().ok().and_then(|mut own| own.remove(&of.id));
+    let Some(state) = state else {
+        return Ok("unknown");
+    };
+    let read = state
+        .commit
+        .filter(|_| state.indexing == Some(indexing(&of.settings)));
+    let Some((newest, _)) = read else {
+        return Ok("unknown");
+    };
+    let same = |own| if own { "same" } else { "changed" };
+    let Some(path) = own.path.as_deref() else {
+        return Ok(same(newest == commit.as_str()));
+    };
+    let Ok(blob) = index.blob(of.id, path) else {
+        return Ok("unknown");
+    };
+    let Some(blob) = blob else {
+        let left = state.skipped.iter().any(|own| own.0 == path);
+        let expected = of.settings.indexed(path).is_some() && !left;
+        return Ok(if expected { "missing" } else { "unknown" });
+    };
+    let known = find(view.tx, &own)?.map(|own| content(view.tx, own, commit.as_str()));
+    let known = known.transpose()?.flatten();
+    Ok(known.map_or("unknown", |own| same(own == blob)))
+}
+
 impl Now<'_> {
-    /// 登録してある取り込み元の文書を、この操作で使うものとして覚える。もう覚えていれば、何もしない。
-    /// 使えるかは、見ない。断る操作では、一緒に取り消される
+    /// 登録してある取り込み元の文書を、この操作で使うものとして覚える。もう覚えていれば、何もしない。確かめられたファイルなら、
+    /// コミットごとの中身の照合値も覚える。使えるかは、見ない。断る操作では、一緒に取り消される
     pub fn use_documents<'a>(
         &self,
         refs: impl IntoIterator<Item = &'a Ref>,
+        looked: &InGit,
     ) -> Result<(), StoreError> {
         let mut registered = None;
-        for own in refs.into_iter().filter(|own| own.is_git()) {
-            let Some(own) = own.document() else {
+        for to in refs.into_iter().filter(|own| own.is_git()) {
+            let Some(own) = to.document() else {
                 continue;
             };
             let all = match &registered {
@@ -98,6 +148,20 @@ impl Now<'_> {
             if let (Some(of), None) = (found, find(self.tx, &own)?) {
                 put(self.tx, &own, of, (self.op, self.at))?;
             }
+            if let Some(Sought::Found { commit, blob, .. }) = looked.of(to)
+                && let (Some(obj), Some(blob)) = (find(self.tx, &own)?, blob)
+                && content(self.tx, obj, commit.as_str())?.is_none()
+            {
+                let sql = "INSERT INTO document_commits(document, commit_id, blob, op_id)
+                           VALUES (?1, ?2, ?3, ?4)";
+                let row = (
+                    obj.id().to_string(),
+                    commit.as_str(),
+                    blob,
+                    self.op.to_string(),
+                );
+                write(self.tx, sql, row)?;
+            }
         }
         Ok(())
     }
@@ -107,7 +171,7 @@ fn put(
     tx: &Transaction,
     own: &Document,
     of: &Collection,
-    (op, at): (Ulid, kbp_rules::ids::Time),
+    (op, at): (Ulid, Time),
 ) -> Result<(), StoreError> {
     // パスからは決めない。消した後に、照合値から言い当てられないようにするため
     let sql = "SELECT count(*) FROM documents";

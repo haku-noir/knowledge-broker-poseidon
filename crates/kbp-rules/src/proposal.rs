@@ -9,6 +9,7 @@ use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Source, State};
 use crate::decision::Decision;
 use crate::ids::Ulid;
+use crate::in_git::InGit;
 use crate::knowledge::{
     self, Draft, Evidence, Excerpt, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check,
     first, secret, sources, text, too_many, worded,
@@ -115,6 +116,8 @@ pub struct Seen {
     pub originals: BTreeMap<String, Original>,
     /// 変更案と、対象の今の版の、対象の語と、足す語、外す語。鍵は、書かれたままの語
     pub words: BTreeMap<String, Looked>,
+    /// まだ確かめられない、Gitの文書を挙げた場所
+    pub unread: Vec<Place>,
     /// もう出してある変更案か
     pub saved: bool,
     /// 照合例を試した結果。まだ試せないか、採用のように、当てた後で試すなら `None`
@@ -179,6 +182,8 @@ pub struct Examined {
     pub skipped: Vec<Check>,
     /// 照らせなかった、引用と抜粋の場所
     pub unread: Vec<Place>,
+    /// 確かめられなかった参照の場所
+    pub unread_refs: Vec<Place>,
     /// 断る理由にはならないが、外れている、対象の知識の照合例
     pub still: Vec<Fallen>,
     /// 通ったことからも、辞書にあると分かる結び付きの、参照と値。すべて可のものは入れない
@@ -289,6 +294,16 @@ pub fn likeness(own: (&[String], &str), other: (&[String], &str)) -> Option<(usi
 }
 
 impl Proposal {
+    /// 挙げたGitの参照の、短いコミットの番号を、分かれば全体に直したもの。本文は変えない
+    #[must_use]
+    pub fn with_commits(mut self, looked: &InGit) -> Self {
+        let evidence = self.evidence.iter_mut().map(|own| &mut own.to);
+        for own in self.basis.iter_mut().chain(evidence) {
+            *own = looked.full(own);
+        }
+        self
+    }
+
     /// 変更案の文章。別の値を持つもの（抜粋、補足、取り消す理由）は入れない
     pub fn texts(&self) -> Vec<(Place, &str)> {
         let mut all = self.draft.texts();
@@ -374,6 +389,13 @@ impl Proposal {
         quotes.map(|own| own.to).chain(excerpts.cloned()).collect()
     }
 
+    /// 挙げたか引用した、Gitの参照
+    pub fn git_refs(&self) -> Vec<Ref> {
+        let cited = self.cited().map(|own| own.1.clone());
+        let all = cited.chain(self.quoted());
+        all.filter(Ref::is_git).collect()
+    }
+
     /// 今の版でなければならない知識と、場所
     pub fn current(&self) -> impl Iterator<Item = (Place, Obj)> {
         let target = self.target.map(|own| (Place::Named("target"), own));
@@ -438,6 +460,7 @@ impl Proposal {
         let tried = seen.tried.as_ref();
         let tried = tried.filter(|_| failed.iter().all(|own| own.0 != Check::Secret));
         let skipped = [
+            (Check::Refs, !seen.unread.is_empty()),
             (Check::Base, unseen),
             (Check::Cycle, unseen),
             (Check::Quote, !unread.is_empty()),
@@ -455,6 +478,7 @@ impl Proposal {
             failed,
             skipped: skipped.map(|own| own.0).collect(),
             unread,
+            unread_refs: seen.unread.clone(),
             still: tried.map(|own| own.still.clone()).unwrap_or_default(),
         }
     }

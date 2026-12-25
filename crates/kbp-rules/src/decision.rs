@@ -514,6 +514,11 @@ pub fn accept<E: From<Reject>>(
     if let Some(own) = failed {
         return Err(read.refuse(own).into());
     }
+    if let Some(place) = read.seen.unread.first().copied() {
+        let own = Reject::from(Reason::DocumentUnread);
+        let place = Some(place);
+        return Err(Reject { place, ..own }.into());
+    }
 
     let (reason, mut changes) = told(ids, request, Field::Note, note, conversation)?;
     let mut items = Vec::from([item(of, to)]);

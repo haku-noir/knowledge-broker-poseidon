@@ -95,16 +95,35 @@ fn a_quote_must_be_in_the_place_as_it_is() {
         ("#%6Cine=4", "四 行目", Same),
         ("#line=3", "四", Unlike),
         ("#line=9-9999999999", "四", Unlike),
-        ("#sec=どこか", "二行目", Same),
+        ("#sec=どこか", "二行目", Unlike),
     ];
     for (spot, text, expected) in cases {
         let to = to(&format!("{ENTRY}{spot}"));
+        assert_eq!(own.matches(&to, text), expected, "{spot} {text}");
+    }
+    // 見出しの指定では、下の見出しの節までを探す。選べない見出しでは、どこにも合わない
+    let own = open(
+        "# 一\n甲\n## 二\n乙\n### 三\n丙\n## 二、続き\n丁\n# 同じ\n# 同じ\n戊",
+        &["題の文"],
+        false,
+    );
+    for (spot, text, expected) in [
+        ("二", "乙 ### 三 丙", Same),
+        ("%E4%BA%8C", "丙", Same),
+        ("二", "丁", Unlike),
+        ("二", "二", Same),
+        ("二", "題の文", Unlike),
+        ("同じ", "戊", Unlike),
+    ] {
+        let to = to(&format!("{ENTRY}#sec={spot}"));
         assert_eq!(own.matches(&to, text), expected, "{spot} {text}");
     }
     // 論文の中身は、台帳にはない
     let ledger = open("", &["題の文"], true);
     assert_eq!(ledger.matches(&to(ENTRY), "題の文"), Same);
     assert_eq!(ledger.matches(&to(ENTRY), "論文の中身"), Unread);
+    let chapter = to(&format!("{ENTRY}#sec=2"));
+    assert_eq!(ledger.matches(&chapter, "題の文"), Same);
 }
 
 /// 照合と写しを、1文字ずつ比べる単純な判定と比べる

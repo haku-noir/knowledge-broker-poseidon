@@ -13,6 +13,7 @@ use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreErro
 use serde_json::{Value, json};
 
 use crate::call::Call;
+use crate::documents::look;
 use crate::input;
 use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
@@ -169,7 +170,22 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let (store, actors, reader) = call.opened()?;
     let whole = whole.then_some(&actors);
     let file = ValueFile::read(&reader);
-    let mut answers = store.view(&reader, |view| {
+    // 変更案の全体では、挙げた文書を確かめた結果も返す
+    let proposals = refs.iter().filter_map(|own| match own {
+        Ref::Object {
+            kind: Target::KbpProposal,
+            id,
+            version,
+            ..
+        } if whole.is_some() => Some((*id, *version)),
+        _ => None,
+    });
+    let cited = store.view(&reader, |view| {
+        let all = proposals.map(|own| view.git_refs(own.0, own.1));
+        all.collect::<Result<Vec<_>, _>>()
+    })?;
+    let looked = look(call, &store, &reader, &cited.concat(), true)?;
+    let mut answers = store.view_with(&reader, &looked, |view| {
         let all = given.iter().zip(&refs);
         let all = all.map(|(given, own)| answer(view, given, own, whole, &file));
         all.collect::<Result<Vec<_>, _>>()

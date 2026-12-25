@@ -102,7 +102,7 @@ pub fn first_rules() -> Vec<Rule> {
 }
 
 /// 名前が、索引に入れるMarkdownのものか
-fn is_markdown(path: &str) -> bool {
+pub fn is_markdown(path: &str) -> bool {
     let end = path.rsplit_once('.').map(|own| own.1);
     end.is_some_and(|own| {
         ["md", "markdown"]

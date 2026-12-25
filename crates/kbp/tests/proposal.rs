@@ -292,12 +292,12 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     own["reason"] = json!("");
     // 根拠でも、値を読めない相手のものは、同じに断る
     let mut far = finding();
-    for to in [
-        "wmh:report/01QAP30VM0NM418HTA2QJPQM4A",
-        "git:1111aaaa@2222bbbb:a.md",
+    for (to, code) in [
+        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", "unsupported"),
+        ("git:1111aaaa@2222bbbb:a.md", "not_found"),
     ] {
         far["evidence"] = json!([{"ref": to, "role": "case", "depth": "unchecked"}]);
-        assert_eq!(ask(&far), ("refs".into(), json!("unsupported")), "{to}");
+        assert_eq!(ask(&far), ("refs".into(), json!(code)), "{to}");
     }
     // 送れないものだけを先に出し、残りは検査の順に並べる
     own["basis"] = json!([both]);

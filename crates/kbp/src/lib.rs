@@ -6,6 +6,7 @@ mod args;
 mod call;
 mod child;
 mod diff;
+mod documents;
 pub mod git;
 mod input;
 mod ops;

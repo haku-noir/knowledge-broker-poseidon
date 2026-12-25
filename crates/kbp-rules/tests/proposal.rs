@@ -187,6 +187,7 @@ fn seen() -> Seen {
         originals: BTreeMap::new(),
         words: BTreeMap::new(),
         saved: false,
+        unread: Vec::new(),
         tried: Some(Tried::default()),
     };
     // 使われている対象の語と、その同義語「旧」、修正を拾う語「直す」

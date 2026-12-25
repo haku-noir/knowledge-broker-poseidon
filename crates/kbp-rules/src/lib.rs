@@ -13,6 +13,7 @@ pub mod collection;
 pub mod decision;
 pub mod entry;
 pub mod ids;
+pub mod in_git;
 pub mod knowledge;
 pub mod mark;
 pub mod markdown;

@@ -233,6 +233,15 @@ reasons! {
     NotCollected,
     /// コミットか、その中のファイルがない
     NoDocument,
+    /// 短いコミットの番号を、全体の番号に直せない
+    ShortCommit,
+    AmbiguousCommit,
+    /// 採用する変更案に、まだ確かめられない文書がある
+    DocumentUnread,
+    /// Markdownでないファイルを、見出しで指した
+    NotMarkdown,
+    /// 登録した場所が、別のリポジトリになっている
+    RepositoryReplaced,
     OpMismatch,
     Resync,
     /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
@@ -688,6 +697,31 @@ impl Reason {
                 NotFound,
                 None,
                 "そのコミットか、その中のファイルがない。フォルダ、リンク、サブモジュールは指せない",
+            ),
+            Self::ShortCommit => (
+                Unavailable,
+                None,
+                "短いコミットの番号を、全体の番号に直せなかった。全体の番号で渡す",
+            ),
+            Self::AmbiguousCommit => (
+                InvalidInput,
+                None,
+                "短いコミットの番号が、二つ以上のコミットに当たる。全体の番号で渡す",
+            ),
+            Self::DocumentUnread => (
+                Unavailable,
+                None,
+                "挙げたGitの文書を、まだ確かめられない。取り込み元を読めるようにしてから、送り直す",
+            ),
+            Self::NotMarkdown => (
+                InvalidInput,
+                None,
+                "見出し（#sec=）で指せるのは、Markdownのファイルだけ。行（#line=）で指す",
+            ),
+            Self::RepositoryReplaced => (
+                Unavailable,
+                None,
+                "取り込み元の場所が、登録したものと別のリポジトリになっている",
             ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),

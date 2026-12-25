@@ -20,6 +20,7 @@ use kbp_store::{ChangeError, Done, Found, Now, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::{Call, claim, read_input};
+use crate::documents::look;
 use crate::input::{self, Fields};
 use crate::ops::page::{self, Hidden};
 use crate::ops::source::homes;
@@ -255,7 +256,9 @@ fn home_path(own: &Proposal) -> Option<Value> {
 pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let (_, own) = given(call)?;
     let (store, _, reader) = call.opened()?;
-    let seen = store.view(&reader, |view| view.seen(&own, true))?;
+    let in_git = look(call, &store, &reader, &own.git_refs(), true)?;
+    let own = own.with_commits(&in_git);
+    let seen = store.view_with(&reader, &in_git, |view| view.seen(&own, true))?;
     let examined = own.examined(call.args.has("secret_checked"), &seen);
     let mut reply = Reply {
         warnings: home_path(&own).into_iter().collect(),
@@ -274,6 +277,7 @@ pub fn checks(own: Option<&Examined>) -> Value {
         failed,
         skipped,
         unread,
+        unread_refs,
         still,
         ..
     }) = own
@@ -310,9 +314,11 @@ pub fn checks(own: Option<&Examined>) -> Value {
         }
     }
     let mut places = Map::new();
-    if !unread.is_empty() {
-        let unread: Vec<_> = unread.iter().map(ToString::to_string).collect();
-        places.insert(Check::Quote.name().into(), unread.into());
+    for (check, all) in [(Check::Refs, unread_refs), (Check::Quote, unread)] {
+        if !all.is_empty() {
+            let all: Vec<_> = all.iter().map(ToString::to_string).collect();
+            places.insert(check.name().into(), all.into());
+        }
     }
     json!({"checks": checks, "not_checked": not_checked, "not_checked_at": places})
 }
@@ -676,10 +682,13 @@ fn save(
 ) -> Result<Reply, Refusal> {
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
+    let reader = request.given.named()?.reader;
+    let in_git = look(call, &store, &reader, &own.git_refs(), true)?;
+    let own = &own.clone().with_commits(&in_git);
     let mut ids = NewIds::new(request.at)?;
     let (mut near, mut tied) = (None, Vec::new());
     let done = store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
-        let view = now.view();
+        let view = now.view().with(&in_git);
         near = Some((similar(&view, own, &[])?, now.caller.named.reader.clone()));
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
@@ -687,7 +696,7 @@ fn save(
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
         let seen = view.seen(own, !accept)?;
-        now.use_documents(own.cited().map(|own| own.1))?;
+        now.use_documents(own.cited().map(|own| own.1), &in_git)?;
         tied = own.examined(true, &seen).told;
         let (caller, ids) = (&now.caller, &mut || ids.next());
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
@@ -697,7 +706,7 @@ fn save(
             return Ok(made);
         };
         let of = saved.obj;
-        let read = now.adopting(state, saved)?;
+        let read = now.adopting(state, saved, &in_git)?;
         let next = next_version(now, own)?;
         let actors = &now.actors;
         let done = decision::accept_new(ids, &request, actors, caller, made, &read, next, known);
@@ -823,6 +832,12 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
     let itself = |own: &Claim| claim(&request.given).is_some_and(|by| known.is_itself(by, own));
     let decided = decided.filter(|own| !itself(own));
     let checked = call.now_of(decided.as_ref(), whose, request.at, &known)?;
+    let named = request.given.named()?.reader;
+    let refs = match to {
+        State::Accepted => store.view(&named, |view| view.git_refs(id, Some(seen)))?,
+        _ => Vec::new(),
+    };
+    let in_git = look(call, &store, &named, &refs, true)?;
     let (mut ids, mut reader) = (NewIds::new(request.at)?, None);
     let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
         reader = Some(now.caller.named.reader.clone());
@@ -846,7 +861,8 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
                 decision::turn_down(ids, request, actors, caller, &last, expect, to, words, talk);
             return Ok(then(done?));
         }
-        let read = now.adoption(id)?;
+        now.use_documents(&refs, &in_git)?;
+        let read = now.adoption(id, &in_git)?;
         let own = read.as_ref().map(|own| &own.saved.own);
         let next = own.map(|own| next_version(now, own)).transpose()?.flatten();
         let (read, asked) = (read.as_ref(), (id, seen, expect));

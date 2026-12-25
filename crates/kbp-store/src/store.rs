@@ -13,6 +13,7 @@ use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge;
 use kbp_rules::mark::Marked;
 use kbp_rules::material::Current;
@@ -123,8 +124,8 @@ impl Now<'_> {
     }
 
     /// 採用を決めるときに読むもの。変更案がなければ `None`
-    pub fn adoption(&self, id: Ulid) -> Result<Option<Adoption>, StoreError> {
-        crate::proposal::adoption(&self.view(), id)
+    pub fn adoption(&self, id: Ulid, looked: &InGit) -> Result<Option<Adoption>, StoreError> {
+        crate::proposal::adoption(&self.view().with(looked), id)
     }
 
     /// [`Self::adoption`] と同じ。変更案は、同じ操作でこれから保存するもの
@@ -132,8 +133,9 @@ impl Now<'_> {
         &self,
         now: proposal::Current,
         saved: proposal::Version,
+        looked: &InGit,
     ) -> Result<Adoption, StoreError> {
-        crate::proposal::adopting(&self.view(), now, saved)
+        crate::proposal::adopting(&self.view().with(looked), now, saved)
     }
 
     /// 変更案の次の版の番号
