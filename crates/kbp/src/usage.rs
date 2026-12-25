@@ -212,6 +212,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "backup" => ("控えの番号", "戻す控え"),
         "accept_loss" => ("", "当て直せないものが元に戻ることを、承知する"),
         "collection" => ("取り込み元の名前", ""),
+        "rebuild" => ("", "変わっていないものも含めて、全部を読み直す"),
         "branch" => ("枝", "読む枝。登録で省くと main"),
         "repo_id" => (
             "ID",

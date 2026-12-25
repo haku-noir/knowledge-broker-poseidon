@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use kbp_rules::collection::Skipped;
 use kbp_rules::ids::Time;
 use kbp_store::Settings;
 
@@ -70,20 +71,6 @@ impl From<Stopped> for Unread {
     }
 }
 
-/// 文書を入れない訳
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Skipped {
-    Link,
-    Submodule,
-    /// 名前がUTF-8でない
-    BadName,
-    TooLarge,
-    /// 中身がUTF-8でない
-    NotText,
-    /// 一部だけの複製などで、手元にない
-    Missing,
-}
-
 /// Gitの番号の全体。小文字の16進で、SHA-1なら40文字、SHA-256なら64文字
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Oid(String);
@@ -137,7 +124,7 @@ impl Entry {
     }
 
     /// 中身を読まなくても分かる、入れない訳
-    fn skipped(&self) -> Option<Skipped> {
+    pub fn skipped(&self) -> Option<Skipped> {
         match (self.kind, self.path(), self.size) {
             (Kind::Link, ..) => Some(Skipped::Link),
             (Kind::Submodule, ..) => Some(Skipped::Submodule),
@@ -205,13 +192,18 @@ impl Git {
         read().ok_or(Unread::Broken)
     }
 
-    /// リポジトリID。`commit` からさかのぼって着く、ただ一つの初めのコミット
-    pub fn repository(&self, commit: &Oid) -> Result<Oid, Unread> {
+    /// `commit` からさかのぼって着く、親のないコミット。浅い複製では、その切れ目
+    pub fn roots(&self, commit: &Oid) -> Result<Vec<Oid>, Unread> {
         let args = ["rev-list", "--max-parents=0", &commit.0];
         let all = self.ask(&args, None, LARGEST)?;
         let all = String::from_utf8(all).map_err(|_| Unread::Broken)?;
-        let roots: Option<Vec<_>> = all.lines().map(Oid::parse).collect();
-        let roots = roots.ok_or(Unread::Broken)?;
+        let roots: Option<_> = all.lines().map(Oid::parse).collect();
+        roots.ok_or(Unread::Broken)
+    }
+
+    /// リポジトリID。`commit` からさかのぼって着く、ただ一つの初めのコミット
+    pub fn repository(&self, commit: &Oid) -> Result<Oid, Unread> {
+        let roots = self.roots(commit)?;
         // 浅い複製の切れ目は、親がないように見える。コミットに書かれた親で見分ける
         for own in self.objects(&roots, LARGEST)? {
             let text = own.ok_or(Unread::Broken)?;

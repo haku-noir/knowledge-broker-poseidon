@@ -12,6 +12,7 @@ mod proposal;
 mod read;
 mod review;
 mod source;
+mod sync;
 mod visibility;
 mod written;
 
@@ -425,6 +426,16 @@ pub const OPERATIONS: &[Operation] = &[
         name: "collection list",
         about: "取り込み元を並べる。場所、公開範囲、型は、人が --for human で見るときだけ示す",
         run: Run::Read(collection::list),
+        ..PLAIN
+    },
+    Operation {
+        name: "sync",
+        about: "取り込み元の文書を読み直し、索引を今のコミットに合わせる。省くと、全部の取り込み元",
+        run: Run::Read(sync::sync),
+        flags: &["rebuild"],
+        target: Some(collection::NAMED),
+        many: true,
+        optional: true,
         ..PLAIN
     },
 ];

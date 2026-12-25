@@ -26,7 +26,7 @@ mod tests {
     use super::*;
     use crate::ops;
 
-    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当、台帳、投入の片付け、根拠、照合例、見直しの印、変更案を書く操作は、KBPだけが持つ
+    /// 約束の操作は、扱えるか、まだ扱えないかの、ちょうど一方にある。担当、台帳、投入の片付け、根拠、照合例、見直しの印、取り込み元、変更案を書く操作は、KBPだけが持つ
     #[test]
     fn every_operation_is_listed_once() {
         let all = include_str!("../../../contracts/kbp-io/ops.json");
@@ -37,7 +37,7 @@ mod tests {
         let ours = ours.filter(|name| {
             let write = "template list check add revise withdraw".split(' ');
             let write = write.map(|own| format!("proposal {own}"));
-            let ours = "actor ,entry ,source ,evidence ,example ,mark ,collection ".split(',');
+            let ours = "actor ,entry ,source ,evidence ,example ,mark ,collection ,sync".split(',');
             let mut ours = ours.map(String::from).chain(write);
             !ours.any(|own| name.starts_with(&own))
         });

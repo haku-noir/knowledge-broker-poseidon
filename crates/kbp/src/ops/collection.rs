@@ -1,5 +1,6 @@
 //! 取り込み元の登録、変更、取り外し、一覧。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use crate::call::Call;
 use crate::git::{Git, Unread};
 use crate::input::{self, Fields};
+use crate::ops::sync;
 use crate::place::places;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, ai_json, warnings};
@@ -26,7 +28,7 @@ pub const NAMED: &str = "collection";
 /// 省いたときの枝
 const BRANCH: &str = "main";
 /// リポジトリを一つ調べる時間の上限
-const WAIT: Duration = Duration::from_secs(300);
+pub const WAIT: Duration = Duration::from_secs(300);
 
 impl From<Unread> for Reason {
     fn from(own: Unread) -> Self {
@@ -135,9 +137,28 @@ pub fn remove(call: &Call) -> Result<Reply, Refusal> {
 pub fn list(call: &Call) -> Result<Reply, Refusal> {
     let (store, _, reader) = call.opened()?;
     let all = store.collections()?;
+    let (indexed, warnings) = match store.indexed() {
+        Ok(own) => (own, Vec::new()),
+        // 登録は、索引が使えなくても示す
+        Err(error) => {
+            let message = format!("{error}。最後に読めたコミットを示せない");
+            let told = json!({"code": "index_unavailable", "message": message, "next": ["sync"]});
+            (BTreeMap::new(), vec![told])
+        }
+    };
     let all = all.iter().filter(|own| own.active);
-    let all: Vec<_> = all.map(|own| shown(own, &reader)).collect();
-    Ok(Reply::new(json!({"items": all})))
+    let all = all.map(|own| {
+        let mut out = shown(own, &reader);
+        let more = sync::state(indexed.get(&own.id));
+        out.as_object_mut()
+            .into_iter()
+            .for_each(|own| own.extend(more.clone()));
+        out
+    });
+    Ok(Reply {
+        warnings,
+        ..Reply::new(json!({"items": all.collect::<Vec<_>>()}))
+    })
 }
 
 fn named(call: &Call) -> Result<&str, Refusal> {
