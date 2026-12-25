@@ -293,7 +293,7 @@ impl View<'_> {
     }
 
     /// 参照の指す先の値。範囲の中に、値を知らないものが一つでもあれば `None`。まだ使っていないGitの文書でも、登録してあれば分かる
-    pub(crate) fn pointed(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
+    pub fn pointed(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
         if let Some(own) = to.document() {
             return Ok(documents::scope(self.collections()?, &own));
         }

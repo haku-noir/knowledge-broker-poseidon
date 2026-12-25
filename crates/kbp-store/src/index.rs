@@ -269,6 +269,21 @@ impl Documents {
         left(told(row.optional()))
     }
 
+    /// 一つの文書。索引になければ `None`
+    pub fn file(&self, of: Ulid, path: &str) -> Result<Option<Listed>, StoreError> {
+        let sql = "SELECT id, title, summary FROM documents WHERE collection = ?1 AND path = ?2";
+        let row = self.0.query_row(sql, [&*of.to_string(), path], |row| {
+            Ok(Listed {
+                id: row.get(0)?,
+                collection: of,
+                path: path.into(),
+                title: row.get(1)?,
+                summary: row.get(2)?,
+            })
+        });
+        left(told(row.optional()))
+    }
+
     pub fn listed(&self) -> Result<Vec<Listed>, StoreError> {
         left(told((|| {
             let sql = "SELECT id, collection, path, title, summary FROM documents ORDER BY id";

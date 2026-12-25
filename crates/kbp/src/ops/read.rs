@@ -1,4 +1,4 @@
-//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識、変更案。
+//! 参照を開く（`resolve`、`show`）、逆に引く（`links`）。今あるのは、投入、資料、知識、変更案、取り込み元の文書。
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,7 @@ use kbp_rules::knowledge::Relation;
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
-use kbp_rules::visibility::Ai;
+use kbp_rules::visibility::{Ai, Scope};
 use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
@@ -17,6 +17,8 @@ use crate::documents::look;
 use crate::input;
 use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
+use crate::ops::search::short;
+use crate::reading::{self, Closed, Paper, Papers};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, actor, ai_json, by_ref};
 use crate::stamp::rfc3339;
@@ -86,6 +88,7 @@ fn answer(
     own: &Ref,
     whole: Option<&Actors>,
     file: &ValueFile,
+    papers: &Papers,
 ) -> Result<Answer, StoreError> {
     let closed = |status, note: &str| {
         let note = (!note.is_empty()).then(|| note.into());
@@ -153,10 +156,21 @@ fn answer(
             })
         }
         own if own.is_foreign() => closed("foreign", ""),
-        own if own.is_git() => closed(
-            "unavailable",
-            "取り込み元の登録を、この版では扱えないので、確かめられない",
-        ),
+        // 読んだ後に、登録が変わっていることもある
+        own if own.is_git() && view.hides(own)? => closed("withheld", ""),
+        own if own.is_git() => match papers.of(own) {
+            Some(Ok(found)) => {
+                let value = view.pointed(own)?;
+                let value = value.as_ref().unwrap_or(&found.value);
+                let open = paper(given, own, found, value, whole);
+                Ok(Answer::Open(Box::new(open)))
+            }
+            Some(Err(Closed::Withheld)) => closed("withheld", ""),
+            Some(Err(Closed::Unregistered)) => closed("not_found", reading::UNREGISTERED),
+            Some(Err(Closed::Ambiguous)) => closed("not_found", Reason::AmbiguousCommit.message()),
+            Some(Err(Closed::Unread(why))) => closed("unavailable", why),
+            Some(Err(Closed::Missing)) | None => closed("not_found", ""),
+        },
         own if own.is_old() => closed(
             "unavailable",
             "旧い参照の対応表を、この版では扱えないので、確かめられない",
@@ -185,9 +199,13 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
         all.collect::<Result<Vec<_>, _>>()
     })?;
     let looked = look(call, &store, &reader, &cited.concat(), true)?;
+    let asked = refs.iter().filter(|own| own.is_git());
+    let asked: Vec<_> = asked.map(|own| (own.clone(), true)).collect();
+    // 今も読めるかを示すので、索引だけでは答えない
+    let papers = reading::read(call, &store, &reader, &asked, true)?;
     let mut answers = store.view_with(&reader, &looked, |view| {
         let all = given.iter().zip(&refs);
-        let all = all.map(|(given, own)| answer(view, given, own, whole, &file));
+        let all = all.map(|(given, own)| answer(view, given, own, whole, &file, &papers));
         all.collect::<Result<Vec<_>, _>>()
     })?;
     let mut warnings = Vec::new();
@@ -370,6 +388,40 @@ pub fn writer(by: By, actors: &Actors) -> String {
     match by {
         By::Name(id) => actor(actors, id),
         by => by_ref(by, None),
+    }
+}
+
+/// 取り込み元の文書か、コミットの全体。`updated_at` は、索引が最後に読んだコミットの日時
+/// `value` は、今の登録で決まる値
+fn paper(given: &str, to: &Ref, found: &Paper, value: &Scope, whole: Option<&Actors>) -> Open {
+    let commit = Ref::parse(&found.name);
+    let told = match commit {
+        Some(Ref::Git { commit, .. }) => to.with_commit(&commit).to_string(),
+        _ => given.into(),
+    };
+    let summary = Some(&found.summary).filter(|own| !own.is_empty());
+    let mut item = json!({
+        "ref": given, "status": "ok", "title": short(&found.title), "summary": summary,
+        "state": "available", "version": null, "current_version": null,
+        "changed": found.newer.is_some(), "rev": null, "replaced_by": null,
+        "updated_at": rfc3339(found.at), "ai": ai_json(&value.ai),
+        "external": value.external.name(),
+    });
+    match &found.newer {
+        None => {}
+        Some(Some(newer)) => item["note"] = format!("今の版は {newer}").into(),
+        Some(None) => item["note"] = "今の枝にはない".into(),
+    }
+    if whole.is_some() {
+        // 本文は大きいことがあるので、`open` で段ごとに返す
+        let class = found.class.map(|own| own.name());
+        item["detail"] = json!({"collection": found.collection, "class": class});
+    }
+    Open {
+        ai: value.ai.clone(),
+        told,
+        item,
+        plan: None,
     }
 }
 

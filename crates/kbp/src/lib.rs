@@ -13,6 +13,7 @@ mod ops;
 mod peer;
 mod place;
 mod proposal_file;
+mod reading;
 mod refusal;
 mod reply;
 mod stamp;

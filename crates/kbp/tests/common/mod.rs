@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "読み込む側ごとに、使うものが違う")]
 
 pub mod example;
+pub mod opening;
 pub mod repos;
 pub mod shape;
 pub mod world;

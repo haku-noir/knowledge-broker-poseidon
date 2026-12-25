@@ -277,7 +277,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "open",
-        about: "知識と台帳の資料を、段ごとに開く。1 見出し、2 要点と目次、3 節、4 根拠、5 原本。省くと2。節は、目次の参照（#sec= か #line=）をそのまま渡す",
+        about: "知識、台帳の資料、取り込み元の文書を、段ごとに開く。1 見出し、2 要点と目次、3 節、4 根拠、5 原本。省くと2。節は、目次の参照（#sec= か #line=）をそのまま渡す",
         run: Run::Read(open::open),
         texts: &["level", "after"],
         flags: &["all", "show_restricted"],
@@ -365,7 +365,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "show",
-        about: "参照の、中身の全体を返す",
+        about: "参照の、中身の全体を返す。取り込み元の文書の本文は、open で開く",
         run: Run::Read(read::show),
         target: Some(read::REFS),
         many: true,

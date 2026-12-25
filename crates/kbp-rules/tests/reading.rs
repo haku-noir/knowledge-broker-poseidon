@@ -2,6 +2,7 @@
 
 use kbp_rules::reading::{Body, Cut, Miss, end};
 use kbp_rules::refs::Ref;
+use kbp_rules::search::Part;
 use proptest::prelude::*;
 
 const NAME: &str = "kbp:knowledge/01QAP30VM0NM418HTA2QJPQM4A@1";
@@ -62,6 +63,8 @@ fn a_single_section_needs_no_choice() {
     assert_eq!(pick("一\n\n二\n", ""), some("line=1-3", "一\n\n二\n"));
     assert_eq!(pick("\n# 甲\n文\n", ""), some("sec=%E7%94%B2", "文"));
     assert_eq!(pick("", ""), some("", ""));
+    // 設定の部分は、節の文ではない
+    assert_eq!(pick("---\ntitle: 甲\n---\n ", ""), some("", ""));
     // 長くて参照に書けない見出しは、行で指す
     let long = format!("# {}\n文\n", "長".repeat(300));
     assert_eq!(pick(&long, ""), some("line=1-2", &long));
@@ -111,6 +114,26 @@ fn texts() -> impl Strategy<Value = String> {
 }
 
 proptest! {
+    /// 索引にある節から作っても、足りるなら、元の文から作ったものと同じになる。足りないのは、設定の部分が要るときだけ
+    #[test]
+    fn the_indexed_sections_open_like_the_text(text in texts(), front: bool, spots in "(sec=[甲乙a %#]{1,2}|line=[1-9](-[1-9])?|)") {
+        let text = if front { format!("---\ntitle: 甲\n---\n{text}") } else { text };
+        let (body, indexed) = (Body::new(NAME, &*text), Body::from_parts(NAME, Part::all(&text)));
+        prop_assert_eq!(body.toc(), indexed.toc());
+        let spots = spots.replace('%', "%25");
+        let to = at(&spots);
+        if indexed.lacks(&to, false) {
+            prop_assert!(front || text.starts_with("---") || Part::all(&text).is_empty());
+        } else {
+            prop_assert_eq!(body.pick(&to), indexed.pick(&to));
+        }
+        if !indexed.lacks(&to, true) {
+            let whole = body.whole().text;
+            let whole = whole.strip_prefix('\u{feff}').unwrap_or(&whole);
+            prop_assert_eq!(whole, indexed.whole().text);
+        }
+    }
+
     /// 目次と前後で示した所は、その参照で、同じ文が開く
     #[test]
     fn every_place_shown_opens_the_same(text in texts()) {

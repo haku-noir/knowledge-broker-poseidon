@@ -1,5 +1,6 @@
 //! 節の選び方と、続きの切り方（`docs/detail.md` の6章「開くものと範囲」「続き」）。
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -97,13 +98,29 @@ pub(crate) fn cut(parts: &[Part], at: usize, alone: bool, longest: usize) -> Cut
     }
 }
 
+/// 参照の `#` の後の、行の指定
+fn lines(given: &str) -> Result<(u64, u64), Miss> {
+    let own = String::from_utf8(decoded(given)).map_err(|_| Miss::Form)?;
+    let own = own.strip_prefix("line=").ok_or(Miss::Form)?;
+    let number = |own: &str| {
+        let plain = !own.is_empty() && own.bytes().all(|own| own.is_ascii_digit());
+        plain.then(|| own.parse::<u64>().ok())?
+    };
+    let (from, to) = own.split_once('-').unwrap_or((own, own));
+    let own = number(from).zip(number(to));
+    own.filter(|(from, to)| *from > 0 && from <= to)
+        .ok_or(Miss::Form)
+}
+
 fn spot((from, to): (u64, u64)) -> String {
     format!("line={from}-{to}")
 }
 
 /// 開く文書か、知識の本文
 pub struct Body<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
+    /// `text` の初めの行の番号
+    first: u64,
     parts: Vec<Part>,
     /// 同じ文字の見出しの数
     names: BTreeMap<String, usize>,
@@ -113,14 +130,35 @@ pub struct Body<'a> {
 
 impl<'a> Body<'a> {
     /// `name` は、箇所を除いた参照
-    pub fn new(name: &str, text: &'a str) -> Self {
-        let parts = Part::all(text);
+    pub fn new(name: &str, text: impl Into<Cow<'a, str>>) -> Self {
+        let text = text.into();
+        Self::made(name, 1, Part::all(&text), text)
+    }
+
+    /// 索引にある節から。設定の部分は持たない
+    pub fn from_parts(name: &str, parts: Vec<Part>) -> Self {
+        let text: String = parts.iter().map(|own| &*own.text).collect();
+        // 節がなければ、何行あるかも分からない
+        let first = parts.first().map_or(u64::MAX, |own| own.lines.0);
+        Self::made(name, first, parts, text.into())
+    }
+
+    /// `to` の箇所か、`whole` なら全体を返すのに、設定の部分が足りないか
+    pub fn lacks(&self, to: &Ref, whole: bool) -> bool {
+        let to = to.to_string();
+        let lines = to.split_once('#').and_then(|own| lines(own.1).ok());
+        self.first > 1 && (whole || lines.is_some_and(|own| own.0 < self.first))
+            || self.parts.is_empty() && self.first > 1
+    }
+
+    fn made(name: &str, first: u64, parts: Vec<Part>, text: Cow<'a, str>) -> Self {
         let mut names = BTreeMap::new();
         for (_, own) in parts.iter().filter_map(|own| own.heading.as_ref()) {
             *names.entry(own.clone()).or_default() += 1;
         }
         Self {
             text,
+            first,
             parts,
             names,
             longest: LONGEST.saturating_sub(name.len() + 1),
@@ -147,7 +185,7 @@ impl<'a> Body<'a> {
             heading: None,
             spot: String::new(),
             lines: (0, u64::MAX),
-            text: self.text.into(),
+            text: self.text.to_string(),
         }
     }
 
@@ -158,12 +196,16 @@ impl<'a> Body<'a> {
             let mut all = self.filled();
             return match (all.next(), all.next()) {
                 (Some(at), None) => Ok(self.at(at)),
-                (None, _) => Ok(self.whole()),
+                // 設定の部分は、節の文ではない
+                (None, _) => Ok(Cut {
+                    text: String::new(),
+                    ..self.whole()
+                }),
                 _ => Err(Miss::Unchosen),
             };
         };
-        let given = String::from_utf8(decoded(given)).map_err(|_| Miss::Form)?;
-        match given.split_once('=') {
+        let own = String::from_utf8(decoded(given)).map_err(|_| Miss::Form)?;
+        match own.split_once('=') {
             Some(("sec", name)) if !name.is_empty() => {
                 let same = |at: &usize| {
                     let own = self.parts[*at].heading.as_ref();
@@ -176,27 +218,17 @@ impl<'a> Body<'a> {
                     _ => Err(Miss::Same(all.into_iter().map(|own| own.spot).collect())),
                 }
             }
-            Some(("line", lines)) => self.lines(lines),
-            _ => Err(Miss::Form),
+            _ => self.lines(lines(given)?),
         }
     }
 
-    fn lines(&self, given: &str) -> Result<Cut, Miss> {
-        let number = |own: &str| {
-            let plain = !own.is_empty() && own.bytes().all(|own| own.is_ascii_digit());
-            plain.then(|| own.parse::<u64>().ok())?
-        };
-        let (from, to) = given.split_once('-').unwrap_or((given, given));
-        let (from, to) = number(from).zip(number(to)).ok_or(Miss::Form)?;
-        if from == 0 || from > to {
-            return Err(Miss::Form);
-        }
-        let text = self.text.strip_prefix('\u{feff}').unwrap_or(self.text);
-        let last = text.split_inclusive('\n').count() as u64;
+    fn lines(&self, (from, to): (u64, u64)) -> Result<Cut, Miss> {
+        let text = self.text.strip_prefix('\u{feff}').unwrap_or(&self.text);
+        let last = self.first - 1 + text.split_inclusive('\n').count() as u64;
         if to > last {
             return Err(Miss::NoLine(last));
         }
-        let all = text.split_inclusive('\n').zip(1..);
+        let all = text.split_inclusive('\n').zip(self.first..);
         let all = all.filter(|(_, at)| (from..=to).contains(at));
         Ok(Cut {
             heading: None,

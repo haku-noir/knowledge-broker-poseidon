@@ -125,7 +125,7 @@ fn read(
                 // 初めのBOMは、行にも引用にも入れない
                 let body = body
                     .as_ref()
-                    .map(|own| own.trim_start_matches('\u{feff}').into());
+                    .map(|own| own.strip_prefix('\u{feff}').unwrap_or(own).into());
                 all[at] = found(id, Some(own.id.as_str().into()), body)?;
             }
         }

@@ -1,6 +1,6 @@
-//! 段階ごとに開く（`open`）。節の選び方と続きの切り方の一つずつは、`kbp-rules` の試験で確かめる。
+//! 知識と資料を、段階ごとに開く（`open`）。取り込み元の文書は `open_documents.rs` で確かめる。節の選び方と続きの切り方の一つずつは、`kbp-rules` の試験で確かめる。
 //!
-//! 流さない例：`level5-git`、`frozen` は取り込み元の文書、`level5-wmh`、`wmh-copy` はWMHの写し、`old-ref`、`old-ref-no-talk` は
+//! 流さない例：`frozen` は凍結したリポジトリ、`level5-wmh`、`wmh-copy` はWMHの写し、`old-ref`、`old-ref-no-talk` は
 //! 旧い参照の対応表が、まだないため。
 
 mod common;
@@ -8,6 +8,7 @@ mod common;
 use std::fs;
 
 use common::example::{ai_file, draft_of, example, replaced, same, same_with_file, write_ai_file};
+use common::opening::{all, at, follow, names, read, size, text};
 use common::world::{self, ADMIN, AGENT, OTHER, draft, knows, prove, supersede, write};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Draft, Proof};
@@ -60,110 +61,6 @@ fn source(place: &Place, more: Value) -> String {
     own.as_object_mut().unwrap().extend(more);
     let made = agent(place, "ai:claude").ok("source add", &[], Some(&own.to_string()));
     made["data"]["items"][0]["ref"].as_str().unwrap().into()
-}
-
-fn text(own: &Value) -> &str {
-    own.as_str().unwrap()
-}
-
-fn all(own: &Value) -> &Vec<Value> {
-    own.as_array().unwrap()
-}
-
-/// 段と参照を指して開く
-fn at(own: &Caller, to: &str, level: u64, more: &[&str]) -> Value {
-    let level = level.to_string();
-    own.ok("open", &[&[to, "--level", &level], more].concat(), None)
-}
-
-fn names(own: &Value) -> Vec<&str> {
-    all(&own["data"]["parts"])
-        .iter()
-        .map(|own| text(&own["name"]))
-        .collect()
-}
-
-/// 続きを最後まで読み、名前ごとにつないだものと、初めの返事
-fn read(own: &Caller, to: &str, level: u64) -> (Vec<Value>, Value) {
-    let first = at(own, to, level, &["--show-restricted"]);
-    let mut parts = all(&first["data"]["parts"]).clone();
-    let mut after = first["more"]["next"].clone();
-    let paged = after.is_string();
-    for part in &parts {
-        let limit =
-            level == 2 || size(std::slice::from_ref(part), level) <= 16 * 1024 || level == 4;
-        assert!(limit, "{to}");
-    }
-    while let Some(place) = after.as_str() {
-        let got = at(own, to, level, &["--show-restricted", "--after", place]);
-        let [part] = &all(&got["data"]["parts"])[..] else {
-            panic!("続きに、節のほかがある: {got}");
-        };
-        let old = parts.iter_mut().find(|own| own["name"] == part["name"]);
-        let old = old.unwrap();
-        match part.get("text") {
-            Some(own) => old["text"] = (text(&old["text"]).to_owned() + text(own)).into(),
-            None => {
-                let more = all(&part["items"]).clone();
-                old["items"].as_array_mut().unwrap().extend(more);
-            }
-        }
-        after = got["more"]["next"].clone();
-    }
-    for own in &mut parts {
-        let bytes = match own.get("text") {
-            Some(own) => text(own).len(),
-            None => own["items"].to_string().len(),
-        };
-        assert!(paged || own["bytes"] == bytes, "{own}");
-        own["bytes"] = bytes.into();
-    }
-    if paged {
-        let whole = at(own, to, level, &["--all", "--show-restricted"]);
-        assert_eq!(
-            (&whole["more"]["next"], &whole["data"]["parts"][0]["bytes"]),
-            (&Value::Null, &parts[0]["bytes"])
-        );
-        let same = |own: &Value| {
-            parts
-                .iter()
-                .all(|part| all(&own["data"]["parts"]).contains(part))
-        };
-        assert!(same(&whole), "{to} {level}");
-    }
-    (parts, first)
-}
-
-/// `next` の `bytes` と比べる大きさ
-fn size(parts: &[Value], level: u64) -> usize {
-    match level {
-        2 => json!(parts).to_string().len(),
-        4 => parts[0]["items"].to_string().len(),
-        _ => parts.iter().map(|own| text(&own["text"]).len()).sum(),
-    }
-}
-
-/// `next` のすべてを、たどれるだけ開き、大きさを比べて、開いた参照と段を返す
-fn follow(own: &Caller, all_of: &[&str]) -> Vec<(String, u64)> {
-    let mut seen = Vec::new();
-    let mut left: Vec<_> = all_of.iter().map(|to| at(own, to, 1, &[])).collect();
-    while let Some(got) = left.pop() {
-        for next in all(&got["data"]["next"]) {
-            let key = (
-                text(&next["ref"]).to_owned(),
-                next["level"].as_u64().unwrap(),
-            );
-            if let Some(bytes) = next["bytes"].as_u64()
-                && !seen.contains(&key)
-            {
-                let (parts, first) = read(own, &key.0, key.1);
-                assert_eq!(size(&parts, key.1), bytes as usize, "{key:?}");
-                left.push(first);
-                seen.push(key);
-            }
-        }
-    }
-    seen
 }
 
 /// `now` は、WMHの記録を読む所ができるまで `unknown` になり、その分だけ、大きさが増える
@@ -547,7 +444,7 @@ fn plain(own: &str) -> String {
     own.trim_end().into()
 }
 
-/// KBP-11。`all` なら、codex に送れない根拠、知識、置き換え先を足す
+/// KBP-11。`all` なら、codex に送れない根拠、知識、置き換え先を足す。反例は、まだ足していない
 fn hidden_world(all: bool) -> (Place, [String; 3]) {
     let place = place();
     let paper = source(&place, json!({"toc": [{"heading": "章", "place": "3頁"}]}));
@@ -738,7 +635,9 @@ fn what_cannot_be_opened_is_refused() {
             "unsupported",
             json!([]),
         ),
-        ("git:1111aaaa@2222bbbb:目印.md", "unsupported", json!([])),
+        ("git:1111aaaa@2222bbbb:目印.md", "not_found", json!([])),
+        ("git:1111aaaa@2222bbbb", "invalid_input", json!([])),
+        ("git:目印@2222bbbb:a.md", "invalid_input", json!([])),
         ("w-0123456789abcdef", "unsupported", json!([])),
         ("new:kind/目印", "invalid_input", json!([])),
         (&format!("{k}#"), "invalid_input", json!([])),

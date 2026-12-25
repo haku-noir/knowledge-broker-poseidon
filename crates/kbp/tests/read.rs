@@ -97,8 +97,8 @@ fn each_reference_gets_its_own_answer() {
         ("kbp:entry/01QAP30VM0NM418HTA2QJPQM4A", "not_found"),
         (THREAD, "foreign"),
         ("wmh:new/1", "foreign"),
-        ("git:1111aaaa@2222bbbb:a.md", "unavailable"),
-        ("git:名前@2222bbbb", "unavailable"),
+        ("git:1111aaaa@2222bbbb:a.md", "not_found"),
+        ("git:名前@2222bbbb", "not_found"),
         ("wp:goal/g-1", "unavailable"),
         ("x-0123456789abcdef", "unavailable"),
         ("kbp:source/01QAP30VM0NM418HTA2QJPQM4A@1", "not_found"),
@@ -119,7 +119,9 @@ fn each_reference_gets_its_own_answer() {
             .collect();
         assert_eq!(items, expected);
         for item in got["data"]["items"].as_array().unwrap() {
-            assert_eq!(item["status"] == "unavailable", item["note"].is_string());
+            let noted = item["status"] == "unavailable"
+                || item["ref"].as_str().unwrap().starts_with("git:");
+            assert_eq!(noted, item["note"].is_string());
             assert_eq!(
                 item["status"] == "ok" && op == "show",
                 item["detail"].is_object()

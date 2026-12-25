@@ -502,14 +502,18 @@ impl Looking<'_> {
     }
 }
 
-/// 文書と資料に共通の、見出し
-fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summary: &str) -> Value {
-    let title = match title.char_indices().nth(TITLE - 1) {
+/// 上限より長い題は、切ったことが分かるようにする
+pub fn short(title: &str) -> String {
+    match title.char_indices().nth(TITLE - 1) {
         Some((at, _)) if title.chars().count() > TITLE => format!("{}…", &title[..at]),
         _ => title.into(),
-    };
+    }
+}
+
+/// 文書と資料に共通の、見出し
+fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summary: &str) -> Value {
     json!({
-        "ref": name, "class": class, "title": title,
+        "ref": name, "class": class, "title": short(title),
         "summary": (!summary.is_empty()).then_some(summary), "state": "available",
         "collection": null, "updated_at": rfc3339(at), "frozen": false, "branch": null,
         "other_versions": 0, "ai": ai_json(&value.ai), "external": value.external.name(),
@@ -517,10 +521,20 @@ fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summa
 }
 
 fn document(own: &Row, found: &Document) -> Value {
-    let (title, summary) = (&found.own.title, &found.own.summary);
     let of = (&*own.name, &own.value, own.at);
-    let mut item = head(of, found.class.name(), title, summary);
-    item["collection"] = found.of.settings.name.clone().into();
+    let place = (&*found.of.settings.name, found.class);
+    in_collection(of, place, &found.own.title, &found.own.summary)
+}
+
+/// 取り込み元の文書の見出し。`of` は、参照、値、読んだコミットの日時
+pub fn in_collection(
+    of: (&str, &Scope, Time),
+    (collection, class): (&str, Class),
+    title: &str,
+    summary: &str,
+) -> Value {
+    let mut item = head(of, class.name(), title, summary);
+    item["collection"] = collection.into();
     item
 }
 
