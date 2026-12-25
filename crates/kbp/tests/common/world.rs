@@ -312,6 +312,19 @@ pub fn add(own: &Caller, args: &[&str], input: &Value) -> String {
     made["data"]["items"][0]["ref"].as_str().unwrap().into()
 }
 
+/// 同義語を、知識と一緒に辞書に入れ、知識だけを廃止する
+pub fn teach(place: &Place, topic: &str, words: &[&str]) {
+    let (own, args) = (
+        place.with(&[]),
+        ["--accept", "--as", ADMIN, "--for", "human"],
+    );
+    let more = json!({"topics": [topic], "words": [{"topic": topic, "add": words}]});
+    let input = plan("new", "同義語", more).to_string();
+    let made = own.ok("proposal add", &args, Some(&input));
+    let target = &made["data"]["items"][1]["ref"];
+    add(&own, &args, &plan("retire", "", json!({"target": target})));
+}
+
 /// [`plan`] の変更案を出す
 pub fn propose(own: &Caller, action: &str, mark: &str, more: Value) -> String {
     add(own, &[], &plan(action, mark, more))

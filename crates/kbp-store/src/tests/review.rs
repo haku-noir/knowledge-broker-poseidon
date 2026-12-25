@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::change::{applied, fresh, owner, request};
 use super::knowledge::{evidence, made, prove, talk, write};
-use super::proposal::{decide, draft_of, propose, stopped_anywhere, whole};
+use super::proposal::{added, decide, draft_of, propose, stopped_anywhere, whole};
 use super::scopes::{deny, dice, loosen, now, obj, reread, rows, rows_of, tighten};
 use super::*;
 use crate::{ChangeError, Done, Found, Reply};
@@ -101,7 +101,12 @@ fn parts(store: &Store) -> Parts {
                  (SELECT body FROM texts WHERE id = excerpt), (SELECT body FROM texts WHERE id = note))
                  FROM evidence WHERE cancelled IS NULL
                UNION ALL SELECT knowledge || '|r ' || kind || ' ' || other || '|' || version || first
-                 FROM relations JOIN root USING (id) WHERE removed IS NULL";
+                 FROM relations JOIN root USING (id) WHERE removed IS NULL
+               UNION ALL SELECT knowledge || '|w ' || concat_ws(' ', w.proposal, w.version, w.n) || '|' || t.body
+                 FROM topic_words AS w JOIN decisions AS d USING (op_id)
+                 JOIN proposal_texts AS p
+                   ON (p.id, p.version, p.field, p.n) = (w.proposal, w.version, 'synonym', w.n)
+                 JOIN texts AS t ON t.id = p.body WHERE removed IS NULL";
     // 何度も呼ぶので、一度だけ開く
     let read = store.view(&Reader::Human, |view| {
         let split = |own: String| {
@@ -148,7 +153,7 @@ struct Past {
     undone: bool,
 }
 
-/// 変えた所だけを、採用の前に戻した姿。作った知識は消えないので、置き換えの関係を外して、廃止にする
+/// 変えた所だけを、採用の前に戻した姿。作った知識は消えないので、置き換えの関係と同義語を外して、廃止にする
 fn reversed(now: &Parts, own: &Past) -> Parts {
     let mut all = now.clone();
     for (key, [before, _]) in &own.moves {
@@ -156,7 +161,10 @@ fn reversed(now: &Parts, own: &Past) -> Parts {
         match before {
             Some(before) => drop(all.insert(key.clone(), before.clone())),
             None if made && key.1 == "state" => drop(all.insert(key.clone(), "retired".into())),
-            None if made && !key.1.starts_with("r supersedes") => {}
+            None if made
+                && !["r supersedes", "w "]
+                    .iter()
+                    .any(|own| key.1.starts_with(own)) => {}
             None => drop(all.remove(key)),
         }
     }
@@ -248,6 +256,15 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
     let target = target.filter(|_| action != Action::New);
     let mut own = draft_of(&mark, target, &basis, &proofs);
     own.action = action;
+    if [Action::New, Action::Revise].contains(&action) {
+        // 同じ同義語を、いくつもの採用が足す。まれに、ほかの語と重なって断られる
+        let topic = roll(2);
+        let of = if roll(12) == 0 { 1 - topic } else { topic };
+        let words = [0, 1, 2].map(|own| format!("別名{of}-{own}"));
+        let words: Vec<&str> = words.iter().map(|own| &**own).collect();
+        own.draft.topics = vec![format!("共通{topic}")];
+        own.words = added(&own.draft.topics[0], &words[roll(3) as usize..]);
+    }
     match action {
         Action::New => {
             let old = current.into_iter().filter(|_| roll(3) == 0).take(2);
@@ -479,6 +496,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         super::mark::check(&store, &why);
         super::visible::check(&reader, &why);
     }
+    super::restore::check_words(&store, "取り消す前");
     let mut open: Vec<_> = (0..all.len())
         .filter(|at| all[*at].record.is_some())
         .collect();
@@ -493,6 +511,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         // 代理だけを重ねたものは、新しい方から取り消せば、すべて戻る
         assert!(done || !(pure && round == 0), "{why}");
         *undone.entry(action).or_default() += u32::from(done);
+        super::restore::check_words(&store, &why);
         super::restore::check_entries(&store, &why);
         super::mark::check(&store, &why);
         super::visible::check(&reader, &why);
@@ -797,7 +816,7 @@ fn kbp_4_a_cancellation_stopped_midway_is_saved_once() {
         &base,
         ("review", own),
         cancel,
-        "3 1 1 3returned 1 2 3",
+        "3 1 1 3returned 1 2 3 0",
     );
     assert!(last > 30);
 }

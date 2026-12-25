@@ -125,7 +125,7 @@ fn kbp_4_hiding_stopped_midway_is_saved_once() {
     join(&store);
     let entry = applied(super::entry::put_on(&store, &[])).items[0].obj;
     made(&store, &write("元", deny(&[]), &[entry]));
-    let last = stopped_anywhere(&dir, &base, ("hide", entry), hide, "1 0 0 1open 0 0 2");
+    let last = stopped_anywhere(&dir, &base, ("hide", entry), hide, "1 0 0 1open 0 0 2 0");
     assert!(last > 15);
 }
 
@@ -142,7 +142,7 @@ fn kbp_4_an_adoption_that_asks_stopped_midway_is_saved_once() {
     applied(set(&store, entry, &deny(&["codex"]), true, fresh()));
     let new = draft_of("次", Some(k), &[entry], &[]);
     let plan = applied(propose(&store, &new, None)).items[0].obj;
-    let expected = "2 1 0 2accepted,1open 0 1 3";
+    let expected = "2 1 0 2accepted,1open 0 1 3 0";
     let last = stopped_anywhere(&dir, &base, ("record", plan), record_at, expected);
     assert!(last > 25);
 }
@@ -158,7 +158,7 @@ fn kbp_4_a_cancellation_that_asks_stopped_midway_is_saved_once() {
     let plan = applied(propose(&store, &retiring(k), None)).items[0].obj;
     applied(record_at(&store, plan, fresh()));
     applied(hide(&store, k, fresh()));
-    let expected = "1 1 0 4returned,1open 0 2";
+    let expected = "1 1 0 4returned,1open 0 2 0";
     let last = stopped_anywhere(&dir, &base, ("review", plan), cancel, expected);
     assert!(last > 10);
 }
@@ -181,11 +181,11 @@ fn kbp_4_an_answered_question_stopped_midway_is_settled_once() {
         assert!(last > 15);
     };
     let revise = draft_of("次", Some(k), &[], &[]);
-    run("settle-revise", revise, "2 1 0 2open,2accepted 0 2");
+    run("settle-revise", revise, "2 1 0 2open,2accepted 0 2 0");
     run(
         "settle-retire",
         retiring(k),
-        "1 2 0 2withdrawn,2accepted 0 2",
+        "1 2 0 2withdrawn,2accepted 0 2 0",
     );
 }
 

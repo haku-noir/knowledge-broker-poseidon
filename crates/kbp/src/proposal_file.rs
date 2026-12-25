@@ -4,6 +4,7 @@
 use kbp_rules::matching::KINDS;
 use serde_json::{Map, Value, json};
 
+use crate::input;
 use crate::refusal::Refusal;
 
 /// 見出しの部分に書ける項目。書き出すときも、この並び
@@ -23,9 +24,10 @@ const SINGLES: [&str; 13] = [
     "external",
 ];
 /// 同じく、並びで書くもの
-const LISTS: [&str; 11] = [
+const LISTS: [&str; 12] = [
     "works",
     "topics",
+    "words",
     "cues",
     "basis",
     "replaces",
@@ -142,6 +144,13 @@ fn parse(text: &str) -> Result<Map<String, Value>, Bad> {
             return Err((line, "知らない項目"));
         }
         let (mut items, mut first) = (Vec::new(), None);
+        let rows = name == "words";
+        if rows && !["", "[]"].contains(&value) {
+            return Err((
+                line,
+                "`- {\"topic\": \"語\", \"add\": [\"同義語\"]}` を、1語に1行で書く",
+            ));
+        }
         if !value.is_empty() {
             items = list(value).map_err(|own| (line, own))?;
             items = split(name, items).ok_or((line, "`|` で区切った項目が足りないか、多い"))?;
@@ -154,6 +163,12 @@ fn parse(text: &str) -> Result<Map<String, Value>, Bad> {
                     return Err((line, "並びの字下げが、途中で変わっている。入れ子は書けない"));
                 }
                 let own = own[depth + 2..].trim();
+                if rows {
+                    let bad = "`{\"topic\": \"語\", \"add\": [\"同義語\"]}` の形ではない";
+                    let own = input::json(own).filter(Value::is_object);
+                    items.push(own.ok_or((line, bad))?);
+                    continue;
+                }
                 let own = single(own).map_err(|own| (line, own))?;
                 let own = split(name, vec![own.into()]);
                 items.extend(own.ok_or((line, "`|` で区切った項目が足りないか、多い"))?);
@@ -386,6 +401,13 @@ mod tests {
             (file("cues:\n  - 一\n- 二", ""), 4, "字下げ"),
             (file("evidence:\n  - \"wp:a | 由来\"", ""), 3, "`|`"),
             (file("relations: [前提]", ""), 2, "`|`"),
+            (file("words: [\"撮った日\"]", ""), 2, "1行で"),
+            (file("words:\n- 撮った日", ""), 3, "`{\"topic\""),
+            (
+                file("words:\n- {\"topic\": \"a\", \"topic\": \"b\"}", ""),
+                3,
+                "`{\"topic\"",
+            ),
             (file(title, "文\n## 本文"), 4, "見出しの前"),
             (file(title, "## 例外\n続き"), 5, "`- `"),
             (file(title, "## 本分\n文"), 4, "知らない見出し"),
@@ -469,13 +491,16 @@ mod tests {
     fn the_same_content_is_read_whatever_the_line_ends() {
         let own = file(
             "title: \"a: \\\"b\\\" | c\"\nabout: a: b # c\n\ntopics: [ a b , \"c, ]\" ]\ncues: []\n\
-             basis:\n- wp:a#sec=| b\nremove_relations:\nevidence: [\"wp:a|由来|未照合|x | \\ny\"]",
+             basis:\n- wp:a#sec=| b\nremove_relations:\nevidence: [\"wp:a|由来|未照合|x | \\ny\"]\n\
+             words:\n  - {\"topic\": \"a b\", \"add\": [\"-, ]\", \"撮った日\"]}",
             "\n## 本文\n\n  字下げ\n\n## 例外\n- 本文のうち\n\n\n",
         );
         let read = parse(&own).unwrap();
         assert_eq!(read["title"], "a: \"b\" | c");
         assert_eq!(read["about"], "a: b # c");
         assert_eq!(read["topics"], json!(["a b", "c, ]"]));
+        let added = json!([{"topic": "a b", "add": ["-, ]", "撮った日"]}]);
+        assert_eq!(read["words"], added);
         assert_eq!(read["cues"], read["remove_relations"]);
         assert_eq!(read["basis"], json!(["wp:a#sec=| b"]));
         assert_eq!(read["evidence"][0]["excerpt"], "x | \ny");

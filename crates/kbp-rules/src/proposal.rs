@@ -13,10 +13,11 @@ use crate::knowledge::{
     self, Draft, Evidence, Excerpt, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check,
     first, secret, sources, text, too_many, worded,
 };
+use crate::matching::Tied;
 use crate::names::names;
 use crate::objects::{Kind, Obj};
 use crate::quote::{Match, Original, Quote, quotes};
-use crate::reason::{Place, Reason, Reject};
+use crate::reason::{Overlap, Place, Reason, Reject};
 use crate::refs::{Ref, Role};
 use crate::scope::{Loosening, Wanted};
 use crate::secrets;
@@ -65,11 +66,19 @@ pub struct Proposal {
     pub cancel: Vec<(Ulid, String)>,
     pub relations: Vec<(Relation, Obj)>,
     pub remove: Vec<Ulid>,
+    pub words: Vec<Added>,
     /// 照合例。出るべき作業と、出るべきでない作業
     pub show: Vec<String>,
     pub hide: Vec<String>,
     /// `scope` だけにある
     pub scope: Loosening,
+}
+
+/// 変更案の `topics` にある語と、足す同義語
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub topic: String,
+    pub add: Vec<String>,
 }
 
 /// 循環を見る関係：種類、持つ知識、相手
@@ -87,6 +96,28 @@ pub struct Seen {
     pub edges: Vec<Edge>,
     /// 引用と抜粋の指す先を読んだもの。鍵は、書かれたままの参照（[`Proposal::quoted`]）
     pub originals: BTreeMap<String, Original>,
+    /// 変更案と、対象の今の版の、対象の語と、足す同義語。鍵は、書かれたままの語
+    pub words: BTreeMap<String, Looked>,
+    /// もう出してある変更案か
+    pub saved: bool,
+}
+
+/// 語を、辞書で引いた結果
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Looked {
+    /// 文字をそろえたもの
+    pub even: String,
+    pub tied: Vec<Tied>,
+}
+
+impl Seen {
+    fn even<'a>(&'a self, own: &'a str) -> &'a str {
+        self.words.get(own).map_or(own, |own| &own.even)
+    }
+
+    fn tied(&self, own: &str) -> &[Tied] {
+        self.words.get(own).map_or(&[], |own| &own.tied)
+    }
 }
 
 /// 検査の結果
@@ -193,6 +224,8 @@ impl Proposal {
         let mut all = self.draft.texts();
         all.push((Place::Item(Field::About), &self.about));
         all.push((Place::Item(Field::Reason), &self.reason));
+        let synonyms = self.synonyms().zip(1..);
+        all.extend(synonyms.map(|(own, at)| (Place::Part(Field::Synonym, at), own.1)));
         for (field, own) in [(Field::Show, &self.show), (Field::Hide, &self.hide)] {
             let own = own.iter().zip(1..);
             all.extend(own.map(|(own, at)| (Place::Part(field, at), &**own)));
@@ -214,6 +247,12 @@ impl Proposal {
         let cancel = self.cancel.iter().zip(1..);
         all.extend(cancel.map(|((_, own), at)| (Place::Part(Field::Reason, at), &**own)));
         all
+    }
+
+    /// 対象の語と、足す同義語を、書かれた順に
+    pub fn synonyms(&self) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.words.iter();
+        all.flat_map(|own| own.add.iter().map(|word| (&*own.topic, &**word)))
     }
 
     /// 挙げた参照と、場所
@@ -403,6 +442,7 @@ impl Proposal {
             ("replaces", self.replaces.len(), MOST),
             ("cancel_evidence", self.cancel.len(), MOST),
             ("remove_relations", self.remove.len(), MOST),
+            ("words", self.synonyms().count(), PARTS),
             ("show", self.show.len(), PARTS),
             ("hide", self.hide.len(), PARTS),
         ] {
@@ -413,6 +453,7 @@ impl Proposal {
             fail(Check::Refs, refused(*place, *reason, *own));
         }
         self.parts(seen, &mut fail);
+        self.overlaps(seen, &mut fail);
         if seen.closed.is_empty() {
             for (place, own) in self.current() {
                 let Some((newest, state)) = seen.newest.get(&own.id()) else {
@@ -427,8 +468,13 @@ impl Proposal {
                 };
                 fail(Check::Base, refused(place, reason, Some(own)));
             }
-            if self.is_same(seen.target.as_ref()) {
-                fail(Check::Fields, Reason::NoChange.into());
+            if self.is_same(seen) {
+                // 同義語が、もう結ばれていることも分かる
+                let tied = self.synonyms().flat_map(|own| seen.tied(own.1));
+                let told = tied.flat_map(|own| own.told.clone()).collect();
+                let overlap = Some(Box::new(Overlap { word: None, told }));
+                let own = Reason::NoChange.into();
+                fail(Check::Fields, Reject { overlap, ..own });
             }
             let now = seen.target.as_ref().filter(|now| {
                 let same = self.target.and_then(|own| own.part()) == Some(now.now.version);
@@ -509,12 +555,70 @@ impl Proposal {
         bad.into_iter().for_each(|own| fail(Check::Fields, own));
     }
 
+    /// 足す同義語と、新しく書いた対象の語が、読む相手に見える、ほかの対象の語と重ならないか。改訂の前からある対象の語は、
+    /// 後でほかの語の同義語になっていても、断らない
+    fn overlaps(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
+        let mut bad = |place, reason, word: Option<&str>, told: &[_]| {
+            let (word, told) = (word.map(String::from), told.into());
+            let overlap = Some(Box::new(Overlap { word, told }));
+            let own = at(place, reason);
+            fail(Check::Fields, Reject { overlap, ..own });
+        };
+        let topics = &self.draft.topics;
+        for (own, n) in self.words.iter().zip(1..) {
+            if !topics.contains(&own.topic) {
+                bad(Place::Nth("words", n), Reason::NotTopic, None, &[]);
+            }
+        }
+        for ((topic, word), n) in self.synonyms().zip(1..) {
+            let place = Place::Part(Field::Synonym, n);
+            let other = |own: &str| seen.even(own) != seen.even(topic);
+            let same = |own: &str| seen.even(own) == seen.even(word);
+            // 同じ変更案の中
+            let named = topics.iter().map(|own| &**own).filter(|own| same(own));
+            let tied = self.synonyms().filter(|own| same(own.1));
+            let ours = named.chain(tied.map(|own| own.0)).find(|own| other(own));
+            let mut theirs = seen.tied(word).iter();
+            if let Some(own) = ours {
+                bad(place, Reason::SynonymTaken, Some(own), &[]);
+            } else if let Some(own) = theirs.find(|own| own.topic.even != seen.even(topic)) {
+                let word = Some(&*own.topic.word);
+                bad(place, Reason::SynonymTaken, word, &own.told);
+            }
+        }
+        let before = match (self.action, &seen.target) {
+            (Action::New, _) => &[][..],
+            (Action::Revise, Some(now)) => &now.own.topics,
+            _ => return,
+        };
+        for (own, n) in topics.iter().zip(1..) {
+            let even = seen.even(own);
+            if before.iter().any(|own| seen.even(own) == even) {
+                continue;
+            }
+            if let Some(own) = seen.tied(own).iter().find(|own| own.topic.even != even) {
+                let word = Some(&*own.topic.word);
+                let place = Place::Part(Field::Topic, n);
+                bad(place, Reason::TopicTaken, word, &own.told);
+            }
+        }
+    }
+
+    /// 辞書に見えない結び付きを足すか。出した後は、ほかの採用で結ばれていても、足すものとする
+    fn adds_words(&self, seen: &Seen) -> bool {
+        self.synonyms().any(|(topic, word)| {
+            let topic = seen.even(topic);
+            let mut tied = seen.tied(word).iter();
+            seen.even(word) != topic && (seen.saved || !tied.any(|own| own.topic.even == topic))
+        })
+    }
+
     /// 変わる所がないか。見ていた版が今の版でなければ、比べない
-    fn is_same(&self, target: Option<&Target>) -> bool {
-        if self.touches_parts() {
+    fn is_same(&self, seen: &Seen) -> bool {
+        if self.touches_parts() || self.adds_words(seen) {
             return false;
         }
-        match (self.action, target) {
+        match (self.action, &seen.target) {
             (Action::Link, _) => true,
             (Action::Revise, Some(now))
                 if self.target.and_then(|own| own.part()) == Some(now.now.version) =>

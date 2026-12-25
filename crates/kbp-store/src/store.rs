@@ -140,10 +140,7 @@ impl Now<'_> {
 
     /// 操作する人が読む相手として、同じ取引の中を読む
     pub fn view(&self) -> View<'_> {
-        View {
-            tx: self.tx,
-            reader: &self.caller.named.reader,
-        }
+        View::new(self.tx, &self.caller.named.reader)
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
@@ -255,10 +252,7 @@ impl Store {
                 Key::new(request, &caller.named, Some(caller.by), input),
             );
             let reader = caller.named.reader.clone();
-            let view = View {
-                tx,
-                reader: &reader,
-            };
+            let view = View::new(tx, &reader);
             if let Some(mut reply) = seen(tx, request.op, &key)? {
                 if request.operation != Operation::Visibility {
                     view.cite(&mut reply)?;

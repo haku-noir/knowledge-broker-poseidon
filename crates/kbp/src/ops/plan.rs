@@ -14,7 +14,7 @@ use crate::call::Call;
 use crate::diff::unified;
 use crate::input;
 use crate::ops::page::Hidden;
-use crate::ops::proposal::{checks, fill, similar, with_similar};
+use crate::ops::proposal::{checks, fill, similar, told, with_similar};
 use crate::ops::read::{relation, writer};
 use crate::proposal_file;
 use crate::refusal::Refusal;
@@ -189,6 +189,7 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
     let replaces = hidden.many("replaces", own.replaces.iter().map(Option::as_ref));
     let replaces = replaces.iter().map(ToString::to_string);
     let checks = checks(own.examined.as_ref());
+    hiding.told.extend(told(own.examined.as_ref()));
     let authors = own.authors.iter().map(|by| writer(*by, actors));
     let head = own.head;
     let mut data = json!({
@@ -231,6 +232,14 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
     if let Some((content, basis)) = &own.base {
         was.extend(basis.iter().map(|own| text(own.as_ref())));
         fill(&mut before, content.clone(), &shown(&was));
+    }
+    // 前からある同義語は、変更案からは分からないので、足すものだけを並べる
+    let words = own.own.words.iter().filter(|own| !own.add.is_empty());
+    let words = words.map(|own| json!({"topic": own.topic, "add": own.add}));
+    let words: Vec<_> = words.collect();
+    if !words.is_empty() {
+        before.insert("words".into(), json!([]));
+        after.insert("words".into(), words.into());
     }
     let mut all: Vec<Value> = Vec::new();
     let put = |all: &mut Vec<Value>, field, before, after| {

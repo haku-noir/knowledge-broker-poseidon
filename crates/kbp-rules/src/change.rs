@@ -90,6 +90,8 @@ names! {
         Exception = "exception",
         CheckedScope = "checked_scope",
         Topic = "topic",
+        /// 変更案が、対象の語に足す同義語
+        Synonym = "synonym",
         Cue = "cue",
         // 根拠
         Excerpt = "excerpt",
@@ -250,6 +252,10 @@ pub enum Change {
     Decide(Decision),
     /// 代理の記録を確かめた結果。戻したなら、変更案の状態も、これで変わる
     Review(Review),
+    /// 採用した変更案の版にある同義語を、辞書に入れる
+    Teach(Obj),
+    /// 採用を取り消した変更案の版が入れた同義語を、辞書から外す。ほかの版が入れたものは残る
+    Unteach(Obj),
     /// 採用の取り消しで、使用済みでなくなった投入
     Reopen(Ulid),
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く

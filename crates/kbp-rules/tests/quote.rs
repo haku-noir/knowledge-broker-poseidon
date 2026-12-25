@@ -210,6 +210,7 @@ fn finding(body: &str) -> Proposal {
         cancel: vec![],
         relations: vec![],
         remove: vec![],
+        words: vec![],
         show: vec![],
         hide: vec![],
         scope: Default::default(),

@@ -9,6 +9,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     self, Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
 };
+use kbp_rules::matching::{Tied, Word};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
@@ -98,6 +99,7 @@ fn good(action: Action) -> Proposal {
         cancel: some(ties, (id(20), "誤り".into())),
         relations: some(ties, (Relation::General, known(7, 1))),
         remove: some(ties, id(30)),
+        words: vec![],
         show: some(new, "出る作業".into()),
         hide: some(new, "出ない作業".into()),
         scope: match action {
@@ -155,7 +157,29 @@ fn seen() -> Seen {
             (Relation::Supersedes, id(9), id(6)),
         ],
         originals: BTreeMap::new(),
+        words: BTreeMap::new(),
+        saved: false,
     }
+}
+
+/// 対象の語 `topic` に、同義語を足す
+fn teach(own: &mut Proposal, topic: &str, add: &[&str]) {
+    let add = add.iter().map(|own| (*own).into()).collect();
+    let topic = topic.into();
+    own.words.push(Added { topic, add });
+}
+
+/// 語 `own` は、`topics` の名前か同義語として、辞書にある
+fn tied(seen: &mut Seen, own: &str, topics: &[&str]) {
+    let tied = topics.iter().zip(50..).map(|(topic, at)| Tied {
+        topic: Word {
+            word: (*topic).into(),
+            even: topic.to_lowercase(),
+        },
+        told: vec![(known(at, 1), denying(&["codex"]).ai)],
+    });
+    let (even, tied) = (own.to_lowercase(), tied.collect());
+    seen.words.insert(own.into(), Looked { even, tied });
 }
 
 fn request() -> Request {
@@ -222,6 +246,15 @@ fn each_check_fails_alone() {
         (New, |own, _| own.draft.body = format!("一\n{}", key()), Secret, Reason::SecretFound, "body の2行目"),
         (New, |own, _| own.hide[0] = key(), Secret, Reason::SecretFound, "hide の1番目"),
         (New, |own, _| own.basis.push(to(&format!("{DOC}#sec={}", key()))), Secret, Reason::SecretFound, "basis の2番目"),
+        (New, |own, _| teach(own, "別", &["語"]), Fields, Reason::NotTopic, "words の1番目"),
+        (New, |own, _| teach(own, "対象", &["別", &long(81)]), Fields, Reason::BadKnowledge, "words の同義語の2番目"),
+        (New, |own, _| teach(own, "対象", &["別"; 21]), Fields, Reason::TooManyItems, "words"),
+        (New, |own, _| teach(own, "対象", &[&key()]), Secret, Reason::SecretFound, "words の同義語の1番目"),
+        (New, |own, _| { own.draft.topics.push("別".into()); teach(own, "対象", &["別"]) }, Fields, Reason::SynonymTaken, "words の同義語の1番目"),
+        (New, |own, seen| { teach(own, "対象", &["別", "語"]); tied(seen, "語", &["対象", "他"]) }, Fields, Reason::SynonymTaken, "words の同義語の2番目"),
+        (New, |_, seen| tied(seen, "対象", &["他"]), Fields, Reason::TopicTaken, "topics の1番目"),
+        (Revise, |own, seen| { own.draft.topics.push("別".into()); tied(seen, "別", &["他"]) }, Fields, Reason::TopicTaken, "topics の2番目"),
+        (Revise, |own, seen| { bare(own); own.draft = draft(); teach(own, "対象", &["別", "対象"]); tied(seen, "別", &["対象"]) }, Fields, Reason::NoChange, ""),
         (Revise, |own, _| own.about.clear(), Fields, Reason::Lacking, ""),
         (Revise, |own, _| own.about = "a\nb".into(), Fields, Reason::BadKnowledge, "about"),
         (Revise, |own, _| own.reason = long(1001), Fields, Reason::BadKnowledge, "reason"),
@@ -272,6 +305,50 @@ fn each_check_fails_alone() {
     assert_eq!(failed(&own, &seen()).len(), 1);
     own.basis.clear();
     assert_eq!(failed(&own, &seen()), []);
+}
+
+/// 重ならない語は、書き方の違うものも、もう結ばれているものも、断らない。改訂の前からある語は、後でほかの語の同義語になっていても
+/// 断らない。重なれば、その対象の語と、会話の値のファイルに書くものを返す
+#[test]
+fn only_a_new_overlap_of_words_is_refused() {
+    let words = |own: &Proposal, seen: &Seen| {
+        let all = own.examine(false, seen).into_iter();
+        all.map(|(_, own)| {
+            let overlap = own.overlap.unwrap_or_default();
+            (own.reason, overlap.word, overlap.told.len())
+        })
+        .collect::<Vec<_>>()
+    };
+    let (mut own, mut dictionary) = (good(Action::New), seen());
+    own.draft.topics = vec!["EXIF".into(), "exif".into()];
+    teach(&mut own, "EXIF", &["Exif", "撮影情報", "撮影情報"]);
+    teach(&mut own, "exif", &["撮影情報"]);
+    for word in ["EXIF", "exif", "Exif", "撮影情報"] {
+        tied(&mut dictionary, word, &["exif"]);
+    }
+    assert_eq!(words(&own, &dictionary), []);
+    // 同じ変更案の、二つの語に結ぶ
+    own.draft.topics.push("日付".into());
+    teach(&mut own, "日付", &["撮影情報"]);
+    let taken = |own: &str, told| (Reason::SynonymTaken, Some(own.into()), told);
+    let mut expected = vec![taken("日付", 0); 3];
+    expected.push(taken("EXIF", 0));
+    assert_eq!(words(&own, &dictionary), expected);
+
+    let (mut own, mut dictionary) = (good(Action::Revise), seen());
+    tied(&mut dictionary, "対象", &["日付"]);
+    assert_eq!(words(&own, &dictionary), []);
+    teach(&mut own, "対象", &["別"]);
+    tied(&mut dictionary, "別", &["日付"]);
+    assert_eq!(words(&own, &dictionary), [taken("日付", 1)]);
+
+    // もう結ばれていることが分かるので、変わる所がないときも、書くものがある。出した後は、変わるものとする
+    bare(&mut own);
+    own.draft = draft();
+    tied(&mut dictionary, "別", &["対象"]);
+    assert_eq!(words(&own, &dictionary), [(Reason::NoChange, None, 1)]);
+    dictionary.saved = true;
+    assert_eq!(words(&own, &dictionary), []);
 }
 
 /// 外れたものは、一つ目で止めずに全部を返し、並びは、いつも検査の順
@@ -986,6 +1063,7 @@ fn kbp_7_who_decides_follows_the_design() {
         (Revise, |own, _| { own.draft.title = "代".into(); own.basis.clear() }, OTHER),
         (Revise, |own, _| { own.draft.title = "代".into(); add(own, NEW) }, OTHER),
         (Revise, |own, _| own.draft.support = Some(Support::Refuted), OTHER),
+        (Revise, |own, _| { own.draft.title = "代".into(); teach(own, "対象", &["別"]) }, OTHER),
         // 別の人：新規、統合、廃止、根拠の取り消し、関係の変更
         (New, |own, _| own.replaces.clear(), OTHER),
         (New, |_, _| {}, OTHER),

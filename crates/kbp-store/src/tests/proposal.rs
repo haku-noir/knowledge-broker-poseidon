@@ -8,7 +8,7 @@ use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation};
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{self, Action, Proposal, Revised};
+use kbp_rules::proposal::{self, Action, Added, Proposal, Revised};
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::{Provider, Reader};
 use kbp_rules::written::Basis;
@@ -46,6 +46,7 @@ pub fn draft_of(
         cancel: vec![],
         relations: vec![],
         remove: vec![],
+        words: vec![],
         show: new.then(|| text("の例")).into_iter().collect(),
         hide: new.then(|| text("の外")).into_iter().collect(),
         scope: Default::default(),
@@ -201,7 +202,15 @@ pub fn whole(store: &Store) -> Obj {
     let mut own = draft_of("目印", Some(k), &[report, entry], &proofs);
     own.cancel = vec![(Ulid::parse(&held).unwrap(), "誤り".into())];
     own.relations = vec![(Relation::General, near)];
+    own.words = added("目印の対象", &["目印の別名", "目印の略"]);
     applied(propose(store, &own, None)).items[0].obj
+}
+
+/// 対象の語 `topic` に足す同義語
+pub fn added(topic: &str, add: &[&str]) -> Vec<Added> {
+    let add = add.iter().map(|own| (*own).into()).collect();
+    let topic = topic.into();
+    vec![Added { topic, add }]
 }
 
 /// KBP-4、KBP-5。採用の途中のどこで強制終了しても、何も残らず、送り直せば一度だけ反映される。保存した直後なら、
@@ -211,13 +220,13 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
     let dir = TempDir::new("accept-stop");
     let base = super::made(&dir, "base");
     let own = whole(&patient(&base));
-    // 知識の版、文章、根拠、関係、判断、投入の片付け、状態、変化、値のどれを書く前でも止めた
+    // 知識の版、文章、根拠、関係、同義語、判断、投入の片付け、状態、変化、値のどれを書く前でも止めた
     let last = stopped_anywhere(
         &dir,
         &base,
         ("accept", own),
         accept,
-        "2 1 1 2accepted 1 1 2",
+        "2 1 1 2accepted 1 1 2 2",
     );
     assert!(last > 35);
 }
@@ -230,7 +239,7 @@ fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
     let store = patient(&base);
     reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[]));
     let k = made(&store, &write("元", deny(&[]), &[]));
-    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1");
+    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1 0");
     assert!(last > 15);
 }
 
@@ -248,7 +257,8 @@ pub fn stopped_anywhere(
                    (SELECT group_concat(rev || state) FROM proposals),
                    (SELECT count(*) FROM evidence WHERE cancelled IS NULL),
                    (SELECT count(*) FROM events WHERE kind = 'state'),
-                   (SELECT group_concat(rev) FROM entries))";
+                   (SELECT group_concat(rev) FROM entries),
+                   (SELECT count(*) FROM topic_words WHERE removed IS NULL))";
     let named = ["change:decided", "change:applied", "change:committed"].map(String::from);
     let (next, last) = (AtomicU32::new(0), AtomicU32::new(0));
     std::thread::scope(|scope| {

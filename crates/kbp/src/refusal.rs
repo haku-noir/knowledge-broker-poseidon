@@ -133,7 +133,9 @@ impl From<Reason> for Refusal {
             Reason::MaterialChanged => vec!["show".into()],
             Reason::KnowledgeChanged => vec!["resolve".into()],
             Reason::ProposalChanged => vec!["proposal show".into()],
-            Reason::KnowledgeMoved | Reason::ExternalTightened => vec!["proposal revise".into()],
+            Reason::KnowledgeMoved | Reason::WordsMoved | Reason::ExternalTightened => {
+                vec!["proposal revise".into()]
+            }
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
             Reason::ImpactNeedsPerson
@@ -158,11 +160,14 @@ impl From<Reason> for Refusal {
 impl From<Reject> for Refusal {
     fn from(reject: Reject) -> Self {
         let own = Self::from(reject.reason);
-        let message = match (reject.reason, reject.place) {
+        let mut message = match (reject.reason, reject.place) {
             (_, None) => own.message,
             (Reason::SecretFound, Some(place)) => format!("{place}に、{}", own.message),
             (_, Some(place)) => format!("{}（{place}）", own.message),
         };
+        if let Some(word) = reject.overlap.and_then(|own| own.word) {
+            message += &format!("。その対象の語は「{word}」");
+        }
         let missing = reject.missing.iter();
         let mut missing: Vec<_> = missing.map(|name| (*name, proposal_hint(name))).collect();
         missing.extend(own.missing);

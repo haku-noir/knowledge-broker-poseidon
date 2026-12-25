@@ -142,6 +142,7 @@ fn since(action: Action) -> Since {
         },
         copies: vec![],
         copied: false,
+        taught: false,
         back: (action == Action::Revise).then(|| Back {
             from: known(9, 1),
             next: 3,
@@ -405,6 +406,22 @@ fn a_cancellation_is_sent_alone() {
     let mut third = confirm(&two);
     third.1.as_mut().unwrap().now = one.1.as_ref().unwrap().now;
     assert_eq!(done(&[confirm(&one), third]), Ok(1));
+}
+
+/// 入れた同義語は、採用を元に戻したときだけ外す
+#[test]
+fn added_words_are_removed_only_with_their_adoption() {
+    for (taught, changed, expected) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        let mut own = recorded(1, Some(since(Action::New)));
+        let read = own.1.as_mut().unwrap();
+        let of = read.of;
+        let since = read.since.as_mut().unwrap();
+        (since.taught, since.changed) = (taught, changed);
+        let done = sent(&[own], &[]).unwrap();
+        let gone = done.changes.iter();
+        let gone = gone.filter(|own| **own == Change::Unteach(of)).count();
+        assert_eq!(gone, expected);
+    }
 }
 
 /// ほかで使っていない投入は、前の状態に戻る。戻せなければ、使ったまま

@@ -27,7 +27,7 @@ use super::knowledge::{
     write,
 };
 use super::material::{given, made as made_one, put as put_source, status as opened};
-use super::proposal::{decide, draft_of, propose, turn_down, withdraw};
+use super::proposal::{added, decide, draft_of, propose, turn_down, withdraw};
 use super::scopes::{
     change, deny, dice, levels, loosen, new, note, now, obj, reading_in, rows, rows_of, scope,
     tighten,
@@ -1817,6 +1817,35 @@ fn tidy(store: &Store, roll: &mut dyn FnMut(u32) -> u32) -> bool {
     true
 }
 
+/// 辞書にあるのは、採用され、元に戻していない変更案の版の、同義語のすべてで、値は、その版の今の値
+pub fn check_words(store: &Store, why: &str) {
+    let sql = "SELECT 'kbp:proposal/' || p.id || '@' || p.version || ' ' || t.body
+               FROM proposal_texts AS p JOIN texts AS t ON t.id = p.body
+               JOIN decisions AS d ON (d.proposal, d.version) = (p.id, p.version)
+               WHERE p.field = 'synonym' AND result = 'accepted'
+                 AND d.id NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)
+               ORDER BY 1";
+    let read = |view: &crate::View| {
+        let all = view.dictionary()?.synonyms.iter();
+        let mut all: Vec<_> = all
+            .map(|own| {
+                (
+                    format!("{} {}", own.of, own.word.word),
+                    own.of,
+                    own.ai.clone(),
+                )
+            })
+            .collect();
+        all.sort();
+        Ok(all)
+    };
+    let found = store.view(&Reader::Human, read).unwrap();
+    let words: Vec<_> = found.iter().map(|own| own.0.clone()).collect();
+    assert_eq!(words, rows(store, sql), "{why}");
+    let same = |own: &(_, Obj, _)| now(store, own.1).unwrap().ai == own.2;
+    assert!(found.iter().all(same), "{why}");
+}
+
 /// 使用済みなのは、採用した版の元か根拠に挙げた投入のすべてで、使った変更案は、初めに採用したもの。片付けた記録とは別に、
 /// 判断からたどって比べる。使用済みの件数を返す
 pub fn check_entries(store: &Store, why: &str) -> usize {
@@ -1883,6 +1912,9 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
             _ => entry.copied().unwrap_or(basis),
         };
         let mut made = draft_of(mark, target, &[basis], &[proof]);
+        // どれも同じ語に足すので、重ならない
+        let words = ["甲の話、乙の話の別名", "甲の話の略"];
+        made.words = added(&made.draft.topics[0], &words[own.len() % 3..]);
         match target {
             // 二つまでを統合する
             None if known.is_some_and(|_| roll(2) == 0) => made.replaces = near.into(),
@@ -1890,6 +1922,7 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
             // 根拠を足すだけの変更
             Some(_) if roll(3) == 0 => {
                 (made.action, made.draft, made.basis) = (Action::Link, Draft::default(), vec![]);
+                made.words.clear();
             }
             Some(_) => {}
         }
@@ -2436,6 +2469,10 @@ fn history(dir: &TempDir, round: u32) -> [usize; 21] {
         }
         super::mark::check(&store, &why);
         truth.counts[15] += usize::from(check_entries(&store, &why) > 0);
+        // 食い違えば残るので、数手ごとに見る
+        if step % 5 == 4 {
+            check_words(&store, &why);
+        }
     }
     truth.counts
 }

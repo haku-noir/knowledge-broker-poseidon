@@ -2,6 +2,7 @@
 //!
 //! 一つの時点の内容を読み、**読む相手で絞ってから返す**（KBP-11）。返すものは、必ず [`View::pass`] を通る。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -10,6 +11,7 @@ use kbp_rules::change::{State, Stricter};
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
+use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, likeness};
@@ -173,6 +175,18 @@ pub struct Linked {
 pub struct View<'a> {
     pub(crate) tx: &'a Transaction<'a>,
     pub(crate) reader: &'a Reader,
+    /// 読んだ辞書
+    pub(crate) words: OnceCell<Dictionary>,
+}
+
+impl<'a> View<'a> {
+    pub(crate) fn new(tx: &'a Transaction<'a>, reader: &'a Reader) -> Self {
+        Self {
+            tx,
+            reader,
+            words: OnceCell::new(),
+        }
+    }
 }
 
 impl Store {
@@ -182,7 +196,7 @@ impl Store {
         reader: &Reader,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.read_until(self.deadline(), |tx| read(&View { tx, reader }))
+        self.read_until(self.deadline(), |tx| read(&View::new(tx, reader)))
     }
 }
 

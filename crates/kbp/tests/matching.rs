@@ -200,25 +200,21 @@ fn same_bytes(got: &Value, example: &Value) {
 fn matching_matches_the_examples() {
     let place = Place::new();
     let made = world(&place);
+    for (topic, words) in [
+        ("撮影日", &["撮った日", "exif"][..]),
+        ("並べ替え", &["並び順"]),
+        ("写真ファイル", &["元の写真", "jpeg"]),
+    ] {
+        world::teach(&place, topic, words);
+    }
     let own = place.with(&[]);
-    let given = known("match.given", &made);
-    same_bytes(&same_with_file(&own, &given), &given);
-    // 例の「撮った日」は同義語なので、それを足せるようになるまで、対象の語の名前に替えて比べる
-    for name in ["match.ok", "match.codex", "match.conversation"] {
+    for name in [
+        "match.given",
+        "match.ok",
+        "match.codex",
+        "match.conversation",
+    ] {
         let mut wanted = known(name, &made);
-        let used = |own: &Value| own["reasons"].to_string().matches("撮った日").count();
-        for own in wanted["stdout"]["data"]["items"].as_array_mut().unwrap() {
-            let size = own["bytes"].as_u64().unwrap() - 3 * used(own) as u64;
-            own["bytes"] = size.into();
-        }
-        wanted["input"]["title"] = "撮影日の読み取りを直す".into();
-        for own in wanted["stdout"]["data"]["items"].as_array_mut().unwrap() {
-            for own in own["reasons"].as_array_mut().unwrap() {
-                if own["word"] == "撮った日" {
-                    own["word"] = "撮影日".into();
-                }
-            }
-        }
         if name == "match.ok" {
             // 例には、`cite_source` の1件がない。codex に送れない知識を、会話の値のファイルなしで返すので、約束の本文
             // （`KBP-IO.md` の4章）では付く。例の直しは、約束の側へ頼んである

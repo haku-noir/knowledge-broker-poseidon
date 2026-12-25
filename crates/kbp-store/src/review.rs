@@ -228,7 +228,9 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
             value: scopes::value(conn, from)?.ok_or_else(broken)?,
         })
     });
+    let taught = "SELECT 1 FROM topic_words WHERE op_id = ?1 AND removed IS NULL";
     Ok(Since {
+        taught: conn.prepare_cached(taught)?.exists([op])?,
         action,
         now: knowledge::object(target, now.version)?,
         state: now.state,

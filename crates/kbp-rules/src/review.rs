@@ -137,6 +137,8 @@ pub struct Since {
     pub copied: bool,
     /// 改訂なら、採用の前の版
     pub back: Option<Back>,
+    /// 辞書に同義語を入れたか
+    pub taught: bool,
 }
 
 /// 中身を戻す版と、これから作る版の番号
@@ -344,6 +346,9 @@ impl Recorded {
         if let Some(since) = &self.since {
             let (changes, items) = since.undo(ids, reason)?;
             outcome.changes.extend(changes);
+            if since.taught {
+                outcome.changes.push(Change::Unteach(self.of));
+            }
             let of = &items[0];
             done.made = of.restored_from.and(of.obj.part());
             let copies = since.copied.then_some(of.obj);

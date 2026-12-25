@@ -134,7 +134,9 @@ impl Held {
         let old = &self.own.own;
         // 数字に触れない短い変更でも、「してはならない」を「してもよい」にできる
         let high = old.impact == Impact::High;
-        if high || self.slip || own.touches_parts() || self.own.basis != basis {
+        // 同義語を足すと、ほかの知識の出方も変わる
+        let words = !own.words.is_empty();
+        if high || self.slip || words || own.touches_parts() || self.own.basis != basis {
             return false;
         }
         let Ok(new) = own.draft.checked_as(true) else {
@@ -420,6 +422,10 @@ impl Adoption {
         use Reason::*;
         let moved = match own.reason {
             KnowledgeChanged | NoEvidence | EvidenceRepeated | NoRelation | BadRelation => true,
+            SynonymTaken | TopicTaken => {
+                let reason = WordsMoved;
+                return Reject { reason, ..own };
+            }
             _ => check == Check::Cycle,
         };
         let newest = |own: Obj| {
@@ -493,6 +499,9 @@ pub fn accept<E: From<Reject>>(
     let mut items = Vec::from([item(of, to)]);
     let (knowledge, made) = adopt(ids, request, read, of, next)?;
     changes.extend(knowledge);
+    if own.synonyms().next().is_some() {
+        changes.push(Change::Teach(of));
+    }
     let before = own.target.and_then(|own| own.part());
     let target = made
         .or(own.target)

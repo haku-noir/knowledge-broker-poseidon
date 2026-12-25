@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 30] = [
+const KEPT: [(&str, &str); 31] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -31,6 +31,7 @@ const KEPT: [(&str, &str); 30] = [
     ("decision_reviews", "decision"),
     ("review_marks", "(knowledge, n)"),
     ("work_words", "(work, n)"),
+    ("topic_words", "(proposal, version, n)"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -485,8 +486,14 @@ CREATE TABLE proposal_texts(
   field   TEXT NOT NULL,
   n       INTEGER NOT NULL CHECK (n >= 1),
   body    TEXT NOT NULL,
+  -- 同義語なら、足す先の、対象の語の番号
+  topic   INTEGER,
   own     TEXT AS ('kbp:proposal/' || id || '@' || version),
+  topic_field TEXT AS (CASE WHEN topic IS NOT NULL THEN 'topic' END),
   PRIMARY KEY (id, version, field, n),
+  CHECK ((field = 'synonym') = (topic IS NOT NULL)),
+  FOREIGN KEY (id, version, topic_field, topic) REFERENCES proposal_texts
+    DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (body, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
@@ -626,6 +633,25 @@ CREATE TABLE work_words(
   word TEXT NOT NULL CHECK (length(word) > 0),
   PRIMARY KEY (work, n)
 ) STRICT, WITHOUT ROWID;
+
+-- 対象の語の同義語。語も、足す先も、採用した変更案の版の文章を指すだけなので、値は、その版の値になる。採用ごとに行を足す。
+-- `removed` は、外した操作
+CREATE TABLE topic_words(
+  proposal TEXT NOT NULL,
+  version  INTEGER NOT NULL,
+  n        INTEGER NOT NULL,
+  op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  removed  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  field    TEXT AS ('synonym'),
+  PRIMARY KEY (proposal, version, n),
+  FOREIGN KEY (proposal, version, field, n) REFERENCES proposal_texts
+    DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER topic_words_removed BEFORE UPDATE ON topic_words
+WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
+  OR (NEW.proposal, NEW.version, NEW.n, NEW.op_id)
+     <> (OLD.proposal, OLD.version, OLD.n, OLD.op_id)
+BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
 
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない

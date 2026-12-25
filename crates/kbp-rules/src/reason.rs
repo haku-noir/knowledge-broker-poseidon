@@ -1,11 +1,14 @@
-//! 断る理由。渡された値も文章も持たない（KBP-11）。
+//! 断る理由。渡された値も、読む相手に送れない文章も持たない（KBP-11）。
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::change::Field;
 use crate::names::names;
 use crate::objects::Obj;
+use crate::visibility::Ai;
 
 names! {
     /// 断る理由の記号（約束1章）
@@ -107,6 +110,14 @@ reasons! {
     NoChange,
     /// 場面か確認範囲に、見出しの行がある
     HeadingInText,
+    /// `topics` にない語に、同義語を足そうとした
+    NotTopic,
+    /// 足す同義語が、ほかの対象の語の同義語か名前と同じ
+    SynonymTaken,
+    /// `topics` に、ほかの対象の語の同義語を書いた
+    TopicTaken,
+    /// 同じ二つが、出すときには見えず、採用のときに見えた
+    WordsMoved,
     /// `[Quote]` の後が、決まった書き方でない
     QuoteForm,
     /// 引用した参照を、本文の元にも根拠にも挙げていない
@@ -369,6 +380,26 @@ impl Reason {
                 InvalidInput,
                 None,
                 "場面と確認範囲には、`## ` で始まる行を書けない",
+            ),
+            Self::NotTopic => (
+                InvalidInput,
+                None,
+                "同義語を足せるのは、この変更案の topics に書いた語だけ",
+            ),
+            Self::SynonymTaken => (
+                InvalidInput,
+                None,
+                "一つの同義語は、一つの対象の語だけに結ぶ。もう、ほかの対象の語の同義語か名前になっている",
+            ),
+            Self::TopicTaken => (
+                InvalidInput,
+                None,
+                "ほかの対象の語の同義語は、topics に書けない。結ばれている対象の語を書く",
+            ),
+            Self::WordsMoved => (
+                Conflict,
+                None,
+                "変更案の対象の語か同義語が、出したときには見えなかった、ほかの対象の語と重なっている。今の状態に合わせて直してください",
             ),
             Self::QuoteForm => (
                 InvalidInput,
@@ -718,6 +749,7 @@ impl fmt::Display for Place {
             Self::Named(own) => f.write_str(own),
             Self::Nth(own, at) => write!(f, "{own} の{at}番目"),
             Self::Item(field) => f.write_str(field.name()),
+            Self::Part(Field::Synonym, at) => write!(f, "words の同義語の{at}番目"),
             Self::Part(field, at) => {
                 let (all, own) = match field {
                     Field::FileName => ("files", " name"),
@@ -752,6 +784,17 @@ pub struct Reject {
     pub place: Option<Place>,
     /// 足りない項目の名前のすべて
     pub missing: Vec<&'static str>,
+    /// 辞書と比べて断ったなら、分かること
+    pub overlap: Option<Box<Overlap>>,
+}
+
+/// 辞書と比べて断ったことから分かること。読む相手に送れるものだけ
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overlap {
+    /// 重なる相手の、対象の語
+    pub word: Option<String>,
+    /// 示すときに、会話の値のファイルに書く参照と値
+    pub told: Vec<(Obj, Ai)>,
 }
 
 impl From<Reason> for Reject {
@@ -762,6 +805,7 @@ impl From<Reason> for Reject {
             shown: Vec::new(),
             place: None,
             missing: Vec::new(),
+            overlap: None,
         }
     }
 }

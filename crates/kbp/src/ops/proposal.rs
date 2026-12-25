@@ -9,11 +9,11 @@ use kbp_rules::knowledge::{
 };
 use kbp_rules::material::is_under;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{self, Action, Check, Examined, Proposal, Revised};
+use kbp_rules::proposal::{self, Action, Added, Check, Examined, Proposal, Revised};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::scope::{Loosening, Wanted};
-use kbp_rules::visibility::{External, Reader};
+use kbp_rules::visibility::{Ai, External, Reader};
 use kbp_rules::written::Basis;
 use kbp_store::{ChangeError, Done, Found, Now, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
@@ -110,6 +110,14 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
             Some((kind, known(own["ref"].as_str()?)?))
         })?,
         remove: many(own, "remove_relations", |own| Ulid::parse(own.as_str()?))?,
+        words: many(own, "words", |own| {
+            let own = parts(own, &["topic", "add"])?;
+            let add = own["add"].as_array()?.iter().map(word);
+            Some(Added {
+                topic: word(&own["topic"])?,
+                add: add.collect::<Option<_>>()?,
+            })
+        })?,
         show: many(own, "show", word)?,
         hide: many(own, "hide", word)?,
         scope: Loosening {
@@ -222,6 +230,8 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
         warnings: home_path(&own).into_iter().collect(),
         ..Reply::new(checks(Some(&examined)))
     };
+    let warnings = tell(&reader, &told(Some(&examined)))?;
+    reply.warnings.extend(warnings);
     let near = store.view(&reader, |view| similar(view, &own, &[]))?;
     with_similar(call, &mut reply, &reader, near);
     Ok(reply)
@@ -267,6 +277,31 @@ pub fn checks(own: Option<&Examined>) -> Value {
         places.insert(Check::Quote.name().into(), unread.into());
     }
     json!({"checks": checks, "not_checked": not_checked, "not_checked_at": places})
+}
+
+/// 検査の結果を返す前に、会話の値のファイルに書く参照と値
+pub fn told(own: Option<&Examined>) -> Vec<(String, Ai)> {
+    let all = own.into_iter().flat_map(|own| &own.failed);
+    all.flat_map(|own| told_by(&own.1)).collect()
+}
+
+fn told_by(own: &Reject) -> impl Iterator<Item = (String, Ai)> {
+    let all = own.overlap.iter().flat_map(|own| &own.told);
+    all.map(|own| (own.0.to_string(), own.1.clone()))
+}
+
+/// 辞書と比べた結果を返す前に、会話の値のファイルに書き、知らせを返す
+fn tell(reader: &Reader, told: &[(String, Ai)]) -> Result<Vec<Value>, Refusal> {
+    let mut warnings = Vec::new();
+    let all = told.iter().map(|(name, ai)| (&**name, ai));
+    match ValueFile::read(reader).tell(all, &mut warnings) {
+        true => Ok(warnings),
+        false => {
+            let message =
+                "会話の値のファイルに書き足せないので、制限のある語と比べた結果は返さない";
+            Err(Refusal::new("unavailable", message))
+        }
+    }
 }
 
 /// 似た知識。知識の中身を書かない種類では `None`。`made` は、対象のほかに除く知識
@@ -454,6 +489,7 @@ pub fn prove(call: &Call) -> Result<Reply, Refusal> {
         cancel: Vec::new(),
         relations: Vec::new(),
         remove: Vec::new(),
+        words: Vec::new(),
         scope: Loosening::default(),
         show: Vec::new(),
         hide: Vec::new(),
@@ -548,7 +584,7 @@ fn save(
         })
     });
     let done = done.map_err(|own| {
-        let mut own = Refusal::from(own);
+        let mut own = refuse(own, near.as_ref().map(|own| &own.1));
         if accept && own.reason == Some(Reason::OwnProposal) {
             own.message += "。--accept を付けずに出して、別の人に決めてもらう";
             own.next = vec!["proposal add".into()];
@@ -572,6 +608,27 @@ fn save(
     };
     with_similar(call, &mut reply, &reader, near);
     Ok(reply)
+}
+
+/// 辞書と比べて断ったなら、返す前に、会話の値のファイルに書く。ファイルがなければ、元にするときに挙げるように、文と `refs` で
+/// 伝える。`reader` は、読む相手。決まる前に断ったなら `None`
+fn refuse(error: ChangeError, reader: Option<&Reader>) -> Refusal {
+    let told: Vec<_> = match &error {
+        ChangeError::Refused(own) => told_by(own).collect(),
+        _ => Vec::new(),
+    };
+    let mut own = Refusal::from(error);
+    match reader.map_or(Ok(Vec::new()), |reader| tell(reader, &told)) {
+        Err(closed) => return closed,
+        Ok(warnings) => {
+            if let Some(first) = warnings.first() {
+                own.message += "。";
+                own.message += first["message"].as_str().unwrap_or_default();
+                own.refs.extend(told.into_iter().map(|own| own.0));
+            }
+        }
+    }
+    own
 }
 
 pub fn withdraw(call: &Call) -> Result<Reply, Refusal> {
@@ -630,8 +687,9 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
     let itself = |own: &Claim| claim(&request.given).is_some_and(|by| known.is_itself(by, own));
     let decided = decided.filter(|own| !itself(own));
     let checked = call.now_of(decided.as_ref(), whose, request.at, &known)?;
-    let mut ids = NewIds::new(request.at)?;
+    let (mut ids, mut reader) = (NewIds::new(request.at)?, None);
     let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
+        reader = Some(now.caller.named.reader.clone());
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
         let (actors, ids) = (&now.actors, &mut || ids.next());
@@ -669,7 +727,8 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
             |own| Ok(now.known(own)?),
         )
         .map(then)
-    })?;
+    });
+    let done = done.map_err(|own| refuse(own, reader.as_ref()))?;
     let mut reply = written(done, |_, _, _| false);
     if decided.is_some() {
         let message = "代理の記録。判断した人が確かめるまで「未確認」と示す";

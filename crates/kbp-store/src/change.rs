@@ -429,6 +429,8 @@ impl<'a> Work<'a> {
                 }
                 proposal::review(tx, own, op)
             }
+            Change::Teach(of) => crate::matching::teach(tx, *of, true, op),
+            Change::Unteach(of) => crate::matching::teach(tx, *of, false, op),
             Change::Reopen(entry) => {
                 revised.changed(Kind::Entry, *entry);
                 Ok(())

@@ -124,7 +124,9 @@ fn case(dice: &mut Dice) -> (Asked, String, Dictionary) {
     });
     let known: Vec<_> = known.collect();
     let mut synonyms = Vec::new();
-    for topic in dice.some(&pool, 4) {
+    // 三つに一つは、同義語を多くする。同じ同義語が、いくつもの語に付くこともある
+    let most = if dice.roll(3) == 0 { 60 } else { 4 };
+    for topic in dice.some(&pool, most) {
         synonyms.push(Synonym {
             topic: topic.even,
             word: dice.word(),

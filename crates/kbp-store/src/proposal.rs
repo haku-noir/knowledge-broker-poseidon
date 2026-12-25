@@ -13,7 +13,9 @@ use kbp_rules::knowledge::{
     Support, Work,
 };
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{Action, Current, Examined, Proposal, Seen, Target, Version};
+use kbp_rules::proposal::{
+    Action, Added, Current, Examined, Looked, Proposal, Seen, Target, Version,
+};
 use kbp_rules::quote::{Original, Words};
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Ref, Role};
@@ -178,10 +180,16 @@ pub(crate) fn save(
         let (action, restores) = (own.action.name(), own.scope.restores);
         write(tx, sql, (&id, action, &target, state.name(), restores, op))?;
     }
+    let topic = |name| own.draft.topics.iter().position(|own| own == name);
+    let mut synonyms = own.synonyms().map(|own| topic(own.0).map(|at| at + 1));
     for (field, at, body) in &new.texts {
-        let sql = "INSERT INTO proposal_texts(id, version, field, n, body)
-                   VALUES (?1, ?2, ?3, ?4, ?5)";
-        write(tx, sql, (&id, version, field.name(), at, text(body)))?;
+        let sql = "INSERT INTO proposal_texts(id, version, field, n, body, topic)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        let topic = match field {
+            Field::Synonym => synonyms.next().flatten(),
+            _ => None,
+        };
+        write(tx, sql, (&id, version, field.name(), at, text(body), topic))?;
     }
     for (own, at) in new.evidence.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, ref, role, depth,
@@ -314,6 +322,23 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
         own.map(|own| words(conn, own.2)).collect()
     };
     let one = |field| Ok::<_, StoreError>(many(field)?.pop().unwrap_or_default());
+    let sql = "SELECT s.body, t.body FROM proposal_texts AS s JOIN proposal_texts AS t
+                 ON (t.id, t.version, t.field, t.n) = (s.id, s.version, 'topic', s.topic)
+               WHERE (s.id, s.version, s.field) = (?1, ?2, 'synonym') ORDER BY s.n";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query((&key.0, key.1))?;
+    let mut added: Vec<Added> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let [word, topic] = [0, 1].map(|at| words(conn, id(row, at)?));
+        let (word, topic) = (word?, topic?);
+        match added.last_mut().filter(|own| own.topic == topic) {
+            Some(own) => own.add.push(word),
+            None => added.push(Added {
+                topic,
+                add: vec![word],
+            }),
+        }
+    }
 
     let (mut evidence, mut proofs) = (Vec::new(), Vec::new());
     let (mut cancel, mut reasons) = (Vec::new(), Vec::new());
@@ -429,6 +454,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                 cancel,
                 relations,
                 remove,
+                words: added,
                 show: many(Field::Show)?,
                 hide: many(Field::Hide)?,
                 scope: Loosening {
@@ -831,7 +857,10 @@ impl View<'_> {
     /// `saved` は、もう出してある変更案か。そこに書かれた、取り消す根拠の指す先を送れなければ、送れないものとする。
     /// これから書くものでは、ないのと同じに見せる
     fn look(&self, own: &Proposal, saved: bool) -> Result<Seen, StoreError> {
-        let mut seen = Seen::default();
+        let mut seen = Seen {
+            saved,
+            ..Seen::default()
+        };
         for (basis, at) in own.basis.iter().zip(1..) {
             // 送れないものを元に挙げても、断らずに、値を厳しくする
             let closed = match self.closed(basis)? {
@@ -904,6 +933,24 @@ impl View<'_> {
             if let Entry::Vacant(own) = seen.originals.entry(to.to_string()) {
                 own.insert(self.original(&to)?);
             }
+        }
+        // 対象の語を書かない種類では、辞書を読まない
+        let before = seen.target.iter().flat_map(|own| &own.own.topics);
+        let ours = own.synonyms().map(|own| own.1);
+        let ours = own.draft.topics.iter().map(|own| &**own).chain(ours);
+        let ours = ours.map(|own| (own, true));
+        let all = ours.chain(before.map(|own| (&**own, false)));
+        for (own, mine) in all.filter(|_| !own.draft.topics.is_empty()) {
+            if seen.words.contains_key(own) {
+                continue;
+            }
+            let word = crate::word(own.into());
+            let tied = match mine {
+                true => self.dictionary()?.tied(&word),
+                false => Vec::new(),
+            };
+            let even = word.even;
+            seen.words.insert(own.into(), Looked { even, tied });
         }
         Ok(seen)
     }

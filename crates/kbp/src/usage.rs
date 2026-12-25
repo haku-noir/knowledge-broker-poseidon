@@ -163,7 +163,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "text" => ("文", "作業について、ほかに照らす文"),
         "project" => ("参照", "作業の案件。今は、結果を変えない"),
         "works" => ("種類", "作業の種類。kinds で見られる記号か、日本語の名前"),
-        "topics" => ("語", "対象の語"),
+        "topics" => ("語", "対象の語か、その同義語"),
         "env" => ("文", "作業の環境。今は、結果を変えない"),
         "summary" => ("文", "用途か要点"),
         "place" => (
@@ -181,7 +181,10 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "target" => ("知識@版", "対象の知識"),
         "action" => ("種類", "new、revise、link、retire、scope のどれか"),
         "state" => ("状態", "この状態のものだけを返す"),
-        "file" => ("ファイル", "変更案を書いたMarkdown"),
+        "file" => (
+            "ファイル",
+            "変更案を書いたMarkdown。書ける項目は、proposal template で見られる。対象の語の同義語は、words に書く",
+        ),
         "reason" => ("文", "理由"),
         "expect" => ("更新番号", "見ていた変更案の rev。変わっていれば断る"),
         "decided_by" => (

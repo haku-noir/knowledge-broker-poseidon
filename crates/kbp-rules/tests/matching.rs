@@ -93,6 +93,37 @@ fn a_given_word_is_turned_into_the_topic() {
     }
 }
 
+/// 語を持つ対象の語と、それを示すときに知らせるもの。使う知識のない語と、ない語は、返さない
+#[test]
+fn a_word_is_tied_to_every_topic_that_has_it() {
+    let all = Dictionary {
+        synonyms: vec![
+            synonym("EXIF", "撮影情報", 1, no(&["codex", "agy"])),
+            synonym("EXIF", "撮影情報", 2, no(&["agy"])),
+            synonym("日付", "撮影情報", 3, Ai::OPEN),
+            synonym("使わない", "撮った日", 3, Ai::OPEN),
+        ],
+        known: vec![
+            known(1, &["EXIF"], &[], Ai::OPEN),
+            known(2, &["日付"], &[], no(&["codex"])),
+        ],
+        ..Dictionary::default()
+    };
+    let tied = |own: &str| -> Vec<_> {
+        let all = all.tied(&word(own)).into_iter();
+        let ids = |own: Vec<(Obj, Ai)>| own.iter().map(|own| own.0.to_string()).collect();
+        all.map(|own| (own.topic.word, ids(own.told))).collect()
+    };
+    let of = |own: Obj| vec![own.to_string()];
+    let plan = Obj::new(Kind::Proposal, Ulid::from_bits(2), Some(1)).unwrap();
+    let (date, day) = (all.known[1].obj, "日付".to_owned());
+    assert_eq!(tied("Exif"), [("EXIF".into(), vec![])]);
+    assert_eq!(tied("日付"), [(day.clone(), of(date))]);
+    let both = [("EXIF".into(), of(plan)), (day, of(date))];
+    assert_eq!(tied("撮影情報"), both);
+    assert_eq!((tied("撮った日"), tied("使わない")), (vec![], vec![]));
+}
+
 /// KBP-12、KBP-13。合わない知識をいくつ足しても、どこに足しても、返すものと並びが変わらない
 #[test]
 fn kbp_13_unrelated_knowledge_changes_nothing() {

@@ -418,6 +418,7 @@ fn ask(
                 cancel: Vec::new(),
                 relations: Vec::new(),
                 remove: Vec::new(),
+                words: Vec::new(),
                 show: Vec::new(),
                 hide: Vec::new(),
                 scope: Loosening {

@@ -1,9 +1,10 @@
 //! 照合に使う語と知識を読む所。
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use kbp_rules::knowledge::{Impact, Support, Work};
-use kbp_rules::matching::{Condition, Dictionary, KINDS, Word};
+use kbp_rules::matching::{Condition, Dictionary, KINDS, Synonym, Word};
 use kbp_rules::objects::Obj;
 use rusqlite::Transaction;
 use unicode_normalization::UnicodeNormalization;
@@ -38,10 +39,72 @@ pub(crate) fn fill(tx: &Transaction) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// 変更案の版 `of` にある同義語を、辞書に入れるか、外す
+pub(crate) fn teach(tx: &Transaction, of: Obj, on: bool, op: &str) -> Result<(), StoreError> {
+    let key = (of.id().to_string(), of.part());
+    let sql = "SELECT n FROM proposal_texts WHERE id = ?1 AND version = ?2 AND field = 'synonym'";
+    let mut found = tx.prepare_cached(sql)?;
+    let all = found.query_map((&key.0, key.1), |row| row.get(0))?;
+    let sql = match on {
+        true => "INSERT INTO topic_words(proposal, version, n, op_id) VALUES (?1, ?2, ?3, ?4)",
+        false => "UPDATE topic_words SET removed = ?4 WHERE (proposal, version, n) = (?1, ?2, ?3)",
+    };
+    for n in all.collect::<Result<Vec<u32>, _>>()? {
+        write(tx, sql, (&key.0, key.1, n, op))?;
+    }
+    Ok(())
+}
+
 impl View<'_> {
-    /// 照らす相手のすべて。読む相手に送れないものは、入れない
-    pub fn dictionary(&self) -> Result<Dictionary, StoreError> {
-        let mut all = Dictionary::default();
+    /// 照らす相手のすべて。読む相手に送れないものは、入れない。一度だけ読む
+    pub fn dictionary(&self) -> Result<&Dictionary, StoreError> {
+        if let Some(own) = self.words.get() {
+            return Ok(own);
+        }
+        let own = self.whole_dictionary()?;
+        Ok(self.words.get_or_init(|| own))
+    }
+
+    /// 辞書の同義語を、語の文字の順に
+    fn synonyms(&self) -> Result<Vec<Synonym>, StoreError> {
+        let sql = "SELECT 'kbp:proposal/' || proposal || '@' || w.version, topic.body, word.body
+                   FROM topic_words AS w
+                   JOIN proposal_texts AS s ON (s.id, s.version, s.field, s.n)
+                     = (proposal, w.version, 'synonym', w.n)
+                   JOIN proposal_texts AS t ON (t.id, t.version, t.field, t.n)
+                     = (proposal, w.version, 'topic', s.topic)
+                   JOIN texts AS word ON word.id = s.body
+                   JOIN texts AS topic ON topic.id = t.body
+                   WHERE removed IS NULL ORDER BY word.body, proposal, w.version, w.n";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let mut rows = found.query([])?;
+        let (mut all, mut values) = (Vec::new(), BTreeMap::new());
+        while let Some(row) = rows.next()? {
+            let of = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            if let Entry::Vacant(own) = values.entry(of) {
+                own.insert(match self.pass(of, |value| Ok(value.ai))? {
+                    Found::Shown(ai) => Some(ai),
+                    _ => None,
+                });
+            }
+            let Some(ai) = &values[&of] else {
+                continue;
+            };
+            all.push(Synonym {
+                topic: even(&row.get::<_, String>(1)?),
+                word: word(row.get(2)?),
+                of,
+                ai: ai.clone(),
+            });
+        }
+        Ok(all)
+    }
+
+    fn whole_dictionary(&self) -> Result<Dictionary, StoreError> {
+        let mut all = Dictionary {
+            synonyms: self.synonyms()?,
+            ..Dictionary::default()
+        };
         let mut found = self
             .tx
             .prepare_cached("SELECT work, word FROM work_words ORDER BY work, n")?;

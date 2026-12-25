@@ -46,7 +46,7 @@ kinds! {
     Fix: "修正", "期待と違う動きの原因を突き止めて直す", "書き出すと字幕が遅れるのを直す",
         "修正、直す、直し、不具合、修復、是正、防ぐ、誤り、壊れ、fix、fixes、bug、repair、broken";
     Improve: "改良", "できることを変えずに、速く、軽く、分かりやすくする", "起動を速くする。使わない機能を除く",
-        "整理、簡素、高速、速く、軽く、短縮、削減、減らす、共通化、最適化、外す、除く、削除、improve、refactor、simplify、optimize、speed up、reduce、remove、clean up、cleanup";
+        "改良、整理、簡素、高速、速く、軽く、短縮、削減、減らす、共通化、最適化、外す、除く、削除、improve、refactor、simplify、optimize、speed up、reduce、remove、clean up、cleanup";
     Test: "試験", "決めたとおりに動くかを確かめる", "配る前に一通り動かす",
         "試験、テスト、検証、確かめ、確認、リハーサル、test、tests、testing、verify、validate、validation、rehearsal";
     Measure: "計測", "速さ、量、精度、良し悪しを数で表す", "二つの方式の精度を測る",
@@ -62,7 +62,7 @@ kinds! {
     Operate: "運用", "動いているものを見守り、止まったら戻す。控えと復元も含む", "止まったサーバーを戻す",
         "運用、監視、見張、復旧、再起動、障害、控え、バックアップ、復元、清掃、operate、operation、monitor、recover、recovery、restart、outage、backup、back up、restore";
     Write: "執筆", "説明書、報告、論文、記事などの文章を書く、直す", "使い方の説明を書く",
-        "文書、手順書、説明、案内、ガイド、論文、記事、write、document、documentation、docs、manual、guide、paper、article";
+        "執筆、文書、手順書、説明、案内、ガイド、論文、記事、write、document、documentation、docs、manual、guide、paper、article";
     Produce: "制作", "動画、画像、音声、台本、ゲームの素材などを作る", "動画の台本を作る",
         "制作、台本、脚本、収録、撮影、演出、作画、作曲、素材を、場面を、produce、screenplay、storyboard、recording、compose、illustration";
 }
@@ -131,6 +131,14 @@ pub struct Picked {
     /// 種類の記号と、当たった語
     pub works: BTreeMap<&'static str, String>,
     pub topics: BTreeMap<String, Hit>,
+}
+
+/// 語を、名前か同義語に持つ対象の語
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tied {
+    pub topic: Word,
+    /// 結び付きを示すときに、会話の値のファイルに書く参照と値。すべて可のものは入れない
+    pub told: Vec<(Obj, Ai)>,
 }
 
 /// 当てはまる知識と、合った項目
@@ -260,6 +268,28 @@ impl Dictionary {
             }
         }
         picked
+    }
+
+    /// `own` を、名前か同義語に持つ対象の語
+    pub fn tied(&self, own: &Word) -> Vec<Tied> {
+        let asked = Asked {
+            topics: [own.clone()].into(),
+            ..Asked::default()
+        };
+        let names = self.names();
+        let all = self.pick(&asked).topics.into_iter();
+        // 知らない語は、渡されたまま入っている
+        let all = all.filter_map(|(name, hit)| {
+            let even = (*names.get(&*name)?).into();
+            let topics = [(name.clone(), hit)].into();
+            let works = BTreeMap::new();
+            let told = self.beside(&Picked { works, topics }, &[], &Ai::OPEN);
+            Some(Tied {
+                topic: Word { word: name, even },
+                told: told.into_iter().collect(),
+            })
+        });
+        all.collect()
     }
 
     /// 見出し `shown` のほかに、返す語を見せるのに要るものと、その値。見出しだけで足りる語と、すべて可のものは、入れない。
