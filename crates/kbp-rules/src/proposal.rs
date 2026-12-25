@@ -348,22 +348,22 @@ impl Proposal {
         let unread = unread.filter(|own| own.1 == Ok(Match::Unread));
         let unread: Vec<Place> = unread.map(|own| own.0).collect();
         let unseen = lacking || !seen.closed.is_empty();
+        let failed = self.examine(secret_checked, seen);
+        // 外れた例は文を示すので、秘密らしい文字列があるうちは、試した結果を返さない
+        let tried = seen.tried.as_ref();
+        let tried = tried.filter(|_| failed.iter().all(|own| own.0 != Check::Secret));
         let skipped = [
             (Check::Base, unseen),
             (Check::Cycle, unseen),
             (Check::Quote, !unread.is_empty()),
-            (Check::Examples, seen.tried.is_none()),
+            (Check::Examples, tried.is_none()),
         ];
         let skipped = skipped.into_iter().filter(|own| own.1);
         Examined {
-            failed: self.examine(secret_checked, seen),
+            failed,
             skipped: skipped.map(|own| own.0).collect(),
             unread,
-            still: seen
-                .tried
-                .iter()
-                .flat_map(|own| own.still.clone())
-                .collect(),
+            still: tried.map(|own| own.still.clone()).unwrap_or_default(),
         }
     }
 
@@ -532,7 +532,8 @@ impl Proposal {
                 }
             }
         }
-        let tried = seen.tried.as_ref();
+        let secret = all.iter().any(|own| own.0 == Check::Secret);
+        let tried = seen.tried.as_ref().filter(|_| !secret);
         let fallen = tried.and_then(|own| refusal(&own.fallen, None));
         all.extend(fallen.map(|own| (Check::Examples, own)));
         all.sort_by_key(|own| (own.1.reason != Reason::RefWithheld, own.0));

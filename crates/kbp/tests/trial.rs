@@ -431,3 +431,39 @@ fn kbp_11_a_withheld_example_shows_only_at_adoption() {
     let lines = ai_file(&claude);
     assert_eq!((lines.len(), &lines[1]["ai"]), (4, &denied));
 }
+
+/// 秘密らしい文字列で断るときは、外れた例の文として、その文字列を返さない
+#[test]
+fn kbp_11_a_secret_in_an_example_is_not_repeated() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let known = known(&place, "甲", Impact::Normal, Support::Confirmed);
+    let key = format!("sk-ant-{}", "a1B2".repeat(6));
+    for (action, more) in [
+        ("new", json!({"show": [key]})),
+        ("link", json!({"target": known, "show": [key]})),
+    ] {
+        let input = match action {
+            "new" => changed(action, "乙", more),
+            _ => plan(action, "乙", more),
+        };
+        fs::write(place.dir.join("a.json"), input.to_string()).unwrap();
+        let got = own.ok("proposal check", &["--input", "a.json"], None);
+        let bad = got["data"]["checks"].as_array().unwrap().iter();
+        let bad: Vec<_> = bad.filter(|own| own["ok"] == false).collect();
+        assert!(bad.len() == 1 && bad[0]["code"] == "secret", "{got}");
+        assert_eq!(got["data"]["not_checked"], json!(["examples"]));
+        assert!(!got.to_string().contains(&key), "{got}");
+        let args = [&["--accept"][..], &PERSON].concat();
+        for args in [&[][..], &args] {
+            let caller = if args.is_empty() {
+                &own
+            } else {
+                &place.with(&[])
+            };
+            let error = caller.refused("proposal add", args, Some(&input.to_string()), "blocked");
+            assert_eq!(error["rule"], "KBP-30");
+            assert!(!error.to_string().contains(&key), "{error}");
+        }
+    }
+}
