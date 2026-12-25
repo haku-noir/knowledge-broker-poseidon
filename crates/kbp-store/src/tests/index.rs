@@ -22,16 +22,25 @@ fn renew(index: &mut Index, commit: &str, removed: &[&str], files: &[(&str, &str
         class: Class::Design,
         text: (*text).into(),
     });
+    let files: Vec<_> = files.collect();
     let removed: Vec<String> = removed.iter().map(|own| (*own).into()).collect();
     let own = Renewed {
         commit: (commit, Time(1_000)),
         at: Time(2_000),
         indexing: "印",
         removed: &removed,
-        files: &files.collect::<Vec<_>>(),
+        files: &files,
         skipped: &[("大きい.md".into(), Skipped::TooLarge)],
+        until: Instant::now() + Duration::from_secs(60),
     };
-    index.renew(collection(), &own).unwrap();
+    assert!(index.renew(collection(), &own).unwrap());
+    // 期限を過ぎていれば、何も当てない
+    let late = Renewed {
+        until: Instant::now(),
+        commit: ("過ぎた", Time(1_000)),
+        ..own
+    };
+    assert!(files.is_empty() || !index.renew(collection(), &late).unwrap());
 }
 
 /// 今ある索引を開き、一つの文書を入れ替え、一つを外し、一つを足す
@@ -254,4 +263,18 @@ fn a_change_of_the_section_rules_raises_their_version() {
     let own = format!("{:?}{}", Document::parse(sample), even("Ａｂ㌔ｶﾞ\u{3000}İ"));
     let hash = format!("{:x}", Sha256::digest(own));
     assert_eq!((RULES_VERSION, &hash[..16]), (1, "5f8bd5f30a3490a4"));
+}
+
+/// 速くそろえても、答えは同じ
+#[test]
+fn evening_in_parts_gives_the_same_text() {
+    let pool = "aＡ1か\u{3099}\u{309a}ｶﾞ㌔、。「」\n\r Σσ\u{301}é漢々ー";
+    let pool: Vec<char> = pool.chars().collect();
+    let mut dice = super::scopes::dice(7);
+    for _ in 0..3000 {
+        let text: String = (0..dice(12))
+            .map(|_| pool[dice(pool.len() as u32) as usize])
+            .collect();
+        assert_eq!(crate::search::evened(&text), even(&text), "{text:?}");
+    }
 }

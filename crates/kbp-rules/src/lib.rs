@@ -27,6 +27,7 @@ pub mod refs;
 pub mod restore;
 pub mod review;
 pub mod scope;
+pub mod search;
 mod secrets;
 pub mod setup;
 pub mod trial;

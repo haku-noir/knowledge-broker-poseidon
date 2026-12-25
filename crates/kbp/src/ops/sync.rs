@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use kbp_rules::collection::{Collection, Difference, Files, Skipped};
 use kbp_rules::ids::Ulid;
@@ -25,7 +26,7 @@ const NAMES: usize = 20;
 enum Done {
     Read(Difference),
     Unchanged,
-    /// ほかの `kbp` が読んでいる
+    /// ほかの `kbp` が読んでいるか、待てる間に終わらない
     Busy,
     Unreadable,
 }
@@ -34,12 +35,14 @@ enum Done {
 enum Failed {
     /// 今の索引のまま続ける
     Unread(&'static str),
+    TimedOut,
     Store(StoreError),
 }
 
 impl From<Unread> for Failed {
     fn from(own: Unread) -> Self {
         Self::Unread(match own {
+            Unread::TimedOut => return Self::TimedOut,
             // 登録のときの文は、IDの決め方を示す
             Unread::NoCommit => "リポジトリにコミットがない",
             Unread::Shallow => "浅い複製で、登録したリポジトリかを確かめられない",
@@ -81,11 +84,12 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         }
         Some(mut index) => {
             let rebuild = call.args.has("rebuild");
-            let done = match every(&mut index, &settings, &ids, &chosen, rebuild) {
+            let how = (rebuild, None);
+            let done = match every(&mut index, &settings, &ids, &chosen, how) {
                 // 読む途中で、壊れていると分かった
                 Err(StoreError::Damaged(_)) => {
                     index = index.remake()?;
-                    every(&mut index, &settings, &ids, &chosen, rebuild)?
+                    every(&mut index, &settings, &ids, &chosen, how)?
                 }
                 own => own?,
             };
@@ -111,20 +115,28 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
     })
 }
 
+/// `until` があれば、合わせた期限とし、終わらなかったものは、何も書かずに `Busy` とする
 fn every(
     index: &mut Index,
     settings: &Settings,
     ids: &BTreeSet<Ulid>,
     chosen: &[&Collection],
-    rebuild: bool,
+    (rebuild, until): (bool, Option<Instant>),
 ) -> Result<Vec<Done>, StoreError> {
     index.keep(ids)?;
     let states = index.states()?;
     let mut all = Vec::new();
     for own in chosen {
+        let wait = until.map_or(WAIT, |own| own.saturating_duration_since(Instant::now()));
         all.push(
-            match one(index, settings, own, states.get(&own.id), rebuild) {
+            match one(index, settings, own, states.get(&own.id), rebuild, wait) {
                 Ok(done) => done,
+                Err(Failed::TimedOut) if until.is_some() => Done::Busy,
+                Err(Failed::TimedOut) => {
+                    let why = Reason::GitTimedOut.message();
+                    index.checked(own.id, now(), Some(why))?;
+                    Done::Unreadable
+                }
                 Err(Failed::Unread(why)) => {
                     index.checked(own.id, now(), Some(why))?;
                     Done::Unreadable
@@ -143,8 +155,9 @@ fn one(
     own: &Collection,
     before: Option<&Indexed>,
     rebuild: bool,
+    wait: Duration,
 ) -> Result<Done, Failed> {
-    let git = Git::open(settings, Path::new(&own.settings.place), WAIT)?;
+    let git = Git::open(settings, Path::new(&own.settings.place), wait)?;
     let (tip, indexing) = (git.tip(&own.settings.branch)?, indexing(&own.settings));
     let before = before.filter(|_| !rebuild);
     let ruled = before.filter(|own| own.indexing.as_ref() == Some(&indexing));
@@ -218,8 +231,11 @@ fn one(
         removed: &changes.removed,
         files: &files,
         skipped: &skipped,
+        until: git.deadline,
     };
-    index.renew(own.id, &renewed)?;
+    if !index.renew(own.id, &renewed)? {
+        return Err(Failed::TimedOut);
+    }
     Ok(Done::Read(changes))
 }
 

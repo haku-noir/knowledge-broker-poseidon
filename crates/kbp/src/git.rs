@@ -139,7 +139,8 @@ impl Entry {
 pub struct Git {
     program: PathBuf,
     folder: PathBuf,
-    deadline: Instant,
+    /// これまでに終わらなければ、読むのを止める
+    pub deadline: Instant,
 }
 
 impl Git {

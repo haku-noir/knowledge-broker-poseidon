@@ -62,7 +62,7 @@ names! {
 }
 
 /// 参照一つの長さの上限。文字の数
-const LONGEST: usize = 2000;
+pub const LONGEST: usize = 2000;
 
 /// 設定で割り当てた名前か、最初のコミットの番号。鍵の形のものは、後で消せるように、文字として扱う
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,6 +530,19 @@ fn span(text: &[u8]) -> Option<(Unit, u128, u128)> {
     let (from, to) = range.split_once('-').unwrap_or((range, range));
     let (from, to) = (read(from)?, read(to)?);
     (from <= to).then_some((unit, from, to))
+}
+
+/// 参照の中のパスか見出しを、パーセント符号で書く。`/` と、英数字と `_.-~` は、そのまま残す
+pub fn encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for own in text.bytes() {
+        match own {
+            b'/' | b'_' | b'.' | b'-' | b'~' => out.push(own.into()),
+            own if own.is_ascii_alphanumeric() => out.push(own.into()),
+            own => out += &format!("%{own:02X}"),
+        }
+    }
+    out
 }
 
 /// パーセント符号を解く。符号になっていない所は、そのまま残す

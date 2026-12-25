@@ -232,6 +232,12 @@ impl View<'_> {
         Ok([topics, works])
     }
 
+    /// 変更案で足した同義語
+    pub(crate) fn synonyms(&self) -> Result<Vec<Synonym>, StoreError> {
+        let [own, _] = self.taught()?;
+        Ok(own)
+    }
+
     /// `changed` があれば、知識は、それだけを入れる
     pub(crate) fn whole_dictionary(
         &self,

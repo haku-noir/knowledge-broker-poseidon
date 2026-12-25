@@ -10,6 +10,7 @@ use std::time::Instant;
 use kbp_rules::collection::{Class, Files, Settings, Skipped};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::markdown::Document;
+use kbp_rules::search::{Found, Kinds, Part, Query};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -88,7 +89,21 @@ pub struct Renewed<'a> {
     /// 入れるか、入れ替える文書
     pub files: &'a [File],
     pub skipped: &'a [(String, Skipped)],
+    /// 当て終える期限
+    pub until: Instant,
 }
+
+/// 探すときに、初めに読むもの
+pub struct Listed {
+    id: i64,
+    pub collection: Ulid,
+    pub path: String,
+    pub title: String,
+    pub summary: String,
+}
+
+/// 読むために開いた索引。開いた時点の中身だけを読む
+pub struct Documents(Connection);
 
 /// 登録と規則から決まる照合値。同じなら、同じコミットから同じ索引ができる
 pub fn indexing(own: &Settings) -> String {
@@ -135,14 +150,19 @@ impl Store {
 
     /// 取り込み元ごとの、索引の状態。鍵を取らず、何も変えない。索引がなければ空
     pub fn indexed(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
+        let own = self.documents()?.map(|own| own.states()).transpose()?;
+        Ok(own.unwrap_or_default())
+    }
+
+    /// 索引を、読むために開く。鍵を取らず、何も変えない。索引がなければ `None`
+    pub fn documents(&self) -> Result<Option<Documents>, StoreError> {
         let path = self.folder.join(DB);
         let conn = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline());
-        let read = |own: Option<Connection>| own.map(|own| told(states(&own))).transpose();
-        match conn.and_then(read) {
-            // 原本が壊れたとは示さない
-            Err(StoreError::Damaged(why)) => Err(StoreError::Index(why)),
-            own => Ok(own?.unwrap_or_default()),
-        }
+        let begun = |own: Connection| {
+            told(own.execute_batch("BEGIN"))?;
+            Ok(Documents(own))
+        };
+        left(conn.and_then(|own| own.map(begun).transpose()))
     }
 }
 
@@ -225,6 +245,112 @@ fn told<T>(done: rusqlite::Result<T>) -> Result<T, StoreError> {
     })
 }
 
+/// 読むだけの操作では、索引が壊れていても直さない。原本が壊れたとは示さない
+fn left<T>(own: Result<T, StoreError>) -> Result<T, StoreError> {
+    own.map_err(|error| match error {
+        StoreError::Damaged(why) => StoreError::Index(why),
+        other => other,
+    })
+}
+
+impl Documents {
+    pub fn states(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
+        left(told(states(&self.0)))
+    }
+
+    pub fn listed(&self) -> Result<Vec<Listed>, StoreError> {
+        left(told((|| {
+            let sql = "SELECT id, collection, path, title, summary FROM documents ORDER BY id";
+            let mut found = self.0.prepare(sql)?;
+            let all = found.query_map([], |row| {
+                Ok(Listed {
+                    id: row.get(0)?,
+                    collection: named(row.get::<_, String>(1)?, Ulid::parse)?,
+                    path: row.get(2)?,
+                    title: row.get(3)?,
+                    summary: row.get(4)?,
+                })
+            })?;
+            all.collect()
+        })()))
+    }
+
+    /// `all` のそれぞれに当たった語。`all` の並びは [`Self::listed`] のもので、間を省いてもよい
+    pub fn search(&self, all: &[&Listed], query: &Query) -> Result<Vec<Found>, StoreError> {
+        left(told(self.found(all, query)))
+    }
+
+    fn found(&self, all: &[&Listed], query: &Query) -> rusqlite::Result<Vec<Found>> {
+        let mut found = Vec::new();
+        for own in all {
+            let title = query.within(&even(&own.title), Kinds::default());
+            found.push(Found {
+                title,
+                heads: Kinds::default(),
+                all: title,
+            });
+        }
+        // 本文のある表は大きいので、節の番号だけを、先に読む
+        let mut sections = self.0.prepare("SELECT id, document FROM sections")?;
+        let mut rows = sections.query([])?;
+        let mut of = Vec::new();
+        while let Some(row) = rows.next()? {
+            let document: i64 = row.get(1)?;
+            if let Ok(at) = all.binary_search_by_key(&document, |own| own.id) {
+                of.push((row.get::<_, i64>(0)?, at));
+            }
+        }
+        of.sort_unstable();
+        let mut of = of.into_iter().peekable();
+        let mut evened = self
+            .0
+            .prepare("SELECT section, body FROM evened ORDER BY section")?;
+        let mut rows = evened.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            while of.next_if(|own| own.0 < id).is_some() {}
+            if let Some((_, at)) = of.next_if(|own| own.0 == id) {
+                let own = &mut found[at];
+                if !query.is_whole(own.all) {
+                    own.all = query.within(row.get_ref(1)?.as_str()?, own.all);
+                }
+            }
+        }
+        let sql = "SELECT heading FROM sections WHERE document = ?1 AND heading IS NOT NULL";
+        let mut headings = self.0.prepare(sql)?;
+        for (own, found) in all.iter().zip(&mut found) {
+            // 題で決まるか、当たらなければ、見出しは要らない
+            if query.is_whole(found.title) || !query.fits(found.all) {
+                continue;
+            }
+            let mut rows = headings.query([own.id])?;
+            while let Some(row) = rows.next()? {
+                let heading: String = row.get(0)?;
+                found.heads = query.within(&even(&heading), found.heads);
+            }
+        }
+        Ok(found)
+    }
+
+    /// 文書の節のすべて
+    pub fn parts(&self, own: &Listed) -> Result<Vec<Part>, StoreError> {
+        left(told((|| {
+            let sql = "SELECT depth, heading, first, last, body FROM sections
+                       WHERE document = ?1 ORDER BY n";
+            let mut found = self.0.prepare_cached(sql)?;
+            let all = found.query_map([own.id], |row| {
+                let depth: Option<usize> = row.get(0)?;
+                Ok(Part {
+                    heading: depth.zip(row.get(1)?),
+                    lines: (row.get(2)?, row.get(3)?),
+                    text: row.get(4)?,
+                })
+            })?;
+            all.collect()
+        })()))
+    }
+}
+
 impl Index {
     /// 読む間に壊れていると分かった索引を、消して作り直す。鍵は持ったままにする
     pub fn remake(self) -> Result<Self, StoreError> {
@@ -281,17 +407,22 @@ impl Index {
         })())
     }
 
-    /// 一つの取り込み元の読み直しを、全部当てるか、何も当てない
-    pub fn renew(&mut self, collection: Ulid, own: &Renewed) -> Result<(), StoreError> {
+    /// 一つの取り込み元の読み直しを、全部当てるか、何も当てない。期限までに終わらなければ、当てずに偽を返す
+    pub fn renew(&mut self, collection: Ulid, own: &Renewed) -> Result<bool, StoreError> {
         let id = collection.to_string();
         let (at, commit_at) = (millis(own.at)?, millis(own.commit.1)?);
-        self.write(|tx| {
+        let mut late = false;
+        let done = self.write(|tx| {
             let paths = own.files.iter().map(|own| &own.path);
             for path in own.removed.iter().chain(paths) {
                 let sql = "DELETE FROM documents WHERE collection = ?1 AND path = ?2";
                 tx.prepare_cached(sql)?.execute((&id, path))?;
             }
             for file in own.files {
+                late = Instant::now() >= own.until;
+                if late {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
                 put(tx, &id, file)?;
             }
             tx.execute("DELETE FROM skipped WHERE collection = ?1", [&id])?;
@@ -306,7 +437,8 @@ impl Index {
                 (&id, own.commit.0, commit_at, at, own.indexing),
             )?;
             Ok(())
-        })
+        });
+        if late { Ok(false) } else { done.map(|()| true) }
     }
 
     /// 変わっていないか、読めないと確かめたことだけを書く。文書には触れない（KBP-17）
