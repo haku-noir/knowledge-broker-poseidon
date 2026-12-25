@@ -9,7 +9,7 @@ use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, Scope};
-use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
+use kbp_store::{Entry, Found, Known, Linked, Looked, Proposed, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -195,10 +195,14 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
         _ => None,
     });
     let cited = store.view(&reader, |view| {
-        let all = proposals.map(|own| view.git_refs(own.0, own.1));
+        let all = proposals.map(|own| view.outside(own.0, own.1));
         all.collect::<Result<Vec<_>, _>>()
     })?;
-    let looked = look(call, &store, &reader, &cited.concat(), true)?;
+    let (cited, records): (Vec<_>, Vec<_>) = cited.into_iter().unzip();
+    let looked = Looked {
+        git: look(call, &store, &reader, &cited.concat(), true)?,
+        records: call.records(&store, &records.concat())?,
+    };
     let asked = refs.iter().filter(|own| own.is_git());
     let asked: Vec<_> = asked.map(|own| (own.clone(), true)).collect();
     // 今も読めるかを示すので、索引だけでは答えない

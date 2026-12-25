@@ -149,13 +149,14 @@ fn kbp_8_a_capture_takes_the_strictest_value() {
     for (unknown, told) in [
         ("kbp:entry/01QAP30VM0NM418HTA2QJPQM4A", None),
         ("wp:goal/g-1", None),
-        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", Some("WMH")),
+        // WMHにつないであるが、届かない
+        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", None),
         (
             "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17-18",
             Some("ACZ"),
         ),
     ] {
-        // ほかの製品の値は、読む所がまだない。送り直せば通るようには見せない
+        // ACZの値は、読む所がまだない。送り直せば通るようには見せない
         let code = told.map_or("unavailable", |_| "unsupported");
         let args = ["--body", "a", "--basis", unknown];
         let error = own.refused("capture", &args, None, code);

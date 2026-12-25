@@ -12,7 +12,6 @@ use kbp_rules::change::{State, Stricter};
 use kbp_rules::collection::Collection;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
 use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
@@ -20,6 +19,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, likeness};
 use kbp_rules::refs::{Match, Ref, Role, Target};
 use kbp_rules::visibility::{Reader, Scope};
+use kbp_rules::written::Basis;
 use rusqlite::{OptionalExtension, Row, Transaction};
 use serde_json::Value;
 
@@ -27,8 +27,8 @@ use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
 use crate::{
-    Apart, ChangeError, Exampled, Noted, Reply, Store, StoreError, documents, entry, knowledge,
-    material, proposal, scopes, visible,
+    Apart, ChangeError, Exampled, Looked, Noted, Reply, Store, StoreError, documents, entry,
+    knowledge, material, proposal, scopes, visible,
 };
 
 /// 一つの対象を読んだ結果
@@ -183,8 +183,8 @@ pub struct View<'a> {
     pub(crate) reader: &'a Reader,
     /// 読んだ辞書
     pub(crate) words: OnceCell<Dictionary>,
-    /// 変更の鍵を取る前か、読む前に、Gitで調べた結果
-    pub(crate) looked: InGit,
+    /// 変更の鍵を取る前か、読む前に、Gitとほかの製品で調べた結果
+    pub(crate) looked: Looked,
     /// 索引を読む所。変更の途中では読まない
     pub(crate) store: Option<&'a Store>,
     /// 読んだ、取り込み元の登録
@@ -197,15 +197,15 @@ impl<'a> View<'a> {
             tx,
             reader,
             words: OnceCell::new(),
-            looked: InGit::default(),
+            looked: Looked::default(),
             store: None,
             collections: OnceCell::new(),
         }
     }
 
-    /// Gitで調べた結果を付ける
+    /// Gitとほかの製品で調べた結果を付ける
     #[must_use]
-    pub fn with(self, looked: &InGit) -> Self {
+    pub fn with(self, looked: &Looked) -> Self {
         let looked = looked.clone();
         Self { looked, ..self }
     }
@@ -218,14 +218,14 @@ impl Store {
         reader: &Reader,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.view_with(reader, &InGit::default(), read)
+        self.view_with(reader, &Looked::default(), read)
     }
 
-    /// [`Self::view`] と同じ。変更案に挙げたGitの文書は、`looked` で確かめる
+    /// [`Self::view`] と同じ。変更案に挙げたGitの文書と、ほかの製品の記録は、`looked` で確かめる
     pub fn view_with<T>(
         &self,
         reader: &Reader,
-        looked: &InGit,
+        looked: &Looked,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.read_until(self.deadline(), |tx| {
@@ -301,9 +301,20 @@ impl View<'_> {
         let Some(basis) = to.basis().ok().flatten() else {
             return Ok(None);
         };
-        let known = scopes::known(self.tx, &basis)?;
+        let known = self.known(&basis)?;
         let whole = basis.unknown(&known).is_none();
         Ok(whole.then(|| Scope::combine_all(&Scope::OPEN, known.values())))
+    }
+
+    /// 元の中の、値の分かるものと、値。尋ねたばかりの記録は、覚えている値に、その値も合わせる
+    pub(crate) fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
+        let mut known = scopes::known(self.tx, own)?;
+        let told = own.first().map(|own| (own, self.looked.records.value(own)));
+        if let Some((obj, Some(told))) = told {
+            let now = known.entry(obj).or_insert_with(|| told.clone());
+            *now = now.combine(told);
+        }
+        Ok(known)
     }
 
     /// 根拠の指す先の値。送れないか、値が分からなければ `None`。人には、分からなくても返す

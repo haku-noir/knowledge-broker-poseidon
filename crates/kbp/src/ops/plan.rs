@@ -8,7 +8,7 @@ use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::review::Act;
 use kbp_rules::visibility::Ai;
-use kbp_store::{Apart, Found, Plan, Proposed, Shown, Similar, StoreError, View};
+use kbp_store::{Apart, Found, Looked, Plan, Proposed, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
@@ -51,8 +51,11 @@ pub fn show(call: &Call) -> Result<Reply, Refusal> {
     };
     let (store, actors, reader) = call.opened()?;
     let file = ValueFile::read(&reader);
-    let refs = store.view(&reader, |view| view.git_refs(id, version))?;
-    let looked = look(call, &store, &reader, &refs, true)?;
+    let (refs, records) = store.view(&reader, |view| view.outside(id, version))?;
+    let looked = Looked {
+        git: look(call, &store, &reader, &refs, true)?,
+        records: call.records(&store, &records)?,
+    };
     let found = store.view_with(&reader, &looked, |view| {
         read(view, &actors, &file, id, version)
     })?;

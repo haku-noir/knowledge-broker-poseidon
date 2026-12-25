@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kbp_rules::cause::Cause;
 use kbp_rules::change::{Change, State};
 use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::in_git::InGit;
 use kbp_rules::mark::Mark;
 use kbp_rules::objects::Obj;
 use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
@@ -22,12 +23,32 @@ use crate::{
     ChangeError, Position, Reading, Reads, Seen, Store, StoreError, View, Warning, knowledge,
 };
 
+/// 変更の鍵を取る前か、読む前に、外で調べた結果
+#[derive(Clone, Debug, Default)]
+pub struct Looked {
+    pub git: InGit,
+    pub records: Records,
+}
+
 /// ほかの製品に尋ねた結果。尋ねていないものは入らない
 #[derive(Clone, Debug, Default)]
 pub struct Records {
     /// 尋ねる前に読み終えていた所
     pub positions: BTreeMap<Product, Position>,
     pub answers: BTreeMap<Used, Answer>,
+}
+
+impl Records {
+    pub(crate) fn of(&self, to: &Ref) -> Option<(Used, &Answer)> {
+        let used = Used::of(to)?;
+        Some((used, self.answers.get(&used)?))
+    }
+
+    /// 尋ねた値。どの版で尋ねても、値は対象の今のもの
+    pub(crate) fn value(&self, own: Obj) -> Option<&Scope> {
+        let mut all = self.answers.iter().filter(|(used, _)| used.obj == own);
+        all.find_map(|(_, answer)| answer.value())
+    }
 }
 
 /// 覚えている記録があるときの、読んだ所
@@ -284,13 +305,21 @@ fn put(tx: &Transaction, used: &Used, own: &Condition, known: bool) -> Result<()
     write(tx, sql, row)
 }
 
-/// 指した記録が、確かめたときから変わったか
+/// 指した記録が、確かめたときから変わったか。尋ねたばかりなら、その答えで決める
 pub(crate) fn still(view: &View, to: &Ref) -> Result<Option<&'static str>, StoreError> {
     let Some(used) = Used::of(to) else {
         return Ok(None);
     };
-    let mut all = conditions(view.tx, used.obj)?.into_iter();
-    let own = all.find(|own| own.0 == used.version).map(|own| own.1);
+    let told = view.looked.records.answers.get(&used);
+    let mut own = told.and_then(Answer::told).map(|own| own.condition.clone());
+    let told = |own: &Condition| !matches!(own.status, Status::Withheld | Status::Unread);
+    if !own.as_ref().is_some_and(told) {
+        let all = conditions(view.tx, used.obj)?;
+        own = all
+            .into_iter()
+            .find(|own| own.0 == used.version)
+            .map(|own| own.1);
+    }
     let still = own.map_or("unknown", |own| own.still(used.version).name());
     Ok(Some(still))
 }

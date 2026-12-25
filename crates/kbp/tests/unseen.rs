@@ -10,19 +10,19 @@ use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::decision;
 use kbp_rules::entry::{self, Capture};
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, create};
 use kbp_rules::mark::{Act, Mark, mark};
 use kbp_rules::matching::Axis;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Edit, Proposal};
 use kbp_rules::reason::Reason;
+use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
 use kbp_rules::refs::Ref;
 use kbp_rules::review::{self, Asked};
 use kbp_rules::scope::Loosening;
-use kbp_rules::visibility::{Ai, Conversation, Permit, Provider, Reader, Scope};
+use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Reader, Scope};
 use kbp_rules::written::Basis;
-use kbp_store::{ChangeError, Done, Now, Store};
+use kbp_store::{ChangeError, Done, Followed, Looked, Now, Position, Records, Store};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -58,6 +58,12 @@ enum Who {
     Judge,
     /// 本人の判断を、代わりに記録する
     Proxy,
+}
+
+/// 相手の変化を読んだ所
+fn place(seq: u64) -> Position {
+    let generation = Ulid::from_bits(1);
+    Position { generation, seq }
 }
 
 struct World {
@@ -121,8 +127,29 @@ impl World {
         let [one, two] = [Place::new(), Place::new()];
         world::connected(&one);
         world::joined(&one, OTHER);
+        let begun = store(&one).restart(Product::Wmh, None, place(1)).unwrap();
+        assert!(begun);
         world::read_from_peer(&one, REPORT, None);
         world::read_from_peer(&one, SECRET, Some("codex"));
+        world::adopt(&one, |now, _| {
+            let refs = [REPORT, SECRET].map(|own| Ref::parse(own).unwrap());
+            let told = refs.iter().map(|own| {
+                let mut condition = Condition::only(Status::Ok);
+                condition.state = Some("accepted".into());
+                let (value, words) = (None, None);
+                let told = Told {
+                    condition,
+                    value,
+                    words,
+                };
+                (Used::of(own).unwrap(), Answer::Told(told))
+            });
+            let looked = Records {
+                positions: [(Product::Wmh, place(1))].into(),
+                answers: told.collect(),
+            };
+            now.use_records(&refs, &looked).map(|()| vec![])
+        });
         copy_folder(&one.dir, &two.dir);
         let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let from = from.unwrap().as_millis() as u64;
@@ -177,6 +204,57 @@ impl World {
         done
     }
 
+    /// `n` 番目に、相手の記録の変化を読んだものとする
+    fn follow(&self, n: u64, to: &str, change: usize) {
+        let used = Used::of(&Ref::parse(to).unwrap()).unwrap();
+        let named = [used.obj].into();
+        let asking = self.store.asking(Product::Wmh, &named).unwrap();
+        let from = self.store.held(Product::Wmh).unwrap().unwrap().position;
+        let (status, state) = match change {
+            0 => (Status::Ok, "accepted"),
+            1 => (Status::Ok, "returned"),
+            2 => (Status::Ok, "corrected"),
+            _ => (Status::Lost, "accepted"),
+        };
+        let told = |used: Used| {
+            let condition = Condition {
+                status,
+                state: Some(state.into()),
+                newest: None,
+                corrected: false,
+            };
+            let value = Some(Scope {
+                ai: ai(if to == SECRET { &["codex"] } else { &[] }),
+                external: External::None,
+            });
+            let words = None;
+            (
+                used,
+                Told {
+                    condition,
+                    value,
+                    words,
+                },
+            )
+        };
+        let asked = asking.into_iter().filter(|own| own.obj == used.obj);
+        let asked = asked.map(|own| kbp_store::Asked {
+            told: own.all().into_iter().map(told).collect(),
+            own,
+            sure: true,
+        });
+        let own = Followed {
+            product: Product::Wmh,
+            from: from.unwrap(),
+            to: place(n),
+            asked: asked.collect(),
+            erased: if change == 4 { vec![used] } else { vec![] },
+        };
+        let at = self.from + n * 1000;
+        let op = Ulid::from_bits(u128::from(at) << 80 | u128::from(n) << 30);
+        assert!(self.store.follow(op, Time(at), &own).unwrap().is_some());
+    }
+
     /// 値をまとめて変える
     fn set(&self, n: u64, change: impl FnOnce(&[Obj]) -> Change, all: &[Obj]) {
         let change = change(all);
@@ -207,7 +285,7 @@ impl World {
             let (caller, talk) = (&now.caller, Some(talk));
             let made = proposal::write(ids, asked, caller, own, None, &seen, talk, known)?;
             let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
-            let read = now.adopting(state, saved, &InGit::default())?;
+            let read = now.adopting(state, saved, &Looked::default())?;
             let actors = &now.actors;
             decision::accept_new(ids, asked, actors, caller, made, &read, None, known)
         })?;
@@ -225,7 +303,7 @@ impl World {
                 }
                 _ => now.caller.clone(),
             };
-            let read = now.adoption(own.id(), &InGit::default())?;
+            let read = now.adoption(own.id(), &Looked::default())?;
             let saved = read.as_ref().unwrap();
             let expect = (own.id(), own.part().unwrap(), saved.now.rev);
             let next = match saved.saved.own.action {
@@ -641,8 +719,13 @@ impl Game {
         };
         let accepts = self.dice.roll(4) > 0;
         let mut link = plan(Action::Link, Some(k));
-        match self.dice.roll(13) {
+        match self.dice.roll(14) {
             0 => self.capture(),
+            13 => {
+                let (n, change) = (self.next(), self.dice.roll(5));
+                all_of(&self.worlds, |own| own.follow(n, REPORT, change));
+                self.met(&format!("見える記録の変化{change}"));
+            }
             1 | 2 => self.create(),
             3 => {
                 let mut own = plan(Action::Revise, Some(k));
@@ -774,7 +857,12 @@ impl Game {
 
     fn hidden(&mut self) {
         let k = self.dice.pick(&self.open.known);
-        match self.dice.roll(8) {
+        match self.dice.roll(10) {
+            8 | 9 => {
+                let (n, change) = (self.next(), self.dice.roll(5));
+                self.worlds[1].follow(n, SECRET, change);
+                self.met(&format!("送れない記録の変化{change}"));
+            }
             0 | 1 => {
                 let mut own = plan(Action::New, None);
                 own.draft = draft(&format!("隠した{}", self.n), TOPICS[self.dice.roll(2)]);
@@ -923,7 +1011,7 @@ seeds! {
     kbp_11_nothing_unseen_shows_seven = random(7),
     kbp_11_nothing_unseen_shows_eight = random(8),
     kbp_11_what_turns_seen_shows_again_one = turned(3),
-    kbp_11_what_turns_seen_shows_again_two = turned(4),
+    kbp_11_what_turns_seen_shows_again_two = turned(104),
 }
 
 /// 決まった場面を作る、二つの領域

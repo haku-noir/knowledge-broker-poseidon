@@ -1,6 +1,6 @@
 //! 一回の呼び出し。引数と環境変数から、どの操作にも共通のものを読む（約束の3章）。
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -9,6 +9,7 @@ use kbp_rules::actors::{ActorKind, Actors, Answer, By, Claim, Found, Given, Name
 use kbp_rules::change::{self, Channel, Request, Source};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
+use kbp_rules::record::Product;
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
@@ -20,6 +21,7 @@ use crate::input::{Fields, ai_argument};
 use crate::ops::{self, Operation, Run};
 use crate::peer::{Peer, Unread};
 use crate::place::{bad_variable, places, variable};
+use crate::records::Caught;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now, rfc3339};
@@ -34,8 +36,12 @@ pub struct Call {
     space: Space,
     /// WMHの答えを使えなかった訳
     unread: Cell<Option<Unread>>,
-    /// 操作する人か判断した人を、覚えている状態で決めたという知らせ
+    /// 相手に届かなかったことなど、読んだ所で分かった知らせ
     stale: RefCell<Vec<Value>>,
+    /// 相手の製品
+    peers: OnceCell<Vec<(Product, Peer)>>,
+    /// 変化を読み終えた所
+    pub caught: RefCell<BTreeMap<Product, Caught>>,
 }
 
 impl Call {
@@ -66,6 +72,8 @@ impl Call {
             space,
             unread: Cell::new(None),
             stale: RefCell::default(),
+            peers: OnceCell::new(),
+            caught: RefCell::default(),
         })
     }
 
@@ -177,6 +185,10 @@ impl Call {
             Some(own) => self.now_of(claim(&given), "操作する人", at, own)?,
             None => Err(Reason::KindUnknown),
         };
+        if let Some(own) = actors {
+            // 書く操作でも、似た知識や、断る文を返す
+            self.follow(&self.store()?, own, &given.named()?.reader)?;
+        }
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
             operation: change::Operation::from_name(self.args.operation.name)
@@ -237,7 +249,7 @@ impl Call {
                     rfc3339(before)
                 );
                 let told = json!({"code": code, "message": message});
-                self.stale.borrow_mut().push(told);
+                self.warn(told);
             }
             _ => {}
         }
@@ -279,13 +291,11 @@ impl Call {
 
     /// WMHに尋ねる。答えのないものは入れない
     fn ask(&self, by: Ulid, ids: &[Ulid]) -> Result<Answers, Refusal> {
-        let places = places(self.args.value("data"))?;
-        let wmh = Peer::wmh(&places, &settings(&places.config_dir)?)?;
         let refs: Vec<String> = ids.iter().map(|id| wmh_actor(*id)).collect();
         let named = wmh_actor(by);
         let mut args = vec!["resolve", "--as", &named, "--for", "index"];
         args.extend(refs.iter().map(String::as_str));
-        let data = match wmh.ask(&args) {
+        let own = match self.peer(Product::Wmh)?.ask(&args) {
             Ok(own) => own,
             // 担当ごと断られると、ほかも確かめられない。その担当を尋ねていたなら、それが答えになる
             Err(own @ (Unread::NotFound | Unread::NotPermitted)) if ids.contains(&by) => {
@@ -304,7 +314,7 @@ impl Call {
                 });
             }
         };
-        let items = data["items"].as_array().into_iter().flatten();
+        let items = own["data"]["items"].as_array().into_iter().flatten();
         let answers = items.filter_map(|own| {
             let at = refs.iter().position(|id| own["ref"] == **id)?;
             let answer = match own["status"].as_str()? {
@@ -352,12 +362,36 @@ impl Call {
         Ok((given.named()?, answer))
     }
 
-    /// 読むだけの操作の、領域、担当の一覧、読む相手
+    /// 読むだけの操作の、領域、担当の一覧、読む相手。AIに返すなら、先に、ほかの製品の変化を読む
     pub fn opened(&self) -> Result<(Store, Actors, Reader), Refusal> {
         let store = self.store()?;
         let actors = store.actors()?;
         let reader = self.reader(&actors)?;
+        self.follow(&store, &actors, &reader)?;
         Ok((store, actors, reader))
+    }
+
+    /// 返事に付ける知らせを足す
+    pub fn warn(&self, own: Value) {
+        self.stale.borrow_mut().push(own);
+    }
+
+    /// 相手の製品。待つ残りと、届かなかったことを、1回の `kbp` で分け合うので、一度だけ作る
+    pub fn peer(&self, own: Product) -> Result<&Peer, Refusal> {
+        let all = match self.peers.get() {
+            Some(all) => all,
+            None => {
+                let places = places(self.args.value("data"))?;
+                let settings = settings(&places.config_dir)?;
+                let all = Product::ALL.into_iter();
+                let all = all.map(|own| Ok((own, Peer::of(own, &places, &settings)?)));
+                let all = all.collect::<Result<_, Refusal>>()?;
+                self.peers.get_or_init(|| all)
+            }
+        };
+        let own = all.iter().find(|one| one.0 == own);
+        own.map(|own| &own.1)
+            .ok_or_else(|| Refusal::new("internal", "知らない製品"))
     }
 
     /// 引数と `--input` の項目を合わせる

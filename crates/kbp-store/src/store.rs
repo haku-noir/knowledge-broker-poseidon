@@ -13,7 +13,6 @@ use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge;
 use kbp_rules::mark::Marked;
 use kbp_rules::material::Current;
@@ -37,6 +36,7 @@ use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::material;
+use crate::records::Looked;
 use crate::revs::{Counter, next_number};
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread};
@@ -128,7 +128,7 @@ impl Now<'_> {
     }
 
     /// 採用を決めるときに読むもの。変更案がなければ `None`
-    pub fn adoption(&self, id: Ulid, looked: &InGit) -> Result<Option<Adoption>, StoreError> {
+    pub fn adoption(&self, id: Ulid, looked: &Looked) -> Result<Option<Adoption>, StoreError> {
         crate::proposal::adoption(&self.view().with(looked), id)
     }
 
@@ -137,7 +137,7 @@ impl Now<'_> {
         &self,
         now: proposal::Current,
         saved: proposal::Version,
-        looked: &InGit,
+        looked: &Looked,
     ) -> Result<Adoption, StoreError> {
         crate::proposal::adopting(&self.view().with(looked), now, saved)
     }
