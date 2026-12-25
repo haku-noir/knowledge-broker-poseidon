@@ -69,7 +69,7 @@ pub struct Split {
 }
 
 /// `all` は、対象、値、返す項目。`whole` なら、制限のあるものも分けない
-pub fn split(file: &ValueFile, all: Vec<(Obj, &Ai, Value)>, whole: bool) -> Split {
+pub fn split<T: ToString>(file: &ValueFile, all: Vec<(T, &Ai, Value)>, whole: bool) -> Split {
     let apart = |ai: &Ai| file.sets_apart(ai, whole);
     let shown = all.iter().filter(|own| !apart(own.1));
     let shown: Vec<_> = shown.map(|own| (own.0.to_string(), own.1)).collect();

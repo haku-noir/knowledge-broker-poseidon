@@ -1,6 +1,7 @@
 //! 架空のGitのリポジトリと、取り込み元の登録。
 
-use std::fs;
+use std::fs::{self, File};
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -32,10 +33,72 @@ pub fn repository(place: &Place, name: &str) -> String {
     place.path(name)
 }
 
+/// 一つの変更。中身がなければ、消す
+pub type Change<'a> = (&'a str, &'a str, Option<&'a [u8]>);
+
+pub fn file<'a>(path: &'a str, body: &'a str) -> Change<'a> {
+    ("100644", path, Some(body.as_bytes()))
+}
+
+/// 枝 `branch` を、`from` に続く新しいコミットにする。`from` が空なら、初めのコミットにする
+pub fn commit(place: &Place, name: &str, branch: &str, from: &str, files: &[Change]) {
+    if !place.dir.join(name).exists() {
+        git(place, &["init", "-q", "-b", "main", name]);
+    }
+    // `reset` がなければ、今ある枝は、`from` で決めた所から続く
+    let (reset, from) = match from {
+        "" => (format!("reset refs/heads/{branch}\n"), String::new()),
+        own => (String::new(), format!("from {own}^0\n")),
+    };
+    let own = format!(
+        "{reset}commit refs/heads/{branch}\ncommitter 架空 <a@example.invalid> 1900000000 +0900\n\
+         data {}\n{name}\n{from}",
+        name.len()
+    );
+    let mut own = own.into_bytes();
+    for (mode, path, body) in files {
+        match body {
+            None => own.extend(format!("D {path}\n").bytes()),
+            Some(id) if *mode == "160000" => {
+                let id = str::from_utf8(id).unwrap();
+                own.extend(format!("M {mode} {id} {path}\n").bytes());
+            }
+            Some(body) => {
+                own.extend(format!("M {mode} inline {path}\ndata {}\n", body.len()).bytes());
+                own.extend(*body);
+                own.push(b'\n');
+            }
+        }
+    }
+    let input = place.dir.join(format!("{name}.input"));
+    fs::write(&input, own).unwrap();
+    let mut import = Command::new("git");
+    import.arg("-C").arg(place.dir.join(name));
+    import.args([
+        "-c",
+        "core.protectNTFS=false",
+        "fast-import",
+        "--quiet",
+        "--force",
+    ]);
+    let done = import.stdin(File::open(&input).unwrap()).status();
+    assert!(done.unwrap().success());
+}
+
+pub fn index(place: &Place) -> PathBuf {
+    place.db().with_file_name("index.sqlite3")
+}
+
 /// 領域と、`git` の場所の設定
 pub fn place() -> Place {
     let place = Place::new();
     place.init();
+    configure(&place, "");
+    place
+}
+
+/// `git` の場所と、`more` を、設定に書く
+pub fn configure(place: &Place, more: &str) {
     let file = format!("git{}", std::env::consts::EXE_SUFFIX);
     let paths = std::env::var_os("PATH").unwrap();
     let git = std::env::split_paths(&paths)
@@ -45,10 +108,9 @@ pub fn place() -> Place {
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("kbp.toml"),
-        format!("git = {}\n", json!(git.unwrap())),
+        format!("git = {}\n{more}", json!(git.unwrap())),
     )
     .unwrap();
-    place
 }
 
 /// 人が本人として行う

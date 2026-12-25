@@ -8,7 +8,7 @@ use kbp_rules::collection::{Collection, Difference, Files, Skipped};
 use kbp_rules::ids::Ulid;
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::Reader;
-use kbp_store::{File, Index, Indexed, Renewed, Settings, StoreError, indexing, settings};
+use kbp_store::{File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, settings};
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
@@ -113,6 +113,57 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         warnings,
         ..Reply::new(json!({"items": items}))
     })
+}
+
+/// `search` の前に、最後に確かめてから時間のたったものを、合わせて `reread_wait` まで読み直す。読み直せなかったものを
+/// 返す。終わらなければ、索引の状態も変えない。索引が壊れていれば、ここでは直さない
+pub fn freshen(
+    store: &Store,
+    settings: &Settings,
+    chosen: impl Fn(&Collection) -> bool,
+) -> Result<BTreeSet<Ulid>, StoreError> {
+    let (start, at) = (Instant::now(), now());
+    let states = match store.indexed() {
+        Err(StoreError::Index(_)) => return Ok(BTreeSet::new()),
+        own => own?,
+    };
+    let due = |own: &Collection| {
+        let checked = states.get(&own.id).map(|own| own.checked_at.0);
+        // 時計が戻されていれば、いつ確かめたかは分からない
+        let past = checked.and_then(|own| at.0.checked_sub(own));
+        let fresh = past.is_some_and(|own| Duration::from_millis(own) < settings.reread_interval);
+        own.active && chosen(own) && !fresh
+    };
+    let mut late: BTreeSet<Ulid> = store
+        .collections()?
+        .iter()
+        .filter(|own| due(own))
+        .map(|own| own.id)
+        .collect();
+    if late.is_empty() {
+        return Ok(late);
+    }
+    let mut index = match store.index() {
+        Ok(Some(own)) => own,
+        Ok(None) | Err(StoreError::Busy | StoreError::Index(_)) => return Ok(late),
+        Err(other) => return Err(other),
+    };
+    let mut all = store.collections()?;
+    all.retain(|own| own.active);
+    let ids = all.iter().map(|own| own.id).collect();
+    let chosen: Vec<_> = all.iter().filter(|own| late.contains(&own.id)).collect();
+    let how = (false, Some(start + settings.reread_wait));
+    let done = match every(&mut index, settings, &ids, &chosen, how) {
+        Err(StoreError::Busy | StoreError::Index(_) | StoreError::Damaged(_)) => return Ok(late),
+        own => own?,
+    };
+    // 読んでいる間に外したものは、もう探さない
+    let done = chosen.iter().zip(&done);
+    let done = done
+        .filter(|own| matches!(own.1, Done::Busy))
+        .map(|own| own.0.id);
+    late = done.collect();
+    Ok(late)
 }
 
 /// `until` があれば、合わせた期限とし、終わらなかったものは、何も書かずに `Busy` とする
@@ -240,7 +291,7 @@ fn one(
 }
 
 /// 前の索引のまま答えることを知らせる（KBP-17）
-fn unreadable(own: &Collection, state: &Indexed) -> Value {
+pub fn unreadable(own: &Collection, state: &Indexed) -> Value {
     let why = state.unread.as_deref().unwrap_or_default();
     let left = match state.read_at {
         Some(at) => format!("{} の索引のまま残した", rfc3339(at)),

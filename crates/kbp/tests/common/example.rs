@@ -138,7 +138,7 @@ fn loosen(own: &mut Value) {
         match (&**key, &mut *own) {
             (
                 "id" | "at" | "op" | "record" | "place" | "position" | "previous_place"
-                | "updated_at" | "created_at" | "since",
+                | "updated_at" | "created_at" | "indexed_at" | "since",
                 Value::String(text),
             ) => {
                 *text = form(text);

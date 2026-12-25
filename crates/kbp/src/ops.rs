@@ -11,6 +11,7 @@ mod plan;
 mod proposal;
 mod read;
 mod review;
+mod search;
 mod source;
 mod sync;
 mod visibility;
@@ -261,6 +262,16 @@ pub const OPERATIONS: &[Operation] = &[
             "input", "title", "purpose", "scope", "text", "project", "limit",
         ],
         lists: &["works", "topics", "env"],
+        ..PLAIN
+    },
+    Operation {
+        name: "search",
+        about: "知識、台帳の資料、取り込み元の文書を、語で探す。空白で区切ると、すべての語を含むものを返す。なければ、語を分けて、一部だけを含むものを返す",
+        run: Run::Read(search::find),
+        texts: &["in", "class", "collection", "limit", "after"],
+        flags: &["all", "show_restricted"],
+        target: Some(search::WORDS),
+        many: true,
         ..PLAIN
     },
     Operation {

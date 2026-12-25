@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,62 +14,6 @@ use common::world::ruin;
 use common::{Caller, Place};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-
-/// 一つの変更。中身がなければ、消す
-type Change<'a> = (&'a str, &'a str, Option<&'a [u8]>);
-
-fn file<'a>(path: &'a str, body: &'a str) -> Change<'a> {
-    ("100644", path, Some(body.as_bytes()))
-}
-
-/// 枝 `branch` を、`from` に続く新しいコミットにする。`from` が空なら、初めのコミットにする
-fn commit(place: &Place, name: &str, branch: &str, from: &str, files: &[Change]) {
-    if !place.dir.join(name).exists() {
-        git(place, &["init", "-q", "-b", "main", name]);
-    }
-    // `reset` がなければ、今ある枝は、`from` で決めた所から続く
-    let (reset, from) = match from {
-        "" => (format!("reset refs/heads/{branch}\n"), String::new()),
-        own => (String::new(), format!("from {own}^0\n")),
-    };
-    let own = format!(
-        "{reset}commit refs/heads/{branch}\ncommitter 架空 <a@example.invalid> 1900000000 +0900\n\
-         data {}\n{name}\n{from}",
-        name.len()
-    );
-    let mut own = own.into_bytes();
-    for (mode, path, body) in files {
-        match body {
-            None => own.extend(format!("D {path}\n").bytes()),
-            Some(id) if *mode == "160000" => {
-                let id = str::from_utf8(id).unwrap();
-                own.extend(format!("M {mode} {id} {path}\n").bytes());
-            }
-            Some(body) => {
-                own.extend(format!("M {mode} inline {path}\ndata {}\n", body.len()).bytes());
-                own.extend(*body);
-                own.push(b'\n');
-            }
-        }
-    }
-    let input = place.dir.join(format!("{name}.input"));
-    fs::write(&input, own).unwrap();
-    let mut import = Command::new("git");
-    import.arg("-C").arg(place.dir.join(name));
-    import.args([
-        "-c",
-        "core.protectNTFS=false",
-        "fast-import",
-        "--quiet",
-        "--force",
-    ]);
-    let done = import.stdin(File::open(&input).unwrap()).status();
-    assert!(done.unwrap().success());
-}
-
-fn index(place: &Place) -> PathBuf {
-    place.db().with_file_name("index.sqlite3")
-}
 
 /// 索引の中身のうち、同じコミットと登録から決まるもの
 fn dump(path: &Path) -> Vec<String> {

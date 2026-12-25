@@ -115,6 +115,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "proposal" => ("変更案", ""),
         "entries" => ("投入", ""),
         "marked" | "tested" => ("知識", ""),
+        "words" => ("語", ""),
         "changed" => ("投入か資料か知識か変更案", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通
@@ -158,7 +159,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "external" => ("値", "外部に出してよいか。none、limited、public"),
         "class" => (
             "種類",
-            "tool、skill、paper、video、audio、image、file のどれか",
+            "tool、skill、paper、video、audio、image、file のどれか。探すときは、design、report、document、archive も使える",
         ),
         "title" => ("題", "資料の題か、道具の名前。照合では、作業の題"),
         "purpose" => ("文", "作業の目的"),
@@ -211,7 +212,12 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "to" => ("場所", "書き出すファイルか、控えを写すフォルダの絶対パス"),
         "backup" => ("控えの番号", "戻す控え"),
         "accept_loss" => ("", "当て直せないものが元に戻ることを、承知する"),
-        "collection" => ("取り込み元の名前", ""),
+        "collection" => ("取り込み元の名前", "この取り込み元の文書だけを探す"),
+        "in" => (
+            "欄",
+            "探す欄。knowledge、documents、past を「,」でつなぐ。省くと、全部",
+        ),
+        "all" => ("", "置き換え済みと廃止の知識も返す"),
         "rebuild" => ("", "変わっていないものも含めて、全部を読み直す"),
         "branch" => ("枝", "読む枝。登録で省くと main"),
         "repo_id" => (

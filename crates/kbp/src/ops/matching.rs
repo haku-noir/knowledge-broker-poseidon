@@ -120,7 +120,7 @@ fn look(view: &View, asked: &Asked, limit: usize, now: &Ai) -> Result<Answer, St
 }
 
 /// 知識の見出し（`docs/detail.md` の6章の段1）
-fn heading(found: &Known) -> Value {
+pub fn heading(found: &Known) -> Value {
     let (own, version) = (&found.own, found.obj.part());
     let conflict = found
         .relations
