@@ -14,7 +14,7 @@ use crate::ids::Time;
 use crate::markdown::Document;
 use crate::matching::Dictionary;
 use crate::objects::Obj;
-use crate::refs::encoded;
+use crate::reading::cut;
 use crate::visibility::Ai;
 
 /// 一度に探せる語の数と、合わせた文字の数の上限
@@ -259,7 +259,7 @@ pub struct Hit {
     /// 参照の `#` の後
     pub spot: String,
     pub excerpt: String,
-    /// 開いたときの大きさ。見出しの行と、前後の空行は除く
+    /// 段3で開いたときの大きさ
     pub bytes: usize,
 }
 
@@ -271,29 +271,17 @@ pub fn hit(
     longest: usize,
     even: &dyn Fn(&str) -> String,
 ) -> Option<Hit> {
-    let filled = |own: &(usize, &Part)| own.1.heading.is_some() || !own.1.text.trim().is_empty();
     let count = |own: &Part| query.within(&even(&own.text), Kinds::default()).count();
-    let all = parts.iter().enumerate().filter(filled);
+    let all = parts.iter().enumerate().filter(|own| own.1.is_filled());
     let (at, own) = all.min_by_key(|own| Reverse(count(own.1)))?;
-    let depth = own.heading.as_ref().map(|own| own.0);
-    let below = parts[at + 1..].iter().take_while(|own| {
-        let theirs = own.heading.as_ref().map(|own| own.0);
-        depth.zip(theirs).is_some_and(|(own, theirs)| theirs > own)
-    });
-    let (mut whole, mut last) = (String::from(own.body()), own.lines.1);
-    for own in below {
-        whole += &own.text;
-        last = own.lines.1;
-    }
     let heading = own.heading.as_ref().map(|own| &own.1);
     let same = |own: &&Part| own.heading.as_ref().map(|own| &own.1) == heading;
-    let named = heading.filter(|own| !own.is_empty() && parts.iter().filter(same).count() == 1);
-    let named = named.map(|own| format!("sec={}", encoded(own)));
-    let named = named.filter(|own| own.len() <= longest);
+    let alone = parts.iter().filter(same).count() == 1;
+    let found = cut(parts, at, alone, longest);
     Some(Hit {
-        heading: heading.cloned(),
-        spot: named.unwrap_or_else(|| format!("line={}-{last}", own.lines.0)),
+        heading: found.heading,
+        spot: found.spot,
         excerpt: query.excerpt(own.body().trim(), even),
-        bytes: whole.trim().len(),
+        bytes: found.text.len(),
     })
 }

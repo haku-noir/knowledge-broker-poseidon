@@ -441,12 +441,8 @@ impl Looking<'_> {
         rows: &[Row],
         after: Option<&str>,
     ) -> Result<Result<Column, Refusal>, StoreError> {
-        let upto = |count: usize| mark(rows[..count].iter().map(|own| &*own.name));
-        let from = after.map_or(Some(0), |after| {
-            let count = after.split_once(':')?.0.parse().ok()?;
-            (count <= rows.len() && upto(count) == after).then_some(count)
-        });
-        let Some(from) = from else {
+        let upto = |count| Some(mark(rows.get(..count)?.iter().map(|own| &*own.name)));
+        let Some(from) = page::from(after, upto) else {
             let message = "続きの位置が、今の並びと合わない。知識か索引か登録が変わったか、ほかの探し方の位置を渡した。初めから探してください";
             return Ok(Err(Refusal {
                 next: vec!["search".into()],
@@ -460,7 +456,7 @@ impl Looking<'_> {
         Ok(Ok(Column {
             items,
             limited: rows.len() - to,
-            next: (to < rows.len()).then(|| upto(to)),
+            next: (to < rows.len()).then(|| upto(to)).flatten(),
         }))
     }
 
@@ -484,7 +480,10 @@ impl Looking<'_> {
                 let Read::Shown(found) = view.source(obj.id(), None)? else {
                     return Err(lost());
                 };
-                (source(own, &found.own), Vec::new(), found.own.summary)
+                {
+                    let item = source(&own.name, &own.value, own.at, &found.own);
+                    (item, Vec::new(), found.own.summary)
+                }
             }
             Target::Document(found) => {
                 let parts = index.ok_or_else(lost)?.parts(found.own)?;
@@ -504,28 +503,31 @@ impl Looking<'_> {
 }
 
 /// 文書と資料に共通の、見出し
-fn head(own: &Row, class: &str, title: &str, summary: &str) -> Value {
+fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summary: &str) -> Value {
     let title = match title.char_indices().nth(TITLE - 1) {
         Some((at, _)) if title.chars().count() > TITLE => format!("{}…", &title[..at]),
         _ => title.into(),
     };
     json!({
-        "ref": own.name, "class": class, "title": title,
+        "ref": name, "class": class, "title": title,
         "summary": (!summary.is_empty()).then_some(summary), "state": "available",
-        "collection": null, "updated_at": rfc3339(own.at), "frozen": false, "branch": null,
-        "other_versions": 0, "ai": ai_json(&own.value.ai), "external": own.value.external.name(),
+        "collection": null, "updated_at": rfc3339(at), "frozen": false, "branch": null,
+        "other_versions": 0, "ai": ai_json(&value.ai), "external": value.external.name(),
     })
 }
 
 fn document(own: &Row, found: &Document) -> Value {
     let (title, summary) = (&found.own.title, &found.own.summary);
-    let mut item = head(own, found.class.name(), title, summary);
+    let of = (&*own.name, &own.value, own.at);
+    let mut item = head(of, found.class.name(), title, summary);
     item["collection"] = found.of.settings.name.clone().into();
     item
 }
 
-fn source(own: &Row, found: &Material) -> Value {
-    let mut item = head(own, found.class.name(), &found.title, &found.summary);
+/// 台帳の資料の見出し。`at` は、今の版を書いた日時
+pub fn source(name: &str, value: &Scope, at: Time, found: &Material) -> Value {
+    let class = found.class.name();
+    let mut item = head((name, value, at), class, &found.title, &found.summary);
     item["place"] = found.place.clone().into();
     item["caution"] = found.caution.clone().into();
     item["terms"] = found.terms.clone().into();

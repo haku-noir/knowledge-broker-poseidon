@@ -182,6 +182,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
             "links",
             "match",
             "search",
+            "open",
             "kinds",
             "export",
             "review",

@@ -869,7 +869,7 @@ impl View<'_> {
     }
 
     /// KBPのものは、今の版と比べる。ほかは、読み直しがまだないので、分からない
-    fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
+    pub(crate) fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
         let Some((target, id, version)) = to.object() else {
             return Ok("unknown");
         };

@@ -27,6 +27,8 @@ pub struct Reply {
     pub uncounted: bool,
     /// 続きを読むときに `--after` に渡す値
     pub next: Option<String>,
+    /// 人向けの文のうち、`data` を示す所を、項目ごとの行にしないとき
+    pub lead: Option<String>,
     /// 人向けの文を、`data` から作らずに決めるとき
     pub text: Option<String>,
 }
@@ -40,6 +42,7 @@ impl Reply {
             withheld: 0,
             uncounted: false,
             next: None,
+            lead: None,
             text: None,
         }
     }
@@ -59,12 +62,17 @@ impl Reply {
             return plain(text);
         }
         let mut out = String::new();
-        lines(&self.data, 0, &mut out);
+        match &self.lead {
+            Some(own) => out += own,
+            None => lines(&self.data, 0, &mut out),
+        }
         for warning in &self.warnings {
             let part = |key: &str| warning[key].as_str().unwrap_or_default();
             let _ = writeln!(out, "知らせ: {}（{}）", part("message"), part("code"));
         }
-        if let Some(next) = &self.next {
+        if let (Some(next), 0) = (&self.next, self.limited) {
+            let _ = writeln!(out, "続き: --after {next}");
+        } else if let Some(next) = &self.next {
             let _ = writeln!(out, "続き: あと{}件（--after {next}）", self.limited);
         } else if self.limited > 0 {
             let _ = writeln!(out, "ほかに{}件（--limit で増やせる）", self.limited);
@@ -207,7 +215,7 @@ fn plain(text: &str) -> String {
 }
 
 /// 値を、項目ごとに1行で書く。中の並びは字下げする
-fn lines(value: &Value, depth: usize, out: &mut String) {
+pub fn lines(value: &Value, depth: usize, out: &mut String) {
     let pad = "  ".repeat(depth);
     let mut put = |head: String, own: &Value| match own {
         Value::Array(all) if all.is_empty() => _ = writeln!(out, "{pad}{head} なし"),

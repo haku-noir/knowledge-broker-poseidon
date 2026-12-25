@@ -1,0 +1,623 @@
+//! 段階ごとに開く（`docs/detail.md` の6章）。今あるのは、知識と、台帳の資料。
+
+use std::fmt::Write;
+use std::ops::Range;
+
+use kbp_rules::reading::{Body, Cut, MOST, Miss, end};
+use kbp_rules::reason::Reason;
+use kbp_rules::refs::{Ref, Target};
+use kbp_rules::visibility::Ai;
+use kbp_store::{Citing, Found, Known, Proved, Sourced, View, mark, mark_text};
+use serde_json::{Value, json};
+
+use crate::call::Call;
+use crate::input;
+use crate::ops::matching::heading;
+use crate::ops::page;
+use crate::ops::plan::Hiding;
+use crate::ops::search;
+use crate::refusal::Refusal;
+use crate::reply::{Reply, ai_json, lines};
+use crate::value_file::{ValueFile, limited};
+
+/// 開く参照の、引数の呼び名
+pub const OPENED: &str = "opened";
+/// 一度に返す、目次と、段4の件数
+const TOC: usize = 200;
+const ROWS: usize = 10;
+
+struct Asked {
+    to: Ref,
+    level: u8,
+    /// 上限を付けないか
+    all: bool,
+    after: Option<String>,
+    /// 会話の値のファイルがないか
+    bare: bool,
+}
+
+/// 段4の1件
+struct Row {
+    /// 会話の値のファイルに書く、参照と値
+    name: String,
+    ai: Ai,
+    /// `name` より厳しい、根拠の指す先
+    stricter: Option<(String, Ai)>,
+    item: Value,
+    next: Option<Value>,
+}
+
+struct Opened {
+    /// 箇所を除いた参照
+    name: String,
+    ai: Ai,
+    heading: Value,
+    parts: Vec<Value>,
+    next: Vec<Value>,
+    /// 段4で返すもの
+    rows: Vec<Row>,
+    /// 目次のうち、返す所
+    shown: Range<usize>,
+    limited: usize,
+    withheld: usize,
+    after: Option<String>,
+}
+
+/// 文章ならUTF-8で、項目なら空白を入れないJSONでの大きさ
+fn size(own: &Value) -> usize {
+    own.as_str().map_or_else(|| own.to_string().len(), str::len)
+}
+
+fn step(level: u8, to: &str, label: &str, bytes: Option<usize>) -> Value {
+    json!({"level": level, "ref": to, "label": label, "bytes": bytes})
+}
+
+fn worded(name: &str, text: &str) -> Value {
+    json!({"name": name, "bytes": text.len(), "text": text})
+}
+
+fn listed(name: &str, items: Vec<Value>) -> Value {
+    let items = Value::from(items);
+    json!({"name": name, "bytes": size(&items), "items": items})
+}
+
+fn place(name: &str, own: &Cut) -> String {
+    match &*own.spot {
+        "" => name.into(),
+        spot => format!("{name}#{spot}"),
+    }
+}
+
+/// 目次の1件と、それを開く先
+fn section(name: &str, own: &Cut) -> (Value, Value) {
+    let (to, bytes) = (place(name, own), own.text.len());
+    let label = own.heading.as_deref().filter(|own| !own.is_empty());
+    let next = step(3, &to, label.unwrap_or("（見出しなし）"), Some(bytes));
+    (
+        json!({"heading": own.heading, "ref": to, "bytes": bytes}),
+        next,
+    )
+}
+
+/// 段2に返すもの。`toc` は、目次の、返す分
+fn overview(own: &Known, toc: Vec<Value>) -> Vec<Value> {
+    let texts = [
+        ("applies_when", &own.own.applies_when),
+        ("not_when", &own.own.not_when),
+        ("env_note", &own.own.env_note),
+    ];
+    let texts = texts
+        .iter()
+        .filter_map(|(name, own)| Some(worded(name, own.as_ref()?)));
+    let some = |name, items: Vec<Value>| (!items.is_empty()).then(|| listed(name, items));
+    let exceptions = own.own.exceptions.iter();
+    let exceptions = exceptions.map(|own| json!({"text": own})).collect();
+    let proofs = own.proofs.iter();
+    let proofs = proofs.map(|(role, count)| json!({"role": role.name(), "count": count}));
+    let mut all: Vec<Value> = texts.collect();
+    all.extend(some("exceptions", exceptions));
+    all.push(worded("checked_scope", &own.own.checked_scope));
+    all.extend(some("toc", toc));
+    all.extend(some("evidence_counts", proofs.collect()));
+    all
+}
+
+/// 段2の全部の大きさ
+fn overview_size(own: &Known) -> usize {
+    let name = own.obj.to_string();
+    let toc = Body::new(&name, &own.own.body).toc();
+    let toc = toc.iter().map(|own| section(&name, own).0).collect();
+    size(&overview(own, toc).into())
+}
+
+/// 台帳の資料の、段2に返すもの
+fn about(own: &Sourced, toc: Vec<Value>) -> Vec<Value> {
+    let toc = (!toc.is_empty()).then(|| listed("toc", toc));
+    let texts = [("caution", &own.own.caution), ("terms", &own.own.terms)];
+    let texts = texts
+        .iter()
+        .filter_map(|(name, own)| Some(worded(name, own.as_ref()?)));
+    toc.into_iter().chain(texts).collect()
+}
+
+impl Asked {
+    fn read(call: &Call) -> Result<Self, Refusal> {
+        let given = call.args.values(OPENED);
+        let to = input::refs("引数", &given)?.remove(0);
+        let level = |own: &str| own.parse().ok().filter(|own| (1..=5).contains(own));
+        let level = call.args.read("level", level)?.unwrap_or(2);
+        let after = call.args.value("after").map(String::from);
+        if after.is_some() && level == 1 {
+            return Err(Refusal::invalid("段1に、続きはない"));
+        }
+        let own = Self {
+            to,
+            level,
+            all: call.args.has("all"),
+            after,
+            bare: false,
+        };
+        own.fits()?;
+        Ok(own)
+    }
+
+    /// 開ける種類か。対象があるか、送れるかは、見ない
+    fn fits(&self) -> Result<(), Refusal> {
+        let unsupported = |message| Err(Refusal::new("unsupported", message));
+        match &self.to {
+            Ref::Object {
+                kind: Target::KbpKnowledge | Target::KbpSource,
+                ..
+            } => Ok(()),
+            Ref::Object {
+                kind: Target::KbpEntry | Target::KbpProposal,
+                ..
+            } => Err(Refusal {
+                next: vec!["show".into()],
+                ..Refusal::invalid("投入と変更案は、段に分けない。show で全体を見る")
+            }),
+            Ref::Object {
+                kind: Target::AczThread | Target::AczMessage,
+                ..
+            } => unsupported("ACZの記録は、この版では開けない。acz thread read <参照> で見る"),
+            own if own.is_foreign() && own.to_string().starts_with("acz:") => {
+                unsupported("ACZの記録は、この版では開けない。acz resolve <参照> で見る")
+            }
+            own if own.is_foreign() => {
+                unsupported("WMHの記録は、この版では開けない。wmh show <参照> で見る")
+            }
+            own if own.is_git() => unsupported("取り込み元の文書は、この版では開けない"),
+            own if own.is_old() => {
+                unsupported("旧い参照の対応表を、この版では扱えないので、開けない")
+            }
+            _ => Err(Refusal::invalid("参照の書き方が違うか、知らない種類")),
+        }
+    }
+
+    fn most(&self, most: usize) -> usize {
+        if self.all { usize::MAX } else { most }
+    }
+
+    fn look(&self, view: &View) -> Result<Opened, Refusal> {
+        let Ref::Object {
+            kind, id, version, ..
+        } = &self.to
+        else {
+            return Err(Refusal::invalid("参照の書き方が違う"));
+        };
+        match kind {
+            Target::KbpKnowledge => {
+                let own = self.shown(view.knowledge(*id, *version)?)?;
+                self.knowledge(view, &own)
+            }
+            _ => {
+                let own = self.shown(view.source(*id, *version)?)?;
+                self.source(view, &own)
+            }
+        }
+    }
+
+    fn shown<T>(&self, own: Found<T>) -> Result<T, Refusal> {
+        // 見出しから中身が分かることがあるので、箇所の文字は返さない
+        let refs = vec![self.to.clone().without_words().to_string()];
+        Err(match own {
+            Found::Shown(own) => return Ok(own),
+            Found::Withheld => Refusal {
+                refs,
+                ..Reason::RefWithheld.into()
+            },
+            Found::Missing => Refusal::new("not_found", "見つからない"),
+            Found::Lost(now) => {
+                let message = format!("控えから戻したときに失われた版。今の版は第{now}版");
+                Refusal {
+                    rule: Some(33),
+                    refs,
+                    next: vec!["open".into()],
+                    ..Refusal::new("not_found", message)
+                }
+            }
+        })
+    }
+
+    /// 続きの位置。`upto` は、そこまで返したときの位置
+    fn from(&self, upto: impl Fn(usize) -> Option<String>) -> Result<usize, Refusal> {
+        page::from(self.after.as_deref(), upto).ok_or_else(|| {
+            let message = "続きの位置が、今の中身と合わない。中身が変わったか、ほかの箇所か段の位置を渡した。初めから開いてください";
+            Refusal {
+                next: vec!["open".into()],
+                ..Refusal::new("resync", message)
+            }
+        })
+    }
+
+    /// 並びのうち、返す所。`names` は、1件ずつの、位置を決める文字
+    fn slice(
+        &self,
+        own: &mut Opened,
+        names: &[String],
+        most: usize,
+    ) -> Result<Range<usize>, Refusal> {
+        let upto = |count| Some(mark(names.get(..count)?.iter().map(|own| &**own)));
+        let from = self.from(upto)?;
+        let to = names.len().min(from.saturating_add(self.most(most)));
+        own.limited = names.len() - to;
+        own.after = (to < names.len()).then(|| upto(to)).flatten();
+        Ok(from..to)
+    }
+
+    fn knowledge(&self, view: &View, known: &Known) -> Result<Opened, Refusal> {
+        let name = known.obj.to_string();
+        let body = Body::new(&name, &known.own.body);
+        let mut own = Opened::new(name, &known.value.ai, heading(known));
+        if self.level == 1 {
+            let bytes = Some(overview_size(known));
+            own.next.push(step(2, &own.name, "要点", bytes));
+            return Ok(own);
+        }
+        let (found, withheld) = view.evidence_of(known.obj.id())?;
+        let rows: Result<Vec<_>, _> = found.iter().map(|own| self.proof(view, own)).collect();
+        let rows = rows?;
+        match self.level {
+            2 => {
+                let toc = body.toc();
+                let all = toc.iter().map(|one| section(&own.name, one));
+                let (items, next): (Vec<_>, Vec<_>) = all.unzip();
+                self.summary(&mut own, items, |toc| overview(known, toc))?;
+                own.next.extend(next[own.shown.clone()].iter().cloned());
+            }
+            4 => return self.rows(own, rows, withheld),
+            _ => self.text(&mut own, &body)?,
+        }
+        if self.level < 4 {
+            own.leads(&rows, "根拠");
+        }
+        Ok(own)
+    }
+
+    fn source(&self, view: &View, found: &Sourced) -> Result<Opened, Refusal> {
+        let name = found.obj.to_string();
+        let mut head = search::source(&name, &found.value, found.at, &found.own);
+        if found.obj.part() != Some(found.newest) {
+            head["current_version"] = found.newest.into();
+        }
+        let mut own = Opened::new(name, &found.value.ai, head);
+        let toc = found.own.toc.iter();
+        let toc = toc.map(|[heading, place]| json!({"heading": heading, "place": place}));
+        let toc: Vec<_> = toc.collect();
+        if self.level == 1 {
+            let bytes = size(&about(found, toc).into());
+            own.next.push(step(2, &own.name, "要点", Some(bytes)));
+            return Ok(own);
+        }
+        let to = Ref::parse(&own.name).ok_or_else(|| Refusal::new("internal", "参照の形"))?;
+        let (all, withheld) = view.citing(&to)?;
+        let rows: Result<Vec<_>, _> = all.iter().map(|own| self.citing(view, own)).collect();
+        let rows = rows?;
+        match self.level {
+            2 => self.summary(&mut own, toc, |toc| about(found, toc))?,
+            4 => return self.rows(own, rows, withheld),
+            // 中身はKBPにない。場所は、見出しにある
+            _ => _ = self.slice(&mut own, &[], 0)?,
+        }
+        if self.level < 4 {
+            own.leads(&rows, "根拠にしている知識");
+        }
+        Ok(own)
+    }
+
+    /// 段2。続きでは、目次だけを返す
+    fn summary(
+        &self,
+        own: &mut Opened,
+        toc: Vec<Value>,
+        whole: impl FnOnce(Vec<Value>) -> Vec<Value>,
+    ) -> Result<(), Refusal> {
+        let names: Vec<_> = toc.iter().map(Value::to_string).collect();
+        own.shown = self.slice(own, &names, TOC)?;
+        let toc = toc[own.shown.clone()].to_vec();
+        own.parts = match self.after {
+            None => whole(toc),
+            Some(_) => vec![listed("toc", toc)],
+        };
+        Ok(())
+    }
+
+    fn rows(
+        &self,
+        mut own: Opened,
+        mut rows: Vec<Row>,
+        withheld: usize,
+    ) -> Result<Opened, Refusal> {
+        let names = rows.iter();
+        let names = names.map(|own| format!("{} {} {}", own.name, own.item["id"], own.item["to"]));
+        let names: Vec<_> = names.collect();
+        let shown = self.slice(&mut own, &names, ROWS)?;
+        rows.truncate(shown.end);
+        own.rows = rows.split_off(shown.start);
+        own.withheld = withheld;
+        Ok(own)
+    }
+
+    /// 段3と5の文
+    fn text(&self, own: &mut Opened, body: &Body) -> Result<(), Refusal> {
+        let whole = self.level == 5 && !self.to.to_string().contains('#');
+        let cut = match whole {
+            true => body.whole(),
+            false => body
+                .pick(&self.to)
+                .map_err(|miss| missed(&own.name, miss))?,
+        };
+        let from = self.from(|at| cut.text.get(..at).map(mark_text))?;
+        let to = end(&cut.text, from, self.most(MOST));
+        own.after = (to < cut.text.len()).then(|| mark_text(&cut.text[..to]));
+        let mut put = |name: &str, cut: &Cut, text: &str| {
+            let mut part = worded(name, text);
+            part["ref"] = place(&own.name, cut).into();
+            own.parts.push(part);
+        };
+        put(
+            if whole { "whole" } else { "section" },
+            &cut,
+            &cut.text[from..to],
+        );
+        if self.level == 5 && !whole {
+            let (near, left) = body.near(&cut, self.most(MOST));
+            near.iter()
+                .for_each(|(name, cut)| put(name, cut, &cut.text));
+            let left = left.iter().map(|cut| section(&own.name, cut).1);
+            own.next.extend(left);
+            let bytes = Some(body.whole().text.len());
+            own.next.push(step(5, &own.name, "全体（--all）", bytes));
+        }
+        Ok(())
+    }
+
+    /// 根拠の1件。ファイルがなければ、指す先より厳しい抜粋と補足を伏せる
+    fn proof(&self, view: &View, own: &Proved) -> Result<Row, Refusal> {
+        let mut hiding = Hiding::new(&own.ai, self.bare);
+        let (to, mut text) = (own.to.to_string(), |name: &str, own| {
+            hiding.text(name.into(), own)
+        });
+        let (excerpt, note) = (text("excerpt", &own.excerpt), text("note", &own.note));
+        let mut item = json!({
+            "id": own.id.to_string(), "ref": to, "role": own.role.name(),
+            "depth": own.depth.name(), "excerpt": excerpt, "note": note, "now": own.now,
+            "ai": ai_json(&hiding.ai),
+        });
+        hiding.hidden.put(&mut item);
+        Ok(Row {
+            next: match self.level {
+                4 => original(view, &to)?,
+                _ => None,
+            },
+            name: to,
+            ai: hiding.ai,
+            stricter: None,
+            item,
+        })
+    }
+
+    /// 資料を根拠にしている知識の1件
+    fn citing(&self, view: &View, own: &Citing) -> Result<Row, Refusal> {
+        let (name, to) = (own.obj.to_string(), own.to.to_string());
+        let next = match self.level {
+            4 => {
+                let known = self.shown(view.knowledge(own.obj.id(), None)?)?;
+                let bytes = Some(overview_size(&known));
+                Some(step(2, &name, &own.title, bytes))
+            }
+            _ => None,
+        };
+        let item = json!({
+            "ref": name, "title": own.title, "role": own.role.name(), "to": to,
+            "other_version": own.other_version, "ai": ai_json(&own.ai),
+        });
+        Ok(Row {
+            next,
+            name,
+            ai: own.ai.clone(),
+            stricter: own.stricter.clone().map(|ai| (to, ai)),
+            item,
+        })
+    }
+}
+
+/// 根拠の指す先を、段5で開く先。投入と変更案は、段に分けて開けない
+fn original(view: &View, to: &str) -> Result<Option<Value>, Refusal> {
+    let bytes = match Ref::parse(to) {
+        Some(Ref::Object {
+            kind: Target::KbpEntry | Target::KbpProposal,
+            ..
+        }) => return Ok(None),
+        Some(
+            ref own @ Ref::Object {
+                kind: Target::KbpKnowledge,
+                id,
+                version,
+                ..
+            },
+        ) => match view.knowledge(id, version)? {
+            Found::Shown(known) => {
+                let body = Body::new(&known.obj.to_string(), &known.own.body);
+                match to.contains('#') {
+                    false => Some(known.own.body.len()),
+                    true => body.pick(own).ok().map(|cut| {
+                        let near = body.near(&cut, MOST).0;
+                        let near = near.iter().map(|own| own.1.text.len());
+                        cut.text.len() + near.sum::<usize>()
+                    }),
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(Some(step(5, to, "原本", bytes)))
+}
+
+fn missed(name: &str, miss: Miss) -> Refusal {
+    match miss {
+        Miss::Form => {
+            Refusal::invalid("箇所は、#sec=<見出し> か #line=<初めの行>-<終わりの行> で書く")
+        }
+        Miss::Unchosen => Refusal {
+            next: vec!["open".into()],
+            ..Refusal::invalid("節が二つ以上ある。段2の目次にある参照を渡す")
+        },
+        Miss::NoHeading => Refusal {
+            next: vec!["open".into()],
+            ..Refusal::new("not_found", "その見出しはない。段2の目次で見られる")
+        },
+        Miss::NoLine(last) => {
+            Refusal::new("not_found", format!("その行はない。あるのは、{last}行まで"))
+        }
+        Miss::Same(all) => {
+            let refs = all.iter().take(ROWS).map(|own| format!("{name}#{own}"));
+            let refs: Vec<_> = refs.collect();
+            let message = format!("同じ見出しが{}つある。行の範囲で選ぶ", all.len());
+            Refusal {
+                refs,
+                ..Refusal::invalid(message)
+            }
+        }
+    }
+}
+
+impl Opened {
+    fn new(name: String, ai: &Ai, heading: Value) -> Self {
+        Self {
+            name,
+            ai: ai.clone(),
+            heading,
+            parts: Vec::new(),
+            next: Vec::new(),
+            rows: Vec::new(),
+            shown: 0..0,
+            limited: 0,
+            withheld: 0,
+            after: None,
+        }
+    }
+
+    /// 段4に返せるものがあれば、その先を足す。会話の値のために分けるものも数える
+    fn leads(&mut self, rows: &[Row], label: &str) {
+        if !rows.is_empty() {
+            let label = format!("{label} {}件", rows.len());
+            let items: Vec<_> = rows.iter().map(|own| own.item.clone()).collect();
+            self.next
+                .push(step(4, &self.name, &label, Some(size(&items.into()))));
+        }
+    }
+}
+
+pub fn open(call: &Call) -> Result<Reply, Refusal> {
+    let mut asked = Asked::read(call)?;
+    let (store, _, reader) = call.opened()?;
+    let mut file = ValueFile::read(&reader);
+    asked.bare = file.is_missing();
+    let own = store.view(&reader, |view| Ok(asked.look(view)))??;
+    let mut warnings = Vec::new();
+    if !file.tell([(&*own.name, &own.ai)].into_iter(), &mut warnings) && limited(&own.ai) {
+        let message = "会話の値のファイルに書き足せないため、制限のある内容は返せない";
+        return Err(Refusal {
+            rule: Some(28),
+            refs: vec![own.name],
+            ..Refusal::new("unavailable", message)
+        });
+    }
+    let mut data = json!({"level": asked.level, "heading": own.heading});
+    let (mut parts, mut next) = (own.parts, own.next);
+    if asked.level == 4 {
+        // 開いたものの値は、もう会話に入っている
+        file = ValueFile::read(&reader);
+        let rows = own.rows.iter();
+        let items = rows.map(|own| (&own.name, &own.ai, json!([own.item, own.next])));
+        let shown = page::split(&file, items.collect(), call.args.has("show_restricted"));
+        let stricter = own.rows.iter().filter_map(|own| own.stricter.as_ref());
+        file.cite(stricter.map(|(to, ai)| (&**to, ai)), &mut warnings);
+        for one in shown.warnings {
+            if !warnings.contains(&one) {
+                warnings.push(one);
+            }
+        }
+        let mut items = Vec::new();
+        for mut one in shown.items {
+            items.push(one[0].take());
+            let to = one[1].take();
+            if !to.is_null() && !next.contains(&to) {
+                next.push(to);
+            }
+        }
+        let name = match asked.to {
+            Ref::Object {
+                kind: Target::KbpKnowledge,
+                ..
+            } => "evidence",
+            _ => "cited_by",
+        };
+        parts.push(listed(name, items));
+        data["restricted"] = shown.restricted.into();
+    }
+    (data["parts"], data["next"]) = (parts.into(), next.into());
+    Ok(Reply {
+        warnings,
+        limited: own.limited,
+        withheld: own.withheld,
+        next: own.after,
+        lead: Some(written(&data)),
+        ..Reply::new(data)
+    })
+}
+
+/// 人向けの文。本文は、字下げせずに、書かれたまま示す
+fn written(data: &Value) -> String {
+    let mut out = String::new();
+    lines(&data["heading"], 0, &mut out);
+    let all = |name: &str| data[name].as_array().into_iter().flatten();
+    for part in all("parts") {
+        let [name, to] = ["name", "ref"].map(|own| part[own].as_str().unwrap_or_default());
+        let _ = writeln!(out, "\n〔{name}〕{}バイト {to}", part["bytes"]);
+        match part["text"].as_str() {
+            Some(text) => {
+                out += &text.replace("\r\n", "\n");
+                out += if text.ends_with('\n') { "" } else { "\n" };
+            }
+            None => lines(&part["items"], 0, &mut out),
+        }
+    }
+    let mut apart = all("restricted").peekable();
+    if apart.peek().is_some() {
+        out += "\n〔restricted〕会話の今の値を厳しくするので、中身を示していない\n";
+        lines(&data["restricted"], 0, &mut out);
+    }
+    out += "\n";
+    for own in all("next") {
+        let [to, label] = ["ref", "label"].map(|name| own[name].as_str().unwrap_or_default());
+        let bytes = own["bytes"].as_u64();
+        let bytes = bytes.map_or("大きさは分からない".into(), |own| {
+            format!("{own}バイト")
+        });
+        let _ = writeln!(out, "次: --level {} {to}  {label}（{bytes}）", own["level"]);
+    }
+    out
+}

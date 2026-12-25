@@ -4,7 +4,7 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, register Git repositories as collections of documents and index them, create and change knowledge by accepting proposals, show the knowledge that applies to a task, search knowledge, sources and documents by words, and make, check and restore backups. It cannot open what it finds step by step yet.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, register Git repositories as collections of documents and index them, create and change knowledge by accepting proposals, show the knowledge that applies to a task, search knowledge, sources and documents by words, open the knowledge and sources it finds step by step, and make, check and restore backups. It cannot open indexed documents step by step yet.**
 
 ```sh
 kbp version
@@ -50,6 +50,7 @@ kbp collection remove <collection name> --as "name:<your name>" --for human
 kbp collection list --as "name:<your name>" --for human
 kbp sync
 kbp search <words>
+kbp open <reference> --level 3
 ```
 
 `kbp --help` lists the operations, and `kbp <operation> --help` shows the options of one (in Japanese).
@@ -62,6 +63,8 @@ kbp search <words>
 `sync` reads the Markdown files in the latest commit of each registered branch and updates the index. It reads only what changed, and tells how many documents were added, changed and removed, and why any were left out. Give collection names to read only those. If a collection cannot be read, its documents stay as they were. `--rebuild` reads everything again.
 
 `search <words>` looks through knowledge, current documents (indexed documents and the ledger of sources) and past records, in separate groups. It returns what contains every word; if nothing does, it divides the sentence into words and returns what contains some of them. Narrow it with `--in`, `--class` or `--collection`. Collections last checked more than ten minutes ago are read again first, for up to three seconds. Nothing can be put into past records yet.
+
+`open <reference>` opens knowledge and entries of the ledger step by step. `--level` 1 is the heading, 2 the summary and the table of contents (the default), 3 a section, 4 the evidence and 5 the original. `next` lists what can be opened after that, with its level and size, ready to pass on. Choose a section with a reference from the table of contents (`#sec=<heading>` or `#line=<first>-<last>`). A reply holds up to 16 KB of text; read on with `--after`, or pass `--all`. For a source, level 4 lists the knowledge that cites it; its original is outside KBP, so only the place is shown. Indexed documents cannot be opened yet.
 
 `proposal check` reports every mechanical check and saves nothing; `proposal add` refuses a proposal that fails any of them. The Markdown format is in chapter 4 of [docs/detail.md](docs/detail.md); `--input` takes the same fields as JSON. The checks include whether each `[Quote] 「…」（reference）` in the body, and each excerpt, is really in the original; those that cannot be compared yet are listed in `not_checked_at`. Both also list up to five pieces of similar knowledge. `proposal template --target` returns a version of knowledge in that format, ready to edit; fill in `about` and `reason`. `proposal list` shows open and returned proposals, and `resolve` gives the title, state and `rev` of one.
 

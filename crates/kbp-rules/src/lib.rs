@@ -22,6 +22,7 @@ mod names;
 pub mod objects;
 pub mod proposal;
 pub mod quote;
+pub mod reading;
 pub mod reason;
 pub mod refs;
 pub mod restore;

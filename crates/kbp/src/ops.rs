@@ -6,6 +6,7 @@ mod collection;
 mod inbox;
 mod mark;
 mod matching;
+mod open;
 mod page;
 mod plan;
 mod proposal;
@@ -272,6 +273,15 @@ pub const OPERATIONS: &[Operation] = &[
         flags: &["all", "show_restricted"],
         target: Some(search::WORDS),
         many: true,
+        ..PLAIN
+    },
+    Operation {
+        name: "open",
+        about: "知識と台帳の資料を、段ごとに開く。1 見出し、2 要点と目次、3 節、4 根拠、5 原本。省くと2。節は、目次の参照（#sec= か #line=）をそのまま渡す",
+        run: Run::Read(open::open),
+        texts: &["level", "after"],
+        flags: &["all", "show_restricted"],
+        target: Some(open::OPENED),
         ..PLAIN
     },
     Operation {

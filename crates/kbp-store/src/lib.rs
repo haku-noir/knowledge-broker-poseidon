@@ -24,6 +24,7 @@ mod mark;
 mod matching;
 mod material;
 mod proposal;
+mod reading;
 mod restore;
 mod review;
 mod revs;
@@ -59,9 +60,10 @@ pub use index::{Documents, File, Index, Indexed, Listed as ListedDocument, Renew
 pub use mark::Noted;
 pub use matching::{even, word};
 pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
+pub use reading::Citing;
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
-pub use search::{Texts, mark};
+pub use search::{Texts, mark, mark_text};
 pub use store::{Now, Store};
 pub use value::GivenAi;
 pub use view::{

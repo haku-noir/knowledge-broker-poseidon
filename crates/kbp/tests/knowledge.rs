@@ -8,11 +8,11 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 
-use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
+use common::example::{ai_file, draft_of, example, replaced, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, adopt, draft, knows, prove, supersede, write};
 use common::{Caller, Place};
 use kbp_rules::change::State;
-use kbp_rules::knowledge::{Draft, Impact, Proof, Sort, Support, Work, cancel_evidence, set_state};
+use kbp_rules::knowledge::{Draft, Impact, Proof, cancel_evidence, set_state};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::{Ai, Conversation, Permit, Provider};
 use serde_json::{Value, json};
@@ -52,30 +52,6 @@ fn open() -> Ai {
 fn deny(names: &[&str]) -> Ai {
     let deny = |own: &&str| (Provider::new(own).unwrap(), Permit::Deny);
     Ai::new(Permit::Allow, names.iter().map(deny))
-}
-
-/// 例の `show` の返事から、同じ中身を作る
-fn draft_of(item: &Value) -> Draft {
-    let own = &item["detail"];
-    let text = |own: &Value| own.as_str().unwrap().to_owned();
-    let texts = |own: &Value| own.as_array().unwrap().iter().map(text).collect::<Vec<_>>();
-    let works = texts(&own["works"]).into_iter();
-    Draft {
-        sort: Sort::from_name(own["kind"].as_str().unwrap()),
-        title: text(&item["title"]),
-        summary: text(&item["summary"]),
-        applies_when: text(&own["applies_when"]),
-        not_when: text(&own["not_when"]),
-        env_note: text(&own["env_note"]),
-        exceptions: texts(&own["exceptions"]),
-        checked_scope: text(&own["checked_scope"]),
-        body: text(&own["body"]),
-        works: works.map(|own| Work::from_name(&own).unwrap()).collect(),
-        topics: texts(&own["topics"]),
-        cues: texts(&own["cues"]),
-        support: Support::from_name(own["support"].as_str().unwrap()),
-        impact: Impact::from_name(own["impact"].as_str().unwrap()),
-    }
 }
 
 /// 例から、`drop` の入る参照の項目を除く

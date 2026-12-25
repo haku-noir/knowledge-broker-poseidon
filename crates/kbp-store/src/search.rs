@@ -55,6 +55,15 @@ pub fn mark<'a>(all: impl ExactSizeIterator<Item = &'a str>) -> String {
         hash.update(own);
         hash.update("\n");
     }
+    numbered(count, hash)
+}
+
+/// 文の、続きの位置：大きさと、そこまでの文の照合値
+pub fn mark_text(text: &str) -> String {
+    numbered(text.len(), Sha256::new_with_prefix(text))
+}
+
+fn numbered(count: usize, hash: Sha256) -> String {
     let hash = hash.finalize();
     let hash = hash[..10].iter().map(|b| format!("{b:02x}"));
     format!("{count}:{}", hash.collect::<String>())

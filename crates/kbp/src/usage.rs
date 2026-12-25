@@ -116,6 +116,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "entries" => ("投入", ""),
         "marked" | "tested" => ("知識", ""),
         "words" => ("語", ""),
+        "opened" => ("参照", ""),
         "changed" => ("投入か資料か知識か変更案", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通
@@ -217,7 +218,11 @@ fn explained(name: &str) -> (&'static str, &'static str) {
             "欄",
             "探す欄。knowledge、documents、past を「,」でつなぐ。省くと、全部",
         ),
-        "all" => ("", "置き換え済みと廃止の知識も返す"),
+        "all" => (
+            "",
+            "探すときは、置き換え済みと廃止の知識も返す。開くときは、一度に返す量の上限を付けない",
+        ),
+        "level" => ("段", "1から5まで。省くと2"),
         "rebuild" => ("", "変わっていないものも含めて、全部を読み直す"),
         "branch" => ("枝", "読む枝。登録で省くと main"),
         "repo_id" => (

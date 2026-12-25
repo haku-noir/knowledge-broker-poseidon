@@ -90,6 +90,15 @@ pub fn split<T: ToString>(file: &ValueFile, all: Vec<(T, &Ai, Value)>, whole: bo
     }
 }
 
+/// 続きの位置 `after` の、進んだ量。`upto` は、そこまで返したときの位置。今の並びと合わなければ `None`
+pub fn from(after: Option<&str>, upto: impl Fn(usize) -> Option<String>) -> Option<usize> {
+    let Some(after) = after else {
+        return Some(0);
+    };
+    let count = after.split_once(':')?.0.parse().ok()?;
+    (upto(count)? == after).then_some(count)
+}
+
 /// `--limit` の件数
 pub fn limit(call: &Call) -> Result<usize, Refusal> {
     let count = |own: &str| own.parse().ok().filter(|own| (1..=PAGE.1).contains(own));

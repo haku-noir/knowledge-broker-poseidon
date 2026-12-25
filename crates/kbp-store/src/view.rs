@@ -570,7 +570,7 @@ impl View<'_> {
     }
 
     /// 読めるものの中に出る参照を、返せる形にする。指す先を送れないと分かっていれば `None`（KBP-11）
-    fn send(&self, own: Ref) -> Result<Option<Shown>, StoreError> {
+    pub(crate) fn send(&self, own: Ref) -> Result<Option<Shown>, StoreError> {
         Ok(match self.hides(&own)? {
             true => None,
             false => Some(self.given(own)?),

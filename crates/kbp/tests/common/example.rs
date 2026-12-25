@@ -2,6 +2,7 @@
 
 use std::fs;
 
+use kbp_rules::knowledge::{Draft, Impact, Sort, Support, Work};
 use regex::Regex;
 use serde_json::Value;
 
@@ -9,6 +10,30 @@ use super::{Caller, contract};
 
 pub fn example(name: &str) -> Value {
     contract(&format!("kbp-io/examples/{name}.json"))
+}
+
+/// 例の `show` の返事から、同じ中身を作る
+pub fn draft_of(item: &Value) -> Draft {
+    let own = &item["detail"];
+    let text = |own: &Value| own.as_str().unwrap().to_owned();
+    let texts = |own: &Value| own.as_array().unwrap().iter().map(text).collect::<Vec<_>>();
+    let works = texts(&own["works"]).into_iter();
+    Draft {
+        sort: Sort::from_name(own["kind"].as_str().unwrap()),
+        title: text(&item["title"]),
+        summary: text(&item["summary"]),
+        applies_when: text(&own["applies_when"]),
+        not_when: text(&own["not_when"]),
+        env_note: text(&own["env_note"]),
+        exceptions: texts(&own["exceptions"]),
+        checked_scope: text(&own["checked_scope"]),
+        body: text(&own["body"]),
+        works: works.map(|own| Work::from_name(&own).unwrap()).collect(),
+        topics: texts(&own["topics"]),
+        cues: texts(&own["cues"]),
+        support: Support::from_name(own["support"].as_str().unwrap()),
+        impact: Impact::from_name(own["impact"].as_str().unwrap()),
+    }
 }
 
 /// 例の中の文字を、すべての場所で置き換える
