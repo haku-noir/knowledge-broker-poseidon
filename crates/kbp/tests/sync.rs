@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use common::example::{ai_file, write_ai_file};
 use common::repos::*;
 use common::world::ruin;
 use common::{Caller, Place};
@@ -505,7 +506,7 @@ fn kbp_11_agents_see_neither_the_place_nor_the_names() {
         "main",
         &[("", "docs/secret.md", None)],
     );
-    let hidden = |item: &Value, result: &str| {
+    let hidden = |item: &Value, result: Value| {
         assert_eq!(item["result"], result);
         for name in [
             "added",
@@ -519,8 +520,9 @@ fn kbp_11_agents_see_neither_the_place_nor_the_names() {
         }
         assert!(item["commit"].is_string());
     };
-    hidden(&all(&agent), "read");
-    hidden(&all(&agent), "unchanged");
+    // 読んだか変わりなしかも示さない。送れない文書の中身が手元になければ、変わりがなくても読むため
+    hidden(&all(&agent), Value::Null);
+    hidden(&all(&agent), Value::Null);
     let list = agent.ok("collection list", &[], None)["data"]["items"][0].take();
     assert!(list["commit"].is_string() && list.get("place").is_none());
     let claude = place.with(&[("KBP_FOR", "ai:claude")]);
@@ -531,10 +533,16 @@ fn kbp_11_agents_see_neither_the_place_nor_the_names() {
         &["甲"],
         json!({"ai": {"all": "deny"}}),
     );
-    hidden(&all(&claude), "unchanged");
+    hidden(&all(&claude), Value::Null);
     // 読めない訳にも、場所は出ない
     fs::rename(place.dir.join("甲"), place.dir.join("移した")).unwrap();
-    hidden(&all(&agent), "unreadable");
+    hidden(&all(&claude), json!("unreadable"));
+    // どのパスも送れない相手には、取り込み元があることも示さない
+    let done = agent.ok("sync", &[], None);
+    assert_eq!(
+        (&done["data"]["items"], &done["warnings"]),
+        (&json!([]), &json!([]))
+    );
 }
 
 /// 同時に読み直しても、結果は一つと同じ。ほかが読んでいる間は、待たずに返る。リポジトリは変わらない（KBP-38）
@@ -688,4 +696,159 @@ fn a_broken_index_is_made_again_and_a_newer_one_is_left() {
     );
     assert_eq!(list(), (false, json!("index_unavailable")));
     assert_eq!(fs::read(index(&place)).unwrap(), before);
+}
+
+/// KBP-17。Gitの中身のために読めないなら、その取り込み元だけを、訳を付けて「読めない」とし、`search` も止まらない
+fn spoiled(why: &str, spoil: impl FnOnce(&Place)) {
+    let own = Two::new();
+    let place = &own.place;
+    spoil(place);
+    let items = own.keeps(why, &[]);
+    assert_eq!(items[1]["result"], "unchanged");
+    configure(place, "reread_interval_seconds = 0\n");
+    let done = person(place).ok("search", &["乙", "--as", &me()], None);
+    assert_eq!(done["warnings"][0]["code"], "collection_unreadable");
+    assert_eq!(done["data"]["documents"]["items"][0]["title"], "README.md");
+}
+
+/// 中身をそのまま、オブジェクトとして置き、番号を返す
+fn object(place: &Place, kind: &str, body: &[u8]) -> String {
+    fs::write(place.dir.join("object"), body).unwrap();
+    let args = ["hash-object", "-w", "--literally", "-t", kind, "../object"];
+    git(place, &[&["-C", "甲"], &args[..]].concat())
+}
+
+#[test]
+fn kbp_17_a_date_that_cannot_be_written_stops_only_one() {
+    spoiled("日時", |place| {
+        let [tree, last] =
+            ["main^{tree}", "main"].map(|own| git(place, &["-C", "甲", "rev-parse", own]));
+        let who = "x <a@example.invalid> 253402300800 +0000";
+        let body = format!("tree {tree}\nparent {last}\nauthor {who}\ncommitter {who}\n\nm\n");
+        let made = object(place, "commit", body.as_bytes());
+        git(place, &["-C", "甲", "update-ref", "refs/heads/main", &made]);
+    });
+}
+
+#[test]
+fn kbp_17_a_folder_with_the_same_name_twice_stops_only_one() {
+    spoiled("同じ名前", |place| {
+        let mut body = Vec::new();
+        for own in ["一", "二"] {
+            let id = object(place, "blob", own.as_bytes());
+            body.extend(b"100644 README.md\0");
+            let bytes = (0..id.len()).step_by(2);
+            body.extend(bytes.map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()));
+        }
+        let tree = object(place, "tree", &body);
+        let made = git(
+            place,
+            &["-C", "甲", "commit-tree", &tree, "-p", "main", "-m", "m"],
+        );
+        git(place, &["-C", "甲", "update-ref", "refs/heads/main", &made]);
+    });
+}
+
+/// KBP-28。外したものと入れなかったものの名前は、値を会話の値のファイルに書いてから返す。書けなければ、制限のある名前を出さない
+#[test]
+fn kbp_28_names_are_told_before_they_are_shown() {
+    let place = place();
+    let own = person(&place);
+    let secret = "docs/secret/甲.md";
+    let link = ("120000", "docs/secret/乙.md", Some(&b"a"[..]));
+    commit(
+        &place,
+        "甲",
+        "main",
+        "",
+        &[file("docs/a.md", "a"), file(secret, "a"), link],
+    );
+    let codex = json!({"all": "allow", "except": {"codex": "deny"}});
+    let rules = json!([{"pattern": "docs/secret/**", "class": "document", "ai": codex},
+                       {"pattern": "**", "class": "document"}]);
+    let input = with(
+        new("甲", &place.path("甲")),
+        json!({"rules": rules, "repo_id": "a"}),
+    );
+    run(&own, "collection add", &[], input);
+    sync(&own, &[]);
+    let last = git(&place, &["-C", "甲", "rev-parse", "main"]);
+    commit(
+        &place,
+        "甲",
+        "main",
+        "main",
+        &[("", secret, None), ("", "docs/a.md", None)],
+    );
+    let now = git(&place, &["-C", "甲", "rev-parse", "main"]);
+
+    let own = place.with(&[
+        ("KBP_FOR", "ai:claude"),
+        ("KBP_AI", "@run/thread-K/ai.jsonl"),
+    ]);
+    let line = json!({"ref": "new:0", "ai": {"all": "allow", "except": {}}});
+    write_ai_file(&own, std::slice::from_ref(&line));
+    let item = own.ok("sync", &[], None)["data"]["items"][0].take();
+    assert_eq!(item["removed_names"], json!(["docs/a.md", secret]));
+    // リンクは、参照では指せない
+    let mut told = ai_file(&own);
+    told.sort_by_key(|own| own["ref"].to_string());
+    let encoded = "docs/secret/%E7%94%B2.md";
+    let mut expected = vec![
+        json!({"ref": format!("git:a@{now}"), "ai": codex}),
+        json!({"ref": format!("git:a@{last}:docs/a.md"), "ai": {"all": "allow", "except": {}}}),
+        json!({"ref": format!("git:a@{last}:{encoded}"), "ai": codex}),
+        line,
+    ];
+    expected.sort_by_key(|own| own["ref"].to_string());
+    assert_eq!(told, expected);
+
+    fs::write(place.dir.join("run/thread-K/ai.jsonl"), "壊れた行\n").unwrap();
+    let done = own.ok("sync", &[], None);
+    let item = &done["data"]["items"][0];
+    assert_eq!(
+        (&item["skipped"], &item["skipped_names"]),
+        (&json!(1), &json!([]))
+    );
+    assert_eq!(done["warnings"][0]["code"], "value_file_failed");
+    let bare = place
+        .with(&[("KBP_FOR", "ai:claude")])
+        .ok("sync", &[], None);
+    assert_eq!(bare["warnings"][0]["code"], "cite_source");
+}
+
+/// 参照に書けない名前は、索引に入れず、訳を示す。`search` の返す参照は、どれも受け付ける
+#[test]
+fn a_name_that_cannot_be_referred_to_is_left_out() {
+    let place = place();
+    let own = person(&place);
+    let long = |count| format!("docs/{}.md", "長".repeat(count));
+    // 1字が、符号にすると9字になる。行の範囲を付けて、2,000字まで
+    let (fits, over) = (long(205), long(220));
+    let quoted = ["\"docs/a\\\\b.md\"", "\"docs/a \\\"%41#.md\""];
+    let names = [&*fits, &over, quoted[0], quoted[1]];
+    commit(
+        &place,
+        "甲",
+        "main",
+        "",
+        &names.map(|own| file(own, "# 題\n\n目印\n")),
+    );
+    run(&own, "collection add", &[], new("甲", &place.path("甲")));
+    let me = me();
+    let item = &synced(&own, &["--as", &me]).0[0];
+    let mut left: Vec<_> = item["skipped_names"].as_array().unwrap().clone();
+    left.sort_by_key(|own| own["name"].to_string().len());
+    let why = "名前が長すぎるか、`\\` があり、参照に書けない";
+    let expected = json!([{"name": "docs/a\\b.md", "why": why}, {"name": over, "why": why}]);
+    assert_eq!((&json!(left), &item["added"]), (&expected, &json!(2)));
+    let found = own.ok("search", &["目印", "--as", &me], None);
+    let found = found["data"]["documents"]["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let refs: Vec<_> = found.iter().map(|own| &own["hit"]["ref"]).collect();
+    assert_eq!(refs.len(), 2);
+    let input = json!({"body": "投入", "basis": refs}).to_string();
+    own.ok("capture", &["--dry-run", "--as", &me], Some(&input));
 }

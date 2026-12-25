@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::example::{example, replaced, same_with_file};
+use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
 use common::opening::{all, at, follow, names, read, size, text};
 use common::repos::{Change, commit, configure, file, git};
 use common::world::{self, ADMIN, AGENT, OTHER, draft, knows, write};
@@ -592,5 +592,27 @@ fn every_hit_opens_in_the_told_size() {
             (&one["hit"]["bytes"], &json!(to))
         );
         assert!(text(&part["text"]).contains("目印"));
+    }
+}
+
+/// KBP-28。見出しや行の数が分かる断り方でも、断る前に、文書の値をファイルに書く
+#[test]
+fn kbp_28_a_refusal_that_shows_a_document_is_told_first() {
+    let place = place();
+    let body = "# 同じ\n\n一\n\n# 同じ\n\n二\n";
+    let head = next(&place, &[file("docs/closed/a.md", body)]);
+    register(&place, "甲", "a");
+    let own = agent(&place, "ai:claude").set("KBP_AI", "@run/thread-K/ai.jsonl");
+    let line = json!({"ref": "new:0", "ai": {"all": "allow", "except": {}}});
+    let to = format!("git:a@{head}:docs/closed/a.md");
+    for (spot, code) in [
+        ("sec=%E5%90%8C%E3%81%98", "invalid_input"),
+        ("line=99", "not_found"),
+    ] {
+        write_ai_file(&own, std::slice::from_ref(&line));
+        let args = [&*format!("{to}#{spot}"), "--level", "3"];
+        own.refused("open", &args, None, code);
+        let told = json!({"ref": to, "ai": {"all": "allow", "except": {"codex": "deny"}}});
+        assert_eq!(ai_file(&own), [line.clone(), told], "{spot}");
     }
 }

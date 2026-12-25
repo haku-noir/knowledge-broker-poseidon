@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use common::Place;
 use kbp::git::*;
+use kbp_rules::ids::Time;
 use kbp_store::Settings;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -175,7 +176,7 @@ fn a_branch_is_found_only_by_its_whole_name() {
         let tip = own.tip(name).unwrap();
         let line = format!("{} {name}", tip.commit.as_str());
         assert!(told.lines().any(|own| own == line), "{told}");
-        assert_eq!(tip.at.0, 1_900_000_000_000);
+        assert_eq!(tip.at, Some(Time(1_900_000_000_000)));
     }
     for name in [
         "",

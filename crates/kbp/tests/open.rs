@@ -783,3 +783,26 @@ fn people_read_the_text_as_it_is_written() {
         assert!(got.contains(part), "{got}");
     }
 }
+
+/// KBP-28。見出しや行の数が分かる断り方でも、断る前に、値をファイルに書く。書けなければ、分かることを示さない
+#[test]
+fn kbp_28_a_refusal_that_shows_the_text_is_told_first() {
+    let place = place();
+    let known = known(&place, "題", "# 同じ\n\n一\n\n# 同じ\n\n二\n", codex());
+    let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
+    let line = json!({"ref": "new:0", "ai": {"all": "allow", "except": {}}});
+    for (spot, code) in [
+        ("sec=%E5%90%8C%E3%81%98", "invalid_input"),
+        ("sec=ない", "not_found"),
+        ("line=99", "not_found"),
+    ] {
+        write_ai_file(&own, std::slice::from_ref(&line));
+        let args = [&*format!("{known}#{spot}"), "--level", "3"];
+        own.refused("open", &args, None, code);
+        let told = json!({"ref": known, "ai": {"all": "allow", "except": {"codex": "deny"}}});
+        assert_eq!(ai_file(&own), [line.clone(), told], "{spot}");
+        fs::write(place.dir.join("run/thread-K/ai.jsonl"), "壊れた行\n").unwrap();
+        let error = own.refused("open", &args, None, "unavailable");
+        assert!(!error.to_string().contains("line="), "{error}");
+    }
+}

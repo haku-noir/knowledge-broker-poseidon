@@ -1,5 +1,6 @@
 //! 取り込み元の規則。型の照合、ファイルの公開範囲、控えから戻すとき。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use kbp_rules::collection::*;
@@ -9,6 +10,11 @@ use kbp_rules::refs::Repo;
 use kbp_rules::scope::Wanted;
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Reader, Scope};
 use proptest::prelude::*;
+
+/// 試験に要る分だけ、文字をそろえる
+fn nfc(text: &str) -> Cow<'_, str> {
+    text.replace("カ\u{3099}", "ガ").into()
+}
 
 fn deny(names: &[&str]) -> Ai {
     let names = names
@@ -125,7 +131,7 @@ fn the_first_matching_rule_decides() {
         rule("docs/design/内/**", Class::Design, Some(deny(&["codex"]))),
     );
     let own = collection(1, "a", "甲", &["gemini"], rules).settings;
-    let names = |path| own.scope_of(path).ai;
+    let names = |path| own.scope_of(path, nfc).ai;
     #[rustfmt::skip]
     let cases = [
         ("docs/design/内/a.md", Some(Class::Design), &["codex"][..]),
@@ -141,7 +147,7 @@ fn the_first_matching_rule_decides() {
     ];
     for (path, class, denied) in cases {
         assert_eq!(
-            (own.indexed(path), names(path)),
+            (own.indexed(path, nfc), names(path)),
             (class, deny(denied)),
             "{path}"
         );
@@ -150,6 +156,35 @@ fn the_first_matching_rule_decides() {
     let open = |name| own.is_open_to(&Reader::parse(name).unwrap());
     let all = ["ai:codex", "ai:gemini", "ai:claude", "ai", "index", "human"].map(open);
     assert_eq!(all, [false, false, true, false, true, true]);
+    // 一つでも送れれば、取り込み元があることを示す
+    let known = |name| own.is_known_to(&Reader::parse(name).unwrap());
+    assert_eq!(
+        ["ai:codex", "ai", "index", "human"].map(known),
+        [true, false, true, true]
+    );
+    let closed = collection(1, "a", "甲", &["codex"], first_rules()).settings;
+    let known = |name| closed.is_known_to(&Reader::parse(name).unwrap());
+    let all = ["ai:codex", "ai", "ai:claude", "index", "human"].map(known);
+    assert_eq!(all, [false, false, true, true, true]);
+}
+
+/// 型もパスも、文字をそろえてから比べる
+#[test]
+fn a_rule_meets_both_forms_of_a_name() {
+    let (one, two) = ("docs/ガ?/**", "docs/カ\u{3099}?/**");
+    for pattern in [one, two] {
+        let rules = vec![rule(pattern, Class::Design, Some(deny(&["codex"])))];
+        let own = collection(1, "a", "甲", &[], rules).settings;
+        for path in ["docs/ガ甲/a.md", "docs/カ\u{3099}甲/a.md"] {
+            assert_eq!(
+                own.indexed(path, nfc),
+                Some(Class::Design),
+                "{pattern} {path}"
+            );
+            assert_eq!(own.scope_of(path, nfc).ai, deny(&["codex"]));
+        }
+        assert_eq!(own.indexed("docs/カ甲/a.md", nfc), None);
+    }
 }
 
 /// 控えと今のDBの組み合わせ。残った登録を「名前 全体の不可 型の不可」で比べる

@@ -262,7 +262,7 @@ fn a_change_of_the_section_rules_raises_their_version() {
                   ```\n# 中\n```\n<!--\n# 中\n-->\n   ## C#\n下線\n===\n| 表 |\n|---|\n#### 深い\r\n";
     let own = format!("{:?}{}", Document::parse(sample), even("Ａｂ㌔ｶﾞ\u{3000}İ"));
     let hash = format!("{:x}", Sha256::digest(own));
-    assert_eq!((RULES_VERSION, &hash[..16]), (1, "5f8bd5f30a3490a4"));
+    assert_eq!((RULES_VERSION, &hash[..16]), (2, "5f8bd5f30a3490a4"));
 }
 
 /// 速くそろえても、答えは同じ

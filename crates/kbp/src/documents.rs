@@ -9,7 +9,7 @@ use kbp_rules::in_git::{InGit, Sought};
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Hex, Ref};
 use kbp_rules::visibility::Reader;
-use kbp_store::{Settings, Store, settings};
+use kbp_store::{Settings, Store, nfc, settings};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -45,7 +45,7 @@ pub fn look(
     for of in store.collections()?.iter().filter(|own| own.active) {
         let sent = |own: &&Ref| {
             own.document().is_some_and(|own| {
-                let value = of.settings.scope_at(own.path.as_deref());
+                let value = of.settings.scope_at(own.path.as_deref(), nfc);
                 own.repo == of.repo && value.ai.readable_by(reader)
             })
         };

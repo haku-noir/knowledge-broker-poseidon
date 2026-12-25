@@ -12,7 +12,7 @@ use kbp_rules::search::{Found, LETTERS, Part, Query, WORDS as MOST, hit, pieces,
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
     Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View, even, mark,
-    settings,
+    nfc, settings,
 };
 use serde_json::{Value, json};
 
@@ -115,9 +115,12 @@ impl Asked {
         self.columns[1] && matches!(self.class, None | Some(Wanted::Document(_)))
     }
 
-    fn chosen(&self, own: &Collection) -> bool {
+    /// 送れる文書のあり得ない取り込み元は、名指しされても、ないものとする（KBP-11）
+    fn chosen(&self, own: &Collection, reader: &Reader) -> bool {
         let name = &own.settings.name;
-        own.active && self.collection.as_ref().is_none_or(|own| own == name)
+        own.active
+            && own.settings.is_known_to(reader)
+            && self.collection.as_ref().is_none_or(|own| own == name)
     }
 }
 
@@ -167,11 +170,12 @@ pub fn find(call: &Call) -> Result<Reply, Refusal> {
     let asked = Asked::read(call)?;
     let (store, _, reader) = call.opened()?;
     let settings = settings(&places(call.args.value("data"))?.config_dir)?;
-    if asked.collection.is_some() && !store.collections()?.iter().any(|own| asked.chosen(own)) {
+    let chosen = |own: &Collection| asked.chosen(own, &reader);
+    if asked.collection.is_some() && !store.collections()?.iter().any(chosen) {
         return Err(Reason::NoCollection.into());
     }
     let late = match asked.documents() {
-        true => sync::freshen(&store, &settings, |own| asked.chosen(own))?,
+        true => sync::freshen(&store, &settings, chosen)?,
         false => BTreeSet::new(),
     };
     let file = ValueFile::read(&reader);
@@ -259,7 +263,7 @@ impl Looking<'_> {
         let listed = listed.unwrap_or_default();
 
         let mut all = view.collections()?.to_vec();
-        all.retain(|own| self.asked.chosen(own));
+        all.retain(|own| self.asked.chosen(own, self.reader));
         let warnings = match broken {
             Some(error) => {
                 let message = format!("{error}。取り込み元の文書は探せていない");
@@ -354,10 +358,11 @@ impl Looking<'_> {
     ) -> Vec<Document<'a>> {
         let found = listed.iter().filter_map(|own| {
             let of = all.iter().find(|one| one.id == own.collection)?;
-            let class = of.settings.indexed(&own.path)?;
+            let class = of.settings.indexed(&own.path, nfc)?;
             let wanted = self.asked.class;
             let wanted = wanted.is_none_or(|own| own == Wanted::Document(class));
-            let sent = of.settings.scope_of(&own.path).ai.readable_by(self.reader);
+            let value = of.settings.scope_of(&own.path, nfc);
+            let sent = value.ai.readable_by(self.reader);
             let commit = states.get(&of.id)?.commit.as_ref()?;
             (wanted && sent).then_some(Document {
                 own,
@@ -419,7 +424,7 @@ impl Looking<'_> {
                 let (repo, path) = (own.of.repo.as_str(), encoded(&own.own.path));
                 all[1].push(Row {
                     name: format!("git:{repo}@{}:{path}", own.commit.0),
-                    value: own.of.settings.scope_of(&own.own.path),
+                    value: own.of.settings.scope_of(&own.own.path, nfc),
                     at: own.commit.1,
                     target: Target::Document(own),
                     found,

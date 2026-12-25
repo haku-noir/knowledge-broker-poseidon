@@ -14,7 +14,7 @@ use crate::change::{broken, id, id_or_none, millis, write, write_words};
 use crate::changes::position;
 use crate::scopes::{Reading, Reads, Values, reads};
 use crate::store::{Now, hashed_id};
-use crate::{StoreError, View, collection, indexing};
+use crate::{StoreError, View, collection, indexing, nfc};
 
 fn object(id: Ulid) -> Result<Obj, StoreError> {
     Obj::new(Kind::Document, id, None).ok_or_else(broken)
@@ -34,7 +34,7 @@ pub(crate) fn find(conn: &Connection, own: &Document) -> Result<Option<Obj>, Sto
 /// 登録から決まる値。取り込み元に登録したことがなければ `None`
 pub(crate) fn scope(all: &[Collection], own: &Document) -> Option<Scope> {
     let found = all.iter().find(|one| one.repo == own.repo)?;
-    Some(found.settings.scope_at(own.path.as_deref()))
+    Some(found.settings.scope_at(own.path.as_deref(), nfc))
 }
 
 /// 使った文書のすべてと、取り込み元、パスの文章のID。コミットの全体なら、パスは `None`
@@ -58,7 +58,7 @@ pub(crate) fn value(
     let mut found = conn.prepare_cached(sql)?;
     let path = path.map(|own| own.to_string());
     let path: Option<String> = found.query_row([path], |row| row.get(0)).optional()?;
-    Ok(settings.scope_at(path.as_deref()))
+    Ok(settings.scope_at(path.as_deref(), nfc))
 }
 
 /// 登録を変えた後の、その取り込み元の、使った文書の値
@@ -119,7 +119,7 @@ pub(crate) fn still(view: &View, to: &Ref) -> Result<&'static str, StoreError> {
     };
     let Some(blob) = blob else {
         let left = state.skipped.iter().any(|own| own.0 == path);
-        let expected = of.settings.indexed(path).is_some() && !left;
+        let expected = of.settings.indexed(path, nfc).is_some() && !left;
         return Ok(if expected { "missing" } else { "unknown" });
     };
     let known = find(view.tx, &own)?.map(|own| content(view.tx, own, commit.as_str()));
@@ -196,6 +196,6 @@ fn put(
         op.to_string()
     ];
     write(tx, sql, row)?;
-    let value = of.settings.scope_at(own.path.as_deref());
+    let value = of.settings.scope_at(own.path.as_deref(), nfc);
     Values::new(tx, op.to_string(), millis(at)?).begin(obj, value)
 }

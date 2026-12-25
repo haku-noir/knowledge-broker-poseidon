@@ -1,5 +1,6 @@
 //! 照合に使う語と知識を読む所。
 
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::review::Left;
 use kbp_rules::visibility::{Ai, Reader};
 use rusqlite::{Connection, Transaction};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 use crate::change::{broken, id, write};
 use crate::revs::Revised;
@@ -26,6 +27,14 @@ pub fn even(text: &str) -> String {
     match text.chars().all(same) {
         true => text.to_lowercase(),
         false => text.nfkc().collect::<String>().to_lowercase(),
+    }
+}
+
+/// パスと型を比べるために、NFCにそろえる
+pub fn nfc(text: &str) -> Cow<'_, str> {
+    match is_nfc(text) {
+        true => text.into(),
+        false => text.nfc().collect(),
     }
 }
 

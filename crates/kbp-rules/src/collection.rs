@@ -1,5 +1,6 @@
 //! 取り込み元の登録（`docs/detail.md` の7章「対象の決め方」）。パスの型、公開範囲、登録と変更、控えから戻すとき。
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -36,8 +37,13 @@ names! {
         NotText = "not_text",
         /// 一部だけの複製などで、手元にない
         Missing = "missing",
+        /// 名前を、参照に書けない（[`crate::refs::file`]）
+        Unwritable = "unwritable",
     }
 }
+
+/// 文字をNFCにそろえるもの。表が要るので、呼ぶ側が渡す
+pub type Nfc = for<'a> fn(&'a str) -> Cow<'a, str>;
 
 /// 型の数の上限
 const RULES: usize = 50;
@@ -137,7 +143,7 @@ fn wild<P, T>(
     pattern[p..].iter().all(star)
 }
 
-/// リポジトリの根元からのパスが、型に当たるか
+/// リポジトリの根元からのパスが、型に当たるか。どちらも、NFCにそろえたもの
 pub fn matches(pattern: &str, path: &str) -> bool {
     let mut all: Vec<&str> = pattern.split('/').collect();
     if all.last() == Some(&"**") {
@@ -208,6 +214,11 @@ impl<T> Settings<T> {
         self.scopes().all(|own| own.ai.readable_by(reader))
     }
 
+    /// `reader` に、取り込み元があることを示してよいか。送れるパスがあり得なければ、示さない（KBP-11）
+    pub fn is_known_to(&self, reader: &Reader) -> bool {
+        self.scopes().any(|own| own.ai.readable_by(reader))
+    }
+
     /// 型の分類。重なりを除き、決まった順に並べる
     pub fn classes(&self) -> BTreeSet<Class> {
         self.rules.iter().map(|own| own.class).collect()
@@ -227,26 +238,28 @@ impl<T> Settings<T> {
 }
 
 impl Settings {
-    /// 初めに当たった型
-    pub fn rule(&self, path: &str) -> Option<&Rule> {
-        self.rules.iter().find(|own| matches(&own.pattern, path))
+    /// 初めに当たった型。同じに見える名前には、濁点などの書き方が違っても、同じに当てる
+    pub fn rule(&self, path: &str, nfc: Nfc) -> Option<&Rule> {
+        let path = nfc(path);
+        let mut all = self.rules.iter();
+        all.find(|own| matches(&nfc(&own.pattern), &path))
     }
 
     /// ファイルの公開範囲。型に当たらないものは、全体の値
-    pub fn scope_of(&self, path: &str) -> Scope {
-        let own = self.rule(path).map(|own| own.wanted.on(&self.scope));
+    pub fn scope_of(&self, path: &str, nfc: Nfc) -> Scope {
+        let own = self.rule(path, nfc).map(|own| own.wanted.on(&self.scope));
         own.unwrap_or_else(|| self.scope.clone())
     }
 
     /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする
-    pub fn scope_at(&self, path: Option<&str>) -> Scope {
+    pub fn scope_at(&self, path: Option<&str>, nfc: Nfc) -> Scope {
         let whole = || Scope::combine_all(&Scope::OPEN, &self.scopes().collect::<Vec<_>>());
-        path.map_or_else(whole, |own| self.scope_of(own))
+        path.map_or_else(whole, |own| self.scope_of(own, nfc))
     }
 
     /// 索引に入れるなら、その分類
-    pub fn indexed(&self, path: &str) -> Option<Class> {
-        let own = self.rule(path).filter(|_| is_markdown(path));
+    pub fn indexed(&self, path: &str, nfc: Nfc) -> Option<Class> {
+        let own = self.rule(path, nfc).filter(|_| is_markdown(path));
         own.map(|own| own.class)
     }
 

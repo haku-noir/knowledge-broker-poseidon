@@ -1016,3 +1016,76 @@ fn a_broken_index_is_left_to_sync() {
     again["data"]["indexed_at"] = good["data"]["indexed_at"].clone();
     assert_eq!(again, good);
 }
+
+/// KBP-11。どのパスも送れない取り込み元は、一覧、読み直し、検索の知らせのどれにも出ず、名指ししても、ないときと同じに断る。登録を
+/// 後から厳しくしても同じ。`sync` は、示さなくても読む
+#[test]
+fn kbp_11_a_closed_collection_looks_absent() {
+    let place = place("reread_interval_seconds = 0\n");
+    let own = agent(&place, "ai:codex");
+    let calls = |name: &'static str| {
+        [
+            ("collection list", vec![]),
+            ("sync", vec![]),
+            ("sync", vec![name]),
+            ("search", vec!["目印"]),
+            ("search", vec!["目印", "--collection", name]),
+        ]
+    };
+    let answers =
+        |name| calls(name).map(|(op, args)| plain(&own.call(op, &args, None).to_string()));
+    let absent = answers("甲");
+    commit(&place, "甲", "main", "", &[file("docs/a.md", "# 目印\n")]);
+    let deny = json!({"all": "allow", "except": {"codex": "deny"}});
+    register(&place, "甲", json!({"ai": deny}));
+    assert_eq!(answers("甲"), absent);
+    assert_eq!(documents(&place), 1);
+    let claude = agent(&place, "ai:claude");
+    assert_eq!(titles(&find(&claude, &["目印"]), "documents"), ["目印"]);
+    // 読めなくなっても、知らせない
+    fs::rename(place.dir.join("甲"), place.dir.join("移した")).unwrap();
+    assert_eq!(answers("甲"), absent);
+    fs::rename(place.dir.join("移した"), place.dir.join("甲")).unwrap();
+    // 型の一つでも送れれば、名前を見せる
+    let rules = json!([{"pattern": "none/**", "class": "document", "ai": {"all": "allow"}},
+                       {"pattern": "**", "class": "document"}]);
+    person(&place, "collection edit", &["甲"], json!({"rules": rules}));
+    let list = own.ok("collection list", &[], None);
+    assert_eq!(list["data"]["items"][0]["name"], "甲");
+    person(
+        &place,
+        "collection edit",
+        &["甲"],
+        json!({"rules": [{"pattern": "**", "class": "document"}]}),
+    );
+    assert_eq!(answers("甲"), absent);
+}
+
+/// KBP-11。濁点の書き方が違っても、同じに見えるパスには、同じ型が当たる。参照と索引のパスは、書かれたまま
+#[test]
+fn kbp_11_a_path_written_in_another_form_meets_the_same_rule() {
+    let place = place("");
+    let split = "docs/カ\u{3099}イト\u{3099}/甲.md";
+    commit(
+        &place,
+        "甲",
+        "main",
+        "",
+        &[file(split, "# 目印\n"), file("docs/a.md", "# 目印の二\n")],
+    );
+    let deny = json!({"all": "allow", "except": {"codex": "deny"}});
+    let rules = json!([{"pattern": "docs/ガイド/**", "class": "design", "ai": deny},
+                       {"pattern": "**", "class": "document"}]);
+    register(&place, "甲", json!({"rules": rules, "repo_id": "a"}));
+    let found = find(&agent(&place, "ai:codex"), &["目印"]);
+    assert_eq!(titles(&found, "documents"), ["目印の二"]);
+    let own = agent(&place, "ai:claude");
+    let found = find(&own, &["目印", "--class", "design"]);
+    let to = found["data"]["documents"]["items"][0]["ref"]
+        .as_str()
+        .unwrap();
+    assert!(to.contains("%E3%82%AB%E3%82%99"), "{to}");
+    let input = json!({"body": "投入", "basis": [to]}).to_string();
+    let made = own.ok("capture", &[], Some(&input));
+    assert_eq!(made["data"]["items"][0]["ai"], deny);
+}

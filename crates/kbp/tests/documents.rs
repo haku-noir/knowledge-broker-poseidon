@@ -854,3 +854,20 @@ fn a_stricter_registration_marks_what_a_synonym_brought() {
         json!(["scope"])
     );
 }
+
+/// 長いパスがいくつあっても、`git` を起こせる長さに分けて調べる。ない文書は、ないと分かる
+#[test]
+fn long_paths_do_not_stop_the_others() {
+    let place = place();
+    register(&place, open_rules());
+    let head = head(&place);
+    let to = |path: &str| format!("git:a@{head}:{path}");
+    // 引用符は、引数にするときに2字になる
+    let long = (0..10).map(|n| to(&format!("docs/{n}{}", "\"".repeat(1880))));
+    let all = [&[to(OPEN)], &long.collect::<Vec<_>>()[..]].concat();
+    let input = json!({"body": "投入", "basis": all}).to_string();
+    let own = agent(&place, AGENT, "ai:claude");
+    let error = own.refused("capture", &[], Some(&input), "not_found");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("basis の2番目"), "{message}");
+}

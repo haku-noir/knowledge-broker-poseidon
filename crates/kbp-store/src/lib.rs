@@ -59,7 +59,7 @@ pub use export::{Exported, Sum};
 pub use inbox::{Awaited, Unreviewed};
 pub use index::{Documents, File, Index, Indexed, Listed as ListedDocument, Renewed, indexing};
 pub use mark::Noted;
-pub use matching::{even, word};
+pub use matching::{even, nfc, word};
 pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
 pub use reading::Citing;
 pub use restore::{Origin, Preview, Restored, Which};

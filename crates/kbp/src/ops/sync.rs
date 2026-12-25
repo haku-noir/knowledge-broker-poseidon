@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use kbp_rules::collection::{Collection, Difference, Files, Skipped};
 use kbp_rules::ids::Ulid;
 use kbp_rules::reason::Reason;
-use kbp_rules::visibility::Reader;
-use kbp_store::{File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, settings};
+use kbp_rules::refs;
+use kbp_rules::visibility::Ai;
+use kbp_store::{
+    File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, nfc, settings,
+};
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
@@ -18,13 +21,15 @@ use crate::place::places;
 use crate::refusal::Refusal;
 use crate::reply::Reply;
 use crate::stamp::{now, rfc3339};
+use crate::value_file::{ValueFile, limited};
 
 /// 一度に示す名前の数
 const NAMES: usize = 20;
 
 /// 一つの取り込み元を読み直した結果
 enum Done {
-    Read(Difference),
+    /// 前と今の違いと、前に読めたコミット
+    Read(Difference, Option<String>),
     Unchanged,
     /// ほかの `kbp` が読んでいるか、待てる間に終わらない
     Busy,
@@ -57,6 +62,15 @@ impl From<StoreError> for Failed {
     }
 }
 
+/// 返す名前と、書き足す参照と値
+struct Named {
+    /// 外したものか、入れなかったものか
+    removed: bool,
+    to: String,
+    ai: Ai,
+    item: Value,
+}
+
 pub fn sync(call: &Call) -> Result<Reply, Refusal> {
     let (store, _, reader) = call.opened()?;
     let settings = settings(&places(call.args.value("data"))?.config_dir)?;
@@ -65,15 +79,21 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         Ok::<Vec<_>, StoreError>(all.collect())
     };
     let (all, names) = (active()?, call.args.values(NAMED));
-    let known = |name: &String| all.iter().any(|own| own.settings.name == *name);
-    if !names.iter().all(known) {
+    // 送れる文書のあり得ない取り込み元は、読んでも、あることを示さない（KBP-11）
+    let known = |own: &Collection| own.settings.is_known_to(&reader);
+    let named = |name: &String| {
+        let mut all = all.iter();
+        all.any(|own| known(own) && own.settings.name == *name)
+    };
+    if !names.iter().all(named) {
         return Err(Reason::NoCollection.into());
     }
     let index = store.index()?;
     // 鍵を取った後に読み直す。前に読んだ古い登録で、ほかの `kbp` が作った新しい索引を戻さないため
     let all = active()?;
     let ids = all.iter().map(|own| own.id).collect();
-    let chosen = |own: &&Collection| names.is_empty() || names.contains(&own.settings.name);
+    let named = |own: &Collection| known(own) && names.contains(&own.settings.name);
+    let chosen = |own: &&Collection| names.is_empty() || named(own);
     let chosen: Vec<_> = all.iter().filter(chosen).collect();
 
     let mut warnings = Vec::new();
@@ -101,14 +121,29 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
             (done, index.states()?)
         }
     };
-    let items = chosen.iter().zip(done).map(|(own, done)| {
-        let state = states.get(&own.id);
-        if let (Done::Unreadable, Some(state)) = (&done, state) {
-            warnings.push(unreadable(own, state));
-        }
-        shown(own, &done, state, &reader)
+    let shown = chosen.iter().zip(&done).filter(|own| known(own.0));
+    let shown: Vec<_> = shown
+        .map(|(own, done)| (*own, done, states.get(&own.id)))
+        .collect();
+    let left = shown.iter().filter_map(|own| match own {
+        (own, Done::Unreadable, Some(state)) => Some(unreadable(own, state)),
+        _ => None,
     });
-    let items: Vec<_> = items.collect();
+    warnings.extend(left);
+    let open = shown
+        .iter()
+        .map(|own| own.0.settings.is_open_to(&reader).then(|| listed(*own)));
+    let mut open: Vec<_> = open.collect();
+    // 名前からも、中身が分かることがある
+    let all = open.iter().flatten().flatten();
+    let all = all.map(|own| (&*own.to, &own.ai));
+    if !ValueFile::read(&reader).tell(all, &mut warnings) {
+        for own in open.iter_mut().flatten() {
+            own.retain(|own| !limited(&own.ai));
+        }
+    }
+    let items = shown.iter().zip(open);
+    let items: Vec<_> = items.map(|(own, names)| self::shown(*own, names)).collect();
     Ok(Reply {
         warnings,
         ..Reply::new(json!({"items": items}))
@@ -210,6 +245,7 @@ fn one(
 ) -> Result<Done, Failed> {
     let git = Git::open(settings, Path::new(&own.settings.place), wait)?;
     let (tip, indexing) = (git.tip(&own.settings.branch)?, indexing(&own.settings));
+    let last = before.and_then(|own| Some(own.commit.as_ref()?.0.clone()));
     let before = before.filter(|_| !rebuild);
     let ruled = before.filter(|own| own.indexing.as_ref() == Some(&indexing));
     let same = ruled.is_some_and(|own| {
@@ -233,15 +269,26 @@ fn one(
         }
     }
 
+    let at = tip.at.ok_or(Failed::Unread(
+        "枝の最新のコミットの日時が、扱える範囲にない",
+    ))?;
     let (mut now_files, mut skipped, mut entries) = (Files::new(), Vec::new(), Vec::new());
+    let mut names = BTreeSet::new();
     for entry in git.files(&tip.commit)? {
         let name = entry.name().into_owned();
         let class = match entry.skipped() {
             // 中のファイルの名前は分からないので、型だけで決める
-            Some(Skipped::Submodule) => own.settings.rule(&name).map(|own| own.class),
-            _ => own.settings.indexed(&name),
+            Some(Skipped::Submodule) => own.settings.rule(&name, nfc).map(|own| own.class),
+            _ => own.settings.indexed(&name, nfc),
         };
-        match (class, entry.skipped()) {
+        if class.is_some() && entry.path().is_some() && !names.insert(name.clone()) {
+            let why = "同じ名前が二つある木があり、どちらを読むか決められない";
+            return Err(Failed::Unread(why));
+        }
+        let written = || refs::file(&own.repo, tip.commit.as_str(), &name).is_some();
+        let why = entry.skipped();
+        let why = why.or_else(|| (class.is_some() && !written()).then_some(Skipped::Unwritable));
+        match (class, why) {
             (None, _) => {}
             (Some(_), Some(why)) => skipped.push((name, why)),
             (Some(class), None) => {
@@ -276,7 +323,7 @@ fn one(
     }
     let changes = Difference::between(&known, &now_files);
     let renewed = Renewed {
-        commit: (tip.commit.as_str(), tip.at),
+        commit: (tip.commit.as_str(), at),
         at: now(),
         indexing: &indexing,
         removed: &changes.removed,
@@ -287,7 +334,7 @@ fn one(
     if !index.renew(own.id, &renewed)? {
         return Err(Failed::TimedOut);
     }
-    Ok(Done::Read(changes))
+    Ok(Done::Read(changes, last))
 }
 
 /// 前の索引のまま答えることを知らせる（KBP-17）
@@ -319,32 +366,66 @@ pub fn state(own: Option<&Indexed>) -> Map<String, Value> {
     all.into_iter().collect()
 }
 
-/// 件数と名前は、送れない文書があり得るときは、あるかどうかによらず伏せる（KBP-11）
-fn shown(own: &Collection, done: &Done, state: Option<&Indexed>, reader: &Reader) -> Value {
+type Shown<'a> = (&'a Collection, &'a Done, Option<&'a Indexed>);
+
+/// 外したものと、入れなかったものの、示す名前
+fn listed((own, done, state): Shown) -> Vec<Named> {
+    let named = |removed, commit: &str, path: &str, writable, item| {
+        // 参照に書けないものと、参照で指せないものは、コミットの全体で示す
+        let to = refs::file(&own.repo, commit, path).filter(|_| writable);
+        Named {
+            removed,
+            to: to.unwrap_or_else(|| format!("git:{}@{commit}", own.repo.as_str())),
+            ai: own.settings.scope_of(path, nfc).ai,
+            item,
+        }
+    };
+    let mut all = Vec::new();
+    if let Done::Read(changes, Some(last)) = done {
+        let names = changes.removed.iter().take(NAMES);
+        all.extend(names.map(|own| named(true, last, own, true, json!(own))));
+    }
+    if let Some((state, commit)) = state.and_then(|own| Some((own, own.commit.as_ref()?))) {
+        let left = state.skipped.iter().take(NAMES);
+        all.extend(left.map(|(name, why)| {
+            let file = !matches!(why, Skipped::Link | Skipped::Submodule | Skipped::BadName);
+            let item = json!({"name": name, "why": explained(*why)});
+            named(false, &commit.0, name, file, item)
+        }));
+    }
+    all
+}
+
+/// 件数と名前と、読んだか変わりなしかは、送れない文書があり得るときは、あるかどうかによらず伏せる（KBP-11）。`names` は、
+/// 伏せるなら `None`
+fn shown((own, done, state): Shown, names: Option<Vec<Named>>) -> Value {
+    let open = names.is_some();
     let result = match done {
-        Done::Read(_) => "read",
-        Done::Unchanged => "unchanged",
-        Done::Busy => "busy",
-        Done::Unreadable => "unreadable",
+        // 送れない文書の中身が手元になければ、変わりがなくても読む
+        Done::Read(..) | Done::Unchanged if !open => None,
+        Done::Read(..) => Some("read"),
+        Done::Unchanged => Some("unchanged"),
+        Done::Busy => Some("busy"),
+        Done::Unreadable => Some("unreadable"),
     };
     let none = Difference::default();
     let changes = match done {
-        Done::Read(own) => own,
+        Done::Read(own, _) => own,
         _ => &none,
     };
-    let skipped = state.map_or(&[][..], |own| &own.skipped);
-    let open = own.settings.is_open_to(reader);
     let count = |all: usize| open.then_some(all);
-    let removed: Vec<_> = changes.removed.iter().take(NAMES).collect();
-    let left = skipped.iter().take(NAMES);
-    let left: Vec<_> = left
-        .map(|(name, why)| json!({"name": name, "why": explained(*why)}))
-        .collect();
+    let (removed, left): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .flatten()
+        .partition(|own: &Named| own.removed);
+    let names = |all: Vec<Named>| -> Option<Vec<Value>> {
+        open.then(|| all.into_iter().map(|own| own.item).collect())
+    };
     let mut out = json!({
         "name": own.settings.name, "result": result,
         "added": count(changes.added.len()), "changed": count(changes.changed.len()),
-        "removed": count(changes.removed.len()), "removed_names": open.then_some(removed),
-        "skipped": count(skipped.len()), "skipped_names": open.then_some(left),
+        "removed": count(changes.removed.len()), "removed_names": names(removed),
+        "skipped": count(state.map_or(0, |own| own.skipped.len())), "skipped_names": names(left),
     });
     let more = self::state(state);
     out.as_object_mut()
@@ -361,5 +442,6 @@ fn explained(own: Skipped) -> &'static str {
         Skipped::TooLarge => "2MBを超える",
         Skipped::NotText => "中身がUTF-8でない",
         Skipped::Missing => "中身が手元にない",
+        Skipped::Unwritable => "名前が長すぎるか、`\\` があり、参照に書けない",
     }
 }

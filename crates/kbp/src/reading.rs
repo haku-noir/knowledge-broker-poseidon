@@ -9,7 +9,7 @@ use kbp_rules::markdown::Document;
 use kbp_rules::reading::Body;
 use kbp_rules::refs::{Hex, Ref, encoded};
 use kbp_rules::visibility::{Reader, Scope};
-use kbp_store::{Documents, Indexed, Store, indexing};
+use kbp_store::{Documents, Indexed, Store, indexing, nfc};
 
 use crate::call::Call;
 use crate::documents::look;
@@ -125,7 +125,7 @@ fn place<'a>(
     let own = to.document().ok_or(Closed::Unregistered)?;
     let of = registered.iter().find(|one| one.repo == own.repo);
     let of = of.ok_or(Closed::Unregistered)?;
-    let value = of.settings.scope_at(own.path.as_deref());
+    let value = of.settings.scope_at(own.path.as_deref(), nfc);
     if !value.ai.readable_by(reader) {
         return Err(Closed::Withheld);
     }
@@ -237,7 +237,10 @@ impl Place<'_> {
         Paper {
             name,
             collection: settings.name.clone(),
-            class: self.path.as_deref().and_then(|own| settings.indexed(own)),
+            class: self
+                .path
+                .as_deref()
+                .and_then(|own| settings.indexed(own, nfc)),
             value: self.value.clone(),
             at: self.at,
             title: String::new(),

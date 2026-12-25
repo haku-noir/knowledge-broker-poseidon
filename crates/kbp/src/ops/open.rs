@@ -62,6 +62,8 @@ struct Opened {
     limited: usize,
     withheld: usize,
     after: Option<String>,
+    /// 箇所を選べずに、断る訳
+    missed: Option<Refusal>,
 }
 
 /// 文章ならUTF-8で、項目なら空白を入れないJSONでの大きさ
@@ -446,9 +448,14 @@ impl Asked {
         let whole = self.level == 5 && !self.to.to_string().contains('#');
         let cut = match whole {
             true => body.whole(),
-            false => body
-                .pick(&self.to)
-                .map_err(|miss| missed(&own.name, miss))?,
+            false => match body.pick(&self.to) {
+                Ok(cut) => cut,
+                // 見出しや行の数が分かるので、値を知らせてから断る
+                Err(miss) => {
+                    own.missed = Some(missed(&own.name, miss));
+                    return Ok(());
+                }
+            },
         };
         let from = self.from(|at| cut.text.get(..at).map(mark_text))?;
         let to = end(&cut.text, from, self.most(MOST));
@@ -610,6 +617,7 @@ impl Opened {
             limited: 0,
             withheld: 0,
             after: None,
+            missed: None,
         }
     }
 
@@ -652,6 +660,9 @@ pub fn open(call: &Call) -> Result<Reply, Refusal> {
             refs: vec![own.name],
             ..Refusal::new("unavailable", message)
         });
+    }
+    if let Some(own) = own.missed {
+        return Err(own);
     }
     let mut data = json!({"level": asked.level, "heading": own.heading});
     let (mut parts, mut next) = (own.parts, own.next);

@@ -620,6 +620,18 @@ pub fn encoded(text: &str) -> String {
     out
 }
 
+/// 取り込み元の文書の参照。索引に入れるのは、これが書けるものだけにする。返した参照を、必ず受け付けるため。
+///
+/// 書けなければ `None`：行の範囲を付けると長すぎるもの、`\` があるもの。`\` は、Windowsの `git` が `/` と読む
+pub fn file(repo: &Repo, commit: &str, path: &str) -> Option<String> {
+    // 索引に入れる大きさなら、行の番号は7桁まで
+    const LINES: usize = "#line=9999999-9999999".len();
+    let own = format!("git:{}@{commit}:{}", repo.0, encoded(path));
+    let read = Ref::parse(&own)?.document()?.path;
+    let fits = own.len() + LINES <= LONGEST && !path.contains('\\');
+    (fits && read.as_deref() == Some(path)).then_some(own)
+}
+
 /// パーセント符号を解く。符号になっていない所は、そのまま残す
 pub(crate) fn decoded(text: &str) -> Vec<u8> {
     let (mut out, mut rest) = (Vec::with_capacity(text.len()), text.as_bytes());

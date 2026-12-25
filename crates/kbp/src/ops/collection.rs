@@ -86,7 +86,7 @@ pub fn add(call: &Call) -> Result<Reply, Refusal> {
     Ok(reply)
 }
 
-/// もう登録してある名前を、文に足す。取り込み元の名前は、だれにも見せてよい
+/// もう登録してある名前を、文に足す。ここまで来るのは、人だけ
 fn already(store: &Store, repo: &Repo, mut own: Refusal) -> Refusal {
     let all = store.collections().unwrap_or_default();
     if let Some(found) = all.iter().find(|own| own.active && own.repo == *repo) {
@@ -148,6 +148,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
         }
     };
     let all = all.iter().filter(|own| own.active);
+    let all = all.filter(|own| own.settings.is_known_to(&reader));
     let all = all.map(|own| {
         let mut out = shown(own, &reader);
         let more = sync::state(indexed.get(&own.id));

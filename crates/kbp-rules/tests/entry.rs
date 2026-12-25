@@ -8,7 +8,7 @@ use kbp_rules::entry::{Capture, capture, title};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Place, Reason, Reject};
-use kbp_rules::refs::{Match, Ref, Target, Worded};
+use kbp_rules::refs::{self, LONGEST, Match, Ref, Repo, Target, Worded};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Rejected, Scope};
 use kbp_rules::written::Basis;
 use proptest::prelude::*;
@@ -464,4 +464,28 @@ fn words_of_references_are_kept_only_as_texts() {
         }
     }
     assert_eq!(texts, 3);
+}
+
+/// 索引に入れる名前は、書いた参照を、そのまま読めるものだけ。行の範囲を付けても、長すぎない
+#[test]
+fn a_name_in_the_index_can_always_be_referred_to() {
+    let repo = Repo::parse("a").unwrap();
+    let commit = "1".repeat(40);
+    let write = |path: &str| refs::file(&repo, &commit, path);
+    for path in [
+        "README.md",
+        "a b/%41#:.md",
+        "一\n\"\u{202e}.md",
+        ":(glob)*",
+        "a/ .md ",
+    ] {
+        let own = Ref::parse(&write(path).unwrap()).unwrap();
+        assert_eq!(own.document().unwrap().path.as_deref(), Some(path));
+    }
+    let head = write("a").unwrap().len() - 1;
+    let most = LONGEST - head - "#line=1234567-1234567".len();
+    assert!(write(&"a".repeat(most)).is_some());
+    for path in ["a\\b.md", "a/../b.md", "a//b.md", "", &"a".repeat(most + 1)] {
+        assert_eq!(write(path), None, "{path}");
+    }
 }

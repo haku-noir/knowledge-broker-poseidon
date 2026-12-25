@@ -15,6 +15,10 @@ use crate::child::{self, Stopped};
 
 /// 読むファイルの大きさの上限。バイト数
 pub const LARGEST_FILE: u64 = 2 << 20;
+/// 扱えるコミットの日時の終わり。9999年の終わりの秒。後は、RFC 3339で書けない
+const LAST: i64 = 253_402_300_799;
+/// 一つの命令に並べるパスの長さの上限。Windowsでは、引数の全体が32,767字まで
+const PATHS: usize = 24_000;
 /// ファイルの中身のほかの、返事の大きさの上限。バイト数
 const LARGEST: u64 = 64 << 20;
 
@@ -99,8 +103,8 @@ pub enum Named {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tip {
     pub commit: Oid,
-    /// コミットした日時
-    pub at: Time,
+    /// コミットした日時。扱えなければ `None`
+    pub at: Option<Time>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,10 +198,10 @@ impl Git {
         };
         let read = || {
             let (commit, at) = own.strip_prefix("commit ")?.split_once(' ')?;
-            let seconds = at.parse::<i64>().ok()?;
+            let seconds = at.parse::<i64>().ok().filter(|own| *own <= LAST);
             Some(Tip {
                 commit: Oid::parse(commit)?,
-                at: Time(u64::try_from(seconds).unwrap_or(0).saturating_mul(1000)),
+                at: seconds.map(|own| Time(u64::try_from(own).unwrap_or(0) * 1000)),
             })
         };
         read().ok_or(Unread::Broken)
@@ -240,10 +244,17 @@ impl Git {
     pub fn find(&self, commit: &Oid, paths: &[&str]) -> Result<Vec<Entry>, Unread> {
         // パスの中の `*` や `:` に、特別な意味を持たせない
         let first = ["--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree"];
-        let mut all = Vec::new();
-        // 引数の全体には、OSの上限がある
-        for paths in paths.chunks(10) {
+        let (mut all, mut rest) = (Vec::new(), paths);
+        while !rest.is_empty() {
+            // 引数にするときに、引用符と `\` は、2字になることがある
+            let sizes = rest.iter().scan(0, |sum, own| {
+                *sum += own.len() * 2 + 3;
+                Some(*sum)
+            });
+            let count = sizes.take_while(|own| *own <= PATHS).count().max(1);
+            let (paths, after) = rest.split_at(count);
             all.extend(self.tree(&[&first[..], &["--", &commit.0], paths].concat())?);
+            rest = after;
         }
         all.retain(|own| own.kind == Kind::File);
         Ok(all)
