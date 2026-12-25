@@ -24,7 +24,7 @@ const SINGLES: [&str; 13] = [
     "external",
 ];
 /// 同じく、並びで書くもの
-const LISTS: [&str; 12] = [
+const LISTS: [&str; 13] = [
     "works",
     "topics",
     "words",
@@ -37,6 +37,7 @@ const LISTS: [&str; 12] = [
     "remove_relations",
     "show",
     "hide",
+    "remove_examples",
 ];
 /// 本文の部分の見出しと、項目
 const SECTIONS: [(&str, &str); 5] = [

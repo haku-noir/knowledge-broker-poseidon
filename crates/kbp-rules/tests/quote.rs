@@ -181,6 +181,7 @@ fn revision(base: Option<&str>, body: &str, basis: &[&str]) -> (Proposal, Seen) 
             own: finding(base).draft.content().unwrap(),
             value: Scope::OPEN,
             basis: Default::default(),
+            examples: vec![],
         });
     }
     (own, seen)
@@ -213,6 +214,7 @@ fn finding(body: &str) -> Proposal {
         words: vec![],
         show: vec![],
         hide: vec![],
+        forget: vec![],
         scope: Default::default(),
     }
 }

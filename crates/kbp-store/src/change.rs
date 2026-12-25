@@ -29,7 +29,7 @@ use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::{damaged, hashed_id};
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError, knowledge, mark, proposal, visible};
+use crate::{CosmosFile, Shown, StoreError, examples, knowledge, mark, proposal, visible};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -431,6 +431,19 @@ impl<'a> Work<'a> {
             }
             Change::Teach(of) => crate::matching::teach(tx, *of, true, op),
             Change::Unteach(of) => crate::matching::teach(tx, *of, false, op),
+            Change::Exemplify { knowledge, id } => {
+                revised.changed(Kind::Knowledge, *knowledge);
+                examples::put(tx, *knowledge, *id, op)
+            }
+            Change::Forget(id) => {
+                let own = examples::turn(tx, *id, Some(op))?;
+                revised.changed(Kind::Knowledge, own);
+                Ok(())
+            }
+            Change::Recall(id) => {
+                revised.changed(Kind::Knowledge, examples::turn(tx, *id, None)?);
+                Ok(())
+            }
             Change::Reopen(entry) => {
                 revised.changed(Kind::Entry, *entry);
                 Ok(())

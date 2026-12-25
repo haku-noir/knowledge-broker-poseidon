@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 31] = [
+const KEPT: [(&str, &str); 32] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -32,6 +32,7 @@ const KEPT: [(&str, &str); 31] = [
     ("review_marks", "(knowledge, n)"),
     ("work_words", "(work, n)"),
     ("topic_words", "(proposal, version, n)"),
+    ("examples", "id"),
     ("source_versions", "(id, version)"),
     ("source_toc", "(id, version, n)"),
     ("source_files", "(id, version, n)"),
@@ -530,20 +531,22 @@ CREATE TABLE proposal_evidence(
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX proposal_evidence_target ON proposal_evidence(target);
 
--- 足す関係、外す関係、置き換える知識
+-- 足す関係、外す関係、置き換える知識、外す照合例
 CREATE TABLE proposal_relations(
   id        TEXT NOT NULL,
   version   INTEGER NOT NULL,
-  act       TEXT NOT NULL CHECK (act IN ('add', 'remove', 'replace')),
+  act       TEXT NOT NULL CHECK (act IN ('add', 'remove', 'replace', 'forget')),
   n         INTEGER NOT NULL CHECK (n >= 1),
   kind      TEXT CHECK (kind IN ('premise', 'general', 'exception', 'conflict')),
   other     TEXT,
   other_version INTEGER,
   relation  TEXT REFERENCES relations DEFERRABLE INITIALLY DEFERRED,
+  example   TEXT REFERENCES examples DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (id, version, act, n),
   CHECK ((act = 'add') = (kind IS NOT NULL)),
   CHECK ((act = 'remove') = (relation IS NOT NULL)),
-  CHECK ((act = 'remove') = (other IS NULL) AND (other IS NULL) = (other_version IS NULL)),
+  CHECK ((act = 'forget') = (example IS NOT NULL)),
+  CHECK ((act IN ('remove', 'forget')) = (other IS NULL) AND (other IS NULL) = (other_version IS NULL)),
   FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (other, other_version) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
@@ -652,6 +655,24 @@ WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
   OR (NEW.proposal, NEW.version, NEW.n, NEW.op_id)
      <> (OLD.proposal, OLD.version, OLD.n, OLD.op_id)
 BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
+
+-- 知識に付いた照合例。`id` は、採用した変更案の版の `show` か `hide` の文章で、値も、その版の値になる。`removed` は、外した
+-- 操作。外した採用が取り消されれば、空に戻す。だれがいつ外したかは、`decisions` に残る
+CREATE TABLE examples(
+  id        TEXT PRIMARY KEY REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
+  knowledge TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  removed   TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX examples_knowledge ON examples(knowledge);
+CREATE TRIGGER examples_text BEFORE INSERT ON examples
+WHEN NOT EXISTS (SELECT 1 FROM texts WHERE id = NEW.id AND field IN ('show', 'hide')
+                                       AND obj GLOB 'kbp:proposal/*')
+BEGIN SELECT RAISE(ABORT, '変更案の照合例ではない'); END;
+CREATE TRIGGER examples_fixed BEFORE UPDATE ON examples
+WHEN (NEW.id, NEW.knowledge, NEW.op_id) <> (OLD.id, OLD.knowledge, OLD.op_id)
+  OR (NEW.removed IS NULL) = (OLD.removed IS NULL)
+BEGIN SELECT RAISE(ABORT, '外すか戻すことだけができる'); END;
 
 -- 資料の、版ごとの行。種類も含めて、版によらない項目はない。版の一部になる表（目次とファイル）を先に、この行を
 -- 最後に書く。この行があれば、もう足せない

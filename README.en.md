@@ -28,6 +28,7 @@ kbp proposal accept <proposal@current version> --expect <rev> --as "name:<your n
 kbp proposal return <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp proposal reject <proposal@current version> --expect <rev> --reason "<why>" --as "name:<your name>" --for human
 kbp evidence add <knowledge@current version> --ref <reference> --role support --depth checked --as "name:<your name>" --for human
+kbp example add <knowledge@current version> --show <title of a task> --as "name:<your name>"
 kbp inbox --as "name:<your name>" --for human
 kbp mark add <knowledge> --reason "<why>" --as "name:<your name>"
 kbp mark clear <knowledge> --reason "<why>" --as "name:<your name>"
@@ -54,9 +55,11 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 
 A new piece of knowledge or a revision can also add synonyms (abbreviations, English names, other spellings) for the topics it lists, one topic per line under `words`: `- {"topic": "撮影日", "add": ["撮った日", "EXIF"]}`. `match` uses them once the proposal is accepted, and cancelling the adoption removes them. A synonym belongs to one topic only. It is not used for a reader who may not see the proposal that added it, and nothing says that it exists.
 
+Examples say for which tasks a piece of knowledge should appear (`show`) and should not (`hide`). A new method needs at least one of each. `example add <knowledge@current version> --show <title of a task>` or `--hide` adds one later, and an agent can do this alone. To remove one, write a `link` proposal with the id shown by `show` under `remove_examples`; someone else has to accept it.
+
 `proposal show` returns a whole proposal: each changed field before and after, the reason, the evidence, the mechanical checks, similar knowledge, whose decision it needs (`needed`), and who decided what, when and why (`decisions`). It also opens proposals that are already decided, and older versions (`<proposal>@1`). Parts the reader may not see are left empty, and their names are listed in `hidden`.
 
-`proposal accept` applies a proposal to the knowledge; `proposal return` and `proposal reject` need a reason. `--expect` is the `rev` of the proposal you looked at, and the operation is refused if the proposal or its knowledge has changed since. `proposal add --accept` writes and accepts a proposal in one operation, and leaves nothing if it cannot be accepted; `evidence add` does the same for one piece of evidence. An agent cannot accept its own proposal, except for a small typo fix or a change that only adds evidence. Only a person (`--for human`) can weaken knowledge with high impact, or settle a conflict without new evidence.
+`proposal accept` applies a proposal to the knowledge; `proposal return` and `proposal reject` need a reason. `--expect` is the `rev` of the proposal you looked at, and the operation is refused if the proposal or its knowledge has changed since. `proposal add --accept` writes and accepts a proposal in one operation, and leaves nothing if it cannot be accepted; `evidence add` does the same for one piece of evidence. An agent cannot accept its own proposal, except for a small typo fix or a change that only adds evidence or examples. Only a person (`--for human`) can weaken knowledge with high impact, or settle a conflict without new evidence.
 
 When a person answered in a conversation, an agent can record that decision for them: add `--decided-by <person>` and `--source <reference to where it was said>` (for a conversation, `acz:thread/<id>#turn=<n>`) to `proposal accept`, `return` or `reject`. `decisions` then shows who decided, who recorded it and where it was said, and `proxy` stays `unreviewed` until the person checks it. Only a person's decision can be recorded this way. Naming yourself makes it your own decision, not a record for someone else. What only the person may do (`review`, `export` and so on), and loosening visibility, cannot be recorded for them.
 

@@ -13,7 +13,7 @@ use crate::knowledge::{
     self, Draft, Evidence, Excerpt, Knowledge, MOST, NewEvidence, PARTS, Relation, Sort, at, check,
     first, secret, sources, text, too_many, worded,
 };
-use crate::matching::Tied;
+use crate::matching::{Example, Side, Tied};
 use crate::names::names;
 use crate::objects::{Kind, Obj};
 use crate::quote::{Match, Original, Quote, quotes};
@@ -29,7 +29,7 @@ names! {
     Action {
         New = "new",
         Revise = "revise",
-        /// 根拠と関係を、足すか取り消す
+        /// 根拠、関係、照合例を、足すか取り消す
         Link = "link",
         Retire = "retire",
         /// 一つの版の公開範囲を緩める
@@ -70,6 +70,8 @@ pub struct Proposal {
     /// 照合例。出るべき作業と、出るべきでない作業
     pub show: Vec<String>,
     pub hide: Vec<String>,
+    /// 外す照合例
+    pub forget: Vec<Ulid>,
     /// `scope` だけにある
     pub scope: Loosening,
 }
@@ -140,6 +142,8 @@ pub struct Target {
     pub value: Scope,
     /// 本文の元。返すときと同じに、送れない文字を除いたもの
     pub basis: BTreeSet<String>,
+    /// 照合例。書くときと見せるときは、読む相手に送れるものだけ。採用を決めるときは、だれでも同じになるように、全部
+    pub examples: Vec<Example>,
 }
 
 /// 直すか取り下げる変更案の、今の状態
@@ -226,9 +230,9 @@ impl Proposal {
         all.push((Place::Item(Field::Reason), &self.reason));
         let synonyms = self.synonyms().zip(1..);
         all.extend(synonyms.map(|(own, at)| (Place::Part(Field::Synonym, at), own.1)));
-        for (field, own) in [(Field::Show, &self.show), (Field::Hide, &self.hide)] {
+        for (side, own) in self.examples() {
             let own = own.iter().zip(1..);
-            all.extend(own.map(|(own, at)| (Place::Part(field, at), &**own)));
+            all.extend(own.map(|(own, at)| (Place::Part(side.field(), at), &**own)));
         }
         // 並びの中の空の文字は、渡し間違い
         all.retain(|(place, own)| matches!(place, Place::Part(..)) || !own.trim().is_empty());
@@ -247,6 +251,11 @@ impl Proposal {
         let cancel = self.cancel.iter().zip(1..);
         all.extend(cancel.map(|((_, own), at)| (Place::Part(Field::Reason, at), &**own)));
         all
+    }
+
+    /// 足す照合例を、側ごとに
+    pub fn examples(&self) -> [(Side, &[String]); 2] {
+        [(Side::Show, &self.show), (Side::Hide, &self.hide)]
     }
 
     /// 対象の語と、足す同義語を、書かれた順に
@@ -296,10 +305,11 @@ impl Proposal {
         all.iter().any(|(part, now)| *part != Some(now.0)) && all.iter().all(|own| usable(own.1.1))
     }
 
-    /// 根拠か関係を、足すか取り消すか
+    /// 根拠、関係、照合例のどれかを、足すか取り消すか
     pub(crate) fn touches_parts(&self) -> bool {
         let evidence = self.evidence.len() + self.cancel.len();
-        evidence + self.relations.len() + self.remove.len() > 0
+        let examples = self.show.len() + self.hide.len() + self.forget.len();
+        evidence + self.relations.len() + self.remove.len() + examples > 0
     }
 
     fn missing(&self) -> Vec<&'static str> {
@@ -442,6 +452,7 @@ impl Proposal {
             ("replaces", self.replaces.len(), MOST),
             ("cancel_evidence", self.cancel.len(), MOST),
             ("remove_relations", self.remove.len(), MOST),
+            ("remove_examples", self.forget.len(), MOST),
             ("words", self.synonyms().count(), PARTS),
             ("show", self.show.len(), PARTS),
             ("hide", self.hide.len(), PARTS),
@@ -453,6 +464,7 @@ impl Proposal {
             fail(Check::Refs, refused(*place, *reason, *own));
         }
         self.parts(seen, &mut fail);
+        self.kept_examples(seen, &mut fail);
         self.overlaps(seen, &mut fail);
         if seen.closed.is_empty() {
             for (place, own) in self.current() {
@@ -553,6 +565,52 @@ impl Proposal {
         let held = now.map_or(&[][..], |own| &own.relations);
         let bad = knowledge::relation_faults(of, held, &self.relations);
         bad.into_iter().for_each(|own| fail(Check::Fields, own));
+    }
+
+    /// 照合例を、対象の今のものと合わせて見る。同じ文は二度足せず、20件ずつまでで、方法には一つずつは残す
+    fn kept_examples(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
+        let mut bad = |place, reason| fail(Check::Fields, at(place, reason));
+        let now = seen.target.as_ref();
+        if now.is_none() && self.action != Action::New {
+            return;
+        }
+        let mut held: Vec<&Example> = now.iter().flat_map(|own| &own.examples).collect();
+        let mut cut = Vec::new();
+        for (id, n) in self.forget.iter().zip(1..) {
+            match held.iter().position(|own| own.id == *id) {
+                Some(found) => cut.push(held.remove(found).side),
+                None => bad(Place::Nth("remove_examples", n), Reason::NoExample),
+            }
+        }
+        // 出した後に、同じ文がほかから足されても、害はないので断らない
+        let texts = held.iter().filter(|_| !seen.saved);
+        let mut texts: Vec<&str> = texts.map(|own| &*own.text).collect();
+        let method = now.is_some_and(|own| own.own.sort == Sort::Method);
+        let turned = self.action == Action::Revise && self.draft.sort == Some(Sort::Method);
+        let mut missing = Vec::new();
+        for (side, all) in self.examples() {
+            for (own, n) in all.iter().zip(1..) {
+                if texts.contains(&&**own) {
+                    bad(Place::Part(side.field(), n), Reason::ExampleRepeated);
+                }
+                texts.push(own);
+            }
+            let count = held.iter().filter(|own| own.side == side).count() + all.len();
+            let name = Place::Named(side.name());
+            if all.len() <= PARTS && count > PARTS {
+                bad(name, Reason::TooManyItems);
+            }
+            if method && count == 0 && cut.contains(&side) {
+                bad(name, Reason::LastExample);
+            }
+            if turned && !method && count == 0 {
+                missing.push(side.name());
+            }
+        }
+        if !missing.is_empty() {
+            let own = Reason::NoExamples.into();
+            fail(Check::Fields, Reject { missing, ..own });
+        }
     }
 
     /// 足す同義語と、新しく書いた対象の語が、読む相手に見える、ほかの対象の語と重ならないか。改訂の前からある対象の語は、

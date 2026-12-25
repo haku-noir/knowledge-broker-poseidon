@@ -97,6 +97,13 @@ reasons! {
     NoKnowledge,
     NoEvidence,
     NoRelation,
+    NoExample,
+    /// 同じ文の照合例が、もうあるか、一緒に足されている
+    ExampleRepeated,
+    /// 方法の、出るべき例か出るべきでない例を、すべて外そうとした
+    LastExample,
+    /// 照合例のない知見を、方法に変えようとした。どちらの側がないかは [`Reject::missing`]
+    NoExamples,
     /// もう使用済みか、不要にした投入を、不要にしようとした
     EntryHandled,
     /// 変更案に挙げた参照が、読む相手に送れない
@@ -341,7 +348,7 @@ impl Reason {
             Self::TooManyItems => (
                 InvalidInput,
                 None,
-                "件数が多すぎる。例外と語は20ずつ、根拠、関係、本文の元は、一度に50件ずつまで",
+                "件数が多すぎる。例外、語、出るべき例、出るべきでない例は20ずつ、根拠、関係、本文の元は、一度に50件ずつまで",
             ),
             Self::WholeCommit => (
                 InvalidInput,
@@ -358,6 +365,18 @@ impl Reason {
             Self::NoKnowledge => (NotFound, None, "その知識はない"),
             Self::NoEvidence => (NotFound, None, "その根拠はないか、もう取り消してある"),
             Self::NoRelation => (NotFound, None, "その関係はないか、もう外してある"),
+            Self::NoExample => (NotFound, None, "その照合例はないか、もう外してある"),
+            Self::ExampleRepeated => (InvalidInput, None, "同じ文の照合例が、もうある"),
+            Self::LastExample => (
+                InvalidInput,
+                None,
+                "方法には、出るべき作業と出るべきでない作業の例を、一つずつは残す",
+            ),
+            Self::NoExamples => (
+                InvalidInput,
+                None,
+                "知見を方法に変えるには、照合例が要る。先に、出るべき作業と出るべきでない作業の例を足す",
+            ),
             Self::EntryHandled => (
                 Blocked,
                 Some(3),
@@ -459,7 +478,7 @@ impl Reason {
             Self::ImpactNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "影響が「大」の知識を弱める変更（廃止、置き換え、例外や語を減らすこと、影響の引き下げ）は、人が本人として決める",
+                "影響が「大」の知識を弱める変更（廃止、置き換え、例外、語、出るべき例を減らすこと、影響の引き下げ）は、人が本人として決める",
             ),
             Self::ConflictNeedsPerson => (
                 NeedsPerson,

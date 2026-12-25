@@ -12,6 +12,7 @@ use kbp_rules::knowledge::{
     Depth, Draft, Evidence, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort,
     Support, Work,
 };
+use kbp_rules::matching::Side;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{
     Action, Added, Current, Examined, Looked, Proposal, Seen, Target, Version,
@@ -29,7 +30,9 @@ use crate::change::{
 };
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
-use crate::{Found, Proposed, Shown, StoreError, View, entry, knowledge, material, scopes};
+use crate::{
+    Found, Proposed, Shown, StoreError, View, entry, examples, knowledge, material, scopes,
+};
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Proposal, id, Some(version)).ok_or_else(broken)
@@ -214,20 +217,23 @@ pub(crate) fn save(
         write(tx, sql, (&id, version, at, text(own), text(reason)))?;
     }
     let added = own.relations.iter().zip(1_u32..);
-    let added = added.map(|((kind, to), at)| ("add", at, Some(kind.name()), Some(*to), None));
+    let added = added.map(|((kind, to), at)| ("add", at, Some(kind.name()), Some(*to), None, None));
     let replaced = own.replaces.iter().zip(1_u32..);
-    let replaced = replaced.map(|(to, at)| ("replace", at, None, Some(*to), None));
+    let replaced = replaced.map(|(to, at)| ("replace", at, None, Some(*to), None, None));
     let removed = own.remove.iter().zip(1_u32..);
-    let removed = removed.map(|(own, at)| ("remove", at, None, None, Some(text(own))));
-    for (act, at, kind, to, relation) in added.chain(replaced).chain(removed) {
+    let removed = removed.map(|(own, at)| ("remove", at, None, None, Some(text(own)), None));
+    let forgotten = own.forget.iter().zip(1_u32..);
+    let forgotten = forgotten.map(|(own, at)| ("forget", at, None, None, None, Some(text(own))));
+    let all = added.chain(replaced).chain(removed).chain(forgotten);
+    for (act, at, kind, to, relation, example) in all {
         let sql = "INSERT INTO proposal_relations(id, version, act, n, kind, other, other_version,
-                                                  relation)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+                                                  relation, example)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
         let (other, part) = (to.map(|own| text(&own.id())), to.and_then(|own| own.part()));
         write(
             tx,
             sql,
-            (&id, version, act, at, kind, other, part, relation),
+            (&id, version, act, at, kind, other, part, relation, example),
         )?;
     }
     let was = own.scope.written.as_ref();
@@ -378,13 +384,18 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
     }
 
     let (mut relations, mut remove, mut replaces) = (Vec::new(), Vec::new(), Vec::new());
-    let sql = "SELECT kind, other, other_version, relation FROM proposal_relations
+    let mut forget = Vec::new();
+    let sql = "SELECT kind, other, other_version, relation, example FROM proposal_relations
                WHERE id = ?1 AND version = ?2 ORDER BY n";
     let mut found = conn.prepare_cached(sql)?;
     let mut rows = found.query((&key.0, key.1))?;
     while let Some(row) = rows.next()? {
         if let Some(own) = id_or_none(row, 3)? {
             remove.push(own);
+            continue;
+        }
+        if let Some(own) = id_or_none(row, 4)? {
+            forget.push(own);
             continue;
         }
         let to = knowledge::object(id(row, 1)?, row.get(2)?)?;
@@ -457,6 +468,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                 words: added,
                 show: many(Field::Show)?,
                 hide: many(Field::Hide)?,
+                forget,
                 scope: Loosening {
                     wanted: wanted.unwrap_or_default(),
                     written: scope(12)?,
@@ -493,9 +505,14 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
             used.push(own);
         }
     }
+    let mut seen = view.look(&saved.own, true)?;
+    if let Some(own) = &mut seen.target {
+        let id = saved.own.target.ok_or_else(broken)?.id();
+        own.examples = examples::all(view.tx, id)?;
+    }
     Ok(Adoption {
         now,
-        seen: view.look(&saved.own, true)?,
+        seen,
         around: view.around(&saved.own, false)?.0,
         kept,
         used,
@@ -523,6 +540,8 @@ pub struct Plan {
     pub withheld: usize,
     pub cancelled: Vec<Cancelled>,
     pub removed: Vec<(Ulid, Relation, Option<Shown>)>,
+    /// 外す照合例
+    pub forgotten: Vec<(Ulid, Side, Apart)>,
     /// どれかの版を書いた担当を、書いた順に
     pub authors: Vec<By>,
     /// 見ていた版の対象の、中身と本文の元
@@ -675,6 +694,11 @@ impl View<'_> {
             let (id, kind, to) = knowledge::relation(self.tx, *own)?;
             Ok::<_, StoreError>((id, kind, self.object(to)?))
         });
+        let forgotten = own.forget.iter().map(|id| {
+            let (side, text) = self.example(*id)?.ok_or_else(broken)?;
+            Ok::<_, StoreError>((*id, side, text))
+        });
+        let forgotten = forgotten.collect::<Result<_, _>>()?;
         let (mut base, mut current) = (None, None);
         if let Some(target) = own.target {
             current = knowledge::newest(self.tx, target.id())?;
@@ -717,6 +741,7 @@ impl View<'_> {
             withheld,
             cancelled,
             removed,
+            forgotten,
             authors,
             base,
             current,
@@ -915,6 +940,15 @@ impl View<'_> {
                 }
             }
             now.evidence = kept;
+            let mut examples = Vec::new();
+            for (id, example) in self.examples(target)? {
+                let at = own.forget.iter().position(|own| *own == id);
+                if let (None, Some(at), true) = (&example, at, saved) {
+                    let place = Place::Nth("remove_examples", at + 1);
+                    seen.closed.push((place, Reason::RefWithheld, None));
+                }
+                examples.extend(example.map(|own| own.own));
+            }
             let obj = knowledge::object(target, now.version)?;
             let own = knowledge::load(self.tx, obj)?;
             let value = scopes::value(self.tx, obj)?.ok_or_else(broken)?;
@@ -924,6 +958,7 @@ impl View<'_> {
                 own: own.try_map(|_, id| words(self.tx, id))?,
                 value,
                 basis: basis.iter().flatten().map(ToString::to_string).collect(),
+                examples,
             });
         }
         if !own.relations.is_empty() || own.replaced_by.is_some() {

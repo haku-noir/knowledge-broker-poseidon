@@ -8,7 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use crate::change::Field;
+use crate::ids::Ulid;
 use crate::knowledge::{Impact, Support, Work};
+use crate::names::names;
 use crate::objects::Obj;
 use crate::visibility::Ai;
 
@@ -152,6 +155,33 @@ pub struct Found<'a> {
     pub works: Vec<Work>,
     /// 作業の種類が合うか、種類を問わない
     pub fits: bool,
+}
+
+names! {
+    /// 照合例の側
+    Side {
+        /// 出るべき作業
+        Show = "show",
+        /// 出るべきでない作業
+        Hide = "hide",
+    }
+}
+
+impl Side {
+    pub fn field(self) -> Field {
+        match self {
+            Self::Show => Field::Show,
+            Self::Hide => Field::Hide,
+        }
+    }
+}
+
+/// 知識に付いた、外していない照合例。IDは、足した変更案の版の、文のID
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Example {
+    pub id: Ulid,
+    pub side: Side,
+    pub text: String,
 }
 
 /// 文に語があるか。どちらも、文字をそろえたもの。英字で始まるか終わる語は、その外側に英字が続かないものだけ

@@ -47,8 +47,9 @@ pub fn draft_of(
         relations: vec![],
         remove: vec![],
         words: vec![],
-        show: new.then(|| text("の例")).into_iter().collect(),
+        show: new.then(|| text("の語の例")).into_iter().collect(),
         hide: new.then(|| text("の外")).into_iter().collect(),
+        forget: vec![],
         scope: Default::default(),
     }
 }
@@ -174,6 +175,7 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
     let proofs = [evidence(obj(Kind::WmhReport, 1), "目印", Proof::Case)];
     let mut own = draft_of("目印", Some(k), &[], &proofs);
     (own.action, own.draft) = (Action::Link, Draft::default());
+    (own.show, own.hide) = (vec!["目印の例".into()], vec!["目印の外".into()]);
     let asked = Request {
         op,
         ..request(Operation::ProposalAdd, Some(owner()))
@@ -226,7 +228,7 @@ fn kbp_4_an_adoption_stopped_midway_is_saved_once() {
         &base,
         ("accept", own),
         accept,
-        "2 1 1 2accepted 1 1 2 2",
+        "2 1 1 2accepted 1 1 2 2 0 1",
     );
     assert!(last > 35);
 }
@@ -239,7 +241,7 @@ fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
     let store = patient(&base);
     reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[]));
     let k = made(&store, &write("元", deny(&[]), &[]));
-    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1 0");
+    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1 0 2 0");
     assert!(last > 15);
 }
 
@@ -258,7 +260,9 @@ pub fn stopped_anywhere(
                    (SELECT count(*) FROM evidence WHERE cancelled IS NULL),
                    (SELECT count(*) FROM events WHERE kind = 'state'),
                    (SELECT group_concat(rev) FROM entries),
-                   (SELECT count(*) FROM topic_words WHERE removed IS NULL))";
+                   (SELECT count(*) FROM topic_words WHERE removed IS NULL),
+                   (SELECT count(*) FROM examples WHERE removed IS NULL),
+                   (SELECT count(*) FROM review_marks))";
     let named = ["change:decided", "change:applied", "change:committed"].map(String::from);
     let (next, last) = (AtomicU32::new(0), AtomicU32::new(0));
     std::thread::scope(|scope| {

@@ -13,6 +13,7 @@ mod changes;
 mod config;
 mod entry;
 mod error;
+mod examples;
 mod export;
 mod inbox;
 mod knowledge;
@@ -48,6 +49,7 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
+pub use examples::Exampled;
 pub use export::{Exported, Sum};
 pub use inbox::{Awaited, Unreviewed};
 pub use mark::Noted;

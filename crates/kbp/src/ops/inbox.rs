@@ -171,8 +171,8 @@ fn side(changes: &[Value], name: &str, named: bool) -> Option<String> {
     Some(all.collect::<Vec<_>>().join("\n")).filter(|own| !own.is_empty())
 }
 
-/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で、足す同義語は、対象の語の後の（）の中に、公開範囲は
-/// JSONで書く
+/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で、照合例は、側と文で、足す同義語は、対象の語の後の（）の
+/// 中に、公開範囲はJSONで書く
 fn words(own: &Value) -> Option<String> {
     let text = match own {
         Value::String(own) => own.clone(),
@@ -194,7 +194,7 @@ fn words(own: &Value) -> Option<String> {
             format!("{topic}（{}）", words(&own["add"]).unwrap_or_default())
         }
         Value::Object(own) => {
-            let all = ["role", "kind", "ref"]
+            let all = ["role", "kind", "ref", "text"]
                 .iter()
                 .filter_map(|name| own.get(*name));
             all.filter_map(Value::as_str).collect::<Vec<_>>().join(" ")

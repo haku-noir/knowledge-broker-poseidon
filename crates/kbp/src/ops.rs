@@ -286,6 +286,15 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "example add",
+        about: "知識に照合例を足す。変更案を作り、その場で採用する",
+        run: Run::Change(proposal::teach),
+        texts: &["reason"],
+        lists: &["show", "hide"],
+        target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
         name: "mark add",
         about: "知識に、見直しの印（manual）を付ける",
         run: Run::Change(mark::add),

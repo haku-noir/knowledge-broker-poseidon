@@ -289,6 +289,21 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
             "evidence_counts": Value::Object(proofs.collect()),
             "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
         });
+        // 件数も示さないように、伏せる文の例は、並びから省く
+        let mut examples = Vec::new();
+        for own in &found.examples {
+            let text = own
+                .as_ref()
+                .map(|own| (own.own.text.clone(), own.ai.clone()));
+            let text = hiding.text("examples".into(), &Some(text));
+            if let (Some(own), false) = (own, text.is_null()) {
+                let id = own.own.id.to_string();
+                examples.push(json!({"id": id, "kind": own.own.side.name(), "text": text}));
+            }
+        }
+        if !examples.is_empty() {
+            item["detail"]["examples"] = examples.into();
+        }
         let notes = found.marks.iter().enumerate().map(|(at, own)| {
             let reason = hiding.text(format!("mark_notes.{at}.reason"), &own.reason);
             json!({"kind": own.kind.name(), "reason": reason, "by": own.by.map(|own| writer(own, actors)),

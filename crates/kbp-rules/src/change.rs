@@ -36,6 +36,7 @@ names! {
         ProposalWithdraw = "proposal withdraw",
         ProposalAccept = "proposal accept",
         EvidenceAdd = "evidence add",
+        ExampleAdd = "example add",
         ProposalReturn = "proposal return",
         ProposalReject = "proposal reject",
         Review = "review",
@@ -256,6 +257,15 @@ pub enum Change {
     Teach(Obj),
     /// 採用を取り消した変更案の版が入れた同義語を、辞書から外す。ほかの版が入れたものは残る
     Unteach(Obj),
+    /// 採用した変更案の版にある照合例の文 `id` を、知識に付ける
+    Exemplify {
+        knowledge: Ulid,
+        id: Ulid,
+    },
+    /// 照合例を外す
+    Forget(Ulid),
+    /// 外した照合例を戻す
+    Recall(Ulid),
     /// 採用の取り消しで、使用済みでなくなった投入
     Reopen(Ulid),
     /// 対象が使った参照。[`Self::Create`] より先に当てる。並びの順に残す。中の文字は、先に [`Self::Text`] で置く

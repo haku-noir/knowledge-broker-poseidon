@@ -12,6 +12,7 @@ use crate::knowledge::{
     self, Depth, Evidence, Impact, Kept, Knowledge, Relation, Work, Write, copy_evidence, create,
     first, relate, revise, set_state,
 };
+use crate::matching::Side;
 use crate::names::names;
 use crate::objects::{Kind, Obj};
 use crate::proposal::{Action, Check, Current, Proposal, Revised, Seen, Target, Version, changed};
@@ -218,7 +219,11 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
         let weakened = match own.action {
             New | Retire => true,
             Revise => held.weakened_by(own),
-            Link | Action::Scope => false,
+            Link => {
+                let mut all = held.own.examples.iter();
+                all.any(|one| one.side == Side::Show && own.forget.contains(&one.id))
+            }
+            Action::Scope => false,
         };
         weakened && held.own.own.impact == Impact::High
     });
@@ -238,7 +243,7 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
             return Judgment { needed, why, of };
         }
     }
-    let changed = own.cancel.len() + own.relations.len() + own.remove.len() > 0;
+    let changed = own.cancel.len() + own.relations.len() + own.remove.len() + own.forget.len() > 0;
     let slipped = target.clone().any(|held| held.slipped_by(own));
     Judgment {
         needed: match own.action {
@@ -422,6 +427,7 @@ impl Adoption {
         use Reason::*;
         let moved = match own.reason {
             KnowledgeChanged | NoEvidence | EvidenceRepeated | NoRelation | BadRelation => true,
+            NoExample | TooManyItems | LastExample | NoExamples => true,
             SynonymTaken | TopicTaken => {
                 let reason = WordsMoved;
                 return Reject { reason, ..own };
@@ -702,6 +708,13 @@ fn adopt(
         }
     }
     changes.extend(relate(ids, to, None, &own.relations)?);
+    changes.extend(own.forget.iter().map(|own| Change::Forget(*own)));
+    let examples = saved.texts.iter();
+    let examples = examples.filter(|own| matches!(own.0, Field::Show | Field::Hide));
+    changes.extend(examples.map(|own| Change::Exemplify {
+        knowledge: to.id(),
+        id: own.2,
+    }));
     let replaces = own.replaces.iter().map(|own| (Relation::Supersedes, *own));
     changes.extend(relate(ids, to, None, &replaces.collect::<Vec<_>>())?);
     for old in &own.replaces {

@@ -330,5 +330,18 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
             .many(&format!("changes.{}.after", all.len()), new);
         all.push(json!({"field": "relations", "before": gone, "after": new}));
     }
+    let new = own.own.examples().into_iter();
+    let new = new.flat_map(|(side, all)| all.iter().map(move |own| (side, own)));
+    let new = new.map(|(side, own)| json!({"kind": side.name(), "text": own}));
+    let new: Vec<_> = new.filter(|_| own.own.action == Action::Link).collect();
+    if own.forgotten.len() + new.len() > 0 {
+        let gone = own.forgotten.iter().enumerate();
+        let gone = gone.map(|(at, (id, side, text))| {
+            let text = hiding.text(format!("changes.{}.before.{at}.text", all.len()), text);
+            json!({"id": id.to_string(), "kind": side.name(), "text": text})
+        });
+        let gone: Vec<_> = gone.collect();
+        all.push(json!({"field": "examples", "before": gone, "after": new}));
+    }
     all
 }

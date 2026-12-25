@@ -102,6 +102,8 @@ fn parts(store: &Store) -> Parts {
                  FROM evidence WHERE cancelled IS NULL
                UNION ALL SELECT knowledge || '|r ' || kind || ' ' || other || '|' || version || first
                  FROM relations JOIN root USING (id) WHERE removed IS NULL
+               UNION ALL SELECT knowledge || '|x ' || e.id || '|' || field || body
+                 FROM examples AS e JOIN texts USING (id) WHERE removed IS NULL
                UNION ALL SELECT knowledge || '|w ' || concat_ws(' ', w.proposal, w.version, w.n) || '|' || t.body
                  FROM topic_words AS w JOIN decisions AS d USING (op_id)
                  JOIN proposal_texts AS p
@@ -280,19 +282,30 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
                 (own.draft, own.basis) = (Draft::default(), vec![]);
             }
             let id = target?.id();
-            let mut first = |table: &str, rest: &str| {
+            let first = |roll: &mut dyn FnMut(u32) -> u32, table: &str, rest: &str| {
                 let sql = format!("SELECT id FROM {table} WHERE knowledge = '{id}' AND {rest}");
                 let all = rows(store, &sql);
                 let own = all.get(roll(all.len() as u32 + 1) as usize)?;
                 Ulid::parse(own)
             };
-            let cut = first("evidence", "cancelled IS NULL");
+            let cut = first(roll, "evidence", "cancelled IS NULL");
             own.cancel = cut.map(|own| (own, "誤り".into())).into_iter().collect();
-            let cut = first("relations", "removed IS NULL AND kind <> 'supersedes'");
+            let cut = first(
+                roll,
+                "relations",
+                "removed IS NULL AND kind <> 'supersedes'",
+            );
             own.remove = cut.into_iter().collect();
             let kind = [Relation::Premise, Relation::General, Relation::Conflict];
             let tie = (roll(3) > 0).then(|| (kind[roll(3) as usize], other));
             own.relations = tie.into_iter().collect();
+            if action == Action::Link {
+                let cut = first(roll, "examples", "removed IS NULL");
+                own.forget = cut.into_iter().collect();
+                let topic = roll(2);
+                own.show = Vec::from_iter((roll(3) == 0).then(|| format!("{mark}共通{topic}")));
+                own.hide = Vec::from_iter((roll(3) == 0).then(|| format!("{mark}別名{topic}-1")));
+            }
         }
     }
     match propose(store, &own, None) {
@@ -816,7 +829,7 @@ fn kbp_4_a_cancellation_stopped_midway_is_saved_once() {
         &base,
         ("review", own),
         cancel,
-        "3 1 1 3returned 1 2 3 0",
+        "3 1 1 3returned 1 2 3 0 0 1",
     );
     assert!(last > 30);
 }

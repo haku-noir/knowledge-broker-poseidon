@@ -35,6 +35,7 @@ names! {
         Changed = "changed",
         EvidenceGone = "evidence_gone",
         RelationGone = "relation_gone",
+        ExampleGone = "example_gone",
         EvidenceBack = "evidence_back",
         RelationBack = "relation_back",
         Cycle = "cycle",
@@ -56,6 +57,7 @@ impl Left {
             Self::Changed => "作った知識に、後から採用された変更がある",
             Self::EvidenceGone => "採用で足した根拠が、もう取り消されている",
             Self::RelationGone => "採用で足した関係が、もう外されている",
+            Self::ExampleGone => "採用で足した照合例が、もう外されている",
             Self::EvidenceBack => "採用で取り消した根拠と同じものが、足し直されている",
             Self::RelationBack => "採用で外した関係と同じものが、足し直されている",
             Self::Cycle => "外した関係を戻すと、後から足された関係と循環する",
@@ -129,6 +131,10 @@ pub struct Since {
     pub cancelled: Vec<(Kept, bool)>,
     /// 外した関係。同じく
     pub removed: Vec<(Ulid, Relation, Obj, bool)>,
+    /// 足した照合例と、今もあるか
+    pub examples: Vec<(Ulid, bool)>,
+    /// 外した照合例
+    pub forgotten: Vec<Ulid>,
     /// 置き換えた知識の今の版と、置き換え先が、今もこの知識か
     pub replaced: Vec<(Obj, bool)>,
     /// 足した根拠の写しを持つ、統合した先の知識の今の版
@@ -192,6 +198,7 @@ impl Since {
                 put(self.evidence.contains(&None), Left::EvidenceGone);
                 let gone = self.relations.iter().any(|own| own.0.is_none());
                 put(gone, Left::RelationGone);
+                put(self.examples.iter().any(|own| !own.1), Left::ExampleGone);
                 put(self.cancelled.iter().any(|own| own.1), Left::EvidenceBack);
                 put(self.removed.iter().any(|own| own.3), Left::RelationBack);
                 put(self.loops(edges), Left::Cycle);
@@ -254,9 +261,13 @@ impl Since {
             }
         }
         let of = items[0].obj;
-        // 作った知識の根拠は、廃止した後も残す
+        // 作った知識の根拠と照合例は、廃止した後も残す
+        let kept = self.action == Action::New;
+        let examples = self.examples.iter().filter(|_| !kept);
+        changes.extend(examples.map(|own| Change::Forget(own.0)));
+        changes.extend(self.forgotten.iter().map(|own| Change::Recall(*own)));
         let added = self.evidence.iter().flatten();
-        for id in added.filter(|_| self.action != Action::New) {
+        for id in added.filter(|_| !kept) {
             let (reason, text) = copy_text(ids, Field::Reason, reason);
             changes.extend(text);
             changes.push(Change::CancelEvidence { id: *id, reason });

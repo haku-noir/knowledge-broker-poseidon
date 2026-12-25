@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, words, write};
 use crate::changes::unsigned;
-use crate::{ChangeError, StoreError, scopes};
+use crate::{ChangeError, StoreError, examples, scopes};
 
 pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or_else(broken)
@@ -422,6 +422,7 @@ pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
             own: load(conn, obj)?.try_map(|_, id| words(conn, id))?,
             value: scopes::value(conn, obj)?.ok_or_else(broken)?,
             basis,
+            examples: examples::all(conn, obj.id())?,
         },
         opposed: opposed(conn, obj.id())?,
         slip: exists(&slip, &[&id, &obj.part()])?,

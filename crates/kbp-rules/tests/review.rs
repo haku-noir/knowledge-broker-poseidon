@@ -143,6 +143,16 @@ fn since(action: Action) -> Since {
         copies: vec![],
         copied: false,
         taught: false,
+        examples: if action == Action::Link {
+            vec![(id(60), true)]
+        } else {
+            vec![]
+        },
+        forgotten: if action == Action::Link {
+            vec![id(61)]
+        } else {
+            vec![]
+        },
         back: (action == Action::Revise).then(|| Back {
             from: known(9, 1),
             next: 3,
@@ -241,6 +251,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (Link, |own| own.relations[0].0 = None, &[Left::RelationGone]),
         (Link, |own| own.cancelled[0].1 = true, &[Left::EvidenceBack]),
         (Link, |own| own.removed[0].3 = true, &[Left::RelationBack]),
+        (Link, |own| own.examples[0].1 = false, &[Left::ExampleGone]),
         (Retire, |_| {}, &[]),
         (Retire, |own| (own.state, own.replaced_by) = (State::Current, None), &[Left::Validity]),
         (Retire, |own| own.replaced_by = Some(id(5)), &[Left::Validity]),

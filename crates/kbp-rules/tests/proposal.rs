@@ -9,7 +9,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     self, Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
 };
-use kbp_rules::matching::{Tied, Word};
+use kbp_rules::matching::{Example, Side, Tied, Word};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
@@ -102,6 +102,7 @@ fn good(action: Action) -> Proposal {
         words: vec![],
         show: some(new, "出る作業".into()),
         hide: some(new, "出ない作業".into()),
+        forget: vec![],
         scope: match action {
             Action::Scope => loosening(&[], None),
             _ => Default::default(),
@@ -131,7 +132,13 @@ fn loosening(to: &[&str], written: Option<&[&str]>) -> Loosening {
     }
 }
 
-/// 知識9の第2版には、codex に送れない値と、根拠20と、知識8への関係30（前提）と31（置き換え）がある
+fn example(at: u128, side: Side, text: &str) -> Example {
+    let (id, text) = (id(at), text.into());
+    Example { id, side, text }
+}
+
+/// 知識9の第2版には、codex に送れない値と、根拠20と、知識8への関係30（前提）と31（置き換え）、例60（出る）と61（出ない）が
+/// ある
 fn seen() -> Seen {
     let state = State::Current;
     Seen {
@@ -150,6 +157,10 @@ fn seen() -> Seen {
             own: draft().checked(&request()).unwrap(),
             value: denying(&["codex"]),
             basis: [DOC.to_owned()].into(),
+            examples: vec![
+                example(60, Side::Show, "今の例"),
+                example(61, Side::Hide, "今の外"),
+            ],
         }),
         newest: [(id(9), (2, state)), (id(8), (1, state))].into(),
         edges: vec![
@@ -236,7 +247,7 @@ fn each_check_fails_alone() {
         (New, |own, _| own.draft.title = long(121), Fields, Reason::BadKnowledge, "title"),
         (New, |own, _| own.show[0] = long(241), Fields, Reason::BadKnowledge, "show の1番目"),
         (New, |own, _| own.hide.push(String::new()), Fields, Reason::BadKnowledge, "hide の2番目"),
-        (New, |own, _| own.hide = vec!["例".into(); 21], Fields, Reason::TooManyItems, "hide"),
+        (New, |own, _| own.hide = (0..21).map(|own| own.to_string()).collect(), Fields, Reason::TooManyItems, "hide"),
         (New, |own, _| own.draft.works = vec![Work::Fix; 2], Fields, Reason::BadWorks, "works"),
         (New, |own, _| own.draft.checked_scope = "一\n## 本文".into(), Fields, Reason::HeadingInText, "checked_scope"),
         (New, |own, _| own.draft.not_when = "## 例外".into(), Fields, Reason::HeadingInText, "not_when"),
@@ -273,6 +284,14 @@ fn each_check_fails_alone() {
         (Revise, |_, seen| newest(seen, 9, 2, State::Retired), Base, Reason::NotCurrent, "target"),
         (Link, |own, _| bare(own), Fields, Reason::NoChange, ""),
         (Link, |_, seen| seen.edges.push((Relation::General, id(7), id(9))), Cycle, Reason::Cycle, "relations の1番目"),
+        (Link, |own, _| own.show = vec!["今の外".into()], Fields, Reason::ExampleRepeated, "show の1番目"),
+        (Link, |own, _| (own.show, own.hide) = (vec!["別".into()], vec!["別".into()]), Fields, Reason::ExampleRepeated, "hide の1番目"),
+        (Link, |own, _| own.hide = (0..20).map(|own| own.to_string()).collect(), Fields, Reason::TooManyItems, "hide"),
+        (Link, |own, _| own.show = vec![key()], Secret, Reason::SecretFound, "show の1番目"),
+        (Link, |own, _| own.forget = vec![id(62)], Fields, Reason::NoExample, "remove_examples の1番目"),
+        (Link, |own, _| own.forget = vec![id(60)], Fields, Reason::LastExample, "show"),
+        // 知見を方法に変える
+        (Revise, |_, seen| { let own = seen.target.as_mut().unwrap(); own.own.sort = Sort::Finding; own.examples.pop(); }, Fields, Reason::NoExamples, ""),
         (Retire, |own, _| own.replaced_by = Some(known(9, 2)), Fields, Reason::BadState, "replaced_by"),
         (Retire, |own, _| own.target = None, Fields, Reason::Lacking, ""),
         (Scope, |own, _| own.scope = Default::default(), Fields, Reason::Lacking, ""),
@@ -298,6 +317,19 @@ fn each_check_fails_alone() {
     let mut old = seen();
     old.newest.insert(id(9), (2, State::Superseded));
     assert_eq!(failed(&good(Link), &old), []);
+    // 照合例だけを変えるのも、変わる所になる。外した文は、また足せる。知見からは、すべて外せる
+    let mut own = good(Link);
+    bare(&mut own);
+    (own.show, own.forget) = (vec!["今の例".into()], vec![id(60)]);
+    assert_eq!(failed(&own, &seen()), []);
+    (own.show, own.forget) = (vec![], vec![id(60), id(61)]);
+    let mut finding = seen();
+    finding.target.as_mut().unwrap().own.sort = Sort::Finding;
+    assert_eq!(failed(&own, &finding), []);
+    // 出した後に、同じ文がほかから足されても、断らない
+    (own.show, own.forget) = (vec!["今の例".into()], vec![]);
+    finding.saved = true;
+    assert_eq!(failed(&own, &finding), []);
     // 本文の元だけを直すのも、変わる所になる
     let mut own = good(Revise);
     own.draft = draft();
@@ -1045,6 +1077,11 @@ fn kbp_7_who_decides_follows_the_design() {
     let cases: &[(Action, Edit, Answer)] = &[
         // 根拠を足すだけ。反例でも、影響が「大」でも
         (Link, |own, held| { high(held); add(own, NEW) }, AUTHOR),
+        // 照合例を足すだけ。外すのは別の人で、影響が「大」の知識の、出るべき例なら人
+        (Link, |own, held| { high(held); own.show = vec!["例".into()]; own.hide = vec!["外".into()] }, AUTHOR),
+        (Link, |own, _| own.forget = vec![id(60)], OTHER),
+        (Link, |own, held| { high(held); own.forget = vec![id(61)] }, OTHER),
+        (Link, |own, held| { high(held); own.forget = vec![id(61), id(60)] }, IMPACT),
         // 誤字の直し：題、要点、本文の、合わせて20字以下。影響が「大」なら使えない
         (Revise, |own, _| own.draft.title = "代".into(), AUTHOR),
         (Revise, |own, held| { keep_high(own, held); own.draft.summary = "用点".into() }, OTHER),

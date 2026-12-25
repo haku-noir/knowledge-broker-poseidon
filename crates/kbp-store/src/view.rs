@@ -24,8 +24,8 @@ use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
 use crate::{
-    Apart, ChangeError, Noted, Reply, Store, StoreError, entry, knowledge, material, proposal,
-    scopes, visible,
+    Apart, ChangeError, Exampled, Noted, Reply, Store, StoreError, entry, knowledge, material,
+    proposal, scopes, visible,
 };
 
 /// 一つの対象を読んだ結果
@@ -127,6 +127,8 @@ pub struct Known {
     pub proofs: BTreeMap<Proof, usize>,
     /// 消していない、見直しの印
     pub marks: Vec<Noted>,
+    /// 外していない照合例。送れない文の例は `None`
+    pub examples: Vec<Option<Exampled>>,
 }
 
 /// 変更案の、一つの版の見出しと、版によらない今の状態
@@ -317,6 +319,7 @@ impl View<'_> {
                     relations: relations.collect::<Result<_, StoreError>>()?,
                     proofs,
                     marks: self.notes(id)?,
+                    examples: self.examples(id)?.into_iter().map(|own| own.1).collect(),
                 })
             },
         )

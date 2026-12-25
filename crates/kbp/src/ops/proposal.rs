@@ -37,7 +37,9 @@ fn usable(action: Action, name: &str) -> bool {
     use Action::{Link, New, Retire, Revise, Scope};
     match name {
         "target" => action != New,
-        "replaces" | "show" | "hide" => action == New,
+        "replaces" => action == New,
+        "show" | "hide" => matches!(action, New | Link),
+        "remove_examples" => action == Link,
         "replaced_by" => action == Retire,
         "ai" | "external" => action == Scope,
         "evidence" | "relations" => !matches!(action, Retire | Scope),
@@ -71,7 +73,6 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
             return Err(Refusal::invalid(message));
         }
     }
-    let word = |own: &Value| Some(tidy(own.as_str()?));
     let proposal = Proposal {
         action,
         draft: Draft {
@@ -120,6 +121,7 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
         })?,
         show: many(own, "show", word)?,
         hide: many(own, "hide", word)?,
+        forget: many(own, "remove_examples", |own| Ulid::parse(own.as_str()?))?,
         scope: Loosening {
             wanted: Wanted {
                 ai: optional(own, "ai", |own| match own.as_str() {
@@ -134,6 +136,10 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
     };
     fields.finish()?;
     Ok((input, proposal))
+}
+
+fn word(own: &Value) -> Option<String> {
+    Some(tidy(own.as_str()?))
 }
 
 fn text(own: &mut Fields, name: &'static str) -> Result<String, Refusal> {
@@ -444,8 +450,8 @@ pub fn add(call: &Call) -> Result<Reply, Refusal> {
     save(call, &input, &own, None, accept)
 }
 
-/// 根拠を1件足す変更案を、作って採用する
-pub fn prove(call: &Call) -> Result<Reply, Refusal> {
+/// 引数の、知識と、見ていた版
+fn target(call: &Call) -> Result<Obj, Refusal> {
     let target = match named_target(call)?.pop() {
         Some(Ref::Object {
             kind: Target::KbpKnowledge,
@@ -456,8 +462,57 @@ pub fn prove(call: &Call) -> Result<Reply, Refusal> {
         _ => None,
     };
     let message = "知識は、kbp:knowledge/<ID>@<今の版> で指す";
-    let target = target.ok_or_else(|| Refusal::invalid(message))?;
-    let mut fields = call.fields()?;
+    target.ok_or_else(|| Refusal::invalid(message))
+}
+
+/// 知識に、何かを足すだけの変更案。`reason` が空なら、理由は `usual`
+fn linking(target: Obj, about: &str, reason: String, usual: &str) -> Proposal {
+    Proposal {
+        action: Action::Link,
+        draft: Draft::default(),
+        about: about.into(),
+        reason: match &*reason {
+            "" => usual.into(),
+            _ => reason,
+        },
+        target: Some(target),
+        replaces: Vec::new(),
+        replaced_by: None,
+        basis: Vec::new(),
+        evidence: Vec::new(),
+        cancel: Vec::new(),
+        relations: Vec::new(),
+        remove: Vec::new(),
+        words: Vec::new(),
+        scope: Loosening::default(),
+        show: Vec::new(),
+        hide: Vec::new(),
+        forget: Vec::new(),
+    }
+}
+
+/// 照合例を足す変更案を、作って採用する
+pub fn teach(call: &Call) -> Result<Reply, Refusal> {
+    let (target, mut fields) = (target(call)?, call.fields()?);
+    let input = json!({"target": target.to_string(), "to": fields.value()});
+    let reason = text(&mut fields, "reason")?;
+    let usual = "見落としか、余計な提示に気付いたため";
+    let own = Proposal {
+        show: many(&mut fields, "show", word)?,
+        hide: many(&mut fields, "hide", word)?,
+        ..linking(target, "照合例を足す", reason, usual)
+    };
+    fields.finish()?;
+    if own.show.is_empty() && own.hide.is_empty() {
+        let message = "出るべき作業（show）か、出るべきでない作業（hide）の文がない";
+        return Err(Refusal::lacking("show", message));
+    }
+    save(call, &input, &own, None, true)
+}
+
+/// 根拠を1件足す変更案を、作って採用する
+pub fn prove(call: &Call) -> Result<Reply, Refusal> {
+    let (target, mut fields) = (target(call)?, call.fields()?);
     let input = json!({"target": target.to_string(), "to": fields.value()});
     let mut row = input["to"].clone();
     let missing = ["ref", "role", "depth"].into_iter();
@@ -474,25 +529,8 @@ pub fn prove(call: &Call) -> Result<Reply, Refusal> {
     }
     let bad = "根拠の項目の形が違う。ref、role、depth、excerpt、note を見直す";
     let own = Proposal {
-        action: Action::Link,
-        draft: Draft::default(),
-        about: "根拠を足す".into(),
-        reason: match &*reason {
-            "" => "知識の根拠を足すため".into(),
-            _ => reason,
-        },
-        target: Some(target),
-        replaces: Vec::new(),
-        replaced_by: None,
-        basis: Vec::new(),
         evidence: vec![evidence(&row).ok_or_else(|| Refusal::invalid(bad))?],
-        cancel: Vec::new(),
-        relations: Vec::new(),
-        remove: Vec::new(),
-        words: Vec::new(),
-        scope: Loosening::default(),
-        show: Vec::new(),
-        hide: Vec::new(),
+        ..linking(target, "根拠を足す", reason, "知識の根拠を足すため")
     };
     save(call, &input, &own, None, true)
 }

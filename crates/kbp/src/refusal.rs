@@ -79,6 +79,7 @@ fn hint(field: &str) -> &'static str {
         "body" => "投入する本文",
         "source" => "発端の発言",
         "items" => "記録の番号（record）と、confirm か cancel（action）の並び",
+        "show" => "その知識が出るべき作業の題。出るべきでない作業なら、hide",
         "expect" => "読んだときの、変更案の rev",
         "reason" => "作成者が直せるように、理由が要る",
         "class" => "tool、skill、paper、video、audio、image、file のどれか",
@@ -136,6 +137,7 @@ impl From<Reason> for Refusal {
             Reason::KnowledgeMoved | Reason::WordsMoved | Reason::ExternalTightened => {
                 vec!["proposal revise".into()]
             }
+            Reason::NoExamples => vec!["example add".into()],
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
             Reason::ImpactNeedsPerson

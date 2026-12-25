@@ -145,6 +145,13 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
         knowledge::object(own, knowledge::newest(conn, own)?.ok_or_else(broken)?)
     };
 
+    let sql = "SELECT id, removed IS NULL FROM examples WHERE op_id = ?1 ORDER BY id";
+    let mut found = conn.prepare_cached(sql)?;
+    let examples = found.query_map([op], |row| Ok((id(row, 0), row.get(1)?)))?;
+    let examples = examples.map(|own| own.map_err(StoreError::from));
+    let examples = examples.map(|own| own.and_then(|own| Ok((own.0?, own.1))));
+    let forgotten = "SELECT id FROM examples WHERE removed = ?1 ORDER BY id";
+
     let mut found =
         conn.prepare_cached(&format!("{} SELECT version FROM same", knowledge::SAME))?;
     let same = found.query_map((&key, now.version), |row| row.get(0))?;
@@ -243,6 +250,8 @@ fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Si
         relations,
         cancelled,
         removed,
+        examples: examples.collect::<Result<_, _>>()?,
+        forgotten: ids(conn, forgotten, [op])?,
         replaced,
         copies: copies.into_iter().collect(),
         copied,
