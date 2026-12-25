@@ -7,6 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::actors::{By, Caller};
+use crate::cause::Cause;
 use crate::change::{Change, Field, Item, Outcome, Request, State};
 use crate::decision::{self, Decision, item};
 use crate::ids::Ulid;
@@ -249,10 +250,7 @@ pub fn settle(
         outcome.changes.push(Change::Mark {
             knowledge: own.obj.id(),
             kind: Mark::Scope,
-            cause: match &roots[..] {
-                [one] if named(one) => Some(*one),
-                _ => None,
-            },
+            causes: roots.iter().map(|own| Cause::one(*own)).collect(),
             reason: None,
         });
     }

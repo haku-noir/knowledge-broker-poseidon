@@ -462,7 +462,8 @@ fn undo(
 ) -> bool {
     let record = all[at].record.take().unwrap();
     let (was, held) = (parts(store), holding(store));
-    let reply = applied(review(store, &[(record, Act::Cancel)], fresh()));
+    let op = fresh();
+    let reply = applied(review(store, &[(record, Act::Cancel)], op));
     let lefts = reply.left.iter().flat_map(|own| &own.1);
     lefts
         .clone()
@@ -470,8 +471,8 @@ fn undo(
     let expected = free(&was, all, at);
     // 残ったものを知らせた知識にだけ、判断した版をきっかけにした印が付く
     let plan = reply.items[0].obj;
-    let marked = "SELECT knowledge FROM review_marks WHERE kind = 'manual' AND cause";
-    let marked = format!("{marked} = '{plan}'");
+    let marked = "SELECT knowledge FROM review_marks WHERE kind = 'manual'";
+    let marked = format!("{marked} AND op_id = '{op}' AND ' ' || cause || ' ' GLOB '* {plan} *'");
     check_marked(store, &held, &holding(store), why);
     let marked = rows(store, &marked);
     let marked: BTreeSet<_> = marked.iter().filter_map(|own| Ulid::parse(own)).collect();

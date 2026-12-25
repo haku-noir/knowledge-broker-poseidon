@@ -1,9 +1,11 @@
 //! 見直しの印（`docs/detail.md` の4章「見直しの印」）。反例と矛盾の印は、根拠と関係を書く所で、保存の側が付ける。
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::cause::Cause;
 use crate::change::{Change, Field, Outcome, Request, State};
 use crate::decision::item;
 use crate::ids::Ulid;
@@ -42,8 +44,8 @@ pub struct Marked {
     pub state: State,
     /// 今の版を、操作する人に送れるか
     pub readable: bool,
-    /// 消していない印
-    pub live: Vec<Mark>,
+    /// 消していない印のうち、操作する人に見せるもの：種類と、送れるきっかけの行
+    pub live: Vec<(Mark, Vec<u64>)>,
 }
 
 /// 印を付けるか、消す
@@ -66,7 +68,7 @@ pub fn mark(
     conversation: Option<Conversation>,
 ) -> Result<Outcome, Reject> {
     let now = now.ok_or(Reason::NoKnowledge)?;
-    let live = |kind| now.live.contains(&kind);
+    let live = |kind| now.live.iter().any(|own| own.0 == kind);
     let reason = match act {
         // 送れるかを、先に見る
         _ if !now.readable => Some(Reason::RefWithheld),
@@ -102,14 +104,19 @@ pub fn mark(
         Act::Add => Change::Mark {
             knowledge,
             kind: Mark::Manual,
-            cause: None,
+            causes: [Cause::always()].into(),
             reason: Some(reason),
         },
-        Act::Clear(kind) => Change::Unmark {
-            knowledge,
-            kind,
-            reason,
-        },
+        // 見えない印は、残ることも示さない
+        Act::Clear(kind) => {
+            let all = now.live.iter();
+            let all = all.filter(|own| kind.is_none_or(|kind| kind == own.0));
+            Change::Unmark {
+                knowledge,
+                rows: all.flat_map(|own| own.1.iter().copied()).collect(),
+                reason,
+            }
+        }
     });
     Ok(Outcome {
         changes,
@@ -134,12 +141,13 @@ fn told(
     (id, apart(id, Field::Reason, body, new))
 }
 
-/// 代理の記録の取り消しで、残ったものがある知識 `of` の印。理由は、判断した版 `cause`、印の付く版、取り消した理由 `why`
-/// の、どれか一つでも送れない相手には伏せる
+/// 代理の記録の取り消しで、残ったものがある知識 `of` の印。`left` は、写しの残った根拠の指す先か、後から採用された
+/// 変更案の版。印は、判断した版 `cause` と、`left` のどれかを送れる相手に見せる。理由は、`cause`、印の付く版、取り消した理由 `why` の、どれか一つでも送れない相手には伏せる
 pub(crate) fn left(
     ids: &mut dyn FnMut() -> Ulid,
     (of, all): &(Obj, Vec<Left>),
     cause: Obj,
+    left: Option<&BTreeSet<Cause>>,
     why: &Worded,
 ) -> Vec<Change> {
     let body = format!("{}。取り消した理由：{}", Left::told(all), why.body);
@@ -149,7 +157,10 @@ pub(crate) fn left(
     changes.push(Change::Mark {
         knowledge: of.id(),
         kind: Mark::Manual,
-        cause: Some(cause),
+        causes: match left {
+            None => [Cause::one(cause)].into(),
+            Some(all) => all.iter().map(|own| own.and(&Cause::one(cause))).collect(),
+        },
         reason: Some(reason),
     });
     changes

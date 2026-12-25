@@ -1,16 +1,18 @@
 //! 見直しの印の、読み込みと保存。
 
 use kbp_rules::actors::By;
+use kbp_rules::cause::Cause;
 use kbp_rules::change::{Item, State};
 use kbp_rules::decision::item;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::mark::{Mark, Marked};
 use kbp_rules::objects::Obj;
-use rusqlite::{Connection, Transaction};
+use kbp_rules::visibility::Scope;
+use rusqlite::{Connection, Row, Transaction};
 
-use crate::change::{broken, cited, id, id_or_none, read_by, write};
+use crate::change::{broken, id, id_or_none, read_by, write};
 use crate::changes::unsigned;
-use crate::{Apart, Found, StoreError, View, knowledge};
+use crate::{Apart, Found, StoreError, View, cause, knowledge, scopes};
 
 /// 消していない印
 pub struct Noted {
@@ -22,61 +24,60 @@ pub struct Noted {
     pub at: Time,
 }
 
-/// 消していない印の、種類ときっかけ
-fn live(conn: &Connection, own: Ulid) -> Result<Vec<(Mark, Option<String>)>, StoreError> {
-    let sql = "SELECT kind, cause FROM review_marks WHERE knowledge = ?1 AND cleared IS NULL";
-    let mut found = conn.prepare_cached(sql)?;
-    let mut rows = found.query([own.to_string()])?;
-    let mut all = Vec::new();
-    while let Some(row) = rows.next()? {
-        let kind = Mark::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
-        all.push((kind, row.get(1)?));
-    }
-    Ok(all)
-}
-
-/// 印を付け、付けたかを返す。同じ種類ときっかけの、消していない印があれば、重ねない。きっかけの中の文字は、書くたびに
-/// 別のIDになるので、文字に戻して比べる
+/// 印を付け、新しく付いたきっかけを返す。同じ種類ときっかけの、消していない印があれば、重ねない
 pub(crate) fn put(
     tx: &Transaction,
     own: Ulid,
     kind: Mark,
-    cause: Option<&str>,
+    causes: &[Cause],
     reason: Option<Ulid>,
     op: &str,
-) -> Result<bool, StoreError> {
-    let worded = |own: &str| Ok::<_, StoreError>(cited(tx, own)?.map(|own| own.body).to_string());
-    let wanted = cause.map(worded).transpose()?;
-    for (_, old) in live(tx, own)?.iter().filter(|own| own.0 == kind) {
-        if old.as_deref().map(worded).transpose()? == wanted {
-            return Ok(false);
+) -> Result<Vec<Cause>, StoreError> {
+    let key = own.to_string();
+    let sql = "SELECT count(*) + 1 FROM review_marks WHERE knowledge = ?1";
+    let first: u64 = tx
+        .prepare_cached(sql)?
+        .query_row([&key], |row| row.get(0))?;
+    let mut made = Vec::new();
+    for cause in causes {
+        let column = cause.column();
+        let sql = "SELECT 1 FROM review_marks
+                   WHERE (knowledge, kind, cause) = (?1, ?2, ?3) AND cleared IS NULL";
+        if tx
+            .prepare_cached(sql)?
+            .exists((&key, kind.name(), &column))?
+        {
+            continue;
         }
+        let sql = "INSERT INTO review_marks(knowledge, n, mark, kind, cause, reason, op_id)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let n = first + made.len() as u64;
+        let reason = reason.map(|own| own.to_string());
+        write(tx, sql, (&key, n, first, kind.name(), column, reason, op))?;
+        made.push(cause.clone());
     }
-    let sql = "INSERT INTO review_marks(knowledge, n, kind, cause, reason, op_id)
-               SELECT ?1, count(*) + 1, ?2, ?3, ?4, ?5 FROM review_marks WHERE knowledge = ?1";
-    let reason = reason.map(|own| own.to_string());
-    write(tx, sql, (own.to_string(), kind.name(), cause, reason, op))?;
-    Ok(true)
+    Ok(made)
 }
 
-/// 印を消す。`kind` を省けば、全部
+/// 印の行を消し、それぞれのきっかけを返す
 pub(crate) fn clear(
     tx: &Transaction,
     own: Ulid,
-    kind: Option<Mark>,
+    rows: &[u64],
     reason: Ulid,
     op: &str,
-) -> Result<(), StoreError> {
-    let sql = "UPDATE review_marks SET cleared = ?3, cleared_reason = ?4
-               WHERE knowledge = ?1 AND kind = ifnull(?2, kind) AND cleared IS NULL";
-    let row = (
-        own.to_string(),
-        kind.map(Mark::name),
-        op,
-        reason.to_string(),
-    );
-    tx.prepare_cached(sql)?.execute(row)?;
-    Ok(())
+) -> Result<Vec<Cause>, StoreError> {
+    let mut all = Vec::new();
+    for n in rows {
+        let key = (own.to_string(), n);
+        let sql = "UPDATE review_marks SET cleared = ?3, cleared_reason = ?4
+                   WHERE (knowledge, n) = (?1, ?2)";
+        write(tx, sql, (&key.0, n, op, reason.to_string()))?;
+        let sql = "SELECT cause FROM review_marks WHERE (knowledge, n) = (?1, ?2)";
+        let own: String = tx.prepare_cached(sql)?.query_row(key, |row| row.get(0))?;
+        all.push(cause::read(&own)?);
+    }
+    Ok(all)
 }
 
 impl View<'_> {
@@ -86,31 +87,56 @@ impl View<'_> {
             return Ok(None);
         };
         let obj = knowledge::object(own, newest)?;
+        let value = scopes::value(self.tx, obj)?.ok_or_else(broken)?;
         Ok(Some(Marked {
             obj,
             state: knowledge::whole(self.tx, own)?.ok_or_else(broken)?.state,
             readable: matches!(self.pass(obj, |_| Ok(()))?, Found::Shown(())),
-            live: live(self.tx, own)?.into_iter().map(|own| own.0).collect(),
+            live: self.live((obj, &value))?,
         }))
     }
 
-    /// 消していない印を、付けた順に
-    pub(crate) fn notes(&self, own: Ulid) -> Result<Vec<Noted>, StoreError> {
-        let sql = "SELECT kind, reason, by_kind, by_id, at FROM review_marks
-                   JOIN operations USING (op_id) WHERE knowledge = ?1 AND cleared IS NULL
-                   ORDER BY n";
+    /// 消していない印のうち、きっかけを送れる行を、印ごとに、付けた順に。`of` は、印の付いた知識の版と、その値
+    fn live(&self, of: (Obj, &Scope)) -> Result<Vec<(Mark, Vec<u64>)>, StoreError> {
+        let sql = "SELECT n, mark, kind, cause FROM review_marks
+                   WHERE knowledge = ?1 AND cleared IS NULL ORDER BY mark, n";
         let mut found = self.tx.prepare_cached(sql)?;
-        let mut rows = found.query([own.to_string()])?;
-        let mut all = Vec::new();
+        let mut rows = found.query([of.0.id().to_string()])?;
+        let (mut all, mut last) = (Vec::<(Mark, Vec<u64>)>::new(), None);
         while let Some(row) = rows.next()? {
-            let by = row.get::<_, Option<String>>(2)?;
-            let by = by.map(|kind| read_by(&kind, id(row, 3)?).ok_or_else(broken));
-            all.push(Noted {
-                kind: Mark::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
-                reason: self.apart(id_or_none(row, 1)?)?,
-                by: by.transpose()?,
-                at: Time(unsigned(row, 4)?),
-            });
+            if !self.sends(&cause::read(&row.get::<_, String>(3)?)?, of)? {
+                continue;
+            }
+            let (n, mark): (u64, u64) = (row.get(0)?, row.get(1)?);
+            if last != Some(mark) {
+                let kind = Mark::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?;
+                all.push((kind, Vec::new()));
+                last = Some(mark);
+            }
+            all.last_mut().ok_or_else(broken)?.1.push(n);
+        }
+        Ok(all)
+    }
+
+    /// 消していない印のうち、きっかけを送れるものを、付けた順に。`of` は [`Self::live`] と同じ
+    pub(crate) fn notes(&self, of: (Obj, &Scope)) -> Result<Vec<Noted>, StoreError> {
+        let mut all = Vec::new();
+        for (kind, rows) in self.live(of)? {
+            let sql = "SELECT reason, by_kind, by_id, at FROM review_marks
+                       JOIN operations USING (op_id) WHERE (knowledge, n) = (?1, ?2)";
+            let read = |row: &Row| {
+                let by = row.get::<_, Option<String>>(1)?;
+                let by = by.map(|kind| read_by(&kind, id(row, 2)?).ok_or_else(broken));
+                Ok::<_, StoreError>(Noted {
+                    kind,
+                    reason: self.apart(id_or_none(row, 0)?)?,
+                    by: by.transpose()?,
+                    at: Time(unsigned(row, 3)?),
+                })
+            };
+            let mut found = self.tx.prepare_cached(sql)?;
+            let key = (of.0.id().to_string(), rows.first());
+            all.push(found.query_row(key, |row| Ok(read(row)))??);
         }
         Ok(all)
     }

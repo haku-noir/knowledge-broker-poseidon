@@ -168,7 +168,8 @@ reasons! {
     /// エージェントが、人が書いた変更案を却下しようとした
     PersonsProposal,
     ImpactNeedsPerson,
-    ConflictNeedsPerson,
+    /// 矛盾の決着か、送れないものにも関わること。訳は示さない
+    PersonDecides,
     /// 人か自動処理の担当が、代わりに記録しようとした
     ProxyByOther,
     /// 人でない担当の判断を、代わりに記録しようとした
@@ -551,11 +552,7 @@ impl Reason {
                 Some(7),
                 "影響が「大」の知識を弱める変更（廃止、置き換え、例外、語、出るべき例を減らすこと、影響の引き下げ）は、人が本人として決める",
             ),
-            Self::ConflictNeedsPerson => (
-                NeedsPerson,
-                Some(7),
-                "矛盾の決着（矛盾の関係を外すか、片方を廃止するか置き換えること）は、原文と照合した新しい根拠がなければ、人が本人として決める",
-            ),
+            Self::PersonDecides => (NeedsPerson, Some(7), "この変更案は、人が本人として決める"),
             Self::ProxyByOther => (
                 NotPermitted,
                 Some(31),

@@ -41,7 +41,7 @@ fn now() -> Time {
     Time(now.unwrap().as_millis() as u64)
 }
 
-fn store(place: &Place) -> Store {
+pub fn store(place: &Place) -> Store {
     let root = DataRoot::new(place.root_of("LOCALAPPDATA")).unwrap();
     let utc = |at: Time| Local((at.0 / 60_000) as i64);
     Store::new(

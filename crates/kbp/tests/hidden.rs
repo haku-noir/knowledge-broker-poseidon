@@ -102,7 +102,8 @@ fn scene() -> Scene {
     let used = first(&claude.ok("capture", &["--body", "使う投入"], None));
     let taken = propose(&claude, "new", "採用した", json!({"basis": [used]}));
     judge.ok("proposal accept", &[&taken, "--expect", "1"], None);
-    put(&used, "detail/used_in", &taken);
+
+    // 使った変更案は、投入の側から結んだものではないので、`unseen.rs` で確かめる
 
     // 箇所のあるもの、形の分からないもの、版のないもの、ない版、送れないTurnを含む会話も、指す対象で見る
     let pointed = [

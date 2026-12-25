@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::{Actors, By, Caller};
+use crate::cause::Cause;
 use crate::change::{Change, Field, Item, Outcome, Request, Source, State};
 use crate::decision::{item, told};
 use crate::ids::Ulid;
@@ -126,8 +127,8 @@ pub struct Since {
     pub same: BTreeSet<u64>,
     /// 採用で作った版
     pub made: Option<u64>,
-    /// 後から採用されて、取り消されていない変更があるか
-    pub changed: bool,
+    /// 後から採用されて、取り消されていない変更の、変更案の版
+    pub changed: BTreeSet<Cause>,
     /// 廃止で付けた置き換え先
     pub next: Option<Ulid>,
     /// 足した根拠。もうなければ `None`
@@ -145,9 +146,10 @@ pub struct Since {
     /// 置き換えた知識の今の版と、置き換え先が、今もこの知識か
     pub replaced: Vec<(Obj, bool)>,
     /// 足した根拠の写しを持つ、統合した先の知識の今の版
-    pub copies: Vec<Obj>,
-    /// 元に戻すと、前に取り消した根拠の写しが、この知識に戻るか
-    pub copied: bool,
+    /// と、その根拠の指す先
+    pub copies: Vec<(Obj, BTreeSet<Cause>)>,
+    /// 元に戻すと、この知識に戻る、前に取り消した根拠の写しの、指す先
+    pub copied: BTreeSet<Cause>,
     /// 改訂なら、採用の前の版
     pub back: Option<Back>,
     /// 辞書に同義語を入れたか
@@ -192,7 +194,7 @@ impl Since {
             let same = self.made.is_some_and(|own| self.same.contains(&own));
             put(self.state != State::Current, Left::NotCurrent);
             put(!same, Left::Revised);
-            let changed = self.changed && self.action == Action::New;
+            let changed = !self.changed.is_empty() && self.action == Action::New;
             put(changed, Left::Changed);
         }
         match self.action {
@@ -325,12 +327,20 @@ fn checked<'a>(
 
 impl Recorded {
     /// 残ったものがある知識に、見直しの印を付ける
-    fn mark(&self, ids: &mut dyn FnMut() -> Ulid, reason: &Worded, outcome: &mut Outcome) {
+    /// `causes` は、残したものを送れない相手には印を見せない知識と、残したもののきっかけ
+    fn mark(
+        &self,
+        ids: &mut dyn FnMut() -> Ulid,
+        reason: &Worded,
+        causes: &[(Obj, BTreeSet<Cause>)],
+        outcome: &mut Outcome,
+    ) {
         let known = |own: &&(Obj, _)| own.0.kind() == Kind::Knowledge;
         for own in outcome.left.iter().filter(known) {
-            outcome
-                .changes
-                .extend(mark::left(ids, own, self.of, reason));
+            let causes = causes.iter().find(|one| one.0 == own.0);
+            let causes = causes.map(|own| &own.1);
+            let marked = mark::left(ids, own, self.of, causes, reason);
+            outcome.changes.extend(marked);
         }
     }
 
@@ -359,7 +369,10 @@ impl Recorded {
         if done.to.is_none() {
             let of = self.since.as_ref().map_or(self.now, |own| own.now);
             outcome.left.push((of, left));
-            self.mark(ids, reason, outcome);
+            // 戻せない訳は、後の変更から決まる。どれも送れなければ、印からも、あることが分からないようにする
+            let since = self.since.as_ref().filter(|own| !own.changed.is_empty());
+            let later = since.map(|own| (own.now, own.changed.clone()));
+            self.mark(ids, reason, later.as_slice(), outcome);
             return Ok(());
         }
         if let Some(since) = &self.since {
@@ -370,12 +383,13 @@ impl Recorded {
             }
             let of = &items[0];
             done.made = of.restored_from.and(of.obj.part());
-            let copies = since.copied.then_some(of.obj);
-            let copies = copies.into_iter().chain(since.copies.iter().copied());
-            let copies = copies.map(|own| (own, [Left::Copies].into()));
-            outcome.left.extend(copies);
+            let ours = (!since.copied.is_empty()).then(|| (of.obj, since.copied.clone()));
+            let copies = ours.into_iter().chain(since.copies.iter().cloned());
+            let copies: Vec<_> = copies.collect();
+            let left = copies.iter().map(|own| (own.0, [Left::Copies].into()));
+            outcome.left.extend(left);
             outcome.items.extend(items);
-            self.mark(ids, reason, outcome);
+            self.mark(ids, reason, &copies, outcome);
         }
         if self.words.is_some() {
             let own = [Change::Unteach(self.of), Change::Relearn(self.of)];

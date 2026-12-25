@@ -592,11 +592,10 @@ fn rows_are_not_replaced_through_other_unique_columns() {
              SELECT {new}, knowledge, kind, other, version, op_id FROM relations"
             ),
         ),
-        // 残りの一つは式なので、名前がない
         (
-            "review_marks(knowledge,kind)",
-            "INSERT OR REPLACE INTO review_marks(knowledge, n, kind, cause, op_id)
-             SELECT knowledge, 9, kind, cause, op_id FROM review_marks"
+            "review_marks(knowledge,kind,cause)",
+            "INSERT OR REPLACE INTO review_marks(knowledge, n, mark, kind, cause, op_id)
+             SELECT knowledge, 9, 9, kind, cause, op_id FROM review_marks"
                 .into(),
         ),
         (
@@ -624,8 +623,8 @@ fn rows_are_not_replaced_through_other_unique_columns() {
             "proposals(target)",
             format!(
                 "INSERT OR REPLACE INTO proposals(id, action, target, state, restores, rev, changed,
-                                                  op_id)
-             SELECT {new}, action, target, state, restores, 1, changed, op_id FROM proposals
+                                                  shown, shown_rev, op_id)
+             SELECT {new}, action, target, state, restores, 1, changed, shown, 1, op_id FROM proposals
              WHERE restores = 1"
             ),
         ),

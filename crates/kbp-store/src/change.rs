@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Name, Named, Origin, Standing};
+use kbp_rules::cause::Cause;
 use kbp_rules::change::{
     Change, Channel, EventKind, Field, Item, NewText, Operation, Outcome, Request, Source, State,
     Stricter,
@@ -323,9 +324,11 @@ impl<'a> Work<'a> {
         } = self;
         let (tx, op) = (*tx, &*op);
         // 新しく付いた印だけを数える
-        let mut put = |own, kind, cause: Option<&str>, reason| {
-            if mark::put(tx, own, kind, cause, reason, op)? {
-                marked.push(own);
+        let mut put = |revised: &mut Revised, own, kind, causes: &[Cause], reason| {
+            let made = mark::put(tx, own, kind, causes, reason, op)?;
+            marked.extend((!made.is_empty()).then_some(own));
+            for cause in made {
+                revised.touched(Kind::Knowledge, own, cause);
             }
             Ok::<_, StoreError>(())
         };
@@ -356,18 +359,19 @@ impl<'a> Work<'a> {
                 knowledge::save(tx, *obj, own, *author, op)
             }
             Change::Evidence(own) => {
-                revised.changed(Kind::Knowledge, own.knowledge);
                 proven.insert(own.knowledge);
                 knowledge::save_evidence(tx, own, op)?;
+                let cause = knowledge::pointing(tx, own.id)?;
                 if own.role == Proof::Counter {
-                    let cause = own.to.column();
-                    put(own.knowledge, Mark::Counter, Some(&cause), None)?;
+                    let causes = std::slice::from_ref(&cause);
+                    put(revised, own.knowledge, Mark::Counter, causes, None)?;
                 }
+                revised.touched(Kind::Knowledge, own.knowledge, cause);
                 Ok(())
             }
             Change::CancelEvidence { id, reason } => {
                 let own = knowledge::end(tx, "evidence", *id, op, Some(*reason))?;
-                revised.changed(Kind::Knowledge, own);
+                revised.touched(Kind::Knowledge, own, knowledge::pointing(tx, *id)?);
                 Ok(())
             }
             Change::Relate {
@@ -381,8 +385,8 @@ impl<'a> Work<'a> {
                 knowledge::relate(tx, (*id, *own, *kind, *to), *copied_from, op)?;
                 if *kind == Relation::Conflict {
                     let from = mark::object(tx, *own)?;
-                    put(*own, Mark::Conflict, Some(&to.to_string()), None)?;
-                    put(to.id(), Mark::Conflict, Some(&from.to_string()), None)?;
+                    put(revised, *own, Mark::Conflict, &[Cause::one(*to)], None)?;
+                    put(revised, to.id(), Mark::Conflict, &[Cause::one(from)], None)?;
                 }
                 Ok(())
             }
@@ -394,19 +398,18 @@ impl<'a> Work<'a> {
             Change::Mark {
                 knowledge,
                 kind,
-                cause,
+                causes,
                 reason,
-            } => {
-                let cause = cause.map(|own| own.to_string());
-                put(*knowledge, *kind, cause.as_deref(), *reason)
-            }
+            } => put(revised, *knowledge, *kind, causes, *reason),
             Change::Unmark {
                 knowledge,
-                kind,
+                rows,
                 reason,
             } => {
-                revised.changed(Kind::Knowledge, *knowledge);
-                mark::clear(tx, *knowledge, *kind, *reason, op)
+                for cause in mark::clear(tx, *knowledge, rows, *reason, op)? {
+                    revised.touched(Kind::Knowledge, *knowledge, cause);
+                }
+                Ok(())
             }
             Change::Validity { id, state, to } => {
                 revised.state(Kind::Knowledge, *id, *state, *to);
@@ -563,19 +566,17 @@ impl<'a> Work<'a> {
             self.put(&Change::Mark {
                 knowledge,
                 kind: Mark::Scope,
-                cause: Some(of),
+                causes: [Cause::one(of)].into(),
                 reason: None,
             })?;
-        }
-        for own in &self.marked {
-            self.revised.changed(Kind::Knowledge, *own);
         }
         // 返事には、`muted` として並べる
         self.marked.truncate(before);
         // 緩んだ知識を見て決める変更案は、狭まる所が増え得るので、見直してもらう
         for own in self.values.loosened() {
             for id in proposal::watching(tx, own.id())? {
-                self.revised.changed(Kind::Proposal, id);
+                // 緩んだ知識を送れない相手には、変わったことを見せない
+                self.revised.touched(Kind::Proposal, id, Cause::one(own));
             }
         }
         let revised = std::mem::take(&mut self.revised);
@@ -627,13 +628,28 @@ pub(crate) fn apply(
         examples::examine(&mut work, &before, &outcome.changes, &reader)?;
     }
     let asked = work.settle(&outcome.changes, &reply.stricter, who)?;
-    let (values, marked, muted) = (work.values, work.marked, work.muted);
+    let (values, mut marked, muted) = (work.values, work.marked, work.muted);
     if request.operation == Operation::Visibility {
         let reader = request.given.named()?.reader;
         visible::complete(tx, &reader, &values, (&marked, &muted), asked, &mut reply)?;
     } else {
         // 印だけが付いた知識も、変わったものとして返す。送れるかは、この後の `cite` で見る
-        for own in marked.into_iter().chain(muted.iter().map(|own| own.0)) {
+        let reader = request.given.named()?.reader;
+        let mut unseen = BTreeSet::new();
+        for (own, of) in muted {
+            // 同義語を足した変更案を、変わる前から送れなければ、つながりを示さずに、件数だけにする
+            let was = values.before(of);
+            match was.is_some_and(|was| was.ai.readable_by(&reader)) {
+                true => marked.push(own),
+                false => _ = unseen.insert(own),
+            }
+        }
+        let told = |own: &Ulid| {
+            let mut items = reply.items.iter();
+            marked.contains(own) || items.any(|item| item.obj.id() == *own)
+        };
+        reply.withheld += unseen.iter().filter(|own| !told(own)).count();
+        for own in marked {
             if !reply.items.iter().any(|item| item.obj.id() == own) {
                 reply.items.push(mark::beside(tx, own)?);
             }

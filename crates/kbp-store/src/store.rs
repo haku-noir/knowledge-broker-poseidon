@@ -40,7 +40,7 @@ use crate::material;
 use crate::revs::{Counter, next_number};
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread};
-use crate::{ChangeError, Done, Found, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
+use crate::{ChangeError, Done, Reply, SCHEMA_VERSION, Settings, StoreError, View, Warning};
 
 /// SQLiteのファイルの先頭に書く、KBPの原本だという印（`KBPd`）。
 /// 形の版は、同じ先頭の `user_version` にも書く。どちらも、形の版が変わっても動かさない
@@ -86,11 +86,15 @@ impl Now<'_> {
         next_number(self.tx, Counter::Version(Kind::Knowledge, id))
     }
 
-    /// 投入の今の状態と、操作する人に送れるか。投入がなければ `None`
+    /// 操作する人に見える、投入の今の状態と、投入を送れるか。投入がなければ `None`
     pub fn entry(&self, id: Ulid) -> Result<Option<(State, bool)>, StoreError> {
-        let shown = self.view().pass(Obj::entry(id), |_| Ok(()))?;
-        let state = crate::entry::state(self.tx, id)?;
-        Ok(state.map(|own| (own, matches!(shown, Found::Shown(())))))
+        let obj = Obj::entry(id);
+        let Some(value) = scopes::value(self.tx, obj)? else {
+            return Ok(None);
+        };
+        let view = self.view();
+        let state = view.handling((obj, &value))?.state;
+        Ok(Some((state, view.readable(&value))))
     }
 
     /// 直すか取り下げる変更案の、今の状態。変更案がなければ `None`
@@ -115,7 +119,7 @@ impl Now<'_> {
         id: Ulid,
         version: Option<u64>,
     ) -> Result<Option<Pointed>, StoreError> {
-        crate::visible::pointed(self.tx, kind, id, version)
+        crate::visible::pointed(&self.view(), kind, id, version)
     }
 
     /// 今ある前提、一般化、置き換え

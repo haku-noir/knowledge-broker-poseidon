@@ -498,7 +498,9 @@ fn hiding_a_synonym_marks_what_it_brought() {
     assert_eq!(marks(&place, &high), json!(["scope"]));
     // 元から伝わったときも同じ。送れない変更案のためなら、つながりを示さずに、件数にする
     let clear = [&high, "--kind", "scope", "--reason", "確かめた"];
-    codex.ok("mark clear", &clear, None);
+    // 変更案を送れない相手には、印もないもの
+    codex.refused("mark clear", &clear, None, "not_found");
+    own.ok("mark clear", &clear, None);
     let done = codex.ok("visibility", &[&entry, "--ai", "allow,agy=deny"], None);
     assert_eq!(
         (refs(&done), &done["more"]["withheld"]),

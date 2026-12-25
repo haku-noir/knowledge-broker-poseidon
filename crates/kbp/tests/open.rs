@@ -444,7 +444,7 @@ fn plain(own: &str) -> String {
     own.trim_end().into()
 }
 
-/// KBP-11。`all` なら、codex に送れない根拠、知識、置き換え先を足す。反例は、まだ足していない
+/// KBP-11。`all` なら、codex に送れない根拠、知識、置き換え先を足す
 fn hidden_world(all: bool) -> (Place, [String; 3]) {
     let place = place();
     let paper = source(&place, json!({"toc": [{"heading": "章", "place": "3頁"}]}));
@@ -455,7 +455,7 @@ fn hidden_world(all: bool) -> (Place, [String; 3]) {
     let hide = |of: &str, to: &str| {
         if all {
             let more = Some("隠した補足");
-            prove(&place, of, &[(to, Proof::Applied, "隠した抜粋", more)]);
+            prove(&place, of, &[(to, Proof::Counter, "隠した抜粋", more)]);
         }
     };
     let secret = if all {

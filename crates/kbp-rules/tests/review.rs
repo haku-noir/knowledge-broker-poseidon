@@ -1,6 +1,9 @@
 //! 代理の記録を確かめる規則。元に戻す条件の一つずつ、確かめてよい人、一緒に出せない取り消し。
 
+use std::collections::BTreeSet;
+
 use kbp_rules::actors::{Actor, ActorKind, Actors, By, Caller, Claim, Given, Origin, Standing};
+use kbp_rules::cause::Cause;
 use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Depth, Impact, Kept, Knowledge, Proof, Relation, Sort, Support};
@@ -18,6 +21,11 @@ fn id(number: u128) -> Ulid {
 
 fn known(number: u128, version: u64) -> Obj {
     Obj::new(Kind::Knowledge, id(number), Some(version)).unwrap()
+}
+
+/// 後から採用された変更案の版
+fn later() -> BTreeSet<Cause> {
+    [Cause::one(plan(502, 1))].into()
 }
 
 fn plan(number: u128, version: u64) -> Obj {
@@ -122,7 +130,7 @@ fn since(action: Action) -> Since {
         replaced_by: retire.then(|| id(6)),
         same: [version].into(),
         made: (!retire && action != Action::Link).then_some(version),
-        changed: false,
+        changed: BTreeSet::new(),
         next: retire.then(|| id(6)),
         evidence: if ties { vec![Some(id(20))] } else { vec![] },
         relations: if retire {
@@ -141,7 +149,7 @@ fn since(action: Action) -> Since {
             vec![]
         },
         copies: vec![],
-        copied: false,
+        copied: BTreeSet::new(),
         taught: false,
         examples: if action == Action::Link {
             vec![(id(60), true)]
@@ -228,8 +236,8 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (New, |own| own.state = State::Superseded, &[Left::NotCurrent]),
         (New, |own| own.state = State::Retired, &[Left::NotCurrent]),
         (New, |own| (own.now, own.same) = (known(9, 2), [2].into()), &[Left::Revised]),
-        (New, |own| (own.same, own.changed) = ([2].into(), true), &[Left::Revised, Left::Changed]),
-        (New, |own| own.changed = true, &[Left::Changed]),
+        (New, |own| (own.same, own.changed) = ([2].into(), later()), &[Left::Revised, Left::Changed]),
+        (New, |own| own.changed = later(), &[Left::Changed]),
         // 改訂を取り消して、中身を戻した版は、作った版と同じに見る
         (New, |own| (own.now, own.same) = (known(9, 3), [3, 1].into()), &[]),
         (New, |own| own.replaced[0].1 = false, &[]),
@@ -238,7 +246,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (Revise, |own| own.same = [3].into(), &[Left::Revised]),
         (Revise, |own| own.same = [5, 4, 2].into(), &[]),
         // 後から根拠だけを足されても、戻せる
-        (Revise, |own| own.changed = true, &[]),
+        (Revise, |own| own.changed = later(), &[]),
         (Revise, |own| own.evidence[0] = None, &[Left::EvidenceGone]),
         (Revise, |own| own.relations[0].0 = None, &[Left::RelationGone]),
         (Revise, |own| own.cancelled[0].1 = true, &[Left::EvidenceBack]),
@@ -246,7 +254,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (Revise, |own| { own.same = [3].into(); own.evidence[0] = None }, &[Left::Revised, Left::EvidenceGone]),
         (Link, |_| {}, &[]),
         // 版が進んでいても、有効でなくても、根拠と関係だけは戻せる
-        (Link, |own| (own.now, own.same, own.changed) = (known(9, 7), [7].into(), true), &[]),
+        (Link, |own| (own.now, own.same, own.changed) = (known(9, 7), [7].into(), later()), &[]),
         (Link, |own| own.state = State::Superseded, &[]),
         (Link, |own| own.evidence[0] = None, &[Left::EvidenceGone]),
         (Link, |own| own.relations[0].0 = None, &[Left::RelationGone]),
@@ -256,7 +264,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         (Retire, |_| {}, &[]),
         (Retire, |own| (own.state, own.replaced_by) = (State::Current, None), &[Left::Validity]),
         (Retire, |own| own.replaced_by = Some(id(5)), &[Left::Validity]),
-        (Retire, |own| own.changed = true, &[]),
+        (Retire, |own| own.changed = later(), &[]),
     ];
     for (at, (action, ruin, expected)) in cases.iter().enumerate() {
         let mut own = since(*action);
@@ -280,10 +288,18 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
         let own_plan = |state| (plan(501, 1), state);
         if !expected.is_empty() {
             assert_eq!(states, [own_plan(State::Accepted)], "{at}");
-            // 知識は変えずに、判断した版をきっかけにした印だけを付ける
+            // 知識は変えずに、判断した版と、あれば後の変更をきっかけにした印だけを付ける
+            let wanted = own
+                .changed
+                .iter()
+                .map(|own| own.and(&Cause::one(plan(501, 1))));
+            let mut wanted: Vec<_> = wanted.collect();
+            if wanted.is_empty() {
+                wanted.push(Cause::one(plan(501, 1)));
+            }
             let marked = done.changes.iter().filter(|own| {
-                matches!(own, Change::Mark { knowledge, kind: Mark::Manual, cause: Some(cause), .. }
-                         if (*knowledge, *cause) == (id(9), plan(501, 1)))
+                matches!(own, Change::Mark { knowledge, kind: Mark::Manual, causes, .. }
+                         if (*knowledge, &**causes) == (id(9), &wanted[..]))
             });
             assert_eq!((marked.count(), changed), (1, 1), "{at}");
             continue;
@@ -428,7 +444,7 @@ fn added_words_are_removed_only_with_their_adoption() {
         let read = own.1.as_mut().unwrap();
         let of = read.of;
         let since = read.since.as_mut().unwrap();
-        (since.taught, since.changed) = (taught, changed);
+        (since.taught, since.changed) = (taught, if changed { later() } else { BTreeSet::new() });
         let done = sent(&[own], &[]).unwrap();
         let gone = done.changes.iter();
         let gone = gone.filter(|own| **own == Change::Unteach(of)).count();

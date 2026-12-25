@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use kbp_rules::actors::By;
+use kbp_rules::cause::Cause;
 use kbp_rules::change::State;
 use kbp_rules::decision::Held;
 use kbp_rules::ids::Ulid;
@@ -17,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, words, write};
 use crate::changes::unsigned;
-use crate::{ChangeError, StoreError, examples, scopes};
+use crate::{ChangeError, StoreError, cause, examples, scopes};
 
 pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or_else(broken)
@@ -35,20 +36,16 @@ pub(crate) struct Whole {
     pub(crate) state: State,
     pub(crate) replaced_by: Option<Ulid>,
     pub(crate) rev: u64,
-    /// 最後に変えた操作の日時
-    pub(crate) at: u64,
 }
 
 /// ない知識なら `None`
 pub(crate) fn whole(conn: &Connection, own: Ulid) -> Result<Option<Whole>, StoreError> {
-    let sql = "SELECT state, replaced_by, rev, at FROM knowledge
-               JOIN operations ON operations.op_id = changed WHERE id = ?1";
+    let sql = "SELECT state, replaced_by, rev FROM knowledge WHERE id = ?1";
     let read = |row: &Row| {
         Ok(Whole {
             state: State::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
             replaced_by: id_or_none(row, 1)?,
             rev: row.get(2)?,
-            at: unsigned(row, 3)?,
         })
     };
     let mut found = conn.prepare_cached(sql)?;
@@ -186,8 +183,8 @@ pub(crate) fn save(
     let version = obj.part().ok_or_else(|| internal("版のない知識"))?;
     let (id, text) = (obj.id().to_string(), |own: &Ulid| own.to_string());
     if version == 1 {
-        let sql = "INSERT INTO knowledge(id, state, rev, changed, op_id)
-                   VALUES (?1, 'current', 1, ?2, ?2)";
+        let sql = "INSERT INTO knowledge(id, state, rev, changed, shown, shown_rev, op_id)
+                   VALUES (?1, 'current', 1, ?2, ?2, 1, ?2)";
         write(tx, sql, (&id, op))?;
     }
     for (own, at) in own.works.iter().zip(1_u32..) {
@@ -242,8 +239,9 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
     }
     write(
         tx,
-        "INSERT INTO evidence(id, knowledge, ref, role, depth, excerpt, note, copied_from, op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO evidence(id, knowledge, ref, role, depth, excerpt, note, copied_from, op_id,
+                              cause)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             own.id.to_string(),
             own.knowledge.to_string(),
@@ -253,7 +251,8 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
             own.excerpt.map(|own| own.to_string()),
             own.note.map(|own| own.to_string()),
             own.copied_from.map(|own| own.to_string()),
-            op
+            op,
+            cause::of(tx, &to)?.column()
         ],
     )?;
     Ok(())
@@ -301,6 +300,13 @@ pub(crate) fn relate(
         sql,
         (id, own, kind.name(), other, to.part(), from, op),
     )?)
+}
+
+/// 取り消したものも含めた、根拠の指す先
+pub(crate) fn pointing(conn: &Connection, own: Ulid) -> Result<Cause, StoreError> {
+    let mut found = conn.prepare_cached("SELECT cause FROM evidence WHERE id = ?1")?;
+    let own: String = found.query_row([own.to_string()], |row| row.get(0))?;
+    cause::read(&own)
 }
 
 /// 根拠を取り消すか、関係を外し、持っていた知識を返す。印が一度付いたら、変えられない
@@ -400,10 +406,18 @@ pub(crate) fn basis(conn: &Connection, obj: Obj) -> Result<Vec<Ref>, StoreError>
     Ok(all)
 }
 
-/// 相手の側から、矛盾の関係で結ばれているか
-pub(crate) fn opposed(conn: &Connection, own: Ulid) -> Result<bool, StoreError> {
-    let sql = "SELECT 1 FROM relations WHERE other = ?1 AND kind = 'conflict' AND removed IS NULL";
-    Ok(conn.prepare_cached(sql)?.exists([own.to_string()])?)
+/// 相手の側から、矛盾の関係で結んだ知識の、今の版。読む相手によらず、全部を入れる
+pub(crate) fn opposed(conn: &Connection, own: Ulid) -> Result<Vec<Obj>, StoreError> {
+    let sql = "SELECT knowledge FROM relations
+               WHERE other = ?1 AND kind = 'conflict' AND removed IS NULL ORDER BY id";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([own.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let own = id(row, 0)?;
+        all.push(object(own, newest(conn, own)?.ok_or_else(broken)?)?);
+    }
+    Ok(all)
 }
 
 /// 版の中身と、版によらない今の状態。読む相手によらず、全部を入れる
