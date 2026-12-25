@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
+use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, propose, prove, version};
 use common::{Caller, Place, copy_folder};
 use kbp_rules::knowledge::{Impact, Proof};
@@ -371,22 +371,19 @@ fn kbp_11_an_earlier_version_that_cannot_be_sent_is_not_told() {
     }
 }
 
-/// 約束の次の束の例 `visibility.source` と、同じ中身
+/// 約束の例 `visibility.source`
 #[test]
 fn a_source_is_hidden_in_every_version_and_listed_once() {
     let place = place();
-    let [[_, now, _], _] = twice(&place);
-    let own = agent(&place, OTHER, "ai:claude").set("KBP_AI", "@run/thread-K/ai.jsonl");
-    let talk = [json!({"ai": {"all": "allow", "except": {}}})];
-    write_ai_file(&own, &talk);
-    let narrow = json!({"all": "allow", "except": {"codex": "deny"}});
-    let input = json!({"ai": narrow}).to_string();
-    let done = own.ok("visibility", &[bare(&now)], Some(&input));
-    assert_eq!(
-        done["data"]["items"][0],
-        json!({"ref": now, "state": "available", "version": 2, "rev": null, "made": false, "ai": narrow})
-    );
-    assert_eq!(ai_file(&own), talk);
+    let own = agent(&place, AGENT, "ai:claude");
+    let tool = json!({"class": "tool", "title": "道具", "summary": "用途", "place": "場所"});
+    let tool = Some(tool.to_string());
+    let made = own.ok("source add", &[], tool.as_deref());
+    let done = own.ok("source version", &[refs(&made)[0]], tool.as_deref());
+    let now = refs(&done)[0];
+    let source = [("kbp:source/01QAP3BV60VACMXJJDJ8XR35HH", bare(now))];
+    let example = replaced(&example("visibility.source"), &source);
+    same_with_file(&place.with(&[]), &example);
 }
 
 /// KBP-11。抜粋だけが変わった知識は、その抜粋を送れるときだけ並べ、ほかは件数にする。送れない資料とのつながりを示さない

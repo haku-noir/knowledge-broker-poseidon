@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::example::{example, replaced, same_with_file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, adopt, plan, propose, version};
 use common::{Caller, Place};
 use kbp_rules::change::{Change, State};
@@ -270,7 +271,7 @@ fn item(place: &Place, own: &str) -> Value {
     item
 }
 
-/// 約束の次の束の例 `show.hidden-refs` と `show.hidden-thread` と、同じ中身
+/// 約束の例 `show.hidden-refs` と `show.hidden-thread`
 #[test]
 fn hidden_names_are_shown_once_beside_the_heading() {
     let place = Place::new();
@@ -286,28 +287,13 @@ fn hidden_names_are_shown_once_beside_the_heading() {
     let said = first(&said.ok("capture", &["--body", body], None));
     world::deny_codex(&place, ADMIN, &k);
     world::read_from_peer(&place, TURN, Some("codex"));
-    let expected = |own: &str, body: &str, hidden: Value, refs: Value, by: Value| {
-        json!({
-            "ref": own, "status": "ok", "title": body.trim_end_matches('。'), "summary": null,
-            "state": "unhandled", "version": null, "current_version": null, "changed": false,
-            "rev": 1, "replaced_by": null, "ai": {"all": "allow", "except": {}}, "external": "none",
-            "hidden": hidden,
-            "detail": {"body": body, "refs": refs, "source": null, "created_by": by,
-                       "used_in": null, "dropped_reason": null},
-        })
-    };
-    let (refs, by) = (json!(["wp:goal/g-1"]), json!(AGENT));
-    let wanted = expected(
-        &linked,
-        "撮影日のない写真がある。",
-        json!(["refs"]),
-        refs,
-        by,
-    );
-    assert_eq!(item(&place, &linked), wanted);
-    let names = json!(["source", "created_by"]);
-    let wanted = expected(&said, body, names, json!([]), Value::Null);
-    assert_eq!(item(&place, &said), wanted);
+    for (name, from, own) in [
+        ("show.hidden-refs", "01QAP8QZ002CWY4TDGCYVX9MGW", &linked),
+        ("show.hidden-thread", "01QAP8QZ004F0S84ANWGRVJK06", &said),
+    ] {
+        let example = replaced(&example(name), &[(from, id(own))]);
+        same_with_file(&place.with(&[]), &example);
+    }
 }
 
 /// KBP-11。会話が書いた投入では、発端が同じ会話なら、書いた人も、発端と一緒に伏せるか返す。発端が別のものか、なければ、会話の全体で決める

@@ -214,14 +214,7 @@ fn matching_matches_the_examples() {
         "match.codex",
         "match.conversation",
     ] {
-        let mut wanted = known(name, &made);
-        if name == "match.ok" {
-            // 例には、`cite_source` の1件がない。codex に送れない知識を、会話の値のファイルなしで返すので、約束の本文
-            // （`KBP-IO.md` の4章）では付く。例の直しは、約束の側へ頼んである
-            let k5 = wanted["stdout"]["data"]["items"][3]["ref"].clone();
-            wanted["stdout"]["warnings"] =
-                json!([{"code": "cite_source", "message": "文", "ref": k5}]);
-        }
+        let wanted = known(name, &made);
         let got = match wanted["ai_file"].is_null() {
             true => same(&own, &wanted),
             false => same_with_file(&own, &wanted),

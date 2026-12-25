@@ -597,6 +597,12 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
     let codex = except("allow", &[("codex", "deny")]);
     let (_, plan) = hide(&hider, &k, &["--ai", "allow,codex=deny"]);
     let plan = plan.unwrap();
+    let ids = [
+        ("01QAP8QZ005WZD39JMVHDJHQZD", bare(&plan)),
+        ("01QAP5WDA0RTFV0V8ZCQZMGR7F", bare(&k)),
+    ];
+    let example = replaced(&example("proposal-reject.proxy-hidden"), &ids);
+    same_with_file(&person, &example);
     let judge = [&*plan, "--expect", "1", "--reason", "不要"];
     let fix = json!({"action": "scope", "target": k, "reason": "狭める", "external": "public"})
         .to_string();

@@ -302,7 +302,7 @@ fn links_match_the_examples() {
     );
     let title = "撮影日は、写真の中の記録から読む";
     let more = json!({"title": title, "target": k1});
-    world::propose(&other, "revise", "別の", more);
+    let second = world::propose(&other, "revise", "別の", more);
     propose(
         14,
         title,
@@ -321,9 +321,17 @@ fn links_match_the_examples() {
         [(K1, &k1), (K5, &k5)]
             .map(|(from, to)| (from.into(), to.split('@').next().unwrap().into())),
     );
+    let bare = second.split('@').next().unwrap().into();
+    ids.insert("kbp:proposal/01QAP711608Q4501D3AJ2JVEKR".into(), bare);
 
     let caller = place.with(&[]);
-    for own in [whole, example("links.range"), example("links.restricted")] {
+    let names = [
+        "links.range",
+        "links.restricted",
+        "links.withheld",
+        "links.codex",
+    ];
+    for own in [whole].into_iter().chain(names.map(example)) {
         let text = own.to_string();
         let ids = ids.iter().filter(|(from, _)| text.contains(&**from));
         let ids: Vec<_> = ids.map(|(from, to)| (&**from, &**to)).collect();
@@ -332,28 +340,6 @@ fn links_match_the_examples() {
             false => drop(same_with_file(&caller, &replaced(&own, &ids))),
         }
     }
-
-    // `links.codex` は、送れない文書を渡しても件数を返すので、流さない。今は断る。次の束の `links.withheld` と、書き直した
-    // `links.codex` の場面を確かめる
-    let codex = place.with(&[("KBP_ACTOR", OTHER), ("KBP_FOR", "ai:codex"), AI_FILE]);
-    let line = json!({"ai": {"all": "allow", "except": {}}});
-    write_ai_file(&codex, std::slice::from_ref(&line));
-    let mut error = codex.refused("links", &[&n3], None, "withheld");
-    error["message"].take();
-    let wanted = json!({"code": "withheld", "message": null, "rule": "KBP-11", "refs": [n3],
-                        "missing": [], "next": []});
-    assert_eq!((error, ai_file(&codex)), (wanted, vec![line]));
-    let got = codex.ok("links", &[&k1], None);
-    let rows = got["data"]["results"][0]["items"].as_array().unwrap();
-    let row = |own: &Value| json!([own["state"], own["to"], own["other_version"]]);
-    let old = k1.replace("@2", "@1");
-    assert_eq!(row(&rows[0]), json!(["open", k1, false]));
-    assert_eq!(row(&rows[1]), json!(["open", old, true]));
-    assert_eq!(row(&rows[2]), json!(["accepted", old, true]));
-    let told = ai_file(&codex);
-    let told = told[1..].iter().zip(rows);
-    assert!(told.clone().all(|(told, own)| told["ref"] == own["ref"]) && told.len() == 3);
-    assert_eq!((rows.len(), &got["more"]["withheld"]), (3, &json!(1)));
 }
 
 /// 根拠と本文の元は、変更案の今の版だけ、発端は全部の版から返す。状態は、どの行でも今のもの。対象も本文の元になる
