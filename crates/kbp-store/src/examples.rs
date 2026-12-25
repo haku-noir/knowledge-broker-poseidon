@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::change::{Change, State};
+use kbp_rules::decision::Needed;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Impact, Support};
 use kbp_rules::mark::Mark;
@@ -17,7 +18,7 @@ use kbp_rules::visibility::{Ai, Reader};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::change::{Work, broken, id, words, write};
-use crate::{Apart, ChangeError, Found, StoreError, View, even, knowledge, word};
+use crate::{Apart, ChangeError, Found, StoreError, View, even, knowledge, scopes, word};
 
 /// 例と、足した変更案の版
 fn read(row: &Row) -> Result<(Example, Obj), StoreError> {
@@ -113,6 +114,31 @@ fn adopted(changes: &[Change]) -> Option<(Obj, bool)> {
     })
 }
 
+/// 作成者が一人で採用できる変更で足した例のうち、外れているもの。書き手に送れる知識と語だけで見る。例は何度でも足せるので、送れない
+/// ものを使うと、印の付き方から言い当てられる（KBP-11）。書き手が採用したのでなければ、書き手に何を送れるかは分からないので、
+/// 変更案の版 `of` を送れるどの相手にも送れるものだけで見る
+fn missed(
+    conn: &Connection,
+    mut all: Dictionary,
+    of: Obj,
+    writer: Option<&Reader>,
+    kept: &[Kept],
+) -> Result<BTreeSet<Ulid>, StoreError> {
+    let written = scopes::value(conn, of)?.ok_or_else(broken)?.ai;
+    let sent = |ai: &Ai| match writer {
+        Some(own) => ai.readable_by(own),
+        None => written.combine(ai) == written,
+    };
+    all.known.retain(|own| sent(&own.ai));
+    all.synonyms.retain(|own| sent(&own.ai));
+    all.taught.retain(|own| sent(&own.ai));
+    let live: BTreeSet<Ulid> = all.known.iter().map(|own| own.obj.id()).collect();
+    let index = Index::new(&all);
+    let fresh = kept.iter().map(|own| &own.case).filter(|own| own.fresh);
+    let missed = fresh.filter(|own| live.contains(&own.knowledge) && !index.holds(own));
+    Ok(missed.map(|own| own.knowledge).collect())
+}
+
 /// 例を試すことになる操作なら、当てる前の辞書
 pub(crate) fn before(
     tx: &Transaction,
@@ -138,7 +164,7 @@ pub(crate) fn before(
 }
 
 /// すべてを当てた後に、全部の例を試す（KBP-14）。採用で、通っていた例か、作った知識の例が外れれば断る。どの例を試すかも、断るかも、
-/// `reader` によらない。足した時点で外れている例と、取り消しで外れた例には、断らずに、見直しの印を付ける
+/// `reader` によらない。足した時点で外れている例（[`missed`]）と、取り消しで外れた例には、断らずに、見直しの印を付ける
 pub(crate) fn examine(
     work: &mut Work,
     before: &Dictionary,
@@ -178,9 +204,20 @@ pub(crate) fn examine(
     if let Some(own) = refusal(&fallen, hidden.then_some(reader)) {
         return Err(own.into());
     }
-    let marked = faults.iter().map(|(at, fell)| (&all[*at].case, fell));
-    let marked = marked.filter(|(case, fell)| case.fresh || **fell);
-    let marked: BTreeSet<Ulid> = marked.map(|own| own.0.knowledge).collect();
+    let decided = changes.iter().find_map(|own| match own {
+        Change::Decide(own) => Some((own.by_author, own.adopted.as_ref()?.needed)),
+        _ => None,
+    });
+    let marked = match decided {
+        Some((by_author, Needed::Author)) => {
+            missed(work.tx, after, of, by_author.then_some(reader), &all)?
+        }
+        _ => {
+            let marked = faults.iter().map(|(at, fell)| (&all[*at].case, fell));
+            let marked = marked.filter(|(case, fell)| case.fresh || **fell);
+            marked.map(|own| own.0.knowledge).collect()
+        }
+    };
     for knowledge in marked {
         work.put(&Change::Mark {
             knowledge,

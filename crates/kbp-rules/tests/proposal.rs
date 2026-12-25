@@ -174,6 +174,7 @@ fn seen() -> Seen {
             own: draft().checked(&request()).unwrap(),
             value: denying(&["codex"]),
             basis: [DOC.to_owned()].into(),
+            unseen: vec![],
             examples: vec![
                 example(60, Side::Show, "今の例"),
                 example(61, Side::Hide, "今の外"),

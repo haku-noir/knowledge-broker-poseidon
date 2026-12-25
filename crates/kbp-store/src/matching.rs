@@ -4,16 +4,18 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::change::State;
+use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Impact, Support, Work};
 use kbp_rules::matching::{Axis, Condition, Dictionary, KINDS, Synonym, Word};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::review::Left;
-use kbp_rules::visibility::Reader;
+use kbp_rules::visibility::{Ai, Reader};
 use rusqlite::{Connection, Transaction};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::change::{broken, id, write};
 use crate::revs::Revised;
+use crate::scopes::{self, Values};
 use crate::{Found, StoreError, View, proposal};
 
 /// 比べるために、文字をそろえる：NFKCの後に、小文字にする
@@ -173,6 +175,44 @@ pub(crate) fn relearn(tx: &Transaction, of: Obj) -> Result<(), StoreError> {
     let op: String = tx.query_row(sql, key, |row| row.get(0))?;
     turn(tx, &gone(tx, &op)?, None)?;
     turn_first(tx, &first(tx, "removed = ?1", &[&op])?, None)
+}
+
+/// この操作で変更案の版が新しく不可になり、その同義語で出なくなる知識と、その版。同じ相手にまだ送れる、影響が「大」のものだけ
+pub(crate) fn muted(tx: &Transaction, values: &Values) -> Result<Vec<(Ulid, Obj)>, StoreError> {
+    let (mut all, mut known) = (Vec::new(), None);
+    let changed = values.own().into_iter();
+    for of in changed.filter(|own| own.kind() == Kind::Proposal) {
+        let now = scopes::value(tx, of)?.ok_or_else(broken)?;
+        let denied = values.before(of).map(|was| now.denied_since(was).ai);
+        let Some(denied) = denied.filter(|own| *own != Ai::OPEN) else {
+            continue;
+        };
+        let words = taught(
+            tx,
+            "removed IS NULL AND proposal = ?1",
+            &[&of.id().to_string()],
+        )?;
+        let topics = words.iter().filter(|own| own.of == of);
+        let topics = topics.filter_map(|own| match &own.to {
+            Axis::Topic(own) => Some(even(own)),
+            Axis::Work(_) => None,
+        });
+        let topics: BTreeSet<String> = topics.collect();
+        if topics.is_empty() {
+            continue;
+        }
+        let known = match &known {
+            Some(own) => own,
+            None => known.insert(View::new(tx, &Reader::Human).whole_dictionary(None)?.known),
+        };
+        let lost = known.iter().filter(|own| {
+            let mut words = own.topics.iter();
+            let uses = own.impact == Impact::High && words.any(|own| topics.contains(&own.even));
+            uses && own.ai.combine(&denied) != own.ai
+        });
+        all.extend(lost.map(|own| (own.obj.id(), of)));
+    }
+    Ok(all)
 }
 
 /// `words` の変更案の版 `of` を、操作 `op` で採用した後の、戻せない訳

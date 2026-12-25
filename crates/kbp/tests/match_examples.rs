@@ -308,3 +308,94 @@ fn kbp_11_a_withheld_example_is_left_out() {
     place.with(&[]).ok("visibility", &args, None);
     assert_eq!(shown(&codex, &k).len(), 4);
 }
+
+/// 本人が、同義語を足し、その変更案だけを codex に送れなくする
+fn hidden_synonym(place: &Place, topic: &str, word: &str) {
+    let input = json!([{"topic": topic, "add": [word]}]);
+    let input = plan("words", "", json!({"words": input})).to_string();
+    let args = [&["--accept"][..], &PERSON].concat();
+    let done = place.with(&[]).ok("proposal add", &args, Some(&input));
+    deny_codex(
+        place,
+        ADMIN,
+        done["data"]["items"][0]["ref"].as_str().unwrap(),
+    );
+}
+
+/// KBP-11。足した例の印は、書き手に見えるものだけで決まる。送れない同義語を、文を変えながら言い当てられない
+#[test]
+fn kbp_11_a_mark_does_not_tell_a_hidden_synonym() {
+    let place = place();
+    let codex = agent(&place, OTHER, "ai:codex");
+    let k = adopt(&place, "new", "一", json!({"topics": ["撮影日"]}));
+    hidden_synonym(&place, "撮影日", "撮った日");
+    let marks = || item(&codex, &k)["detail"]["marks"].clone();
+    let own = agent(&place, AGENT, "ai:claude");
+    codex.ok("example add", &[&k, "--show", "撮影日の件"], None);
+    own.ok("example add", &[&k, "--show", "撮った日を直す"], None);
+    assert_eq!(marks(), json!([]));
+    let done = codex.ok("example add", &[&k, "--show", "撮った日の件"], None);
+    assert_eq!(
+        (&done["warnings"], marks()),
+        (&json!([]), json!(["example"]))
+    );
+    let args = [&k, "--kind", "example", "--reason", "確かめた"];
+    codex.ok("mark clear", &args, None);
+    // 書き手でない人が採用しても、書き手に見えないもののことは、印から分からない
+    let more = json!({"target": k, "show": ["撮った日を読む"]});
+    let made = propose(&codex, "link", "", more);
+    let args = [&[&*made, "--expect", "1"][..], &PERSON].concat();
+    place.with(&[]).ok("proposal accept", &args, None);
+    assert_eq!(marks(), json!(["example"]));
+}
+
+/// KBP-11。例を足すだけなら、送れない例が外れていても断らず、送れない例があっても、断る件数は変わらない
+#[test]
+fn kbp_11_the_number_of_hidden_examples_is_not_told() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let codex = agent(&place, OTHER, "ai:codex");
+    let k = adopt(&place, "new", "一", json!({"topics": ["撮影日"]}));
+    let add = |own: &Caller, mark: &str, count: usize| {
+        let texts: Vec<_> = (0..count).map(|n| format!("{mark}{n}")).collect();
+        let args = texts.iter().flat_map(|own| ["--show", own]);
+        let args: Vec<_> = [&*k].into_iter().chain(args).collect();
+        own.call("example add", &args, None)
+    };
+    let done = add(&own, "外れている文", 7);
+    deny_codex(
+        &place,
+        ADMIN,
+        done["data"]["items"][0]["ref"].as_str().unwrap(),
+    );
+    assert_eq!(add(&codex, "撮影日の", 20)["ok"], true);
+    let error = &add(&codex, "撮影日その", 1)["error"];
+    assert_eq!(error["code"], "invalid_input", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("件数が多すぎる")
+    );
+    assert_eq!(shown(&codex, &k).len(), 20);
+}
+
+/// KBP-11。送れない版を指す関係との重なりは、断る理由にしない
+#[test]
+fn kbp_11_a_relation_to_a_hidden_version_is_not_told() {
+    let place = place();
+    let codex = agent(&place, OTHER, "ai:codex");
+    let [k, old] = ["一", "二"].map(|own| adopt(&place, "new", own, json!({})));
+    let tie = |to: &str| json!({"target": k, "relations": [{"kind": "前提", "ref": to}]});
+    adopt(&place, "link", "", tie(&old));
+    let new = adopt(&place, "revise", "三", json!({"target": old}));
+    let check = || {
+        let input = plan("link", "", tie(&new)).to_string();
+        let done = codex.ok("proposal check", &[], Some(&input));
+        done["data"]["checks"][0]["ok"].clone()
+    };
+    assert_eq!(check(), false);
+    deny_codex(&place, ADMIN, &old);
+    world::loosen(&place, &new);
+    assert_eq!(check(), true);
+}

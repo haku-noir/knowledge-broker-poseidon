@@ -202,6 +202,8 @@ pub struct Target {
     pub basis: BTreeSet<String>,
     /// 照合例。書くときと見せるときは、読む相手に送れるものだけ。採用を決めるときは、だれでも同じになるように、全部
     pub examples: Vec<Example>,
+    /// `examples` のうち、操作する人に送れないもの。上限には数えない。数えると、断り方から件数が分かる（KBP-11）
+    pub unseen: Vec<Ulid>,
 }
 
 /// 直すか取り下げる変更案の、今の状態
@@ -745,9 +747,13 @@ impl Proposal {
                 }
                 texts.push(own);
             }
-            let count = held.iter().filter(|own| own.side == side).count() + all.len();
+            let held = held.iter().filter(|own| own.side == side);
+            let unseen = now.map_or(&[][..], |own| &own.unseen);
+            let sent = held.clone().filter(|own| !unseen.contains(&own.id));
+            let sent = sent.count() + all.len();
+            let count = held.count() + all.len();
             let name = Place::Named(side.name());
-            if all.len() <= PARTS && count > PARTS {
+            if all.len() <= PARTS && sent > PARTS {
                 bad(name, Reason::TooManyItems);
             }
             if method && count == 0 && cut.contains(&side) {

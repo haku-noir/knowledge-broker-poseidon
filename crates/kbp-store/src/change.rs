@@ -291,6 +291,8 @@ pub(crate) struct Work<'a> {
     proven: BTreeSet<Ulid>,
     /// 新しく印の付いた知識
     pub(crate) marked: Vec<Ulid>,
+    /// 同義語が新しく不可になって、その語で出なくなる知識と、同義語を足した変更案の版
+    pub(crate) muted: Vec<(Ulid, Obj)>,
 }
 
 impl<'a> Work<'a> {
@@ -304,6 +306,7 @@ impl<'a> Work<'a> {
             values: Values::new(tx, op.to_string(), millis(at)?),
             proven: BTreeSet::new(),
             marked: Vec::new(),
+            muted: Vec::new(),
         })
     }
 
@@ -554,9 +557,21 @@ impl<'a> Work<'a> {
                 }
             }
         }
+        self.muted = crate::matching::muted(tx, &self.values)?;
+        let before = self.marked.len();
+        for (knowledge, of) in self.muted.clone() {
+            self.put(&Change::Mark {
+                knowledge,
+                kind: Mark::Scope,
+                cause: Some(of),
+                reason: None,
+            })?;
+        }
         for own in &self.marked {
             self.revised.changed(Kind::Knowledge, *own);
         }
+        // 返事には、`muted` として並べる
+        self.marked.truncate(before);
         // 緩んだ知識を見て決める変更案は、狭まる所が増え得るので、見直してもらう
         for own in self.values.loosened() {
             for id in proposal::watching(tx, own.id())? {
@@ -612,13 +627,13 @@ pub(crate) fn apply(
         examples::examine(&mut work, &before, &outcome.changes, &reader)?;
     }
     let asked = work.settle(&outcome.changes, &reply.stricter, who)?;
-    let (values, marked) = (work.values, work.marked);
+    let (values, marked, muted) = (work.values, work.marked, work.muted);
     if request.operation == Operation::Visibility {
         let reader = request.given.named()?.reader;
-        visible::complete(tx, &reader, &values, &marked, asked, &mut reply)?;
+        visible::complete(tx, &reader, &values, (&marked, &muted), asked, &mut reply)?;
     } else {
         // 印だけが付いた知識も、変わったものとして返す。送れるかは、この後の `cite` で見る
-        for own in marked {
+        for own in marked.into_iter().chain(muted.iter().map(|own| own.0)) {
             if !reply.items.iter().any(|item| item.obj.id() == own) {
                 reply.items.push(mark::beside(tx, own)?);
             }

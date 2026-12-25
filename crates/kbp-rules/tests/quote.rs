@@ -201,6 +201,7 @@ fn revision(base: Option<&str>, body: &str, basis: &[&str]) -> (Proposal, Seen) 
             value: Scope::OPEN,
             basis: Default::default(),
             examples: vec![],
+            unseen: vec![],
         });
     }
     (own, seen)

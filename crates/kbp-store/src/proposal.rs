@@ -552,7 +552,13 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     let mut seen = view.look(&saved.own, true)?;
     if let Some(own) = &mut seen.target {
         let id = saved.own.target.ok_or_else(broken)?.id();
-        own.examples = examples::all(view.tx, id)?;
+        let all = examples::all(view.tx, id)?;
+        let sent = |id| own.examples.iter().any(|own| own.id == id);
+        let unseen = all.iter().map(|own| own.id).filter(|own| !sent(*own));
+        own.unseen = unseen.collect();
+        own.examples = all;
+        let whole = knowledge::current(view.tx, id)?.ok_or_else(broken)?;
+        own.now.relations = whole.relations;
     }
     Ok(Adoption {
         now,
@@ -1051,6 +1057,15 @@ impl View<'_> {
                 }
             }
             now.evidence = kept;
+            // 相手の別の版だけを送れることがある。重なりを断ると、送れない版との関係があると分かる（KBP-11）
+            let mut relations = Vec::new();
+            for relation in now.relations {
+                let cut = saved && own.remove.contains(&relation.0);
+                if cut || !matches!(self.pass(relation.2, |_| Ok(()))?, Found::Withheld) {
+                    relations.push(relation);
+                }
+            }
+            now.relations = relations;
             let mut examples = Vec::new();
             for (id, example) in self.examples(target)? {
                 let at = own.forget.iter().position(|own| *own == id);
@@ -1070,6 +1085,7 @@ impl View<'_> {
                 value,
                 basis: basis.iter().flatten().map(ToString::to_string).collect(),
                 examples,
+                unseen: Vec::new(),
             });
         }
         if !own.relations.is_empty() || own.replaced_by.is_some() {

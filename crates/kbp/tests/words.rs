@@ -458,3 +458,51 @@ fn an_unseen_overlap_is_allowed() {
     let error = accept(&claude, &with.1[1])["error"].clone();
     assert_eq!(error["code"], "conflict", "{error}");
 }
+
+/// 印の種類
+fn marks(place: &Place, known: &str) -> Value {
+    let args = [&[known][..], &PERSON].concat();
+    let own = place.with(&[]).ok("show", &args, None);
+    own["data"]["items"][0]["detail"]["marks"].clone()
+}
+
+fn refs(done: &Value) -> Vec<String> {
+    let all = done["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| own["ref"].as_str().unwrap().into()).collect()
+}
+
+/// 同義語を足した変更案だけが不可になると、その語では出なくなる。影響が「大」で、同じ相手にまだ送れる知識に、見直しの印を付け、返事に並べる
+#[test]
+fn hiding_a_synonym_marks_what_it_brought() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let codex = agent(&place, OTHER, "ai:codex");
+    let [high, closed] = [known(&place, "撮影日"), known(&place, "撮影日")];
+    deny_codex(&place, ADMIN, &closed);
+    let args = [&["--accept"][..], &PERSON].concat();
+    let normal = plan("new", "通常", json!({"topics": ["撮影日"]}));
+    place
+        .with(&[])
+        .ok("proposal add", &args, Some(&normal.to_string()));
+    let entry = own.ok("capture", &[], Some(r#"{"body": "元の文"}"#));
+    let entry = refs(&entry).remove(0);
+    let more = json!([{"topic": "撮影日", "add": ["撮った日"]}]);
+    let words = propose(&own, "words", "", json!({"words": more, "basis": [entry]}));
+    accepted(&codex, &words);
+    assert!(is_picked(&codex, "撮った日を直す"));
+
+    let done = own.ok("visibility", &[&words, "--ai", "allow,codex=deny"], None);
+    // 影響が「大」でない知識と、もう送れない知識は、並べない
+    assert_eq!(refs(&done), [&*words, &*high]);
+    assert!(!is_picked(&codex, "撮った日を直す"));
+    assert_eq!(marks(&place, &high), json!(["scope"]));
+    // 元から伝わったときも同じ。送れない変更案のためなら、つながりを示さずに、件数にする
+    let clear = [&high, "--kind", "scope", "--reason", "確かめた"];
+    codex.ok("mark clear", &clear, None);
+    let done = codex.ok("visibility", &[&entry, "--ai", "allow,agy=deny"], None);
+    assert_eq!(
+        (refs(&done), &done["more"]["withheld"]),
+        (vec![entry], &json!(3))
+    );
+    assert_eq!(marks(&place, &high), json!(["scope"]));
+}

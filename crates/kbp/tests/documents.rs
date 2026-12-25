@@ -832,3 +832,25 @@ fn kbp_10_a_registration_changed_while_writing_is_not_missed() {
         assert_eq!(closed, if own == rules() { 2 } else { 0 });
     }
 }
+
+/// 取り込み元の登録を厳しくして、同義語が送れなくなったときも、その語で出なくなる知識に印を付け、返事に並べる
+#[test]
+fn a_stricter_registration_marks_what_a_synonym_brought() {
+    let place = place();
+    register(&place, open_rules());
+    let to = format!("git:a@{}:{CLOSED}", head(&place));
+    let args = ["--accept"];
+    let more = json!({"topics": ["撮影日"], "impact": "大"});
+    let done = person(&place, "proposal add", &args, &plan("new", "一", more));
+    let known = &done["data"]["items"][1]["ref"];
+    let words = json!([{"topic": "撮影日", "add": ["撮った日"]}]);
+    let words = plan("words", "", json!({"words": words, "basis": [to]}));
+    person(&place, "proposal add", &args, &words);
+    let done = edit(&place, json!({"rules": rules()}));
+    assert_eq!(done["data"]["items"][1]["ref"], *known);
+    let shown = person(&place, "show", &[known.as_str().unwrap()], &Value::Null);
+    assert_eq!(
+        shown["data"]["items"][0]["detail"]["marks"],
+        json!(["scope"])
+    );
+}

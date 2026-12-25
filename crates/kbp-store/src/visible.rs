@@ -69,7 +69,8 @@ pub(crate) fn pointed(
 /// 指した対象の後に、値の変わったものを、参照の文字の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
 /// 対象として並べる。版を省いて指したものの、ほかの版は、指した1件に含める。
 ///
-/// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。
+/// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。同義語を送れなくなって出なくなる知識
+/// `muted` は、同義語を足した変更案の版が、変わる前に送れたときだけ並べる。送れないものとのつながりを示さないため。
 ///
 /// 終わりに、作ったか、直したか、取り下げた「元に戻す」変更案 `asked` を、対象の知識と一緒に渡されたとおりに並べる。伝わって値が
 /// 変わっただけのものとしては、並べない。送れるかは、その知識で見る。
@@ -79,7 +80,7 @@ pub(crate) fn complete(
     conn: &Connection,
     reader: &Reader,
     values: &Values,
-    marked: &[Ulid],
+    (marked, muted): (&[Ulid], &[(Ulid, Obj)]),
     asked: Vec<(Item, Obj)>,
     reply: &mut Reply,
 ) -> Result<(), StoreError> {
@@ -117,6 +118,13 @@ pub(crate) fn complete(
             if !whole(&heads, own) && !whole(&more, own) {
                 *holders.entry(own).or_default() |= known;
             }
+        }
+    }
+    for (known, of) in muted {
+        let own = mark::object(conn, *known)?;
+        if !whole(&heads, own) && !whole(&more, own) {
+            let was = values.before(*of);
+            *holders.entry(own).or_default() |= was.is_some_and(|was| was.ai.readable_by(reader));
         }
     }
     more.extend(holders.keys());

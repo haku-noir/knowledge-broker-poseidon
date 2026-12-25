@@ -424,6 +424,7 @@ pub(crate) fn held(conn: &Connection, obj: Obj) -> Result<Held, StoreError> {
             value: scopes::value(conn, obj)?.ok_or_else(broken)?,
             basis,
             examples: examples::all(conn, obj.id())?,
+            unseen: Vec::new(),
         },
         opposed: opposed(conn, obj.id())?,
         slip: exists(&slip, &[&id, &obj.part()])?,
