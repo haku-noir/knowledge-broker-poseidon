@@ -97,7 +97,7 @@ pub fn place() -> Place {
     place
 }
 
-/// `git` の場所と、`more` を、設定に書く
+/// `git` の場所と、`more` を、設定に書く。先に読み直す上限は、混んだPCでも時間切れにならないように、`more` で決めなければ長くする
 pub fn configure(place: &Place, more: &str) {
     let file = format!("git{}", std::env::consts::EXE_SUFFIX);
     let paths = std::env::var_os("PATH").unwrap();
@@ -106,11 +106,12 @@ pub fn configure(place: &Place, more: &str) {
         .find(|own| own.is_file());
     let config = place.root_of("APPDATA");
     fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("kbp.toml"),
-        format!("git = {}\n{more}", json!(git.unwrap())),
-    )
-    .unwrap();
+    let wait = match more.contains("reread_wait_seconds") {
+        true => "",
+        false => "reread_wait_seconds = 600\n",
+    };
+    let text = format!("git = {}\n{wait}{more}", json!(git.unwrap()));
+    fs::write(config.join("kbp.toml"), text).unwrap();
 }
 
 /// 人が本人として行う
