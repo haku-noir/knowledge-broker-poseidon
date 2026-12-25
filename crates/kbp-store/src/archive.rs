@@ -276,7 +276,7 @@ fn folder_or_none(path: &Path) -> bool {
     }
 }
 
-/// 書き終えて記憶装置に届けてから、決まった名前に変える
+/// 書き終えて記憶装置に届けてから、決まった名前に変える。名前の変化は、後で [`sync_names`] が届ける
 fn put(root: &Root, to: &str, raw: &[u8]) -> io::Result<()> {
     let staged = root.staging.join("writing");
     let mut file = File::create(&staged)?;
@@ -288,9 +288,16 @@ fn put(root: &Root, to: &str, raw: &[u8]) -> io::Result<()> {
     let to = root.path.join(to);
     let parent = to.parent().unwrap_or(&root.path);
     fs::create_dir_all(parent)?;
-    fs::rename(&staged, &to)?;
-    sync_folder(parent)?;
-    // 作ったフォルダの名前も届ける
+    fs::rename(&staged, &to)
+}
+
+/// 置いた名前と、作ったフォルダの名前を、記憶装置に届ける。1件ごとには行わず、全部を置いた後に一度だけ行う。
+/// 前に止まって、置いただけになっている名前も届くように、何も置かなかったときも行う
+fn sync_names(root: &Root) -> io::Result<()> {
+    let folders = FOLDERS.iter().map(|own| root.path.join(own.0));
+    for own in folders.filter(|own| own.is_dir()) {
+        sync_folder(&own)?;
+    }
     sync_folder(&root.path)?;
     root.path.parent().map_or(Ok(()), sync_folder)
 }
@@ -389,6 +396,7 @@ impl Store {
             list_files(root, &added.all)?;
             #[cfg(test)]
             crate::stop::at("archive:listed");
+            sync_names(root)?;
             // 残っても、次に入れるときに消す
             let _ = fs::remove_dir(&root.staging);
         }
