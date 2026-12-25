@@ -29,6 +29,7 @@ pub fn given(mark: &str, value: &Scope) -> Given {
                 sha256: "0a".repeat(32),
                 bytes: 7,
             }],
+            archive: None,
         },
         ai: Some(value.ai.clone()),
         external: Some(value.external),

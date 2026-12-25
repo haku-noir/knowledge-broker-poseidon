@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod actors;
+pub mod archive;
 pub mod backup;
 pub mod change;
 pub mod collection;

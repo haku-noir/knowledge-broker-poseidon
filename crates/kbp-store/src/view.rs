@@ -472,8 +472,17 @@ impl View<'_> {
         after: Option<Ulid>,
         limit: usize,
     ) -> Result<Option<Page<Listed>>, StoreError> {
-        let sql = "SELECT 'kbp:source/' || id || '@' || max(version), class
-                   FROM source_versions GROUP BY id ORDER BY id DESC";
+        // 写しは数が多いので、種類を選んだときだけ並べ、送れない件数にも数えない
+        let sql = match class {
+            Some(Class::Archive) => {
+                "SELECT 'kbp:source/' || id || '@' || max(version), class
+                 FROM source_versions GROUP BY id ORDER BY id DESC"
+            }
+            _ => {
+                "SELECT 'kbp:source/' || id || '@' || max(version), class
+                 FROM source_versions WHERE class <> 'archive' GROUP BY id ORDER BY id DESC"
+            }
+        };
         let asked = |row: &Row| {
             let own: String = row.get(1)?;
             Ok(class.is_none_or(|class| class.name() == own))

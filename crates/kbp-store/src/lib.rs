@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod after;
+mod archive;
 mod asked;
 mod backup;
 mod change;
@@ -46,6 +47,7 @@ mod stop;
 mod tests;
 
 pub use after::Note;
+pub use archive::{CopyError, Differ, ORIGINAL, SECOND, Verified, read_copies};
 pub use backup::{BackedUp, Backup, Problem};
 pub use change::{ChangeError, Done, Reply, Warning};
 pub use changes::{Changes, Position, Recorded};

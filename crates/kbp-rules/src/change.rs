@@ -32,6 +32,7 @@ names! {
         EntryDrop = "entry drop",
         SourceAdd = "source add",
         SourceVersion = "source version",
+        ArchiveAdd = "archive add",
         ProposalAdd = "proposal add",
         ProposalRevise = "proposal revise",
         ProposalWithdraw = "proposal withdraw",

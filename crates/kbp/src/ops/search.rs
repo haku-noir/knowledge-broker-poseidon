@@ -37,15 +37,16 @@ const TITLE: usize = 120;
 enum Wanted {
     Document(Class),
     Source(material::Class),
-    /// 廃止した製品の記録の写し。まだ入れられない
+    /// 廃止した製品の記録の写し。まだ探せない
     Archive,
 }
 
 impl Wanted {
     fn read(name: &str) -> Option<Self> {
-        let own = Class::from_name(name).map(Self::Document);
-        let own = own.or_else(|| material::Class::from_name(name).map(Self::Source));
-        own.or_else(|| (name == "archive").then_some(Self::Archive))
+        // 台帳の種類にも `archive` があるが、探すときは「過去の記録」の欄
+        let past = (name == "archive").then_some(Self::Archive);
+        let own = past.or_else(|| Class::from_name(name).map(Self::Document));
+        own.or_else(|| material::Class::from_name(name).map(Self::Source))
     }
 }
 

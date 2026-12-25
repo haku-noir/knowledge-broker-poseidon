@@ -56,6 +56,7 @@ fn given() -> Given {
                 sha256: "0".repeat(64),
                 bytes: 1,
             }],
+            archive: None,
         },
         ai: None,
         external: None,
@@ -326,6 +327,7 @@ fn kbp_7_only_a_person_can_revise_to_a_looser_value() {
         };
         let run = |caller, version, now: Option<u64>| {
             let now = now.map(|version| Current {
+                archive: false,
                 version,
                 value: last.clone(),
                 next: 9,

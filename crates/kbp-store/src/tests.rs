@@ -22,6 +22,7 @@ use crate::{
 use crate::{claim_data_root, data_root};
 
 mod after;
+mod archive;
 mod backup;
 mod change;
 mod collection;
@@ -198,6 +199,7 @@ fn child_process() {
         }
         "index" => index::child(&patient(root)),
         "link" => change::child(&patient(root), "link"),
+        "archive" => drop(archive::put(&patient(root), change::id(change::OP))),
         "close" => println!("result={}", documents::close(&patient(root)).is_ok()),
         "collection" => drop(collection::register(
             &patient(root),

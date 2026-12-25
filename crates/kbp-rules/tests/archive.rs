@@ -1,0 +1,226 @@
+//! 写しの形の読み方と調べ方。読み方は、参照用の `archive/archive_format.py` と同じにする（KBP-26）。
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use kbp_rules::archive::{Listed, check, check_manifest, read, safe_path};
+use serde_json::{Value, json};
+
+/// 決まった順の乱数
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, most: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % most as u64).unwrap()
+    }
+
+    fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
+        all[self.roll(all.len())]
+    }
+
+    fn joined(&mut self, all: &[&str], most: usize, by: &str) -> String {
+        let count = self.roll(most);
+        let picked: Vec<_> = (0..count).map(|_| self.pick(all)).collect();
+        picked.join(by)
+    }
+}
+
+/// 紛らわしい行。印、印に似た行、囲み、見出し、空の行、改行の違い
+const LINES: [&str; 22] = [
+    "",
+    "",
+    "本文の行",
+    "---",
+    "```",
+    "# 見出し",
+    "<!-- ad seq=1 from=user at=x -->",
+    "<!-- wp id=g-0 kind=goal state=closed at=x -->",
+    "\\<!-- ad seq=2 from=user at=x -->",
+    "\\\\<!-- wp id=g-1 -->",
+    "<!-- ad -->",
+    "<!-- ad seq=1 --> 後ろ",
+    "<!-- ad seq=1  from=user -->",
+    "<!-- ad Seq=1 -->",
+    "<!-- ad seq=a=b -->",
+    "<!-- ad seq=%E3%81%82%zz%E3 -->",
+    "<!-- ad seq=1\u{1c}2 -->",
+    "<!-- ad seq=　 -->",
+    "CR\r",
+    "\r\nCRLF\r\n",
+    "title: 続き",
+    "\t",
+];
+const HEADS: [&str; 10] = [
+    "archive: ad-thread",
+    "old: \"ad:thread/a\"",
+    "title: \"題\\n二行 \\u3042\"",
+    "title: \"閉じていない",
+    "title: \"後ろ\" x",
+    "値のない行",
+    "a: b: c",
+    "<!-- ad seq=9 -->",
+    "",
+    "title: 同じ鍵",
+];
+
+fn written(dice: &mut Dice) -> Value {
+    let title = dice.pick(&["題", "題: 続き", "\"引用\"", "#1", " 前の空白", "[x]"]);
+    let head = json!({"archive": "ad-thread", "old": "ad:thread/0a1b", "title": title});
+    let records: Vec<_> = (0..dice.roll(5))
+        .map(|at| {
+            let peer = dice.pick(&["ad:thread/x", "空白 と=と%", "日本", "a\nb"]);
+            let fields = json!({"seq": at, "from": "user", "at": "t", "peer": peer});
+            json!([fields, dice.joined(&LINES, 6, "\n")])
+        })
+        .collect();
+    json!({"head": head, "records": records})
+}
+
+/// 書く部品を通さない、行の寄せ集め
+fn raw(dice: &mut Dice) -> Value {
+    let head = dice.joined(&HEADS, 4, "\n");
+    let body = dice.joined(&LINES, 12, "\n");
+    let open = dice.pick(&["---\n", "---\n", "---\n", "--\n", ""]);
+    let close = dice.pick(&["\n---\n", "\n---\n", "\n---\n", "\n"]);
+    let end = dice.pick(&["", "\n", "\n\n", "\n\nx"]);
+    json!({"text": format!("{open}{head}{close}{body}{end}")})
+}
+
+fn unquote(own: &str) -> Option<String> {
+    serde_json::from_str(own).ok()
+}
+
+fn ours(text: &str) -> (Value, Value) {
+    let Ok(own) = read(text, &unquote) else {
+        return (Value::Null, Value::Null);
+    };
+    let records = own.records.iter().map(|own| {
+        let mut fields = serde_json::to_value(&own.fields).unwrap();
+        fields["product"] = own.product.into();
+        json!([fields, own.body(), own.start, own.end])
+    });
+    (json!(own.head), records.collect::<Vec<_>>().into())
+}
+
+/// `tools/check.py` からは、それを動かしているPythonを使う
+#[test]
+fn kbp_26_copies_are_read_as_the_reference_reads_them() {
+    let mut dice = Dice(7);
+    let asked: String = (0..3000)
+        .map(|at| match at % 2 {
+            0 => format!("{}\n", written(&mut dice)),
+            _ => format!("{}\n", raw(&mut dice)),
+        })
+        .collect();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let python = std::env::var_os("PYTHON");
+    let python = python.unwrap_or(if cfg!(windows) { "python" } else { "python3" }.into());
+    let mut child = Command::new(python)
+        .args(["-I", "-B"])
+        .arg(here.join("tests/archive.py"))
+        .arg(here.join("../../archive"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Python が要る");
+    let mut to = child.stdin.take().unwrap();
+    let sent = std::thread::spawn(move || to.write_all(asked.as_bytes()));
+    let out = child.wait_with_output().unwrap();
+    sent.join().unwrap().unwrap();
+    let (mut readable, mut records) = (0, 0);
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.lines().count(), 3000);
+    for line in out.lines() {
+        let theirs: Value = serde_json::from_str(line).unwrap();
+        let text = theirs["text"].as_str().unwrap();
+        let (head, found) = ours(text);
+        assert_eq!(head, theirs["head"], "{text:?}");
+        assert_eq!(found, theirs["records"], "{text:?}");
+        readable += usize::from(!head.is_null());
+        records += found.as_array().map_or(0, Vec::len);
+    }
+    // 読めないものばかりでは、確かめたことにならない
+    assert!(readable > 1800 && records > 3000, "{readable} {records}");
+}
+
+fn listed(file: &str, old: &str, records: u64, text: &str) -> Listed {
+    Listed {
+        file: file.into(),
+        archive: file.split('/').next().unwrap().into(),
+        old: old.into(),
+        records,
+        bytes: text.len() as u64,
+        sha256: "s".into(),
+    }
+}
+
+#[test]
+fn only_names_inside_the_copy_folder_are_taken() {
+    let good = ["ad-thread/0a1b.md", "wp-goal/g-01_2.md"];
+    assert!(good.iter().all(|own| safe_path(own)));
+    let bad = [
+        "../ad-thread/a.md",
+        "ad-thread/../a.md",
+        "ad-thread/..md",
+        "/ad-thread/a.md",
+        "C:/ad-thread/a.md",
+        "ad-thread\\a.md",
+        "ad-thread/a/b.md",
+        "other/a.md",
+        "ad-thread/a.txt",
+        "ad-thread/.md",
+        "ad-thread/a .md",
+        "ad-thread/NUL.md",
+        "ad-thread/com1.md",
+    ];
+    assert_eq!(bad.iter().find(|own| safe_path(own)), None);
+    // 大文字と小文字だけが違う名前は、同じファイルになる
+    let all = [
+        listed(good[0], "一", 0, ""),
+        listed("ad-thread/0A1B.md", "二", 0, ""),
+    ];
+    assert_eq!(check_manifest(&all).len(), 1);
+}
+
+/// 囲みと印の間の文、終わりの改行の後の文は、どの記録にも入らないので、断る。要点は、なければ題
+#[test]
+fn nothing_outside_the_records_is_taken() {
+    let head = "---\narchive: ad-thread\nold: \"ad:thread/a\"\ntitle: 題\n---\n";
+    let record = "<!-- ad seq=1 from=user at=2030-04-01T09:00:00.000Z -->\n\n\n";
+    let checked = |text: &str, records| {
+        let own = listed("ad-thread/a.md", "ad:thread/a", records, text);
+        check(&own, text.as_bytes(), "s", &unquote, false).map(|own| own.summary)
+    };
+    assert_eq!(checked(&format!("{head}{record}"), 1), Ok("題".into()));
+    assert_eq!(checked(head, 0), Ok("題".into()));
+    for text in [
+        format!("{head}外の文\n{record}"),
+        format!("{head}{record}外の文"),
+        format!("{head}外の文\n"),
+    ] {
+        let records = u64::from(text.contains("<!--"));
+        assert!(checked(&text, records).is_err(), "{text}");
+    }
+}
+
+/// 記録が1万件で、16MBに近く、鍵の始まりに似た字の並ぶ長い行があるファイル。照合値の計算は、呼ぶ側のもの
+#[test]
+fn ten_thousand_records_near_the_limit_are_checked_in_time() {
+    let mut text = String::from("---\narchive: ad-thread\nold: \"ad:thread/a\"\ntitle: 題\n---\n");
+    let line = "架空の本文の行。".repeat(20);
+    let mark = |at| format!("<!-- ad seq={at} from=user at=2030-04-01T09:00:00.000Z -->\n");
+    for at in 0..10_000 {
+        text += &format!("{}{line}\n{line}\n\n", mark(at));
+    }
+    text += &mark(10_000);
+    // 前に英字があるので鍵ではないが、始まりは何度も現れる
+    text += &"ask-ant-".repeat((16_000_000 - text.len()) / 8);
+    text += "\n\n";
+    let own = listed("ad-thread/a.md", "ad:thread/a", 10_001, &text);
+    let found = check(&own, text.as_bytes(), "s", &unquote, false);
+    assert_eq!(found.map(|own| own.listed.records), Ok(10_001));
+}

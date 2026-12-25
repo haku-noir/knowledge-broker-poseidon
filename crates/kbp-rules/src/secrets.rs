@@ -78,7 +78,9 @@ pub(crate) fn has_key(line: &str) -> bool {
     let run = |rest: &str, fits: fn(u8) -> bool| rest.bytes().take_while(|b| fits(*b)).count();
     KEYS.iter().any(|(heads, fits, least, more)| {
         let mut found = heads.iter().flat_map(|head| after(head));
-        found.any(|(before, rest)| run(rest, *fits) >= *least && more(before, &rest[..*least]))
+        // 数えるのは `least` まで。形の始まりが何度も並ぶ長い行で、時間が長さの2乗にならないようにする
+        let long = |rest: &str| rest.bytes().take(*least).filter(|b| fits(*b)).count() == *least;
+        found.any(|(before, rest)| long(rest) && more(before, &rest[..*least]))
     }) || after(BLOCK.0).any(|(_, rest)| {
         let named = &rest[..run(rest, |b| b.is_ascii_uppercase() || b == b' ')];
         named.contains(BLOCK.1) && rest[named.len()..].starts_with("-----")
@@ -93,8 +95,8 @@ fn found(place: Place) -> Reject {
 }
 
 /// そのままか、パーセント符号を解いた形に、鍵の形の文字列があるか
-fn hides_key(line: &str) -> bool {
-    has_key(line) || has_key(&String::from_utf8_lossy(&decoded(line)))
+pub(crate) fn hides_key(line: &str) -> bool {
+    has_key(line) || line.contains('%') && has_key(&String::from_utf8_lossy(&decoded(line)))
 }
 
 /// 文章の中に、鍵の形の文字列がないか
