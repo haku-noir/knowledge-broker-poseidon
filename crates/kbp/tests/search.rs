@@ -10,7 +10,7 @@ use common::example::{ai_file, example, replaced, same, same_with_file, write_ai
 use common::repos::{Change, commit, configure, file, index, new, with};
 use common::world::{self, ADMIN, AGENT, OTHER};
 use common::{Caller, Place};
-use kbp_rules::knowledge::{Draft, Sort, Support, Work};
+use kbp_rules::knowledge::{Draft, Impact, Sort, Support, Work};
 use kbp_rules::visibility::{Ai, Permit, Provider};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -77,6 +77,12 @@ fn known(place: &Place, title: &str, body: &str, topics: &[&str], ai: Ai) -> Str
     world::knows(place, None, &world::write(&own, ai, &[]))
 }
 
+/// 例の道具
+fn tool() -> Value {
+    json!({"class": "tool", "title": "datepeek", "summary": "写真の中の日付の記録を一覧にする", "place": "datepeek <写真>",
+           "terms": "MIT", "caution": "日本語のフォルダ名では、引用符で囲む", "version_check": "datepeek --version"})
+}
+
 /// 例の世界（`contracts/kbp-io/world.py`）のうち、KBPだけで作れるもの。例のIDと、作ったIDの組を返す
 fn example_world(place: &Place) -> Vec<(&'static str, String)> {
     world::joined(place, OTHER);
@@ -85,6 +91,7 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
                    [title, summary, scene, body]: [&str; 4],
                    works: &str,
                    topics: &str,
+                   impact,
                    ai,
                    last: Option<&str>| {
         let own = Draft {
@@ -102,8 +109,7 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
             topics: topics.split_whitespace().map(String::from).collect(),
             applies_when: scene.into(),
             not_when: "ほかの場面".into(),
-            exceptions: works
-                .contains("fix")
+            exceptions: (works == "build fix")
                 .then(|| "例外".into())
                 .into_iter()
                 .collect(),
@@ -114,7 +120,7 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
             } else {
                 Support::Confirmed
             }),
-            impact: Some(kbp_rules::knowledge::Impact::Normal),
+            impact: Some(impact),
             ..Draft::default()
         };
         sleep(Duration::from_millis(2));
@@ -134,6 +140,22 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         k4,
         "build",
         "撮影日",
+        Impact::Normal,
+        Ai::OPEN,
+        None,
+    );
+    let k3 = [
+        "元の写真ファイルを書き換えない",
+        "直した結果は別に持つ。書き換えると、元の写真に戻せない",
+        "写真の向きや日付を直す機能を作るとき",
+        "## やり方\n\n直した結果は、別のファイルか、アプリの記録に持つ。\n",
+    ];
+    put(
+        "01QAP5WDA0RTFV0V8ZCQZMGR7F",
+        k3,
+        "build fix migrate",
+        "写真ファイル",
+        Impact::High,
         Ai::OPEN,
         None,
     );
@@ -143,7 +165,15 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         "写真の並べ替えや検索に、撮った日を使うとき",
         "## やり方\n\n写真の中の記録から、撮影日を読む。記録がなければ、日付なしとして残す。\n\n## 理由\n\n更新日が変わるため。\n",
     ];
-    let first = put("", k1, "build fix", "撮影日", Ai::OPEN, None);
+    let first = put(
+        "",
+        k1,
+        "build fix",
+        "撮影日",
+        Impact::Normal,
+        Ai::OPEN,
+        None,
+    );
     world::supersede(place, &first, &k4);
     let k2 = [
         "撮影日のない写真が、一定の割合で混ざる",
@@ -156,6 +186,7 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         k2,
         "",
         "撮影日",
+        Impact::Normal,
         Ai::OPEN,
         None,
     );
@@ -170,6 +201,7 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         k5,
         "test measure",
         "預かった写真 撮影日",
+        Impact::Normal,
         no(&["codex"]),
         None,
     );
@@ -184,19 +216,63 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         k6,
         "release",
         "写真ファイル",
+        Impact::High,
         Ai::new(Permit::Deny, []),
         None,
     );
+    let k7 = [
+        "取り込みは、1枚ずつ保存する",
+        "途中で止まっても、読み終わった写真が残る",
+        "多くの写真を取り込むとき",
+        "## やり方\n\n1枚ごとに保存し、止まった所から続ける。\n",
+    ];
+    // 例は、第3版
+    let mut last = None;
+    for id in ["", "", "01QAP63QP0RW8FGP0885WWP7PX"] {
+        let own = put(
+            id,
+            k7,
+            "build improve",
+            "取り込み",
+            Impact::Normal,
+            Ai::OPEN,
+            last.as_deref(),
+        );
+        last = Some(own);
+    }
     // 例は、第2版
     put(
         "01QAP6EQ80VG2FJF7161CT8TCR",
         k1,
         "build fix",
         "撮影日",
+        Impact::Normal,
         Ai::OPEN,
         Some(&first),
     );
-    let body = "# 撮影日の扱い\n\n撮影日を読む順と、日付のない写真の出し方を決める。\n\n# 読み取りの順\n\n写真の中の記録を読む。なければ日付なしとする。\n";
+    let paper = json!({
+        "class": "paper", "title": "写真に残る日付の記録のしかた", "place": "<資料の場所>/dates.pdf",
+        "summary": "形式ごとに、日付が残る場所をまとめた架空の論文", "terms": "引用だけ可",
+        "toc": [{"heading": "1 はじめに", "place": "#page=1"}, {"heading": "3 形式ごとの違い", "place": "#page=4"}],
+    });
+    let skill = json!({
+        "class": "skill", "title": "photo-check", "place": "<home>/skills/photo-check", "own": true,
+        "summary": "写真の扱いを変える前に、確かめる手順",
+    });
+    for (id, own) in [
+        ("01QAP3A0K06JSCTAZEK032FHAW", paper),
+        ("01QAP3BV60VACMXJJDJ8XR35HH", tool()),
+        ("01QAP3DNS0XC2DVQC66XSASYRM", skill),
+    ] {
+        let to = person(place, "source add", &[], own.clone())["data"]["items"][0]["ref"].take();
+        let to = to.as_str().unwrap();
+        if own["class"] == "tool" {
+            // 例は、第2版
+            person(place, "source version", &[to], own);
+        }
+        made.push((id, to[11..37].to_owned()));
+    }
+    let body = "# 撮影日の扱い\n\n撮影日を読む順と、日付のない写真の出し方を決める。\n\n# 読み取りの順\n\n写真の中の記録を読む。なければ日付なしとする。\n\n# 元の写真\n\n元の写真ファイルには書き込まない。直した結果は別に持つ。\n";
     commit(
         place,
         "写真整理アプリ",
@@ -209,14 +285,16 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
 }
 
 const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";
+/// 例の、廃止した製品の記録の写し
+const ARCHIVED: &str = "01QAP3FGC06M7H1FGQYFKAETK5";
 const COMMIT: &str = "3333cccc4444dddd5555eeee6666ffff7777aaaa";
 
-/// 例から、WMHの文書と、過去の記録を除き、作ったIDとコミットに替えたもの。設計の本文と違う所は、本文のとおりにする
+/// 例から、WMHの文書と、過去の記録を除き、作ったIDとコミットに替えたもの
 fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
     let mut own = example(name);
     let kept = |own: &Value| {
         let text = own["ref"].as_str().unwrap_or_default();
-        !text.starts_with("wmh:") && !text.contains("OLD_DATES")
+        !text.starts_with("wmh:") && !text.contains("OLD_DATES") && !text.contains(ARCHIVED)
     };
     for at in [
         "/stdout/data/documents/items",
@@ -229,22 +307,9 @@ fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
             all.retain(kept);
         }
     }
-    let documents = own
-        .pointer_mut("/stdout/data/documents/items")
-        .and_then(Value::as_array_mut);
-    for own in documents
-        .into_iter()
-        .flatten()
-        .filter(|own| own["class"] == "design")
-    {
-        // 要点は、文書の初めの段落
-        own["summary"] = own["hit"]["excerpt"].clone();
-    }
     let text = own.to_string();
     let mut pairs: Vec<(&str, &str)> = made.iter().map(|(id, to)| (*id, &**to)).collect();
     pairs.push((COMMIT, commit));
-    // 節の外だけに当たれば、初めの節の始めを示す
-    pairs.push(("…す場所を分け", "試す場所を分け"));
     pairs.retain(|own| !own.0.is_empty() && text.contains(own.0));
     replaced(&own, &pairs)
 }
@@ -264,31 +329,12 @@ fn compared(names: &[&str]) {
         all.map(|own| own["hit"]["bytes"].clone()).collect()
     };
     for name in names {
-        let mut wanted = ours(&format!("search.{name}"), &made, &commit);
-        match *name {
-            // 例には、対象の語が「撮影日」の、制限のある知識がない
-            "partial" => {
-                let all = ours("search.ok", &made, &commit)["stdout"]["data"]["restricted"].take();
-                wanted["stdout"]["data"]["restricted"] = all;
-            }
-            // 例の語は、分けると「写真」が残るので、一部だけを含むものが見つかる
-            "codex" => wanted = replaced(&wanted, &[("預かった写真", "預かった")]),
-            _ => {}
-        }
+        let wanted = ours(&format!("search.{name}"), &made, &commit);
         let got = same_with_file(&place.with(&[]), &wanted);
         let (got, wanted) = (&got["data"], &wanted["stdout"]["data"]);
-        assert_eq!(
-            sizes(got, "knowledge"),
-            sizes(wanted, "knowledge"),
-            "{name}"
-        );
-        // 例の大きさは、文書だけ、終わりの改行も数えている
-        let documents = sizes(got, "documents").len();
-        assert_eq!(
-            sizes(got, "documents"),
-            vec![json!(75); documents],
-            "{name}"
-        );
+        for column in ["knowledge", "documents"] {
+            assert_eq!(sizes(got, column), sizes(wanted, column), "{name}");
+        }
     }
 }
 
@@ -302,7 +348,6 @@ fn finding_little_matches_the_examples() {
     compared(&["codex", "partial", "none"]);
 }
 
-/// `search.internal` は、索引を読めなくても、原本だけで答える決まりなので、起こせない
 #[test]
 fn failures_match_the_examples() {
     let (place, made, commit) = examples();
@@ -328,28 +373,36 @@ fn failures_match_the_examples() {
         *wanted["ai_file"]["after"].as_array().unwrap()
     );
 
-    // 語を見出しに持つ節がある。例は、初めの節を指す
     let folder = place.dir.join("写真整理アプリ");
     fs::rename(&folder, place.dir.join("移した")).unwrap();
     age(&place, 3600);
-    let mut wanted = ours("search.stale");
-    let sec = |own: &str| kbp_rules::refs::encoded(own);
-    let hit = &mut wanted["stdout"]["data"]["documents"]["items"][0]["hit"];
-    let to = hit["ref"].as_str().unwrap();
-    let to = to.replace(&sec("撮影日の扱い"), &sec("読み取りの順"));
-    *hit = json!({"ref": to, "heading": "読み取りの順", "bytes": 0,
-                  "excerpt": "写真の中の記録を読む。なければ日付なしとする。"});
-    same_with_file(&own, &wanted);
+    same_with_file(&own, &ours("search.stale"));
+    fs::write(index(&place), "壊れた索引").unwrap();
+    same_with_file(&own, &ours("search.index-unavailable"));
+}
+
+/// どのパスも送れない取り込み元は、あることも示さない
+#[test]
+fn a_hidden_collection_matches_the_example() {
+    let place = place("");
+    world::joined(&place, OTHER);
+    let example = example("search.collection-hidden");
+    let absent = same_with_file(&place.with(&[]), &example);
+    common::repos::repository(&place, "預かりもの");
+    let ai = json!({"ai": {"all": "allow", "except": {"codex": "deny"}}});
+    register(&place, "預かりもの", ai);
+    let hidden = same_with_file(&place.with(&[]), &example);
+    for own in [absent, hidden] {
+        assert_eq!(own["error"], example["stdout"]["error"]);
+    }
 }
 
 #[test]
 fn a_tool_is_found_by_its_use() {
     let place = place("");
-    let tool = json!({"class": "tool", "title": "datepeek", "summary": "写真の中の日付の記録を一覧にする", "place": "datepeek <写真>",
-                      "terms": "MIT", "caution": "日本語のフォルダ名では、引用符で囲む", "version_check": "datepeek --version"});
-    let source = person(&place, "source add", &[], tool.clone())["data"]["items"][0]["ref"].take();
+    let source = person(&place, "source add", &[], tool())["data"]["items"][0]["ref"].take();
     let source = source.as_str().unwrap();
-    person(&place, "source version", &[source], tool);
+    person(&place, "source version", &[source], tool());
     let example = example("search.tool");
     let wanted = replaced(&example, &[("01QAP3BV60VACMXJJDJ8XR35HH", &source[11..37])]);
     let got = same_with_file(&place.with(&[]), &wanted);
