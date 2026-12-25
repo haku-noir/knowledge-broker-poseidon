@@ -793,8 +793,9 @@ impl View<'_> {
             let shown = self.pass(obj, |_| Ok(()))?;
             let (Some(to), Found::Shown(())) = (to, shown) else {
                 // 箇所で比べると、件数の変わり方から、送れないものが使った見出しを言い当てられる
+                // 版で比べても、どの版のものかを言い当てられる
                 let found = asked.whole().finds(&raw.whole());
-                withheld += usize::from(found.is_some_and(|own| !(same_version && own.1)));
+                withheld += usize::from(found.is_some());
                 continue;
             };
             // 文字を除いた後のもので比べる。元のもので比べると、合い方から見出しを言い当てられる

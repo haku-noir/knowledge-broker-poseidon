@@ -21,7 +21,7 @@ fn to(own: &str) -> Ref {
 
 fn open(body: &str, others: &[&str], partial: bool) -> Original {
     Original::Open(Words {
-        body: body.into(),
+        body: String::from(body).into(),
         others: others.iter().map(|own| (*own).into()).collect(),
         partial,
     })
@@ -416,4 +416,34 @@ fn request() -> kbp_rules::change::Request {
         secret_checked: false,
         dry_run: false,
     }
+}
+
+/// 大きな原本を何百回照らしても、行と見出しは一度しか調べず、本文も写さない
+#[test]
+fn a_large_text_is_looked_through_once() {
+    let body: String = (1..=100_000).map(|n| format!("# 節{n}\n文{n}\n")).collect();
+    let own = open(&body, &[], false);
+    let copy = own.clone();
+    let (Original::Open(own), Original::Open(copy)) = (&own, &copy) else {
+        unreachable!()
+    };
+    assert!(std::ptr::eq(own.body.as_str(), copy.body.as_str()));
+    let own = Original::Open(copy.clone());
+    let look = |n: usize| {
+        for spot in [
+            format!("#line={}", 2 * n),
+            format!("#sec=節{n}"),
+            String::new(),
+        ] {
+            let to = to(&format!("{ENTRY}{spot}"));
+            assert_eq!(own.matches(&to, &format!("文{n}")), Match::Same);
+        }
+    };
+    let time = |all: std::ops::Range<usize>| {
+        let start = std::time::Instant::now();
+        all.for_each(look);
+        start.elapsed()
+    };
+    let first = time(1..2);
+    assert!(time(2..500) < first * 100);
 }

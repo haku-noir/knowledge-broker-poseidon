@@ -68,21 +68,40 @@ fn numbered(count: usize, hash: Sha256) -> String {
     format!("{count}:{}", hash.collect::<String>())
 }
 
-/// [`even`] と同じ答えを、長い文でも速く返す。前後の文字とつながらない所で分け、そろえても変わらない続きは、そのまま写す
-pub(crate) fn evened(text: &str) -> String {
+/// [`even`] と同じ答えを、長い文でも速く返す。そろえるのは、変わり得る文字の続きと、それと合わさり得る前の1文字だけにし、ほかは
+/// そのまま写す
+pub fn evened(text: &str) -> String {
     const MARKS: [char; 5] = ['\n', '、', '。', '「', '」'];
-    let stays = |own| {
+    // 前の文字と合わさらず、そろえても、英字の大文字のほかは変わらない
+    let stays = |own: char| {
         let plain = matches!(own, ' '..='~' | 'ぁ'..='ゖ' | 'ァ'..='ー' | '一'..='\u{9fff}');
-        plain && !own.is_ascii_uppercase()
+        plain || MARKS.contains(&own)
     };
     let mut out = String::with_capacity(text.len());
-    for own in text.split_inclusive(MARKS) {
-        let body = own.trim_end_matches(MARKS);
-        match body.chars().all(stays) {
-            true => out += body,
-            false => out += &even(body),
+    // 小文字にした「Σ」の形は、前後の字で変わる
+    let whole = text.contains('Σ');
+    for own in text.split_inclusive(|own| whole && MARKS.contains(&own)) {
+        if own.contains('Σ') {
+            out += &even(own);
+            continue;
         }
-        out += &own[body.len()..];
+        let mut rest = own;
+        while !rest.is_empty() {
+            let end = rest.find(|own| !stays(own)).unwrap_or(rest.len());
+            let near = match end == rest.len() {
+                true => end,
+                false => rest[..end]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |own| own.0),
+            };
+            let from = out.len();
+            out += &rest[..near];
+            out[from..].make_ascii_lowercase();
+            let more = rest[end..].find(stays).map_or(rest.len(), |own| end + own);
+            out += &even(&rest[near..more]);
+            rest = &rest[more..];
+        }
     }
     out
 }

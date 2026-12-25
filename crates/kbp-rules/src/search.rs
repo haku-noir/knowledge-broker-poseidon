@@ -24,6 +24,9 @@ pub const LETTERS: usize = 400;
 const EXCERPT: usize = 60;
 const BEFORE: usize = 12;
 
+/// 当たった所を探すときに、長い行を分ける長さ。文字の数。分けられる文字がなければ、4倍で切る
+const CHUNK: usize = 1024;
+
 /// 空白で区切った語。ないか、上限を超えれば `None`
 pub fn split(text: &str) -> Option<Vec<String>> {
     let all: Vec<String> = text.split_whitespace().map(ToOwned::to_owned).collect();
@@ -171,22 +174,29 @@ impl Query {
         self.is_whole(own) || (self.partial && own != Kinds::default())
     }
 
-    /// 1行の中で、初めに当たった所の、文字の番号
+    /// 1行の中で、初めに当たった所の、文字の番号。長い行は、初めから少しずつ文字をそろえ、当たった所の近くだけを狭める
     fn place(&self, line: &str, even: &dyn Fn(&str) -> String) -> Option<usize> {
-        let whole = even(line);
-        let ends: Vec<usize> = line.char_indices().map(|own| own.0).collect();
-        let ends = [&ends[..], &[line.len()]].concat();
-        let words = self.words.iter().flatten();
-        let words = words.filter(|word| whole.contains(&***word));
-        // そろえると文字の数が変わるので、当たる範囲を、終わりと始めから狭める
-        let places = words.map(|word| {
-            let has = |own: &str| even(own).contains(&**word);
-            let end = ends.partition_point(|end| !has(&line[..*end]));
-            let end = ends.get(end).copied().unwrap_or(line.len());
-            let starts = ends.partition_point(|at| *at <= end && has(&line[*at..end]));
-            starts.saturating_sub(1)
-        });
-        places.min()
+        let words: Vec<&str> = self.words.iter().flatten().map(|own| &**own).collect();
+        let longest = words.iter().map(|own| own.len()).max()?;
+        // `starts` は、分けた所の、そろえた文、元の文、文字での位置
+        let (mut whole, mut starts) = (String::new(), Vec::new());
+        let (mut end, mut letters) = (0, 0);
+        while end < line.len() {
+            let own = chunk(&line[end..]);
+            starts.push((whole.len(), end, letters));
+            // 語は、分けた所をまたぐことがある
+            let from = whole.floor_char_boundary(whole.len().saturating_sub(longest));
+            whole += &even(own);
+            (end, letters) = (end + own.len(), letters + own.chars().count());
+            let near = &whole[from..];
+            let found = words.iter().filter_map(|own| Some((near.find(own)?, *own)));
+            if let Some((at, word)) = found.min() {
+                let last = starts.partition_point(|own| own.0 <= from + at);
+                let (_, start, before) = starts[last.saturating_sub(1)];
+                return Some(before + narrowed(&line[start..end], word, even));
+            }
+        }
+        None
     }
 
     /// 初めに当たった所の前後の、短い文。当たらなければ、文の始め
@@ -202,6 +212,30 @@ impl Query {
         let own = own.trim().replace("\r\n", " ").replace('\n', " ");
         if from > 0 { format!("…{own}") } else { own }
     }
+}
+
+/// 前の文字と合わさらない文字か。この前で分ければ、文字をそろえた結果をつなぐと、分けずにそろえたものと同じになる
+fn is_apart(own: char) -> bool {
+    matches!(own, ' '..='~' | 'À'..='ɏ' | 'Ѐ'..='҂' | 'Ҋ'..='ԯ' | 'ぁ'..='ゖ' | 'ァ'..='ー'
+        | '\u{3400}'..='\u{4dbf}' | '一'..='\u{9fff}' | '가'..='힣')
+}
+
+/// `line` の初めから、一度に文字をそろえる分。後ろは、次の分になる
+fn chunk(line: &str) -> &str {
+    let mut all = line.char_indices().enumerate().skip(CHUNK);
+    let end = all.find(|(n, (_, own))| *n >= 4 * CHUNK || is_apart(*own));
+    &line[..end.map_or(line.len(), |own| own.1.0)]
+}
+
+/// `text` の中で、語 `word` が初めに当たる所の、文字の番号。そろえると文字の数が変わるので、当たる範囲を、終わりと始めから狭める
+fn narrowed(text: &str, word: &str, even: &dyn Fn(&str) -> String) -> usize {
+    let ends: Vec<usize> = text.char_indices().map(|own| own.0).collect();
+    let ends = [&ends[..], &[text.len()]].concat();
+    let has = |own: &str| even(own).contains(word);
+    let end = ends.partition_point(|end| !has(&text[..*end]));
+    let end = ends.get(end).copied().unwrap_or(text.len());
+    let starts = ends.partition_point(|at| *at <= end && has(&text[*at..end]));
+    starts.saturating_sub(1)
 }
 
 /// 一つの対象に当たった語
@@ -273,7 +307,11 @@ pub fn hit(
 ) -> Option<Hit> {
     let count = |own: &Part| query.within(&even(&own.text), Kinds::default()).count();
     let all = parts.iter().enumerate().filter(|own| own.1.is_filled());
-    let (at, own) = all.min_by_key(|own| Reverse(count(own.1)))?;
+    let all: Vec<_> = all.collect();
+    let (at, own) = match all[..] {
+        [own] => own,
+        _ => all.into_iter().min_by_key(|own| Reverse(count(own.1)))?,
+    };
     let heading = own.heading.as_ref().map(|own| &own.1);
     let same = |own: &&Part| own.heading.as_ref().map(|own| &own.1) == heading;
     let alone = parts.iter().filter(same).count() == 1;

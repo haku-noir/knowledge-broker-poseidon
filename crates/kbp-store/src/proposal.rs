@@ -1209,7 +1209,7 @@ impl View<'_> {
                 .into_iter()
                 .partition::<Vec<_>, _>(|own| own.0 == Place::Item(Field::Body));
             Words {
-                body: body.iter().map(|own| own.1).collect(),
+                body: body.iter().map(|own| own.1).collect::<String>().into(),
                 others: others.iter().map(|own| own.1.into()).collect(),
                 partial: false,
             }
@@ -1217,7 +1217,7 @@ impl View<'_> {
         let found = self.pass(obj, |_| {
             Ok(Some(match obj.kind() {
                 Kind::Entry => Words {
-                    body: entry::body(self.tx, *id)?,
+                    body: entry::body(self.tx, *id)?.into(),
                     ..Words::default()
                 },
                 Kind::Knowledge => {

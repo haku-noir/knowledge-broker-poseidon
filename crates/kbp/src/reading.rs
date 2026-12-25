@@ -6,6 +6,7 @@ use kbp_rules::collection::{Class, Collection, Settings};
 use kbp_rules::ids::Time;
 use kbp_rules::in_git::{InGit, Sought};
 use kbp_rules::markdown::Document;
+use kbp_rules::quote::Text;
 use kbp_rules::reading::Body;
 use kbp_rules::refs::{Hex, Ref, encoded};
 use kbp_rules::visibility::{Reader, Scope};
@@ -209,14 +210,15 @@ fn sought(looked: &InGit, to: &Ref, place: Place) -> Result<Paper, Closed> {
             ..own
         });
     };
-    let found = text.as_deref().filter(|_| own.class.is_some());
+    let text = text.as_ref().map(Text::as_str);
+    let found = text.filter(|_| own.class.is_some());
     let found = found.map(Document::parse);
     let (title, summary) = found.map_or((None, String::new()), |own| (own.title, own.summary));
     let file = path.rsplit('/').next().unwrap_or(path);
     Ok(Paper {
         title: title.unwrap_or_else(|| file.into()),
         summary,
-        body: text.clone().map(|own_text| Body::new(&own.name, own_text)),
+        body: text.map(|text| Body::new(&own.name, String::from(text))),
         ..own
     })
 }

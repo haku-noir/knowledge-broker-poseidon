@@ -22,7 +22,7 @@ use crate::lock::Lock;
 use crate::store::{
     Store, configure, connect, read_header, remove_database, set_journal_mode, settled,
 };
-use crate::{StoreError, even};
+use crate::{StoreError, even, evened};
 
 const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
@@ -445,11 +445,10 @@ impl Index {
                 tx.prepare_cached(sql)?.execute((&id, path))?;
             }
             for file in own.files {
-                late = Instant::now() >= own.until;
+                late = !put(tx, &id, file, own.until)?;
                 if late {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
-                put(tx, &id, file)?;
             }
             tx.execute("DELETE FROM skipped WHERE collection = ?1", [&id])?;
             for (path, why) in own.skipped {
@@ -506,8 +505,11 @@ impl Index {
     }
 }
 
-/// 文書を、節に分けて入れる
-fn put(tx: &Transaction, collection: &str, file: &File) -> rusqlite::Result<()> {
+/// 文書を、節に分けて入れる。節の多い文書もあるので、期限は、節ごとに見る。過ぎれば、途中でやめて偽を返す
+fn put(tx: &Transaction, collection: &str, file: &File, until: Instant) -> rusqlite::Result<bool> {
+    if Instant::now() >= until {
+        return Ok(false);
+    }
     let own = Document::parse(&file.text);
     let name = file.path.rsplit('/').next();
     tx.prepare_cached(
@@ -525,6 +527,9 @@ fn put(tx: &Transaction, collection: &str, file: &File) -> rusqlite::Result<()> 
     ])?;
     let document = tx.last_insert_rowid();
     for (n, section) in own.sections.iter().enumerate() {
+        if Instant::now() >= until {
+            return Ok(false);
+        }
         let body = &file.text[section.own.bytes.clone()];
         tx.prepare_cached(
             "INSERT INTO sections(document, n, depth, heading, first, last, body)
@@ -540,9 +545,9 @@ fn put(tx: &Transaction, collection: &str, file: &File) -> rusqlite::Result<()> 
             body,
         ])?;
         tx.prepare_cached("INSERT INTO evened(section, body) VALUES (?1, ?2)")?
-            .execute((tx.last_insert_rowid(), even(body)))?;
+            .execute((tx.last_insert_rowid(), evened(body)))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn states(conn: &Connection) -> rusqlite::Result<BTreeMap<Ulid, Indexed>> {

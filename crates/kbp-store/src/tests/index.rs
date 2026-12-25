@@ -268,7 +268,8 @@ fn a_change_of_the_section_rules_raises_their_version() {
 /// 速くそろえても、答えは同じ
 #[test]
 fn evening_in_parts_gives_the_same_text() {
-    let pool = "aＡ1か\u{3099}\u{309a}ｶﾞ㌔、。「」\n\r Σσ\u{301}é漢々ー";
+    let pool =
+        "aA~Ａ1か\u{3099}\u{309a}ｶﾞ㌔、。「」\n\r Σσ\u{301}é漢々ーハﾟ\u{1100}\u{1161}가\u{11a8}";
     let pool: Vec<char> = pool.chars().collect();
     let mut dice = super::scopes::dice(7);
     for _ in 0..3000 {
@@ -277,4 +278,31 @@ fn evening_in_parts_gives_the_same_text() {
             .collect();
         assert_eq!(crate::search::evened(&text), even(&text), "{text:?}");
     }
+}
+
+/// 節の多い一つの文書でも、期限を過ぎれば、途中でやめて、前の索引を残す
+#[test]
+fn a_deadline_is_kept_within_one_file() {
+    let dir = TempDir::new("deadline");
+    let (root, store) = indexed(&dir, "root");
+    let before = rows(&root);
+    let mut index = store.index().unwrap().unwrap();
+    let file = File {
+        path: "a.md".into(),
+        blob: "二".into(),
+        class: Class::Design,
+        text: "#\n".repeat(200_000),
+    };
+    let own = Renewed {
+        commit: ("二", Time(1_000)),
+        at: Time(2_000),
+        indexing: "印",
+        removed: &[],
+        files: &[file],
+        skipped: &[],
+        until: Instant::now() + Duration::from_millis(50),
+    };
+    assert!(!index.renew(collection(), &own).unwrap());
+    drop(index);
+    assert_eq!(rows(&root), before);
 }

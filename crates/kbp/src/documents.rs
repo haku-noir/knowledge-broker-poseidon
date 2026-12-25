@@ -1,11 +1,12 @@
 //! 挙げられたGitの文書を、変更の鍵を取る前に確かめる（`docs/detail.md` の7章「知識の元と根拠に使う」）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use kbp_rules::collection::Collection;
 use kbp_rules::in_git::{InGit, Sought};
+use kbp_rules::quote::Text;
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Hex, Ref};
 use kbp_rules::visibility::Reader;
@@ -107,6 +108,8 @@ fn read(
         _ => None,
     });
     let mut once = BTreeSet::new();
+    // 同じ中身は、どのコミットのものでも、一つだけ持つ
+    let mut bodies: BTreeMap<String, Option<Text>> = BTreeMap::new();
     for id in ids.filter(|own| once.insert(own.as_str())) {
         let here = commits.iter().enumerate();
         let here = here.filter(|(_, own)| **own == Named::Commit(id.clone()));
@@ -114,26 +117,29 @@ fn read(
         let here: Vec<(usize, String)> = here.collect();
         let paths: BTreeSet<&str> = here.iter().map(|own| &*own.1).collect();
         let entries = git.find(id, &paths.into_iter().collect::<Vec<_>>())?;
-        let mut bodies = vec![None; entries.len()];
-        if texts {
-            let read = git.read(&entries)?.into_iter();
-            bodies = read.map(Result::ok).collect();
+        let mut unread = entries.clone();
+        unread.retain(|own| texts && !bodies.contains_key(own.id.as_str()));
+        for (own, body) in unread.iter().zip(git.read(&unread)?) {
+            // 初めのBOMは、行にも引用にも入れない
+            let body = body.map(|own| match own.strip_prefix('\u{feff}') {
+                Some(rest) => rest.into(),
+                None => own,
+            });
+            bodies.insert(own.id.as_str().into(), body.ok().map(Text::from));
         }
         for (at, path) in here {
-            let mut same = entries.iter().zip(&bodies);
-            if let Some((own, body)) = same.find(|own| own.0.path() == Some(&*path)) {
-                // 初めのBOMは、行にも引用にも入れない
-                let body = body
-                    .as_ref()
-                    .map(|own| own.strip_prefix('\u{feff}').unwrap_or(own).into());
-                all[at] = found(id, Some(own.id.as_str().into()), body)?;
+            let mut same = entries.iter();
+            if let Some(own) = same.find(|own| own.path() == Some(&*path)) {
+                let blob = own.id.as_str();
+                let body = bodies.get(blob).cloned().flatten();
+                all[at] = found(id, Some(blob.into()), body)?;
             }
         }
     }
     Ok(all)
 }
 
-fn found(id: &Oid, blob: Option<String>, text: Option<String>) -> Result<Sought, Reason> {
+fn found(id: &Oid, blob: Option<String>, text: Option<Text>) -> Result<Sought, Reason> {
     let commit = Hex::parse(id.as_str()).ok_or(Reason::GitBroken)?;
     Ok(Sought::Found { commit, blob, text })
 }

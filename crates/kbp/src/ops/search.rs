@@ -11,8 +11,8 @@ use kbp_rules::refs::{LONGEST, encoded};
 use kbp_rules::search::{Found, LETTERS, Part, Query, WORDS as MOST, hit, pieces, split, tied};
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
-    Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View, even, mark,
-    nfc, settings,
+    Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View, even,
+    evened, mark, nfc, settings,
 };
 use serde_json::{Value, json};
 
@@ -496,7 +496,7 @@ impl Looking<'_> {
             }
         };
         let left = LONGEST.saturating_sub(own.name.len() + 1);
-        item["hit"] = match hit(query, &parts, left, &even) {
+        item["hit"] = match hit(query, &parts, left, &evened) {
             Some(hit) => json!({"ref": format!("{}#{}", own.name, hit.spot),
                                 "heading": hit.heading, "excerpt": hit.excerpt,
                                 "bytes": hit.bytes}),

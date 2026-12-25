@@ -39,7 +39,7 @@ pub enum Miss {
 }
 
 /// 前後の空行と、終わりの改行を除く。初めの行の字下げは残す
-fn bare(text: &str) -> &str {
+pub(crate) fn bare(text: &str) -> &str {
     let mut from = 0;
     for own in text.split_inclusive('\n') {
         if !own.trim().is_empty() {

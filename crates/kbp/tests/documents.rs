@@ -871,3 +871,28 @@ fn long_paths_do_not_stop_the_others() {
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("basis の2番目"), "{message}");
 }
+
+/// KBP-11。`--same-version` でも、送れない根拠は、版を比べずに数える。版を変えて引いても、どの版のものかは分からない
+#[test]
+fn kbp_11_a_hidden_version_is_not_told_by_links() {
+    let place = place();
+    let first = head(&place);
+    commit(
+        &place,
+        "甲",
+        "main",
+        "main",
+        &[file("src/a.rs", "fn b() {}\n")],
+    );
+    let [first, last] = [first, head(&place)].map(|own| format!("git:a@{own}"));
+    register(&place, rules());
+    let proof = json!([{"ref": format!("{last}:{CLOSED}"), "role": "由来", "depth": "未照合"}]);
+    let input = plan("new", "一", json!({"evidence": proof}));
+    person(&place, "proposal add", &["--accept"], &input);
+    let own = agent(&place, OTHER, "ai:codex");
+    let left = |to: &str| {
+        let args = [&*format!("{to}:{OPEN}"), "--same-version"];
+        own.ok("links", &args, None)["more"]["withheld"].clone()
+    };
+    assert_eq!([left(&first), left(&last)], [2, 2]);
+}

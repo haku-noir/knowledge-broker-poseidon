@@ -4,6 +4,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 
 use crate::collection::is_markdown;
+use crate::quote::Text;
 use crate::reason::Reason;
 use crate::refs::{Hex, Ref};
 
@@ -15,7 +16,7 @@ pub enum Sought {
         /// ファイルの、中身の照合値。コミットの全体なら `None`
         blob: Option<String>,
         /// ファイルの中身。大きすぎるか、UTF-8でないか、手元になければ `None`
-        text: Option<String>,
+        text: Option<Text>,
     },
     /// コミットか、その中のファイルがない
     Missing,

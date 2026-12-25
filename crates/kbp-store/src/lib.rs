@@ -64,7 +64,7 @@ pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
 pub use reading::Citing;
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
-pub use search::{Texts, mark, mark_text};
+pub use search::{Texts, evened, mark, mark_text};
 pub use store::{Now, Store};
 pub use value::GivenAi;
 pub use view::{

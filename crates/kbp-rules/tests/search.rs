@@ -153,3 +153,51 @@ proptest! {
         prop_assert!(!within || even(&own.excerpt).contains(&word) || Part::all(&text).len() > 1);
     }
 }
+
+/// 1文字ずつそろえて、語が初めに当たる文字の番号
+fn naive(word: &str, line: &str) -> Option<usize> {
+    let (mut whole, mut starts) = (String::new(), Vec::new());
+    for own in line.chars() {
+        starts.push(whole.len());
+        whole += &even(&own.to_string());
+    }
+    let at = whole.find(word)?;
+    Some(starts.partition_point(|own| *own <= at) - 1)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 60,
+        failure_persistence: None,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(11),
+        ..ProptestConfig::default()
+    })]
+
+    /// 長い行を分けて探しても、答えは同じ。語が、分けた所をまたいでもよい
+    #[test]
+    fn a_long_line_is_searched_like_a_short_one(
+        filler in "[あé㌔ア]{1,4}", count in 200..700_usize, tail in "[Ａ甲乙㌔い]{0,20}",
+        word in "[甲乙キロa]{1,3}",
+    ) {
+        let line = format!("{}{tail}", filler.repeat(count));
+        let from = naive(&word, &line).unwrap_or(0).saturating_sub(12);
+        let expected: String = line.chars().skip(from).take(60).collect();
+        let expected = if from > 0 { format!("…{expected}") } else { expected };
+        prop_assert_eq!(at(&[&word], &line).unwrap().excerpt, expected);
+    }
+}
+
+/// 長い1行でも、そろえる文字の数は、行の長さの何倍にもならない
+#[test]
+fn a_long_line_is_read_only_a_few_times() {
+    let words = ["ア一イ", "ア二イ", "ア三イ", "ア四イ", "ア五イ"];
+    let line = format!("{}{}", "あいうえおé".repeat(20_000), words.concat());
+    let read = std::cell::Cell::new(0);
+    let counted = |own: &str| {
+        read.set(read.get() + own.len());
+        even(own)
+    };
+    let found = hit(&query(&words), &Part::all(&line), 2000, &counted).unwrap();
+    assert!(found.excerpt.ends_with("ア一イア二イア三イア四イア五イ"));
+    assert!(read.get() < 4 * line.len(), "{}", read.get());
+}
