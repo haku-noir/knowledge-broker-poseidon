@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use kbp_rules::actors::{ActorKind, Claim, Name};
 use kbp_rules::change::{Operation, State};
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Draft, Proof, Relation};
+use kbp_rules::knowledge::{Draft, Proof, Relation, Work};
+use kbp_rules::matching::Axis;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{Action, Proposal};
+use kbp_rules::proposal::{Action, Edit, Proposal};
 use kbp_rules::reason::Reason;
 use kbp_rules::review::{Act, Asked, Left, review as decide_review};
 use kbp_rules::setup::{NewActor, add};
@@ -92,7 +93,7 @@ pub fn cancel(store: &Store, own: Obj, op: Ulid) -> Result<Done, ChangeError> {
 }
 
 /// 知識ごとの、比べる部分。根拠は参照と役割、関係は種類と相手を名前にする。本文と抜粋は、採用ごとに違う文章なので、値が同じ
-/// なら同じもの。関係には文章がないので、写した元のIDを値に入れて見分ける
+/// なら同じもの。関係には文章がないので、写した元のIDを値に入れて見分ける。辞書の語は、どの知識のものでもないので、IDを0とする
 type Parts = BTreeMap<(Ulid, String), String>;
 
 fn parts(store: &Store) -> Parts {
@@ -107,11 +108,16 @@ fn parts(store: &Store) -> Parts {
                  FROM relations JOIN root USING (id) WHERE removed IS NULL
                UNION ALL SELECT knowledge || '|x ' || e.id || '|' || field || body
                  FROM examples AS e JOIN texts USING (id) WHERE removed IS NULL
-               UNION ALL SELECT knowledge || '|w ' || concat_ws(' ', w.proposal, w.version, w.n) || '|' || t.body
-                 FROM topic_words AS w JOIN decisions AS d USING (op_id)
-                 JOIN proposal_texts AS p
+               UNION ALL SELECT '00000000000000000000000000|w ' || concat_ws(' ', w.proposal, w.version, w.n)
+                   || '|' || ifnull(p.work, b.body) || '=' || t.body
+                 FROM topic_words AS w JOIN proposal_texts AS p
                    ON (p.id, p.version, p.field, p.n) = (w.proposal, w.version, 'synonym', w.n)
-                 JOIN texts AS t ON t.id = p.body WHERE removed IS NULL";
+                 LEFT JOIN proposal_texts AS a
+                   ON (a.id, a.version, a.field, a.n) = (p.id, p.version, 'topic', p.topic)
+                 LEFT JOIN texts AS b ON b.id = a.body
+                 JOIN texts AS t ON t.id = p.body WHERE removed IS NULL
+               UNION ALL SELECT '00000000000000000000000000|k ' || work || n || '|' || work || '=' || word
+                 FROM work_words WHERE removed IS NULL";
     // 何度も呼ぶので、一度だけ開く
     let read = store.view(&Reader::Human, |view| {
         let split = |own: String| {
@@ -150,30 +156,62 @@ fn moves(before: &Parts, after: &Parts) -> Moves {
 struct Past {
     /// 代理の記録で、まだ確かめていないなら、番号
     record: Option<Ulid>,
+    plan: Ulid,
     action: Action,
+    /// `words` では0
     knowledge: Ulid,
     /// 採用の前の版
-    before: Obj,
+    before: Option<Obj>,
     moves: Moves,
     undone: bool,
 }
 
-/// 変えた所だけを、採用の前に戻した姿。作った知識は消えないので、置き換えの関係と同義語を外して、廃止にする
-fn reversed(now: &Parts, own: &Past) -> Parts {
-    let mut all = now.clone();
+impl Past {
+    /// この採用で足した、辞書の語か
+    fn taught(&self, name: &str) -> bool {
+        name.starts_with(&format!("w {} ", self.plan))
+    }
+}
+
+/// 変えた所だけを、`at` 番目の採用の前に戻した姿。作った知識は消えないので、置き換えの関係を外して、廃止にする。外した語は、足した
+/// 採用が取り消されていれば、戻らない
+fn reversed(now: &Parts, past: &[Past], at: usize) -> Parts {
+    let (mut all, own) = (now.clone(), &past[at]);
     for (key, [before, _]) in &own.moves {
         let made = own.action == Action::New && key.0 == own.knowledge;
         match before {
+            Some(_) if past.iter().any(|one| one.undone && one.taught(&key.1)) => {}
             Some(before) => drop(all.insert(key.clone(), before.clone())),
             None if made && key.1 == "state" => drop(all.insert(key.clone(), "retired".into())),
-            None if made
-                && !["r supersedes", "w "]
-                    .iter()
-                    .any(|own| key.1.starts_with(own)) => {}
+            None if made && !key.1.starts_with("r supersedes") => {}
             None => drop(all.remove(key)),
         }
     }
     all
+}
+
+/// 使っている対象の語。試験の変更案には、語が一つだけある
+fn used(now: &Parts, topic: &str) -> bool {
+    let named = format!("topics: [\"{topic}\"]");
+    let mut all = now.iter().filter(|own| own.0.1 == "body");
+    all.any(|(key, own)| own.contains(&named) && now[&(key.0, "state".into())] == "current")
+}
+
+/// `at` 番目の採用が外した同義語で、戻るもののどれかが、今は、ほかの使っている対象の語に結ばれているか
+fn taken(now: &Parts, past: &[Past], at: usize) -> bool {
+    let after = reversed(now, past, at);
+    let words = |all: &Parts| -> Vec<(String, String)> {
+        let all = all.iter().filter(|own| own.0.1.starts_with("w "));
+        let all = all.map(|own| own.1.split_once('=').unwrap());
+        all.map(|own| (own.0.into(), own.1.into())).collect()
+    };
+    let back = after.iter().filter(|own| !now.contains_key(own.0));
+    let back: Parts = back.map(|own| (own.0.clone(), own.1.clone())).collect();
+    let (held, work) = (words(&after), |own: &str| own.is_ascii());
+    words(&back).iter().filter(|own| !work(&own.0)).any(|own| {
+        let mut others = held.iter().filter(|one| one.1 == own.1 && one.0 != own.0);
+        others.any(|one| used(now, &one.0))
+    })
 }
 
 /// 前提、一般化、置き換えのどれかが、循環しているか。置き換えには、置き換え先も入れる。矢の先のないものを、順に外す
@@ -203,11 +241,10 @@ fn looped(own: &Parts) -> bool {
 /// 控えから決めた、`at` 番目の採用を戻せるか：変えた所が、どれも、採用の直後のままか
 fn free(now: &Parts, all: &[Past], at: usize) -> bool {
     let own = &all[at];
-    if own
-        .moves
-        .iter()
-        .any(|(key, both)| now.get(key) != both[1].as_ref())
-    {
+    let words = own.action == Action::Words;
+    // 足した同義語が、もうほかで外されていても、改訂と新規は戻せる
+    let mut kept = own.moves.iter().filter(|own| words || own.0.0 != NOTHING);
+    if kept.any(|(key, both)| now.get(key) != both[1].as_ref()) || words && taken(now, all, at) {
         return false;
     }
     // 作った知識は、後から採用された変更が、一つもないとき
@@ -217,9 +254,12 @@ fn free(now: &Parts, all: &[Past], at: usize) -> bool {
         return false;
     }
     let writes = matches!(own.action, Action::New | Action::Revise);
-    let current = now[&(own.knowledge, "state".into())] == "current";
-    (current || !writes) && !looped(&reversed(now, own))
+    let current = || now[&(own.knowledge, "state".into())] == "current";
+    (!writes || current()) && !looped(&reversed(now, all, at))
 }
+
+/// 知識のない所の、`Parts` の鍵
+const NOTHING: Ulid = Ulid::from_bits(0);
 
 /// 照合例が外れるので断った数
 static REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -258,10 +298,11 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
         Action::Link,
         Action::Link,
         Action::Retire,
+        Action::Words,
     ];
-    let action = action[roll(5) as usize];
+    let action = action[roll(6) as usize];
     let target = if action == Action::Link { any } else { target };
-    let target = target.filter(|_| action != Action::New);
+    let target = target.filter(|_| ![Action::New, Action::Words].contains(&action));
     let mut own = draft_of(&mark, target, &basis, &proofs);
     own.action = action;
     if [Action::New, Action::Revise].contains(&action) {
@@ -283,6 +324,47 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
             own.replaced_by = next.filter(|_| roll(2) == 0);
         }
         Action::Scope => unreachable!(),
+        Action::Words => {
+            (own.draft, own.evidence, own.show, own.hide) = Default::default();
+            let held = |start: &str| -> Vec<&str> {
+                let all = now.iter().filter(|own| own.0.1.starts_with(start));
+                all.map(|own| &**own.1).collect()
+            };
+            let mut edit = |of: &str, add: Option<&str>, cut: Option<&str>| {
+                let to = Work::from_name(of).map_or_else(|| Axis::Topic(of.into()), Axis::Work);
+                let [add, cut] = [add, cut].map(|own| own.map(String::from).into_iter().collect());
+                own.edits.push(Edit { to, add, cut });
+            };
+            // 今ある語を外し、時々、ほかの語へ付け替える
+            let all = held("w ");
+            if let Some(own) = all.get(roll(all.len() as u32 + 1) as usize) {
+                let (of, word) = own.split_once('=').unwrap();
+                edit(of, None, Some(word));
+                if roll(2) == 0 {
+                    edit(&format!("共通{}", roll(2)), Some(word), None);
+                }
+            }
+            match roll(4) {
+                0 => edit(
+                    ["fix", "test"][roll(2) as usize],
+                    Some(&format!("別名{}", roll(2))),
+                    None,
+                ),
+                1 => {
+                    let all = held("k ");
+                    let (of, word) = all[roll(all.len() as u32) as usize]
+                        .split_once('=')
+                        .unwrap();
+                    edit(of, None, Some(word));
+                }
+                2 => edit(
+                    &format!("共通{}", roll(2)),
+                    Some(&format!("別名{}-1", roll(2))),
+                    None,
+                ),
+                _ => {}
+            }
+        }
         Action::Revise | Action::Link => {
             if action == Action::Link {
                 (own.draft, own.basis) = (Draft::default(), vec![]);
@@ -331,9 +413,11 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
     }
 }
 
-/// 写しが残ったと知らせた知識
+/// 写しが残ったか、戻せないと知らせた知識。`words` では、知識がない
 fn told(reply: &Reply) -> BTreeSet<Ulid> {
-    reply.left.iter().map(|own| own.0.id()).collect()
+    let known = reply.left.iter().map(|own| own.0);
+    let known = known.filter(|own| own.kind() == Kind::Knowledge);
+    known.map(|own| own.id()).collect()
 }
 
 /// 控えと文章から決めた、写しが残ったと知らせるはずの知識。`found` は、`at` 番目の採用を取り消した後の姿。同じ文章の根拠は、
@@ -414,18 +498,15 @@ fn undo(
     let restored = reply.items.iter().find_map(|own| own.restored_from);
     assert_eq!(
         restored,
-        (action == Action::Revise).then_some(own.before),
+        own.before.filter(|_| action == Action::Revise),
         "{why}"
     );
     assert!(!looped(&found), "{why}");
     assert_eq!(told(&reply), copied(&found, all, at), "{why}");
+    let expected = reversed(&was, all, at);
     let own = &mut all[at];
     // 変えた所だけが戻り、ほかの採用の変更は、そのまま残る（KBP-32）
-    assert_eq!(
-        moves(&reversed(&was, own), &found),
-        Moves::new(),
-        "{why}: {action:?}"
-    );
+    assert_eq!(moves(&expected, &found), Moves::new(), "{why}: {action:?}");
     own.undone = true;
     true
 }
@@ -471,6 +552,33 @@ fn histories(rounds: [u32; 3]) {
     );
 }
 
+/// 採用し、控える
+fn past(store: &Store, was: &Parts, own: Obj, proxy: bool, why: &str) -> Past {
+    let (by, held) = (proxy.then(recorder), holding(store));
+    applied(decide(store, own, State::Accepted, fresh(), by));
+    let id = last_record(store, own);
+    let sql = format!(
+        "SELECT action || ' ' || ifnull('kbp:knowledge/' || knowledge || '@' || ifnull(before, made), '')
+         FROM decisions JOIN proposals ON proposals.id = proposal WHERE decisions.id = '{id}'"
+    );
+    let row = rows(store, &sql).remove(0);
+    let (action, before) = row.split_once(' ').unwrap();
+    let before = Obj::parse(before);
+    check_adopted(store, &held, why);
+    Past {
+        record: proxy.then_some(id),
+        plan: own.id(),
+        action: Action::from_name(action).unwrap(),
+        knowledge: before.map_or(NOTHING, |own| own.id()),
+        before,
+        moves: moves(was, &parts(store)),
+        undone: false,
+    }
+}
+
+/// 戻せるものも、戻せないものも、照合例で断るものも、どの順でも出る種
+const SEED: u32 = 90;
+
 fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, u32>) {
     let root = super::made(dir, &format!("history-{round}"));
     let (store, reader) = (patient(&root), super::reader(&root));
@@ -482,7 +590,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         made(&store, &write("元", deny(&[]), &[]));
         applied(super::entry::put_on(&store, &[]));
     }
-    let (start, mut roll) = (parts(&store), dice(77 + round));
+    let (start, mut roll) = (parts(&store), dice(SEED + round));
     let (mut all, mut met): (Vec<Past>, _) = (vec![], BTreeMap::new());
     let mut undone: BTreeMap<Action, u32> = BTreeMap::new();
     // 初めの三つの組では、代理だけを、間を挟まずに重ねる
@@ -509,29 +617,31 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
             continue;
         };
         let proxy = pure || roll(3) > 0;
-        let (by, held) = (proxy.then(recorder), holding(&store));
-        applied(decide(&store, own, State::Accepted, fresh(), by));
-        let id = last_record(&store, own);
-        let sql = format!(
-            "SELECT action || ' kbp:knowledge/' || knowledge || '@' || ifnull(before, made)
-             FROM decisions JOIN proposals ON proposals.id = proposal WHERE decisions.id = '{id}'"
-        );
-        let row = rows(&store, &sql).remove(0);
-        let (action, before) = row.split_once(' ').unwrap();
-        let before = Obj::parse(before).unwrap();
-        all.push(Past {
-            record: proxy.then_some(id),
-            action: Action::from_name(action).unwrap(),
-            knowledge: before.id(),
-            before,
-            moves: moves(&was, &parts(&store)),
-            undone: false,
-        });
-        check_adopted(&store, &held, &why);
+        all.push(past(&store, &was, own, proxy, &why));
         super::restore::check_entries(&store, &why);
         super::mark::check(&store, &why);
         super::visible::check(&reader, &why);
     }
+    // 新規が足した同義語を、`words` で外す。古い方から取り消せば、足した採用を先に取り消すことになる
+    let mut own = draft_of("末", None, &[], &[]);
+    own.draft.topics = vec!["末の語".into()];
+    own.words = added("末の語", &["末の別名"]);
+    let mut cut = own.clone();
+    (cut.draft, cut.words, cut.show, cut.hide) = Default::default();
+    cut.action = Action::Words;
+    let (to, add) = (Axis::Topic("末の語".into()), vec![]);
+    let words = vec!["末の別名".into()];
+    cut.edits = vec![Edit {
+        to,
+        add,
+        cut: words,
+    }];
+    for own in [own, cut] {
+        let was = parts(&store);
+        let own = applied(propose(&store, &own, None)).items[0].obj;
+        all.push(past(&store, &was, own, true, "末"));
+    }
+    let last = all.len() - 2;
     super::restore::check_words(&store, "取り消す前");
     let mut open: Vec<_> = (0..all.len())
         .filter(|at| all[*at].record.is_some())
@@ -545,7 +655,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
         let (why, action) = (format!("{round} 終わり {at}"), all[at].action);
         let done = undo(&store, &mut all, at, &mut met, &why);
         // 代理だけを重ねたものは、新しい方から取り消せば、すべて戻る
-        assert!(done || !(pure && round == 0), "{why}");
+        assert!(done || !(pure && round == 0) && at < last, "{why}");
         *undone.entry(action).or_default() += u32::from(done);
         super::restore::check_words(&store, &why);
         super::restore::check_entries(&store, &why);
@@ -855,6 +965,23 @@ fn kbp_4_a_cancellation_stopped_midway_is_saved_once() {
         "3 1 1 3returned 1 2 3 0 0 1",
     );
     assert!(last > 30);
+}
+
+/// 同じく、`words` の取り消し。足した語が外れ、外した語と、初めの語が戻る
+#[test]
+fn kbp_4_putting_words_back_stopped_midway_is_saved_once() {
+    let dir = TempDir::new("words-back-stop");
+    let base = super::made(&dir, "base");
+    let store = patient(&base);
+    join(&store);
+    let own = super::proposal::rewording(&store);
+    let before = parts(&store);
+    applied(record(&store, own, State::Accepted));
+    let expected = "1 2 0 2accepted,3returned 0 3 1 2 0";
+    let last = stopped_anywhere(&dir, &base, ("review", own), cancel, expected);
+    assert!(last > 10);
+    applied(cancel(&store, own, fresh()));
+    assert!(moves(&before, &parts(&store)).is_empty());
 }
 
 /// KBP-33。控えから戻すと、取り消しも戻る。もう一度取り消せ、中身は採用の前と同じになり、版の番号は前に使ったものと重ならない

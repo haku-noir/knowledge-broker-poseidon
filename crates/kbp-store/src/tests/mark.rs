@@ -43,7 +43,13 @@ pub fn any(store: &Store, roll: &mut dyn FnMut(u32) -> u32) {
         Err(ChangeError::Refused(own)) => {
             assert!([Reason::MarkHeld, Reason::NoMark].contains(&own.reason));
         }
-        done => assert_eq!(applied(done).items.len(), 1),
+        done => {
+            // 控えから戻して狭まっていた知識なら、「元に戻す」変更案も続く
+            let done = applied(done);
+            let asked: Vec<_> = done.asked.iter().map(|own| (own.0, own.1.id())).collect();
+            let more: Vec<_> = done.items[1..].iter().map(|own| (own.obj, of)).collect();
+            assert_eq!((done.items[0].obj.id(), more), (of, asked));
+        }
     }
 }
 

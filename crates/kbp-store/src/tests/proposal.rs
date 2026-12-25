@@ -6,9 +6,10 @@ use kbp_rules::actors::Claim;
 use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation};
+use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation, Work};
+use kbp_rules::matching::Axis;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{self, Action, Added, Proposal, Revised};
+use kbp_rules::proposal::{self, Action, Added, Edit, Proposal, Revised};
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::{Provider, Reader};
 use kbp_rules::written::Basis;
@@ -47,6 +48,7 @@ pub fn draft_of(
         relations: vec![],
         remove: vec![],
         words: vec![],
+        edits: vec![],
         show: new.then(|| text("の語の例")).into_iter().collect(),
         hide: new.then(|| text("の外")).into_iter().collect(),
         forget: vec![],
@@ -255,6 +257,42 @@ fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
     assert!(last > 15);
 }
 
+/// 対象の語「目印の対象」と、その同義語「目印の旧」のある所に、`words` の変更案を出す。語を外し、足し、付け替え、初めの語も外す
+pub fn rewording(store: &Store) -> Obj {
+    let mut one = draft_of("目印", None, &[], &[]);
+    one.words = added("目印の対象", &["目印の旧"]);
+    let one = applied(propose(store, &one, None)).items[0].obj;
+    applied(accept(store, one, fresh()));
+    let mut own = draft_of("変更", None, &[], &[]);
+    (own.action, own.draft) = (Action::Words, Draft::default());
+    (own.show, own.hide) = (vec![], vec![]);
+    let edit = |to, add: &str, cut: &str| {
+        let [add, cut] = [add, cut].map(|own| vec![own.to_owned()]);
+        Edit { to, add, cut }
+    };
+    own.edits = vec![
+        edit(Axis::Topic("目印の対象".into()), "目印の新", "目印の旧"),
+        edit(Axis::Work(Work::Fix), "目印の旧", "直す"),
+    ];
+    applied(propose(store, &own, None)).items[0].obj
+}
+
+/// KBP-4、5。`words` の採用の途中のどこで強制終了しても、辞書は前のままで、送り直せば一度だけ変わる
+#[test]
+fn kbp_4_a_rewording_stopped_midway_is_saved_once() {
+    let dir = TempDir::new("words-stop");
+    let base = super::made(&dir, "base");
+    let own = rewording(&patient(&base));
+    let last = stopped_anywhere(
+        &dir,
+        &base,
+        ("accept", own),
+        accept,
+        "1 2 0 2accepted,2accepted 0 2 2 1初 2 0",
+    );
+    assert!(last > 10);
+}
+
 /// `task` を、途中のすべての所で止め、送り直す。`expected` は、送り直した後の状態。止めた所の数を返す
 pub fn stopped_anywhere(
     dir: &TempDir,
@@ -271,6 +309,7 @@ pub fn stopped_anywhere(
                    (SELECT count(*) FROM events WHERE kind = 'state'),
                    (SELECT group_concat(rev) FROM entries),
                    (SELECT count(*) FROM topic_words WHERE removed IS NULL),
+                   (SELECT nullif(count(removed), 0) || '初' FROM work_words),
                    (SELECT count(*) FROM examples WHERE removed IS NULL),
                    (SELECT count(*) FROM review_marks))";
     let named = ["change:decided", "change:applied", "change:committed"].map(String::from);
@@ -295,9 +334,12 @@ pub fn stopped_anywhere(
                     assert_eq!(matches!(again, Done::Replayed(_)), saved, "{point}");
                     let items = applied_or_replayed(again).items;
                     let first = items[0].rev.unwrap();
-                    assert!(expected.contains(&format!(" {first}")) && items.len() > 1);
-                    let made = expected.starts_with(&items[1].obj.part().unwrap().to_string());
-                    assert!(made && items[1].rev > Some(1));
+                    assert!(expected.contains(&format!(" {first}")));
+                    // `words` では、変更案だけが変わる
+                    if let Some(own) = items.get(1) {
+                        let made = expected.starts_with(&own.obj.part().unwrap().to_string());
+                        assert!(made && own.rev > Some(1));
+                    }
                     assert_eq!(rows(&store, state), [expected], "{point}");
                     if !stopped {
                         last.fetch_max(at as u32, Ordering::Relaxed);

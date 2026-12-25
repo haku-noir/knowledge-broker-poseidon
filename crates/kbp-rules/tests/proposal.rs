@@ -9,11 +9,11 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     self, Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Work,
 };
-use kbp_rules::matching::{Example, Side, Tied, Word};
+use kbp_rules::matching::{Axis, Example, Side, Tied, Word};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
-use kbp_rules::refs::Ref;
+use kbp_rules::refs::{Ref, Role};
 use kbp_rules::scope::{Loosening, Wanted};
 use kbp_rules::trial::Tried;
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Reader, Scope};
@@ -85,14 +85,14 @@ fn good(action: Action) -> Proposal {
     match action {
         Action::New => {}
         Action::Revise => draft.title = "新しい題".into(),
-        Action::Link | Action::Retire | Action::Scope => draft = Draft::default(),
+        _ => draft = Draft::default(),
     }
     Proposal {
         action,
         draft,
         about: if new { "" } else { "何を変えるか" }.into(),
         reason: "一行目\n理由".into(),
-        target: (!new).then(|| known(9, 2)),
+        target: (!new && action != Action::Words).then(|| known(9, 2)),
         replaces: some(new, known(8, 1)),
         replaced_by: (action == Action::Retire).then(|| known(8, 1)),
         basis: some(ties || new, to(DOC)),
@@ -101,6 +101,13 @@ fn good(action: Action) -> Proposal {
         relations: some(ties, (Relation::General, known(7, 1))),
         remove: some(ties, id(30)),
         words: vec![],
+        edits: match action {
+            Action::Words => vec![
+                edit(topic("対象"), &["別"], &["旧"]),
+                edit(Axis::Work(Work::Fix), &["治す"], &["直す"]),
+            ],
+            _ => vec![],
+        },
         show: some(new, "出る作業".into()),
         hide: some(new, "出ない作業".into()),
         forget: vec![],
@@ -109,6 +116,15 @@ fn good(action: Action) -> Proposal {
             _ => Default::default(),
         },
     }
+}
+
+fn edit(to: Axis, add: &[&str], cut: &[&str]) -> Edit {
+    let [add, cut] = [add, cut].map(|own| own.iter().map(|own| (*own).into()).collect());
+    Edit { to, add, cut }
+}
+
+fn topic(own: &str) -> Axis {
+    Axis::Topic(own.into())
 }
 
 /// `denied` だけが不可で、外部には出せない値
@@ -142,7 +158,7 @@ fn example(at: u128, side: Side, text: &str) -> Example {
 /// ある
 fn seen() -> Seen {
     let state = State::Current;
-    Seen {
+    let mut own = Seen {
         closed: vec![],
         target: Some(Target {
             now: knowledge::Current {
@@ -172,6 +188,26 @@ fn seen() -> Seen {
         words: BTreeMap::new(),
         saved: false,
         tried: Some(Tried::default()),
+    };
+    // 使われている対象の語と、その同義語「旧」、修正を拾う語「直す」
+    tied(&mut own, "対象", &["対象"]);
+    tied(&mut own, "旧", &["対象"]);
+    bind(&mut own, "旧", topic("対象"), &[(50, &["codex"])]);
+    bind(&mut own, "直す", Axis::Work(Work::Fix), &[]);
+    own
+}
+
+/// 語 `own` は、`to` に、変更案 `by` が足して結ばれている。`by` がなければ、初めからある語
+fn bind(seen: &mut Seen, own: &str, to: Axis, by: &[(u128, &[&str])]) {
+    let looked = seen.words.entry(own.into()).or_default();
+    looked.even = own.to_lowercase();
+    let rows = by.iter().map(|(at, denied)| {
+        let of = Obj::new(Kind::Proposal, id(*at), Some(1)).unwrap();
+        (to.clone(), Some((of, denying(denied).ai)))
+    });
+    looked.bound = rows.collect();
+    if by.is_empty() {
+        looked.bound.push((to, None));
     }
 }
 
@@ -191,8 +227,8 @@ fn tied(seen: &mut Seen, own: &str, topics: &[&str]) {
         },
         told: vec![(known(at, 1), denying(&["codex"]).ai)],
     });
-    let (even, tied) = (own.to_lowercase(), tied.collect());
-    seen.words.insert(own.into(), Looked { even, tied });
+    let (even, tied, bound) = (own.to_lowercase(), tied.collect(), vec![]);
+    seen.words.insert(own.into(), Looked { even, tied, bound });
 }
 
 fn request() -> Request {
@@ -297,6 +333,23 @@ fn each_check_fails_alone() {
         (Retire, |own, _| own.replaced_by = Some(known(9, 2)), Fields, Reason::BadState, "replaced_by"),
         (Retire, |own, _| own.target = None, Fields, Reason::Lacking, ""),
         (Scope, |own, _| own.scope = Default::default(), Fields, Reason::Lacking, ""),
+        (Words, |own, _| own.about.clear(), Fields, Reason::Lacking, ""),
+        (Words, |own, _| own.edits.clear(), Fields, Reason::NoChange, ""),
+        (Words, |own, seen| { let own = &mut own.edits[0]; (own.to, own.cut) = (topic(&long(81)), vec![]); tied(seen, &long(81), &[&long(81)]) }, Fields, Reason::BadKnowledge, "words の1番目"),
+        (Words, |own, seen| { own.edits[0].cut.push(long(81)); bind(seen, &long(81), topic("対象"), &[]) }, Fields, Reason::BadKnowledge, "words の外す語の2番目"),
+        (Words, |own, _| own.edits[1].add = (0..20).map(|own| own.to_string()).collect(), Fields, Reason::TooManyItems, "words の add"),
+        (Words, |own, _| own.edits[1].add.push(key()), Secret, Reason::SecretFound, "words の同義語の3番目"),
+        (Words, |own, _| own.edits[0].to = topic("使わない"), Fields, Reason::TopicUnused, "words の1番目"),
+        (Words, |own, _| own.edits[0].cut.push("ない".into()), Fields, Reason::WordMissing, "words の外す語の2番目"),
+        (Words, |own, _| own.edits[1].cut[0] = "旧".into(), Fields, Reason::WordMissing, "words の外す語の2番目"),
+        (Words, |own, _| own.edits[0].cut.push("対象".into()), Fields, Reason::TopicName, "words の外す語の2番目"),
+        (Words, |own, _| own.edits[0].cut.push("旧".into()), Fields, Reason::WordRepeated, "words の外す語の2番目"),
+        (Words, |own, _| own.edits[0].add.push("旧".into()), Fields, Reason::WordRepeated, "words の同義語の2番目"),
+        (Words, |own, _| own.edits[1].add.push("直す".into()), Fields, Reason::WordRepeated, "words の同義語の3番目"),
+        (Words, |own, _| own.edits[1].add.push("治す".into()), Fields, Reason::WordRepeated, "words の同義語の3番目"),
+        (Words, |own, _| { own.edits[1].cut.clear(); own.edits[1].add.push("直す".into()) }, Fields, Reason::WordRepeated, "words の同義語の3番目"),
+        (Words, |_, seen| tied(seen, "別", &["他"]), Fields, Reason::SynonymTaken, "words の同義語の1番目"),
+        (Words, |own, seen| { tied(seen, "他", &["他"]); own.edits.push(edit(topic("対象"), &["他"], &[])) }, Fields, Reason::SynonymTaken, "words の同義語の3番目"),
         (Scope, |own, _| own.scope = loosening(&["codex"], None), Fields, Reason::NoChange, ""),
         (Scope, |own, _| own.scope = loosening(&["agy"], None), Fields, Reason::NotLooser, ""),
         // 書いた後に、もう緩められていた
@@ -383,6 +436,92 @@ fn only_a_new_overlap_of_words_is_refused() {
     assert_eq!(words(&own, &dictionary), [(Reason::NoChange, None, 1)]);
     dictionary.saved = true;
     assert_eq!(words(&own, &dictionary), []);
+}
+
+/// 外してから足した形で見るので、付け替えられ、二つの種類を拾う語にもできる。重なりは、外さない分だけで断り、結ばれている語を示す
+#[test]
+fn a_word_can_be_moved_in_one_proposal() {
+    let reasons = |own: &Proposal, seen: &Seen| -> Vec<_> {
+        let all = failed(own, seen).into_iter();
+        all.map(|own| (own.1, own.2)).collect()
+    };
+    let mut now = seen();
+    tied(&mut now, "日付", &["日付"]);
+    let mut own = good(Action::Words);
+    own.edits = vec![
+        edit(topic("日付"), &["旧"], &[]),
+        edit(topic("対象"), &[], &["旧"]),
+        edit(Axis::Work(Work::Test), &["直す", "旧"], &[]),
+    ];
+    assert_eq!(reasons(&own, &now), []);
+    let first = || "words の同義語の1番目".to_owned();
+    own.edits[1].cut.clear();
+    assert_eq!(reasons(&own, &now), [(Reason::SynonymTaken, first())]);
+    // 送れない結び付きは見えないので、重なっても、残っても、断らない
+    now.words.remove("旧");
+    assert_eq!(reasons(&own, &now), []);
+    // もう結ばれている語を足すだけなら、変わらない。種類の語は、出した後に、ほかから足されていても断らない
+    let mut now = seen();
+    own.edits = vec![edit(topic("対象"), &["旧"], &[])];
+    assert_eq!(reasons(&own, &now), [(Reason::NoChange, String::new())]);
+    own.edits[0] = edit(Axis::Work(Work::Fix), &["直す"], &[]);
+    assert_eq!(reasons(&own, &now), [(Reason::WordRepeated, first())]);
+    now.saved = true;
+    assert_eq!(reasons(&own, &now), []);
+}
+
+/// KBP-10。外す語を足した変更案を、書き手が挙げなくても元につなぐ。いくつもあれば最も緩いもので、比べられなければ、会話の値を
+/// 厳しくしないもの、IDの順に選ぶ。初めからある語なら、つながない
+#[test]
+fn kbp_10_a_cut_word_brings_the_proposal_that_added_it() {
+    let own = good(Action::Words);
+    let linked = |rows: &[(u128, &[&str])], talk: &[&str]| {
+        let mut now = seen();
+        bind(&mut now, "旧", topic("対象"), rows);
+        let talk = Conversation::from_lines([denying(talk).ai]).ok();
+        let known = |own: &Basis| Ok::<_, Reject>(open(own));
+        let actors = actors();
+        let caller = called(&actors, 60, Reader::AnyAi);
+        let done = write(
+            &mut ids(),
+            &request(),
+            &caller,
+            &own,
+            None,
+            &now,
+            talk,
+            known,
+        )
+        .unwrap();
+        let all = done.changes.iter().find_map(|own| match own {
+            Change::Refs {
+                role: Role::Basis,
+                all,
+                ..
+            } => Some(all.clone()),
+            _ => None,
+        });
+        let all = all
+            .unwrap()
+            .into_iter()
+            .map(|own| own.map(|own| own.body).to_string());
+        assert_eq!(done.items[0].state, Some(State::Open));
+        all.collect::<Vec<_>>()
+    };
+    let plan = |at: u128| vec![format!("kbp:proposal/{}@1", id(at))];
+    let (codex, agy) = (&["codex"][..], &["agy"][..]);
+    assert_eq!(
+        linked(&[(50, &["codex", "agy"]), (51, codex)], &[]),
+        plan(51)
+    );
+    assert_eq!(
+        linked(&[(50, &["codex", "agy"]), (51, codex)], &["codex", "agy"]),
+        plan(51)
+    );
+    assert_eq!(linked(&[(50, codex), (51, agy)], &[]), plan(50));
+    assert_eq!(linked(&[(50, codex), (51, agy)], agy), plan(51));
+    assert_eq!(linked(&[(52, &[]), (51, codex)], codex), plan(52));
+    assert_eq!(linked(&[], &[]), Vec::<String>::new());
 }
 
 /// 外れたものは、一つ目で止めずに全部を返し、並びは、いつも検査の順
@@ -802,6 +941,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             around: Around {
                 target: Some(held(9)),
                 replaces: vec![],
+                narrowed: None,
             },
             kept: vec![],
             used: vec![],
@@ -1207,7 +1347,7 @@ fn kbp_7_who_decides_agrees_with_a_plain_reading() {
                     prove(&mut own, roll(4));
                 }
             }
-            Action::Scope => unreachable!(),
+            Action::Scope | Action::Words => unreachable!(),
             Action::Link => match roll(5) {
                 0 => {
                     prove(&mut own, roll(4));

@@ -44,6 +44,7 @@ fn proposal(own: Awaited, actors: &Actors) -> Value {
         (Some(Why::Conflict), _) => "矛盾を、新しい根拠なしに決着させるため",
         (_, Action::Retire) => "影響が「大」の知識を廃止するため",
         (_, Action::New) => "影響が「大」の知識を置き換えるため",
+        (_, Action::Words) => "影響が「大」の知識の対象の語から、同義語を外すため",
         _ => "影響が「大」の知識を弱めるため",
     };
     let more = match own.plan.behind {
@@ -171,7 +172,7 @@ fn side(changes: &[Value], name: &str, named: bool) -> Option<String> {
     Some(all.collect::<Vec<_>>().join("\n")).filter(|own| !own.is_empty())
 }
 
-/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で、照合例は、側と文で、足す同義語は、対象の語の後の（）の
+/// 文章はそのまま、並びは「、」でつなぎ、根拠と関係は、役割か種類と参照で、照合例は、側と文で、足す語と外す語は、結ぶ先の後の（）の
 /// 中に、公開範囲はJSONで書く
 fn words(own: &Value) -> Option<String> {
     let text = match own {
@@ -189,9 +190,12 @@ fn words(own: &Value) -> Option<String> {
                 except.join(", ")
             )
         }
-        Value::Object(own) if own.contains_key("topic") => {
-            let topic = own["topic"].as_str().unwrap_or_default();
-            format!("{topic}（{}）", words(&own["add"]).unwrap_or_default())
+        Value::Object(own) if own.contains_key("add") || own.contains_key("remove") => {
+            let part = |name: [&str; 2]| name.iter().find_map(|name| own.get(*name));
+            let to = part(["topic", "work"]).and_then(Value::as_str);
+            let all = part(["add", "remove"]).and_then(words);
+            let (to, all) = (to.unwrap_or_default(), all.unwrap_or_default());
+            format!("{to}（{all}）")
         }
         Value::Object(own) => {
             let all = ["role", "kind", "ref", "text"]

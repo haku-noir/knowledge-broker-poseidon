@@ -137,7 +137,10 @@ fn the_example_in_the_design_is_saved_the_same_from_either_format() {
     let error = own.refused("proposal add", &args, None, "invalid_input");
     assert_eq!(error["missing"][0]["field"], "not_when");
     for (more, code) in [
-        (json!({"action": "words"}), "unsupported"),
+        (
+            json!({"action": "words", "topics": ["題"]}),
+            "invalid_input",
+        ),
         (json!({"action": "retire", "title": "題"}), "invalid_input"),
         (json!({"action": "retire", "other": ""}), "invalid_input"),
     ] {
@@ -659,7 +662,7 @@ fn a_template_of_knowledge_is_accepted_as_it_is() {
     let old = filled(&template(&own, &["--target", &one]));
     assert!(told(&check(&old))[0].contains("改訂されている"));
 
-    for action in ["new", "revise", "link", "retire"] {
+    for action in ["new", "revise", "link", "retire", "words"] {
         let text = template(&own, &["--action", action]);
         assert!(!told(&check(&text)).is_empty(), "{text}");
     }
@@ -667,7 +670,10 @@ fn a_template_of_knowledge_is_accepted_as_it_is() {
     for (args, code) in [
         (vec!["--target", &*two, "--action", "new"], "invalid_input"),
         (vec!["--target", REPORT], "invalid_input"),
-        (vec!["--action", "words"], "invalid_input"),
+        (
+            vec!["--target", &*two, "--action", "words"],
+            "invalid_input",
+        ),
         (vec!["--target", &two.replace("@2", "@3")], "not_found"),
     ] {
         own.refused("proposal template", &args, None, code);
@@ -776,7 +782,7 @@ fn proposals_are_listed_from_the_newest() {
     assert_eq!(got["data"]["restricted"][0]["ref"], json!(all[6]));
     for wrong in [
         ["--state", "used"],
-        ["--action", "words"],
+        ["--action", "知らない"],
         ["--limit", "0"],
         ["--after", "x"],
     ] {

@@ -129,6 +129,16 @@ reasons! {
     TopicTaken,
     /// 同じ二つが、出すときには見えず、採用のときに見えた
     WordsMoved,
+    /// 使っている知識のない対象の語の、同義語を変えようとした
+    TopicUnused,
+    /// 外す語が、辞書にない
+    WordMissing,
+    /// 対象の語の名前そのものを、外そうとした
+    TopicName,
+    /// 同じ語が、同じ作業の種類にもうあるか、同じ変更案の中に二度ある
+    WordRepeated,
+    /// 外す語か、対象の語を使う知識が、採用のときにはない
+    WordsGone,
     /// `[Quote]` の後が、決まった書き方でない
     QuoteForm,
     /// 引用した参照を、本文の元にも根拠にも挙げていない
@@ -447,6 +457,27 @@ impl Reason {
                 Conflict,
                 None,
                 "変更案の対象の語か同義語が、出したときには見えなかった、ほかの対象の語と重なっている。今の状態に合わせて直してください",
+            ),
+            Self::TopicUnused => (NotFound, None, "その対象の語を使っている、有効な知識がない"),
+            Self::WordMissing => (
+                NotFound,
+                None,
+                "外す語が、その対象の語か作業の種類に結ばれていない",
+            ),
+            Self::TopicName => (
+                InvalidInput,
+                None,
+                "対象の語の名前そのものは、知識の topics なので、ここでは外せない。その語を使う知識を改訂する",
+            ),
+            Self::WordRepeated => (
+                InvalidInput,
+                None,
+                "同じ語が、同じ作業の種類にもうあるか、この変更案の中に二度ある",
+            ),
+            Self::WordsGone => (
+                Conflict,
+                None,
+                "外す語が、もう結ばれていないか、対象の語を使っている知識が、もうない。今の状態に合わせて直してください",
             ),
             Self::QuoteForm => (
                 InvalidInput,
@@ -863,6 +894,7 @@ impl fmt::Display for Place {
             Self::Nth(own, at) => write!(f, "{own} の{at}番目"),
             Self::Item(field) => f.write_str(field.name()),
             Self::Part(Field::Synonym, at) => write!(f, "words の同義語の{at}番目"),
+            Self::Part(Field::Cut, at) => write!(f, "words の外す語の{at}番目"),
             Self::Part(field, at) => {
                 let (all, own) = match field {
                     Field::FileName => ("files", " name"),

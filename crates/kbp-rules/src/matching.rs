@@ -109,30 +109,42 @@ pub struct Synonym {
     pub ai: Ai,
 }
 
+/// 語を結ぶ先。対象の語は、比べるときは文字をそろえたもの
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Axis {
+    Topic(String),
+    Work(Work),
+}
+
+/// 語の結び付きの先と、足した変更案の版と値。作業の種類の、初めの語なら `None`
+pub type Bound = (Axis, Option<(Obj, Ai)>);
+
 /// 照らす相手。どれも、読む相手に送れるものだけ
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dictionary {
-    /// 作業の種類ごとに、拾う順
+    /// 作業の種類を拾う初めの語。種類ごとに、拾う順
     pub works: Vec<(Work, Word)>,
+    /// 変更案で足した、作業の種類を拾う語。`topic` は種類の記号で、語の文字の順
+    pub taught: Vec<Synonym>,
     /// 語の文字の順
     pub synonyms: Vec<Synonym>,
     pub known: Vec<Condition>,
 }
 
-/// 対象の語を拾った訳
+/// 語を拾った訳
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     /// 文の中で当たったか、指定された語
     pub word: String,
-    /// 同義語で当たったなら、文字をそろえた同義語
+    /// 変更案で足した語で当たったなら、文字をそろえたもの
     pub synonym: Option<String>,
 }
 
 /// 拾った語
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Picked {
-    /// 種類の記号と、当たった語
-    pub works: BTreeMap<&'static str, String>,
+    /// 種類の記号ごと
+    pub works: BTreeMap<&'static str, Hit>,
     pub topics: BTreeMap<String, Hit>,
 }
 
@@ -211,7 +223,8 @@ pub struct Index<'a> {
     /// 文にあるかを見る語と、初めの字ごとの、語の長さ
     words: BTreeSet<&'a str>,
     sizes: BTreeMap<char, BTreeSet<usize>>,
-    works: &'a [(Work, Word)],
+    /// 作業の種類を拾う語と、変更案で足したものか。拾う順
+    works: Vec<(&'static str, &'a Word, bool)>,
     known: &'a [Condition],
     /// 文字をそろえた語ごとの、対象の語の名前と、それを同義語に持つ対象の語（文字をそろえたもの）
     names: BTreeMap<&'a str, BTreeSet<&'a str>>,
@@ -225,10 +238,15 @@ pub struct Index<'a> {
 
 impl<'a> Index<'a> {
     pub fn new(all: &'a Dictionary) -> Self {
+        let taught = all.taught.iter().filter_map(|own| {
+            let work = Work::from_name(&own.topic)?;
+            Some((work.name(), &own.word, true))
+        });
+        let works = all.works.iter().map(|own| (own.0.name(), &own.1, false));
         let mut own = Self {
             words: BTreeSet::new(),
             sizes: BTreeMap::new(),
-            works: &all.works,
+            works: works.chain(taught).collect(),
             known: &all.known,
             names: BTreeMap::new(),
             topics: BTreeMap::new(),
@@ -260,7 +278,7 @@ impl<'a> Index<'a> {
             .chain(own.cued.keys());
         let words = words
             .copied()
-            .chain(all.works.iter().map(|own| &*own.1.even));
+            .chain(own.works.iter().map(|own| &*own.1.even));
         own.words = words.collect();
         for word in &own.words {
             if let Some(head) = word.chars().next() {
@@ -331,13 +349,15 @@ impl<'a> Index<'a> {
 
     fn pick(&self, asked: &Asked, within: &BTreeSet<&str>) -> Picked {
         let mut picked = Picked::default();
-        for (work, own) in self.works {
-            if !picked.works.contains_key(work.name()) && within.contains(&*own.even) {
-                picked.works.insert(work.name(), own.word.clone());
+        for (work, own, taught) in &self.works {
+            if !picked.works.contains_key(work) && within.contains(&*own.even) {
+                let (word, synonym) = (own.word.clone(), taught.then(|| own.even.clone()));
+                picked.works.insert(work, Hit { word, synonym });
             }
         }
         for work in &asked.works {
-            picked.works.insert(work.name(), work.name().into());
+            let (word, synonym) = (work.name().into(), None);
+            picked.works.insert(work.name(), Hit { word, synonym });
         }
         let topics = |even: &str| self.topics.get(even).into_iter().flatten();
         let names = |even: &str| self.names.get(even).into_iter().flatten();
@@ -411,6 +431,23 @@ impl Dictionary {
         all.collect()
     }
 
+    /// `own` の、今使われている対象の語か、作業の種類への結び付き。対象の語の名前そのものは入れない
+    pub fn bound(&self, own: &Word) -> Vec<Bound> {
+        let used: BTreeSet<&str> = self.names().into_values().collect();
+        let told = |one: &Synonym| Some((one.of, one.ai.clone()));
+        let same = |one: &&Synonym| one.word.even == own.even;
+        let topics = self.synonyms.iter().filter(same);
+        let topics = topics.filter(|one| used.contains(&*one.topic));
+        let topics = topics.map(|one| (Axis::Topic(one.topic.clone()), told(one)));
+        let first = self.works.iter().filter(|one| one.1.even == own.even);
+        let first = first.map(|one| (Axis::Work(one.0), None));
+        let taught = self.taught.iter().filter(same).filter_map(|one| {
+            let work = Work::from_name(&one.topic)?;
+            Some((Axis::Work(work), told(one)))
+        });
+        topics.chain(first).chain(taught).collect()
+    }
+
     /// 見出し `shown` のほかに、返す語を見せるのに要るものと、その値。見出しだけで足りる語と、すべて可のものは、入れない。
     /// 同じ語を見せられるものがいくつもあれば、見出しを読んだ後の会話（`now` は、今の値）を、最も厳しくしないものを選ぶ
     pub fn beside(&self, picked: &Picked, shown: &[Found], now: &Ai) -> BTreeSet<(Obj, Ai)> {
@@ -436,19 +473,34 @@ impl Dictionary {
                 });
                 put(known.map(|own| (own.obj, &own.ai)).collect());
             }
-            let Some(synonym) = &hit.synonym else {
-                continue;
-            };
-            let rows = self.synonyms.iter().filter(|own| {
-                own.word.even == *synonym && names.get(&**name) == Some(&&*own.topic)
-            });
-            let rows: Vec<_> = rows.map(|own| (own.of, &own.ai)).collect();
-            let within = |ai: &Ai| with.iter().all(|own| own.combine(ai) == **own);
-            if with.is_empty() || !rows.iter().any(|own| within(own.1)) {
-                put(rows);
-            }
+            put(taught(&self.synonyms, names.get(&**name), hit, &with));
+        }
+        for (name, hit) in &picked.works {
+            let with = shown.iter();
+            let with = with.filter(|own| own.works.iter().any(|own| own.name() == *name));
+            let with: Vec<&Ai> = with.map(|own| &own.own.ai).collect();
+            put(taught(&self.taught, Some(name), hit, &with));
         }
         all.retain(|own| own.1 != Ai::OPEN);
         all
+    }
+}
+
+/// 変更案で足した語で当たったなら、`topic` に結んだ行。値を合わせても、その語を見せる見出し `with` のどれも厳しくならないものが
+/// あれば、見出しだけで足りる
+fn taught<'a>(
+    all: &'a [Synonym],
+    topic: Option<&&str>,
+    hit: &Hit,
+    with: &[&Ai],
+) -> Vec<(Obj, &'a Ai)> {
+    let rows = all
+        .iter()
+        .filter(|own| Some(&own.word.even) == hit.synonym.as_ref() && Some(&&*own.topic) == topic);
+    let rows: Vec<_> = rows.map(|own| (own.of, &own.ai)).collect();
+    let within = |ai: &Ai| with.iter().all(|own| own.combine(ai) == **own);
+    match !with.is_empty() && rows.iter().any(|own| within(own.1)) {
+        true => Vec::new(),
+        false => rows,
     }
 }

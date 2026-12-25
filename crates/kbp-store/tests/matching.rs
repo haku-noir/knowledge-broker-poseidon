@@ -161,6 +161,7 @@ fn case(dice: &mut Dice) -> (Asked, String, Dictionary) {
         works,
         synonyms,
         known,
+        ..Dictionary::default()
     };
     (asked, text, all)
 }
@@ -199,7 +200,7 @@ fn answer(asked: &Asked, all: &Dictionary) -> Value {
             .map(|own| json!(["topic", own, picked.topics[*own].word]));
         let cues = own.cues.iter().map(|own| json!(["cue", own, own]));
         let works = own.works.iter().map(|own| own.name());
-        let works = works.map(|own| json!(["work", own, picked.works[own]]));
+        let works = works.map(|own| json!(["work", own, picked.works[own].word]));
         let unknown = [
             ("work", !own.fits),
             ("env", own.own.env),

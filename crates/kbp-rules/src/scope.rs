@@ -421,6 +421,7 @@ fn ask(
                 relations: Vec::new(),
                 remove: Vec::new(),
                 words: Vec::new(),
+                edits: Vec::new(),
                 forget: Vec::new(),
                 show: Vec::new(),
                 hide: Vec::new(),

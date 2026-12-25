@@ -146,13 +146,13 @@ pub(crate) fn settling(
             }
             (_, Some((of, adopted)), _)
                 if !replaced.is_empty()
-                    || (adopted.knowledge, adopted.made) == (id, Some(version)) =>
+                    || (adopted.knowledge, adopted.made) == (Some(id), Some(version)) =>
             {
                 let narrowed = stricter.iter().find(|own| own.made == Some(obj));
                 refused = narrowed
                     .filter(|_| who.itself)
                     .map(|own| own.denied.clone());
-                let old = adopted.before.filter(|_| adopted.knowledge == id);
+                let old = adopted.before.filter(|_| adopted.knowledge == Some(id));
                 let old = old.map(|own| knowledge::load(tx, knowledge::object(id, own)?));
                 Why::Adopted {
                     of,

@@ -222,3 +222,41 @@ fn a_looser_value_loses_less() {
         }
     }
 }
+
+/// 作業の種類を拾う語も、変更案で足したものなら、見出しより厳しい分を、会話の値のファイルに書く。初めの語と、送れない語（渡さない語）では
+/// 書かない
+#[test]
+fn a_taught_work_word_is_told_with_its_proposal() {
+    let row = |own: &str, of, ai| synonym("fix", own, of, ai);
+    let mut all = Dictionary {
+        works: vec![(Work::Fix, word("直す"))],
+        taught: vec![
+            row("治す", 1, no(&["codex"])),
+            row("治す", 2, no(&["codex", "agy"])),
+        ],
+        known: vec![known(9, &["対象"], &[], Ai::OPEN)],
+        ..Dictionary::default()
+    };
+    let look = |all: &Dictionary, text: &str| {
+        let (picked, found) = all.matched(&asked(text, &[]));
+        let told = all.beside(&picked, &found, &Ai::OPEN).into_iter();
+        let told: Vec<_> = told.map(|own| own.0.id()).collect();
+        let hit = picked.works.get("fix").map(|own| own.word.clone());
+        (hit, found.iter().filter(|own| own.full).count(), told)
+    };
+    let hit = |own: &str| Some(own.to_owned());
+    assert_eq!(
+        look(&all, "対象を治す"),
+        (hit("治す"), 1, vec![Ulid::from_bits(1)])
+    );
+    assert_eq!(
+        look(&all, "治す"),
+        (hit("治す"), 0, vec![Ulid::from_bits(1)])
+    );
+    // 初めの語があれば、そちらで示す
+    assert_eq!(look(&all, "治すか直す"), (hit("直す"), 0, vec![]));
+    all.known[0].ai = no(&["codex"]);
+    assert_eq!(look(&all, "対象を治す"), (hit("治す"), 1, vec![]));
+    all.taught.clear();
+    assert_eq!(look(&all, "対象を治す"), (None, 0, vec![]));
+}

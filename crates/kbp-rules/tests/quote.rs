@@ -212,6 +212,7 @@ fn finding(body: &str) -> Proposal {
         relations: vec![],
         remove: vec![],
         words: vec![],
+        edits: vec![],
         show: vec![],
         hide: vec![],
         forget: vec![],

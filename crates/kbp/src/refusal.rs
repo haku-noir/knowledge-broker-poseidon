@@ -140,7 +140,10 @@ impl From<Reason> for Refusal {
             Reason::MaterialChanged => vec!["show".into()],
             Reason::KnowledgeChanged => vec!["resolve".into()],
             Reason::ProposalChanged => vec!["proposal show".into()],
-            Reason::KnowledgeMoved | Reason::WordsMoved | Reason::ExternalTightened => {
+            Reason::KnowledgeMoved
+            | Reason::WordsMoved
+            | Reason::WordsGone
+            | Reason::ExternalTightened => {
                 vec!["proposal revise".into()]
             }
             Reason::ExamplesFall => vec!["proposal revise".into()],

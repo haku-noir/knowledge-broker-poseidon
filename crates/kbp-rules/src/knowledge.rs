@@ -297,7 +297,7 @@ pub(crate) fn check(secret_checked: bool, place: Place, text: String) -> Result<
     let (most, one_line) = match field {
         Field::Title => (120, true),
         Field::Exception => (500, true),
-        Field::Topic | Field::Synonym | Field::Cue => (80, true),
+        Field::Topic | Field::Synonym | Field::Cut | Field::Cue => (80, true),
         Field::Body => (usize::MAX, false),
         Field::CheckedScope => (2000, false),
         Field::Note | Field::Reason => (1000, false),

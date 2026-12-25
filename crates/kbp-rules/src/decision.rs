@@ -60,6 +60,8 @@ pub struct Around {
     /// `new` のほかにある
     pub target: Option<Held>,
     pub replaces: Vec<Held>,
+    /// `words` で外す同義語の対象の語を使う、影響が「大」の知識があれば、そのうち、読む相手に送れるもの
+    pub narrowed: Option<Vec<Obj>>,
 }
 
 /// 要る判断と、人が決める訳、その元になった知識
@@ -105,7 +107,8 @@ pub struct Decision {
 pub struct Adopted {
     pub needed: Needed,
     pub why: Option<Why>,
-    pub knowledge: Ulid,
+    /// `words` のほかにある
+    pub knowledge: Option<Ulid>,
     /// 作った版
     pub made: Option<u64>,
     /// 採用の前の版。新規にはない
@@ -206,6 +209,13 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
             of: target.map(|own| own.obj).collect(),
         };
     }
+    if let Some(of) = &around.narrowed {
+        return Judgment {
+            needed: Needed::Person,
+            why: Some(Why::HighImpact),
+            of: of.clone(),
+        };
+    }
     let all = || target.clone().chain(&around.replaces);
     let known = |to: &Ref| {
         let mut all = all().flat_map(|own| &own.own.now.evidence);
@@ -223,13 +233,13 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
                 let mut all = held.own.examples.iter();
                 all.any(|one| one.side == Side::Show && own.forget.contains(&one.id))
             }
-            Action::Scope => false,
+            Action::Scope | Action::Words => false,
         };
         weakened && held.own.own.impact == Impact::High
     });
     let settled = all().filter(|held| match own.action {
         New | Retire => held.conflicts(),
-        Revise | Link | Action::Scope => {
+        Revise | Link | Action::Scope | Action::Words => {
             let mut all = held.own.now.relations.iter();
             all.any(|tie| tie.1 == Relation::Conflict && own.remove.contains(&tie.0))
         }
@@ -432,6 +442,10 @@ impl Adoption {
                 let reason = WordsMoved;
                 return Reject { reason, ..own };
             }
+            TopicUnused | WordMissing => {
+                let reason = WordsGone;
+                return Reject { reason, ..own };
+            }
             _ => check == Check::Cycle,
         };
         let newest = |own: Obj| {
@@ -509,9 +523,8 @@ pub fn accept<E: From<Reject>>(
         changes.push(Change::Teach(of));
     }
     let before = own.target.and_then(|own| own.part());
-    let target = made
-        .or(own.target)
-        .ok_or(Reject::from(Reason::NoKnowledge))?;
+    // `words` では、知識は変わらない
+    let target = made.or(own.target);
     let state = match (own.action, &read.around.target) {
         (Action::Retire, _) => State::Retired,
         (Action::Link, Some(held)) => held.own.now.state,
@@ -523,13 +536,13 @@ pub fn accept<E: From<Reject>>(
         _ => None,
     });
     let value = new.map(|own| written(own, known)).transpose()?;
-    let value = value.and_then(|mut own| own.remove(&target));
+    let value = value.and_then(|mut own| own.remove(&target?));
     let value = value.map(|own| own.value).or(read.loosened());
     let mut stricter = Vec::new();
     if let (Some(after), Some(before)) = (&value, value_before(own, &read.around)) {
         let denied = after.denied_since(&before);
         if denied != Scope::OPEN {
-            let (basis, made) = (None, Some(target));
+            let (basis, made) = (None, target);
             stricter.push(Stricter {
                 basis,
                 made,
@@ -537,11 +550,11 @@ pub fn accept<E: From<Reject>>(
             });
         }
     }
-    items.push(Item {
+    items.extend(target.map(|target| Item {
         made: own.action == Action::New,
         ai: value.map(|own| own.ai),
         ..item(target, state)
-    });
+    }));
     let replaced = own.replaces.iter();
     items.extend(replaced.map(|own| item(*own, State::Superseded)));
     let id = ids();
@@ -555,7 +568,7 @@ pub fn accept<E: From<Reject>>(
         adopted: Some(Adopted {
             needed: judgment.needed,
             why: judgment.why,
-            knowledge: target.id(),
+            knowledge: target.map(|own| own.id()),
             made: made.and_then(|own| own.part()),
             before,
         }),
@@ -660,6 +673,10 @@ fn adopt(
     next: Option<u64>,
 ) -> Result<(Vec<Change>, Option<Obj>), Reject> {
     let (own, saved) = (&read.saved.own, &read.saved);
+    if own.action == Action::Words {
+        // 外してから足すので、付け替えられる
+        return Ok(([Change::Unlearn(of), Change::Teach(of)].into(), None));
+    }
     // 書き手が、保存するときに確かめている
     let checked = Request {
         secret_checked: true,

@@ -429,8 +429,10 @@ impl<'a> Work<'a> {
                 }
                 proposal::review(tx, own, op)
             }
-            Change::Teach(of) => crate::matching::teach(tx, *of, true, op),
-            Change::Unteach(of) => crate::matching::teach(tx, *of, false, op),
+            Change::Teach(of) => crate::matching::teach(tx, *of, op),
+            Change::Unteach(of) => crate::matching::unteach(tx, *of, op),
+            Change::Unlearn(of) => crate::matching::unlearn(tx, *of, op),
+            Change::Relearn(of) => crate::matching::relearn(tx, *of),
             Change::Exemplify { knowledge, id } => {
                 revised.changed(Kind::Knowledge, *knowledge);
                 examples::put(tx, *knowledge, *id, op)

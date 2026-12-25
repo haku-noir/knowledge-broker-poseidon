@@ -17,7 +17,11 @@ pub fn holding(store: &Store) -> Held {
         "SELECT concat_ws('|', w.id, kind, body) FROM version_words AS w
          JOIN texts ON texts.id = word WHERE ",
         "SELECT concat_ws('|', w.id, 'work', k.word) FROM version_works AS w
-         JOIN work_words AS k USING (work) WHERE ",
+         JOIN (SELECT work, word FROM work_words WHERE removed IS NULL UNION ALL
+               SELECT p.work, texts.body FROM topic_words AS w JOIN proposal_texts AS p
+                 ON (p.id, p.version, p.field, p.n) = (w.proposal, w.version, 'synonym', w.n)
+               JOIN texts ON texts.id = p.body WHERE removed IS NULL AND p.work IS NOT NULL
+         ) AS k USING (work) WHERE ",
     ];
     let synonyms = "SELECT concat_ws('|', t.body, s.body) FROM topic_words AS w
          JOIN proposal_texts AS a

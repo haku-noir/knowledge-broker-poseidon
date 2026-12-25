@@ -2,7 +2,8 @@
 
 use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
-use kbp_rules::proposal::Action;
+use kbp_rules::matching::Axis;
+use kbp_rules::proposal::{Action, Edit};
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::review::Act;
@@ -237,7 +238,18 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
     let words = own.own.words.iter().filter(|own| !own.add.is_empty());
     let words = words.map(|own| json!({"topic": own.topic, "add": own.add}));
     let words: Vec<_> = words.collect();
-    if !words.is_empty() {
+    if own.own.action == Action::Words {
+        let side = |name: &str, all: fn(&Edit) -> &Vec<String>| {
+            let own = own.own.edits.iter().filter(|own| !all(own).is_empty());
+            let own = own.map(|own| match &own.to {
+                Axis::Topic(to) => json!({"topic": to, name: all(own)}),
+                Axis::Work(to) => json!({"work": to.name(), name: all(own)}),
+            });
+            Value::from(own.collect::<Vec<_>>())
+        };
+        before.insert("words".into(), side("remove", |own| &own.cut));
+        after.insert("words".into(), side("add", |own| &own.add));
+    } else if !words.is_empty() {
         before.insert("words".into(), json!([]));
         after.insert("words".into(), words.into());
     }

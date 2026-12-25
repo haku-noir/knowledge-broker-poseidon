@@ -12,11 +12,12 @@ use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 use crate::change::{broken, id, id_or_none, read_by, words};
 use crate::revs::{Counter, next_number};
-use crate::{StoreError, View, knowledge, proposal, scopes};
+use crate::{StoreError, View, knowledge, matching, proposal, scopes};
 
 /// 採用で変えた知識と、作った版、前の版、採用した操作
 struct Adopted {
-    knowledge: Ulid,
+    /// `words` のほかにある
+    knowledge: Option<Ulid>,
     made: Option<u64>,
     before: Option<u64>,
     op: String,
@@ -51,23 +52,14 @@ pub(crate) fn recorded(view: &View, record: Ulid) -> Result<Option<Recorded>, St
         let decided = row.get::<_, Option<String>>(3)?;
         let decided = decided.map(|kind| read_by(&kind, id(row, 4)?).ok_or_else(broken));
         let op = row.get(8)?;
-        let adopted = id_or_none(row, 5)?.map(|knowledge| {
-            Ok::<_, StoreError>(Adopted {
-                knowledge,
-                made: row.get(6)?,
-                before: row.get(7)?,
-                op,
-            })
-        });
+        let adopted = Adopted {
+            knowledge: id_or_none(row, 5)?,
+            made: row.get(6)?,
+            before: row.get(7)?,
+            op,
+        };
         let [reviewed, returned] = [9, 10].map(|at| row.get::<_, bool>(at));
-        Ok((
-            of,
-            to,
-            decided.transpose()?,
-            adopted.transpose()?,
-            reviewed?,
-            returned?,
-        ))
+        Ok((of, to, decided.transpose()?, adopted, reviewed?, returned?))
     };
     let found = tx.query_row(sql, [&key], |row| Ok(read(row)));
     let Some(found) = found.optional()? else {
@@ -80,7 +72,11 @@ pub(crate) fn recorded(view: &View, record: Ulid) -> Result<Option<Recorded>, St
         _ if returned => State::Returned,
         _ => State::Open,
     };
-    let since = adopted.map(|own| since(tx, of, now.action, &own));
+    let words = to == State::Accepted && now.action == Action::Words;
+    let words = words.then(|| matching::left(view, of, &adopted.op));
+    let since = adopted
+        .knowledge
+        .map(|own| since(tx, of, now.action, (own, &adopted)));
     Ok(Some(Recorded {
         of,
         to,
@@ -92,6 +88,7 @@ pub(crate) fn recorded(view: &View, record: Ulid) -> Result<Option<Recorded>, St
         before,
         entries: entries(tx, &key)?,
         since: since.transpose()?,
+        words: words.transpose()?,
     }))
 }
 
@@ -136,8 +133,13 @@ fn stale(conn: &Connection, from: Ulid) -> Result<bool, StoreError> {
     Ok(conn.prepare_cached(sql)?.exists([from.to_string()])?)
 }
 
-fn since(conn: &Connection, of: Obj, action: Action, own: &Adopted) -> Result<Since, StoreError> {
-    let (target, op) = (own.knowledge, &*own.op);
+fn since(
+    conn: &Connection,
+    of: Obj,
+    action: Action,
+    (target, own): (Ulid, &Adopted),
+) -> Result<Since, StoreError> {
+    let op = &*own.op;
     let key = target.to_string();
     let now = knowledge::current(conn, target)?.ok_or_else(broken)?;
     let whole = knowledge::whole(conn, target)?.ok_or_else(broken)?;

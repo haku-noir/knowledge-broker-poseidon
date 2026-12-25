@@ -88,7 +88,7 @@ fn look(view: &View, asked: &Asked, limit: usize, now: &Ai) -> Result<Answer, St
         let topics = topics.map(|own| reason("topic", own, &picked.topics[*own].word));
         let cues = own.cues.iter().map(|own| reason("cue", own, own));
         let works = own.works.iter().map(|own| own.name());
-        let works = works.map(|own| reason("work", own, &picked.works[own]));
+        let works = works.map(|own| reason("work", own, &picked.works[own].word));
         let reasons: Vec<_> = topics.chain(cues).chain(works).collect();
         let env = known.own.env_note.as_deref().unwrap_or_default();
         let unknown = [

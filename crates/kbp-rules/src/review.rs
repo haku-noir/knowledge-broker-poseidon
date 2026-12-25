@@ -36,8 +36,11 @@ names! {
         EvidenceGone = "evidence_gone",
         RelationGone = "relation_gone",
         ExampleGone = "example_gone",
+        WordGone = "word_gone",
         EvidenceBack = "evidence_back",
         RelationBack = "relation_back",
+        /// 外した同義語が、ほかの対象の語の同義語か名前になっている
+        WordTaken = "word_taken",
         Cycle = "cycle",
         /// 廃止した知識の、有効性か置き換え先が違う
         Validity = "validity",
@@ -58,6 +61,8 @@ impl Left {
             Self::EvidenceGone => "採用で足した根拠が、もう取り消されている",
             Self::RelationGone => "採用で足した関係が、もう外されている",
             Self::ExampleGone => "採用で足した照合例が、もう外されている",
+            Self::WordGone => "採用で足した語が、もう辞書から外されている",
+            Self::WordTaken => "採用で外した同義語が、ほかの対象の語に結ばれている",
             Self::EvidenceBack => "採用で取り消した根拠と同じものが、足し直されている",
             Self::RelationBack => "採用で外した関係と同じものが、足し直されている",
             Self::Cycle => "外した関係を戻すと、後から足された関係と循環する",
@@ -103,8 +108,10 @@ pub struct Recorded {
     pub before: State,
     /// 採用で使い、ほかの採用では使っていない投入と、戻る状態
     pub entries: Vec<(Ulid, State)>,
-    /// 採用だけにある
+    /// 採用だけにある。`words` では、代わりに `words` がある
     pub since: Option<Since>,
+    /// `words` の採用の、戻せない訳のすべて
+    pub words: Option<Vec<Left>>,
 }
 
 /// 採用で変えた知識の、今の状態。取り消しで足し直したものは、元のものと同じとみなす
@@ -193,7 +200,7 @@ impl Since {
                 let same = (self.state, self.replaced_by) == (State::Retired, self.next);
                 put(!same, Left::Validity);
             }
-            Action::New | Action::Scope => {}
+            Action::New | Action::Scope | Action::Words => {}
             Action::Revise | Action::Link => {
                 put(self.evidence.contains(&None), Left::EvidenceGone);
                 let gone = self.relations.iter().any(|own| own.0.is_none());
@@ -247,8 +254,8 @@ impl Since {
                 items.push(item(self.now, State::Current));
             }
             Action::Link => items.push(item(self.now, self.state)),
-            // 代わりには記録できない
-            Action::Scope => return Err(Reason::NoRecord.into()),
+            // `scope` は、代わりには記録できない。`words` は、知識を変えない
+            Action::Scope | Action::Words => return Err(Reason::NoRecord.into()),
             Action::Revise => {
                 let back = self.back.as_ref().ok_or(Reason::NoKnowledge)?;
                 let (made, new) = restore(ids, back)?;
@@ -336,9 +343,10 @@ impl Recorded {
         outcome: &mut Outcome,
         done: &mut Review,
     ) -> Result<(), Reject> {
-        let left = match &self.since {
-            Some(own) => own.left(edges),
-            None => {
+        let left = match (&self.since, &self.words) {
+            (Some(own), _) => own.left(edges),
+            (None, Some(own)) => own.clone(),
+            (None, None) => {
                 let moved = (self.now, self.state) != (self.of, self.to);
                 moved.then_some(Left::Proposal).into_iter().collect()
             }
@@ -368,6 +376,10 @@ impl Recorded {
             outcome.left.extend(copies);
             outcome.items.extend(items);
             self.mark(ids, reason, outcome);
+        }
+        if self.words.is_some() {
+            let own = [Change::Unteach(self.of), Change::Relearn(self.of)];
+            outcome.changes.extend(own);
         }
         for (entry, state) in &self.entries {
             outcome.changes.push(Change::Reopen(*entry));

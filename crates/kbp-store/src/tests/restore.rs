@@ -7,11 +7,13 @@ use kbp_rules::actors::{ActorKind, Claim, Name};
 use kbp_rules::change::{Change, EventKind, Field, NewText, Operation, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
-    Draft, Proof, Relation, add_evidence, cancel_evidence, relate, revise, set_state, unrelate,
+    Draft, Proof, Relation, Work, add_evidence, cancel_evidence, relate, revise, set_state,
+    unrelate,
 };
+use kbp_rules::matching::{Axis, KINDS};
 use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
-use kbp_rules::proposal::Action;
+use kbp_rules::proposal::{Action, Edit};
 use kbp_rules::reason::Reason;
 use kbp_rules::restore::Later;
 use kbp_rules::review::Act;
@@ -290,7 +292,7 @@ struct Truth {
     swapped: bool,
     /// DBを替えたときの、知識の更新番号。その後に変わっていない知識では、伏せられていても、まだ尋ねていないことがある
     replaced: BTreeMap<String, u64>,
-    counts: [usize; 21],
+    counts: [usize; 22],
 }
 
 /// DBの本体と、そのときの内容
@@ -1793,7 +1795,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 21, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 22, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -1817,33 +1819,78 @@ fn tidy(store: &Store, roll: &mut dyn FnMut(u32) -> u32) -> bool {
     true
 }
 
-/// 辞書にあるのは、採用され、元に戻していない変更案の版の、同義語のすべてで、値は、その版の今の値
-pub fn check_words(store: &Store, why: &str) {
-    let sql = "SELECT 'kbp:proposal/' || p.id || '@' || p.version || ' ' || t.body
-               FROM proposal_texts AS p JOIN texts AS t ON t.id = p.body
-               JOIN decisions AS d ON (d.proposal, d.version) = (p.id, p.version)
-               WHERE p.field = 'synonym' AND result = 'accepted'
-                 AND d.id NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)
-               ORDER BY 1";
-    let read = |view: &crate::View| {
-        let all = view.dictionary()?.synonyms.iter();
-        let mut all: Vec<_> = all
-            .map(|own| {
-                (
-                    format!("{} {}", own.of, own.word.word),
-                    own.of,
-                    own.ai.clone(),
-                )
-            })
-            .collect();
-        all.sort();
-        Ok(all)
+/// 辞書を、判断と取り消しだけから、した順にたどり直したもの：足した変更案の版と、`結ぶ先=語`。初めの語には、版がない
+fn plain_words(store: &Store) -> BTreeSet<(String, String)> {
+    let texts = "SELECT concat_ws('|', 'kbp:proposal/' || s.id || '@' || s.version, s.field,
+                                  ifnull(s.work, b.body) || '=' || w.body)
+                 FROM proposal_texts AS s JOIN texts AS w ON w.id = s.body
+                 LEFT JOIN proposal_texts AS t
+                   ON (t.id, t.version, t.field, t.n) = (s.id, s.version, 'topic', s.topic)
+                 LEFT JOIN texts AS b ON b.id = t.body WHERE s.field IN ('synonym', 'cut')";
+    let texts = rows(store, texts);
+    let texts = texts.iter().map(|own| own.split('|').collect::<Vec<_>>());
+    let texts: Vec<_> = texts.collect();
+    let of = |plan: &str, field: &str| -> BTreeSet<String> {
+        let all = texts.iter().filter(|own| own[..2] == [plan, field]);
+        all.map(|own| own[2].into()).collect()
     };
-    let found = store.view(&Reader::Human, read).unwrap();
-    let words: Vec<_> = found.iter().map(|own| own.0.clone()).collect();
-    assert_eq!(words, rows(store, sql), "{why}");
-    let same = |own: &(_, Obj, _)| now(store, own.1).unwrap().ai == own.2;
-    assert!(found.iter().all(same), "{why}");
+    let acts = "SELECT act || 'kbp:proposal/' || proposal || '@' || version FROM (
+                  SELECT '+' AS act, op_id, proposal, version FROM decisions WHERE result = 'accepted'
+                  UNION ALL SELECT '-', r.op_id, proposal, version FROM decision_reviews AS r
+                    JOIN decisions AS d ON d.id = decision WHERE restored = 1 AND result = 'accepted'
+                ) JOIN operations USING (op_id) ORDER BY operations.rowid";
+    let first = KINDS.iter().flat_map(|own| {
+        let all = own.words();
+        all.map(|word| (String::new(), format!("{}={word}", own.work.name())))
+    });
+    let (mut live, mut gone): (BTreeSet<_>, _) = (first.collect(), BTreeMap::new());
+    let mut undone = BTreeSet::new();
+    for act in rows(store, acts) {
+        let (act, plan) = act.split_at(1);
+        if act == "+" {
+            let cuts = of(plan, "cut");
+            let cut: Vec<_> = live
+                .iter()
+                .filter(|own| cuts.contains(&own.1))
+                .cloned()
+                .collect();
+            live.retain(|own| !cut.contains(own));
+            gone.insert(plan.to_owned(), cut);
+            live.extend(
+                of(plan, "synonym")
+                    .into_iter()
+                    .map(|own| (plan.into(), own)),
+            );
+            continue;
+        }
+        undone.insert(plan.to_owned());
+        live.retain(|own| own.0 != plan);
+        let back = gone.remove(plan).unwrap_or_default().into_iter();
+        live.extend(back.filter(|own| !undone.contains(&own.0)));
+    }
+    live
+}
+
+/// 辞書が [`plain_words`] と同じで、変更案で足した語の値は、その版の今の値
+pub fn check_words(store: &Store, why: &str) {
+    let read = |view: &crate::View| {
+        let all = view.dictionary()?;
+        let first = all.works.iter();
+        let first = first.map(|own| (String::new(), format!("{}={}", own.0.name(), own.1.word)));
+        let more = all.synonyms.iter().chain(&all.taught);
+        let words = more.clone().map(|own| {
+            let word = format!("{}={}", own.topic, own.word.word);
+            (own.of.to_string(), word)
+        });
+        let values: Vec<_> = more.map(|own| (own.of, own.ai.clone())).collect();
+        Ok((first.chain(words).collect::<BTreeSet<_>>(), values))
+    };
+    let (found, values) = store.view(&Reader::Human, read).unwrap();
+    let expected = plain_words(store);
+    let odd: Vec<_> = found.symmetric_difference(&expected).collect();
+    assert!(odd.is_empty(), "{why}: {odd:?}");
+    let same = |own: &(Obj, _)| now(store, own.0).unwrap().ai == own.1;
+    assert!(values.iter().all(same), "{why}");
 }
 
 /// 使用済みなのは、採用した版の元か根拠に挙げた投入のすべてで、使った変更案は、初めに採用したもの。片付けた記録とは別に、
@@ -1880,6 +1927,42 @@ pub fn check_entries(store: &Store, why: &str) -> usize {
     expected.len()
 }
 
+/// 今ある同義語を外し、作業の種類を拾う語を足すか外す変更案を出す。断られれば、何もしない
+fn rewords(store: &Store, roll: &mut dyn FnMut(u32) -> u32) {
+    let read = |view: &crate::View| Ok(view.dictionary()?.clone());
+    let all = store.view(&Reader::Human, read).unwrap();
+    let mut own = draft_of("甲の話、乙の話", None, &[], &[]);
+    (own.draft, own.show, own.hide) = Default::default();
+    own.action = Action::Words;
+    let mut edit = |to, add: Option<&str>, cut: Option<&str>| {
+        let [add, cut] = [add, cut].map(|own| own.map(String::from).into_iter().collect());
+        own.edits.push(Edit { to, add, cut });
+    };
+    let used = |topic: &str| {
+        let mut all = all.known.iter().flat_map(|own| &own.topics);
+        all.any(|own| own.even == topic)
+    };
+    let mut live = all.synonyms.iter().filter(|own| used(&own.topic));
+    if let Some(own) = live.nth(roll(3) as usize) {
+        edit(Axis::Topic(own.topic.clone()), None, Some(&own.word.word));
+    }
+    match (roll(3), all.taught.first()) {
+        (0, Some(own)) => {
+            let work = Work::from_name(&own.topic).unwrap();
+            edit(Axis::Work(work), None, Some(&own.word.word));
+        }
+        (1, _) => edit(Axis::Work(all.works[0].0), None, Some(&all.works[0].1.word)),
+        _ => {
+            let word = format!("甲の話の癖{}", all.taught.len());
+            edit(Axis::Work(Work::Fix), Some(&word), None);
+        }
+    }
+    match propose(store, &own, None) {
+        Err(ChangeError::Refused(_)) => {}
+        done => drop(applied(done)),
+    }
+}
+
 /// 変更案を作るか、直すか、取り下げるか、採否を決める。挙げるのは、`own` のどれか。採用したら真
 fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) -> bool {
     let kinds = [Kind::Entry, Kind::Source, Kind::Proposal];
@@ -1888,10 +1971,14 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
     let mark = "甲の話、乙の話";
     let open = "SELECT 'kbp:proposal/' || id || '@' || max(version) FROM proposal_versions
                 JOIN proposals USING (id) WHERE state = 'open' GROUP BY id
-                ORDER BY proposals.rowid";
+                ORDER BY action <> 'words', proposals.rowid";
     let open = rows(store, open);
     let last = open.first().filter(|_| !old && roll(5) > 0);
     let Some(last) = last.map(|own| Obj::parse(own).unwrap()) else {
+        if !old && roll(3) == 0 {
+            rewords(store, roll);
+            return false;
+        }
         let mut pick = || near[roll(near.len() as u32) as usize];
         let (basis, proof) = (pick(), pick());
         let role = [Proof::Case, Proof::Counter][roll(2) as usize];
@@ -1942,6 +2029,8 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
         return plan(store, roll, own, old);
     }
     match roll(7) {
+        // 数が少ないので、必ず採用に進める
+        _ if is("words") => return adopted(store, last, roll(4) > 0),
         0 => drop(applied(withdraw(store, last))),
         3 if is("new") => {
             let made = draft_of(mark, None, &[obj(Kind::WmhReport, 1)], &[]);
@@ -1992,16 +2081,18 @@ fn adopted(store: &Store, own: Obj, proxy: bool) -> bool {
                 Reason::KnowledgeMoved,
                 Reason::NotCurrent,
                 Reason::RefMissing,
+                Reason::WordsGone,
             ];
             assert!(moved.contains(&own.reason), "{own:?}");
             return false;
         }
         done => applied(done),
     };
-    let made = done.items[1].obj;
-    if done.items[1].ai.is_none() {
+    // `words` では、変わる知識がない
+    let Some(made) = done.items.get(1).filter(|own| own.ai.is_some()) else {
         return true;
-    }
+    };
+    let made = made.obj;
     let values = values_of(&rows(store, VALUES));
     let within = |a: &Obj, b: &Obj| values[a].iter().zip(&values[b]).all(|(a, b)| a <= b);
     let sql = format!("SELECT source FROM basis WHERE item = '{made}'");
@@ -2142,7 +2233,7 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
 /// 見直しの印を付けたか消した、戻した後にまだ尋ねていない知識があった、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 21] {
+fn history(dir: &TempDir, round: u32) -> [usize; 22] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -2167,7 +2258,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 21] {
         doubtful: false,
         swapped: false,
         replaced: BTreeMap::new(),
-        counts: [0; 21],
+        counts: [0; 22],
     };
     let mut writable = true;
     for step in 0..50 {
@@ -2460,6 +2551,9 @@ fn history(dir: &TempDir, round: u32) -> [usize; 21] {
                 let done = plan(&store, roll, &own, truth.swapped);
                 truth.counts[11] += 1;
                 truth.counts[13] += usize::from(done);
+                let last = "SELECT action FROM decisions JOIN proposals ON proposals.id = proposal
+                            ORDER BY decisions.rowid DESC LIMIT 1";
+                truth.counts[21] += usize::from(done && rows(&store, last) == ["words"]);
             }
         }
         let revs = || -> BTreeMap<String, u64> {

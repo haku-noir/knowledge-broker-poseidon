@@ -187,6 +187,7 @@ fn recorded(record: u128, since: Option<Since>) -> (Asked, Option<Recorded>) {
         },
         entries: vec![],
         since,
+        words: None,
     };
     let asked = Asked {
         record: id(record),
@@ -291,7 +292,7 @@ fn kbp_32_each_condition_alone_keeps_the_adoption() {
             New => vec![(own.now, State::Retired), (known(8, 1), State::Current)],
             Revise => vec![(known(9, 3), State::Current)],
             Link => vec![(own.now, own.state)],
-            Retire | Scope => vec![(own.now, State::Current)],
+            _ => vec![(own.now, State::Current)],
         };
         let kept = own.replaced.iter().filter(|own| own.1).count() + 1;
         let now = now.into_iter().take(if *action == New { kept } else { 1 });
@@ -453,5 +454,34 @@ fn an_entry_is_released_with_its_adoption() {
             all.map(|own| (own.obj, own.state)).collect::<Vec<_>>(),
             expected
         );
+    }
+}
+
+/// `words` の採用は、足した語を外してから、外した語を戻す。知識は変わらない。戻せない訳があれば、変更案を指して知らせ、印は付けない
+#[test]
+fn kbp_32_words_go_back_without_touching_knowledge() {
+    let gone = vec![Left::WordGone, Left::WordTaken];
+    for (left, state) in [(vec![], State::Returned), (gone, State::Accepted)] {
+        let mut own = recorded(1, None);
+        let read = own.1.as_mut().unwrap();
+        (read.to, read.state, read.before) = (State::Accepted, State::Accepted, State::Returned);
+        read.words = Some(left.clone());
+        let of = read.of;
+        let done = sent(&[own], &[]).unwrap();
+        let items: Vec<_> = done.items.iter().map(|own| (own.obj, own.state)).collect();
+        assert_eq!(items, [(of, Some(state))]);
+        let changed = done.changes.iter().filter(|own| {
+            !matches!(
+                own,
+                Change::Review(_) | Change::Event(_) | Change::Text(_) | Change::Create(_)
+            )
+        });
+        let changed: Vec<_> = changed.cloned().collect();
+        if left.is_empty() {
+            assert_eq!(changed, [Change::Unteach(of), Change::Relearn(of)]);
+            assert_eq!(done.left, []);
+        } else {
+            assert_eq!((changed, done.left), (vec![], vec![(of, left)]));
+        }
     }
 }

@@ -74,7 +74,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 22] = [
+const FIXED: [&str; 21] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -89,7 +89,6 @@ const FIXED: [&str; 22] = [
     "proposal_relations",
     "decisions",
     "decision_reviews",
-    "work_words",
     "basis",
     "refs",
     "scope_changes",
@@ -440,7 +439,7 @@ CREATE INDEX evidence_copied ON evidence(copied_from) WHERE copied_from IS NOT N
 -- 変更案の、版によらない所。第1版と一緒に作る。種類と対象の知識は変えられない
 CREATE TABLE proposals(
   id      TEXT PRIMARY KEY CHECK (length(id) = 26),
-  action  TEXT NOT NULL CHECK (action IN ('new', 'revise', 'link', 'retire', 'scope')),
+  action  TEXT NOT NULL CHECK (action IN ('new', 'revise', 'link', 'retire', 'scope', 'words')),
   target  TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   state   TEXT NOT NULL
           CHECK (state IN ('open', 'returned', 'accepted', 'rejected', 'withdrawn')),
@@ -451,7 +450,7 @@ CREATE TABLE proposals(
   changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   op_id   TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   first   INTEGER AS (1),
-  CHECK ((action = 'new') = (target IS NULL)),
+  CHECK ((action IN ('new', 'words')) = (target IS NULL)),
   CHECK (restores = 0 OR (action = 'scope' AND state <> 'returned')),
   FOREIGN KEY (id, first) REFERENCES proposal_versions(id, version)
     DEFERRABLE INITIALLY DEFERRED
@@ -498,12 +497,13 @@ CREATE TABLE proposal_texts(
   field   TEXT NOT NULL,
   n       INTEGER NOT NULL CHECK (n >= 1),
   body    TEXT NOT NULL,
-  -- 同義語なら、足す先の、対象の語の番号
+  -- 足す語と外す語の、結ぶ先：対象の語の番号か、作業の種類
   topic   INTEGER,
+  work    TEXT CHECK (length(work) > 0 AND work NOT GLOB '*[^a-z]*'),
   own     TEXT AS ('kbp:proposal/' || id || '@' || version),
   topic_field TEXT AS (CASE WHEN topic IS NOT NULL THEN 'topic' END),
   PRIMARY KEY (id, version, field, n),
-  CHECK ((field = 'synonym') = (topic IS NOT NULL)),
+  CHECK ((field IN ('synonym', 'cut')) = ((topic IS NULL) <> (work IS NULL))),
   FOREIGN KEY (id, version, topic_field, topic) REFERENCES proposal_texts
     DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (id, version) REFERENCES proposal_versions DEFERRABLE INITIALLY DEFERRED,
@@ -573,7 +573,7 @@ CREATE TABLE decisions(
   by_author INTEGER NOT NULL CHECK (by_author IN (0, 1)),
   decided_kind TEXT CHECK (decided_kind IN ('wmh', 'name')),
   decided_id TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
-  -- 採用だけにある：要った判断、人が決める訳、変えた知識、作った版、採用の前の版
+  -- 採用だけにある：要った判断、人が決める訳、変えた知識（`words` にはない）、作った版、採用の前の版
   needed   TEXT CHECK (needed IN ('author', 'other', 'person')),
   why      TEXT CHECK (why IN ('high_impact', 'conflict', 'loosen', 'hidden_high_impact')),
   knowledge TEXT REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
@@ -586,7 +586,7 @@ CREATE TABLE decisions(
   CHECK ((decided_kind IS NULL) = (decided_id IS NULL)
          AND (decided_id IS NULL OR result <> 'withdrawn')),
   CHECK ((result = 'accepted') = (needed IS NOT NULL)),
-  CHECK ((needed IS NULL) = (knowledge IS NULL) AND (needed IS 'person') = (why IS NOT NULL)),
+  CHECK ((needed IS NOT NULL OR knowledge IS NULL) AND (needed IS 'person') = (why IS NOT NULL)),
   CHECK ((knowledge IS NULL) = (made IS NULL AND before IS NULL)),
   FOREIGN KEY (knowledge, made) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (knowledge, before) REFERENCES knowledge_versions DEFERRABLE INITIALLY DEFERRED,
@@ -640,16 +640,22 @@ WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL
   OR NEW.cause IS NOT OLD.cause OR NEW.reason IS NOT OLD.reason
 BEGIN SELECT RAISE(ABORT, '一度だけ、消せる'); END;
 
--- 作業の種類ごとの、文から拾う語。初めの語は、製品が持つ決まったものなので、`texts` に置かず、値も持たない
+-- 作業の種類ごとの、文から拾う語の、初めの分。製品が持つ決まったものなので、`texts` に置かず、値も持たない。`removed` は、
+-- 外した操作。外した採用が取り消されれば、空に戻す
 CREATE TABLE work_words(
   work TEXT NOT NULL CHECK (length(work) > 0 AND work NOT GLOB '*[^a-z]*'),
   n    INTEGER NOT NULL CHECK (n >= 1),
   word TEXT NOT NULL CHECK (length(word) > 0),
+  removed TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (work, n)
 ) STRICT, WITHOUT ROWID;
+CREATE TRIGGER work_words_removed BEFORE UPDATE ON work_words
+WHEN (NEW.removed IS NULL) = (OLD.removed IS NULL)
+  OR (NEW.work, NEW.n, NEW.word) <> (OLD.work, OLD.n, OLD.word)
+BEGIN SELECT RAISE(ABORT, '外すか戻すことだけができる'); END;
 
--- 対象の語の同義語。語も、足す先も、採用した変更案の版の文章を指すだけなので、値は、その版の値になる。採用ごとに行を足す。
--- `removed` は、外した操作
+-- 変更案で足した、対象の語の同義語と、作業の種類を拾う語。語も、結ぶ先も、採用した変更案の版の文章を指すだけなので、値は、その
+-- 版の値になる。採用ごとに行を足す。`removed` は、外した操作。外した採用が取り消されれば、空に戻す
 CREATE TABLE topic_words(
   proposal TEXT NOT NULL,
   version  INTEGER NOT NULL,
@@ -662,10 +668,10 @@ CREATE TABLE topic_words(
     DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
 CREATE TRIGGER topic_words_removed BEFORE UPDATE ON topic_words
-WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
+WHEN (NEW.removed IS NULL) = (OLD.removed IS NULL)
   OR (NEW.proposal, NEW.version, NEW.n, NEW.op_id)
      <> (OLD.proposal, OLD.version, OLD.n, OLD.op_id)
-BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
+BEGIN SELECT RAISE(ABORT, '外すか戻すことだけができる'); END;
 
 -- 知識に付いた照合例。`id` は、採用した変更案の版の `show` か `hide` の文章で、値も、その版の値になる。`removed` は、外した
 -- 操作。外した採用が取り消されれば、空に戻す。だれがいつ外したかは、`decisions` に残る

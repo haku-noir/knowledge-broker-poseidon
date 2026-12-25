@@ -7,9 +7,10 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{
     Depth, Draft, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort, Support, Work,
 };
+use kbp_rules::matching::Axis;
 use kbp_rules::material::is_under;
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{self, Action, Added, Check, Examined, Proposal, Revised};
+use kbp_rules::proposal::{self, Action, Added, Check, Edit, Examined, Proposal, Revised};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::scope::{Loosening, Wanted};
@@ -37,15 +38,16 @@ pub const TESTED: &str = "tested";
 
 /// その種類で使える項目か。知らない項目は、ここでは断らない
 fn usable(action: Action, name: &str) -> bool {
-    use Action::{Link, New, Retire, Revise, Scope};
+    use Action::{Link, New, Retire, Revise, Scope, Words};
     match name {
-        "target" => action != New,
+        "target" => !matches!(action, New | Words),
         "replaces" => action == New,
         "show" | "hide" => matches!(action, New | Link),
         "remove_examples" => action == Link,
         "replaced_by" => action == Retire,
         "ai" | "external" => action == Scope,
-        "evidence" | "relations" => !matches!(action, Retire | Scope),
+        "evidence" | "relations" => !matches!(action, Retire | Scope | Words),
+        "words" | "basis" => matches!(action, New | Revise | Words),
         "cancel_evidence" | "remove_relations" => matches!(action, Revise | Link),
         "action" | "about" | "reason" => true,
         _ => matches!(action, New | Revise),
@@ -63,10 +65,6 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
     let own = &mut fields;
     let action = match &*text(own, "action")? {
         "" => return Err(Refusal::lacking("action", "変更案の種類がない")),
-        "words" => {
-            let message = "語の変更案は、この版では扱えない";
-            return Err(Refusal::new("unsupported", message));
-        }
         name => Action::from_name(name).ok_or_else(|| Refusal::invalid("知らない種類"))?,
     };
     let empty = |own: &Value| own == "" || own.as_array().is_some_and(Vec::is_empty);
@@ -76,6 +74,11 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
             return Err(Refusal::invalid(message));
         }
     }
+    // 種類が `words` なら、外す語も書け、作業の種類も指せる
+    let edits = match action {
+        Action::Words => many(own, "words", edit)?,
+        _ => Vec::new(),
+    };
     let proposal = Proposal {
         action,
         draft: Draft {
@@ -122,6 +125,7 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
                 add: add.collect::<Option<_>>()?,
             })
         })?,
+        edits,
         show: many(own, "show", word)?,
         hide: many(own, "hide", word)?,
         forget: many(own, "remove_examples", |own| Ulid::parse(own.as_str()?))?,
@@ -139,6 +143,24 @@ fn given(call: &Call) -> Result<(Value, Proposal), Refusal> {
     };
     fields.finish()?;
     Ok((input, proposal))
+}
+
+/// 結ぶ先と、足す語、外す語。どちらかはある
+fn edit(own: &Value) -> Option<Edit> {
+    let own = own.as_object()?;
+    let words = |name: &str| match own.get(name) {
+        None => Some(Vec::new()),
+        Some(own) => own.as_array()?.iter().map(word).collect(),
+    };
+    let to = match (own.get("topic"), own.get("work")) {
+        (Some(own), None) => Axis::Topic(word(own)?),
+        (None, Some(own)) => Axis::Work(label("works", own, Work::from_name)?),
+        _ => return None,
+    };
+    let (add, cut) = (words("add")?, words("remove")?);
+    let known = ["topic", "work", "add", "remove"];
+    let known = own.keys().all(|own| known.contains(&&**own));
+    (known && add.len() + cut.len() > 0).then_some(Edit { to, add, cut })
 }
 
 fn word(own: &Value) -> Option<String> {
@@ -253,6 +275,7 @@ pub fn checks(own: Option<&Examined>) -> Value {
         skipped,
         unread,
         still,
+        ..
     }) = own
     else {
         let all = Check::ALL.map(Check::name);
@@ -298,6 +321,7 @@ pub fn checks(own: Option<&Examined>) -> Value {
 pub fn told(own: Option<&Examined>) -> Vec<(String, Ai)> {
     let still = own.into_iter().flat_map(|own| &own.still);
     let still = still.flat_map(|own| &own.told);
+    let still = still.chain(own.into_iter().flat_map(|own| &own.told));
     let still = still.map(|own| (own.0.to_string(), own.1.clone()));
     let all = own.into_iter().flat_map(|own| &own.failed);
     all.flat_map(|own| told_by(&own.1)).chain(still).collect()
@@ -365,7 +389,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
     let action = call.args.read("action", Action::from_name)?;
     let action = action.unwrap_or(target.map_or(Action::New, |_| Action::Revise));
     if target.is_some() && !usable(action, "target") {
-        return Err(Refusal::invalid("新規の変更案には、対象の知識がない"));
+        return Err(Refusal::invalid("新規と語の変更案には、対象の知識がない"));
     }
     let names = proposal_file::names().filter(|own| usable(action, own.0));
     let mut own: Map<String, Value> = names
@@ -496,6 +520,7 @@ fn linking(target: Obj, about: &str, reason: String, usual: &str) -> Proposal {
         relations: Vec::new(),
         remove: Vec::new(),
         words: Vec::new(),
+        edits: Vec::new(),
         scope: Loosening::default(),
         show: Vec::new(),
         hide: Vec::new(),
@@ -652,7 +677,7 @@ fn save(
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
     let mut ids = NewIds::new(request.at)?;
-    let mut near = None;
+    let (mut near, mut tied) = (None, Vec::new());
     let done = store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
         let view = now.view();
         near = Some((similar(&view, own, &[])?, now.caller.named.reader.clone()));
@@ -662,6 +687,7 @@ fn save(
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
         let seen = view.seen(own, !accept)?;
+        tied = own.examined(true, &seen).told;
         let (caller, ids) = (&now.caller, &mut || ids.next());
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
         let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
@@ -698,6 +724,12 @@ fn save(
     let made: Vec<Ulid> = saved.items.iter().map(|own| own.obj.id()).collect();
     let mut reply = written(done, |_, _, _| false);
     reply.warnings.extend(home_path(own));
+    if let Some((_, reader)) = &near {
+        // 外す語が、制限のある変更案から来ていることは、通ったことからも分かる
+        let tied: Vec<_> = tied.iter().map(|own| (own.0.to_string(), &own.1)).collect();
+        let tied = tied.iter().map(|own| (&*own.0, own.1));
+        ValueFile::read(reader).tell(tied, &mut reply.warnings);
+    }
     // 送り直しでは、書いていないので、今のものを探す
     let (near, reader) = match near {
         Some(own) => own,

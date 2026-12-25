@@ -9,7 +9,7 @@ use kbp_rules::change::{Change, State};
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Impact, Support};
 use kbp_rules::mark::Mark;
-use kbp_rules::matching::{Condition, Dictionary, Example, Index, Side, Synonym};
+use kbp_rules::matching::{Axis, Condition, Dictionary, Example, Index, Side, Synonym};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal, Seen};
 use kbp_rules::trial::{Case, Fallen, Tried, refusal, trial};
@@ -119,7 +119,7 @@ pub(crate) fn before(
     changes: &[Change],
 ) -> Result<Option<Dictionary>, StoreError> {
     let matters = changes.iter().any(|own| {
-        use Change::{Exemplify, Knowledge, Recall, Teach, Unteach, Validity};
+        use Change::{Exemplify, Knowledge, Recall, Relearn, Teach, Unlearn, Unteach, Validity};
         matches!(
             own,
             Knowledge { .. }
@@ -127,6 +127,8 @@ pub(crate) fn before(
                 | Exemplify { .. }
                 | Teach(_)
                 | Unteach(_)
+                | Unlearn(_)
+                | Relearn(_)
                 | Recall(_)
         )
     });
@@ -163,7 +165,7 @@ pub(crate) fn examine(
     let faults = trial(before, &after, None, &cases(&all));
     let (mut fallen, mut hidden) = (Vec::new(), false);
     let ours = changes.iter().find_map(|own| match own {
-        Change::Decide(own) => own.adopted.as_ref().map(|own| own.knowledge),
+        Change::Decide(own) => own.adopted.as_ref().and_then(|own| own.knowledge),
         _ => None,
     });
     let view = View::new(work.tx, reader);
@@ -190,7 +192,43 @@ pub(crate) fn examine(
     Ok(())
 }
 
-/// 変更案を採用したとしたときの辞書。知識 `id` の版の中身を、変更案のものにする
+/// `words` の変更案を採用したとしたときの辞書。`of` は、足した変更案の代わり
+fn reworded(now: &Dictionary, own: &Proposal, of: Obj) -> Dictionary {
+    let mut all = now.clone();
+    let key = |(to, own): (&Axis, &str)| match to {
+        Axis::Topic(to) => (false, even(to), even(own)),
+        Axis::Work(to) => (true, to.name().into(), even(own)),
+    };
+    let cuts: BTreeSet<_> = own.cuts().map(key).collect();
+    let kept = |work, own: &Synonym| {
+        let (to, word) = (own.topic.clone(), own.word.even.clone());
+        !cuts.contains(&(work, to, word))
+    };
+    all.synonyms.retain(|own| kept(false, own));
+    all.taught.retain(|own| kept(true, own));
+    all.works.retain(|(work, own)| {
+        let own = (true, work.name().into(), own.even.clone());
+        !cuts.contains(&own)
+    });
+    for own in own.adds() {
+        let (work, topic, _) = key(own);
+        let to = if work {
+            &mut all.taught
+        } else {
+            &mut all.synonyms
+        };
+        let (word, ai) = (word(own.1.into()), Ai::OPEN);
+        to.push(Synonym {
+            topic,
+            word,
+            of,
+            ai,
+        });
+    }
+    all
+}
+
+/// 知識の変更案を採用したとしたときの辞書。知識 `id` の版の中身を、変更案のものにする
 fn supposed(now: &Dictionary, own: &Proposal, id: Ulid) -> Result<Dictionary, StoreError> {
     let mut all = now.clone();
     let draft = &own.draft;
@@ -285,11 +323,10 @@ impl View<'_> {
                 Some(now.0) == obj.part() && live
             })
         });
-        let lacking = own.target.is_none() && own.action != Action::New;
-        if !usable || lacking || !seen.closed.is_empty() {
+        if !usable || own.lacks_target() || !seen.closed.is_empty() {
             return Ok(None);
         }
-        let writes = matches!(own.action, Action::New | Action::Revise);
+        let writes = matches!(own.action, Action::New | Action::Revise | Action::Words);
         if !writes && own.show.len() + own.hide.len() == 0 {
             // 廃止では、ほかの知識の順は上がるだけで、当たり方も変わらない
             return Ok(Some(Tried::default()));
@@ -316,9 +353,10 @@ impl View<'_> {
             }));
         }
         let before = self.dictionary()?;
-        let after = match writes {
-            true => &supposed(before, own, id)?,
-            false => before,
+        let after = match own.action {
+            Action::Words => &reworded(before, own, knowledge::object(id, 1)?),
+            _ if writes => &supposed(before, own, id)?,
+            _ => before,
         };
         let mut tried = Tried::default();
         for (at, fell) in trial(before, after, Some(id), &cases(&all)) {

@@ -68,7 +68,7 @@ impl Dice {
         }
     }
 
-    /// 改訂、新規、廃止か置き換え、版だけの変更、同義語の追加と削除
+    /// 改訂、新規、廃止か置き換え、版だけの変更、同義語の追加と削除、種類を拾う語の追加と削除
     fn changed(&mut self, own: &Dictionary) -> Dictionary {
         let mut own = own.clone();
         for _ in 0..1 + self.roll(2) {
@@ -77,12 +77,17 @@ impl Dice {
             }
             let at = self.roll(own.known.len());
             let id = own.known[at].obj.id();
-            match self.roll(6) {
+            match self.roll(8) {
                 0 => own.known[at] = self.known(id),
                 1 => own.known.push(self.known(number(100 + own.known.len()))),
                 2 => drop(own.known.remove(at)),
                 3 => own.known[at].obj = Obj::new(Kind::Knowledge, id, Some(2)).unwrap(),
                 4 => own.synonyms.push(self.synonym()),
+                5 => own.taught.push(Synonym {
+                    topic: Work::Test.name().into(),
+                    ..self.synonym()
+                }),
+                6 => own.works.retain(|own| own.1.word != "直す"),
                 _ => drop(own.synonyms.pop()),
             }
         }

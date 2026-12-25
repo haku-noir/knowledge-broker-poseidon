@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::change::State;
 use kbp_rules::knowledge::{Impact, Support, Work};
-use kbp_rules::matching::{Condition, Dictionary, KINDS, Synonym, Word};
+use kbp_rules::matching::{Axis, Condition, Dictionary, KINDS, Synonym, Word};
 use kbp_rules::objects::{Kind, Obj};
-use rusqlite::Transaction;
+use kbp_rules::review::Left;
+use kbp_rules::visibility::Reader;
+use rusqlite::{Connection, Transaction};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::change::{broken, write};
+use crate::change::{broken, id, write};
 use crate::revs::Revised;
-use crate::{Found, StoreError, View};
+use crate::{Found, StoreError, View, proposal};
 
 /// 比べるために、文字をそろえる：NFKCの後に、小文字にする
 pub fn even(text: &str) -> String {
@@ -41,20 +43,155 @@ pub(crate) fn fill(tx: &Transaction) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// 変更案の版 `of` にある同義語を、辞書に入れるか、外す
-pub(crate) fn teach(tx: &Transaction, of: Obj, on: bool, op: &str) -> Result<(), StoreError> {
+/// 変更案で足した語の行と、結ぶ先
+struct Taught {
+    of: Obj,
+    n: u32,
+    /// 対象の語も、書かれたまま
+    to: Axis,
+    word: String,
+}
+
+/// `topic_words` のうち、`filter` に当たる行を、語の文字の順に。`key` は、その中の `?1`
+fn taught(conn: &Connection, filter: &str, key: &[&str]) -> Result<Vec<Taught>, StoreError> {
+    let sql = format!(
+        "SELECT proposal, w.version, w.n, s.work, topic.body, word.body
+         FROM topic_words AS w
+         JOIN proposal_texts AS s ON (s.id, s.version, s.field, s.n)
+           = (proposal, w.version, 'synonym', w.n)
+         JOIN texts AS word ON word.id = s.body
+         LEFT JOIN proposal_texts AS t ON (t.id, t.version, t.field, t.n)
+           = (proposal, w.version, 'topic', s.topic)
+         LEFT JOIN texts AS topic ON topic.id = t.body
+         WHERE {filter} ORDER BY word.body, proposal, w.version, w.n"
+    );
+    let mut found = conn.prepare_cached(&sql)?;
+    let mut rows = found.query(rusqlite::params_from_iter(key))?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let to = match row.get::<_, Option<String>>(3)? {
+            Some(own) => Axis::Work(Work::from_name(&own).ok_or_else(broken)?),
+            None => Axis::Topic(row.get(4)?),
+        };
+        all.push(Taught {
+            of: Obj::new(Kind::Proposal, id(row, 0)?, row.get(1)?).ok_or_else(broken)?,
+            n: row.get(2)?,
+            to,
+            word: row.get(5)?,
+        });
+    }
+    Ok(all)
+}
+
+/// 行を外すか、`op` がなければ戻す
+fn turn(tx: &Transaction, all: &[Taught], op: Option<&str>) -> Result<(), StoreError> {
+    for own in all {
+        let sql = "UPDATE topic_words SET removed = ?4 WHERE (proposal, version, n) = (?1, ?2, ?3)";
+        let key = (own.of.id().to_string(), own.of.part(), own.n, op);
+        write(tx, sql, key)?;
+    }
+    Ok(())
+}
+
+/// 作業の種類の、初めの語。`filter` は [`taught`] と同じ
+fn first(conn: &Connection, filter: &str, key: &[&str]) -> Result<Vec<First>, StoreError> {
+    let sql = format!("SELECT work, n, word FROM work_words WHERE {filter} ORDER BY work, n");
+    let mut found = conn.prepare_cached(&sql)?;
+    let mut rows = found.query(rusqlite::params_from_iter(key))?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let work = Work::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        all.push((work, row.get(1)?, row.get(2)?));
+    }
+    Ok(all)
+}
+
+/// 種類と、何番目か、語
+type First = (Work, u32, String);
+
+fn turn_first(tx: &Transaction, all: &[First], op: Option<&str>) -> Result<(), StoreError> {
+    for (work, n, _) in all {
+        let sql = "UPDATE work_words SET removed = ?3 WHERE (work, n) = (?1, ?2)";
+        write(tx, sql, (work.name(), n, op))?;
+    }
+    Ok(())
+}
+
+/// 変更案の版 `of` にある足す語を、辞書に入れる
+pub(crate) fn teach(tx: &Transaction, of: Obj, op: &str) -> Result<(), StoreError> {
     let key = (of.id().to_string(), of.part());
     let sql = "SELECT n FROM proposal_texts WHERE id = ?1 AND version = ?2 AND field = 'synonym'";
     let mut found = tx.prepare_cached(sql)?;
     let all = found.query_map((&key.0, key.1), |row| row.get(0))?;
-    let sql = match on {
-        true => "INSERT INTO topic_words(proposal, version, n, op_id) VALUES (?1, ?2, ?3, ?4)",
-        false => "UPDATE topic_words SET removed = ?4 WHERE (proposal, version, n) = (?1, ?2, ?3)",
-    };
     for n in all.collect::<Result<Vec<u32>, _>>()? {
+        let sql = "INSERT INTO topic_words(proposal, version, n, op_id) VALUES (?1, ?2, ?3, ?4)";
         write(tx, sql, (&key.0, key.1, n, op))?;
     }
     Ok(())
+}
+
+/// [`teach`] で入れた語のうち、まだあるものを外す
+pub(crate) fn unteach(tx: &Transaction, of: Obj, op: &str) -> Result<(), StoreError> {
+    let mut all = taught(
+        tx,
+        "removed IS NULL AND proposal = ?1",
+        &[&of.id().to_string()],
+    )?;
+    all.retain(|own| own.of == of);
+    turn(tx, &all, Some(op))
+}
+
+/// 変更案の版 `of` の外す語の結び付きを、送れない変更案が足したものも含めて、すべて外す
+pub(crate) fn unlearn(tx: &Transaction, of: Obj, op: &str) -> Result<(), StoreError> {
+    let own = proposal::version(tx, of)?.own;
+    let key = |(to, word): (&Axis, &str)| match to {
+        Axis::Topic(topic) => (Axis::Topic(even(topic)), even(word)),
+        Axis::Work(_) => (to.clone(), even(word)),
+    };
+    let cuts: BTreeSet<_> = own.cuts().map(key).collect();
+    let mut all = taught(tx, "removed IS NULL", &[])?;
+    all.retain(|own| cuts.contains(&key((&own.to, &own.word))));
+    turn(tx, &all, Some(op))?;
+    let mut all = first(tx, "removed IS NULL", &[])?;
+    all.retain(|own| cuts.contains(&(Axis::Work(own.0), even(&own.2))));
+    turn_first(tx, &all, Some(op))
+}
+
+/// 変更案の版 `of` の採用が外した行のうち、取り消すと戻るもの。足した採用が取り消されていれば、戻さない
+fn gone(conn: &Connection, op: &str) -> Result<Vec<Taught>, StoreError> {
+    let filter = "removed = ?1 AND NOT EXISTS (
+        SELECT 1 FROM decisions AS d JOIN decision_reviews ON decision = d.id
+        WHERE d.op_id = w.op_id AND restored = 1)";
+    taught(conn, filter, &[op])
+}
+
+/// [`unlearn`] で外したものを戻す
+pub(crate) fn relearn(tx: &Transaction, of: Obj) -> Result<(), StoreError> {
+    let sql =
+        "SELECT op_id FROM decisions WHERE (proposal, version, result) = (?1, ?2, 'accepted')";
+    let key = (of.id().to_string(), of.part());
+    let op: String = tx.query_row(sql, key, |row| row.get(0))?;
+    turn(tx, &gone(tx, &op)?, None)?;
+    turn_first(tx, &first(tx, "removed = ?1", &[&op])?, None)
+}
+
+/// `words` の変更案の版 `of` を、操作 `op` で採用した後の、戻せない訳
+pub(crate) fn left(view: &View, of: Obj, op: &str) -> Result<Vec<Left>, StoreError> {
+    let sql = "SELECT 1 FROM topic_words WHERE op_id = ?1 AND removed IS NOT NULL";
+    let cut = view.tx.prepare_cached(sql)?.exists([op])?;
+    let mut all = View::new(view.tx, &Reader::Human).whole_dictionary(None)?;
+    // 自分が足した語は、一緒に外す
+    all.synonyms.retain(|own| own.of != of);
+    let taken = gone(view.tx, op)?.into_iter().any(|own| match own.to {
+        Axis::Topic(topic) => {
+            let (topic, tied) = (even(&topic), all.tied(&word(own.word)));
+            tied.iter().any(|own| own.topic.even != topic)
+        }
+        Axis::Work(_) => false,
+    });
+    let all = [(cut, Left::WordGone), (taken, Left::WordTaken)];
+    let all = all.into_iter().filter(|own| own.0);
+    Ok(all.map(|own| own.1).collect())
 }
 
 impl View<'_> {
@@ -67,39 +204,32 @@ impl View<'_> {
         Ok(self.words.get_or_init(|| own))
     }
 
-    /// 辞書の同義語を、語の文字の順に
-    fn synonyms(&self) -> Result<Vec<Synonym>, StoreError> {
-        let sql = "SELECT 'kbp:proposal/' || proposal || '@' || w.version, topic.body, word.body
-                   FROM topic_words AS w
-                   JOIN proposal_texts AS s ON (s.id, s.version, s.field, s.n)
-                     = (proposal, w.version, 'synonym', w.n)
-                   JOIN proposal_texts AS t ON (t.id, t.version, t.field, t.n)
-                     = (proposal, w.version, 'topic', s.topic)
-                   JOIN texts AS word ON word.id = s.body
-                   JOIN texts AS topic ON topic.id = t.body
-                   WHERE removed IS NULL ORDER BY word.body, proposal, w.version, w.n";
-        let mut found = self.tx.prepare_cached(sql)?;
-        let mut rows = found.query([])?;
-        let (mut all, mut values) = (Vec::new(), BTreeMap::new());
-        while let Some(row) = rows.next()? {
-            let of = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
-            if let Entry::Vacant(own) = values.entry(of) {
-                own.insert(match self.pass(of, |value| Ok(value.ai))? {
+    /// 変更案で足した、同義語と、作業の種類を拾う語を、語の文字の順に
+    fn taught(&self) -> Result<[Vec<Synonym>; 2], StoreError> {
+        let mut values = BTreeMap::new();
+        let [mut topics, mut works] = [Vec::new(), Vec::new()];
+        for own in taught(self.tx, "removed IS NULL", &[])? {
+            if let Entry::Vacant(to) = values.entry(own.of) {
+                to.insert(match self.pass(own.of, |value| Ok(value.ai))? {
                     Found::Shown(ai) => Some(ai),
                     _ => None,
                 });
             }
-            let Some(ai) = &values[&of] else {
+            let Some(ai) = &values[&own.of] else {
                 continue;
             };
+            let (all, topic) = match own.to {
+                Axis::Topic(own) => (&mut topics, even(&own)),
+                Axis::Work(own) => (&mut works, own.name().into()),
+            };
             all.push(Synonym {
-                topic: even(&row.get::<_, String>(1)?),
-                word: word(row.get(2)?),
-                of,
+                topic,
+                word: word(own.word),
+                of: own.of,
                 ai: ai.clone(),
             });
         }
-        Ok(all)
+        Ok([topics, works])
     }
 
     /// `changed` があれば、知識は、それだけを入れる
@@ -108,18 +238,14 @@ impl View<'_> {
         changed: Option<&Revised>,
     ) -> Result<Dictionary, StoreError> {
         let only = changed.map(|own| own.all(Kind::Knowledge).collect::<BTreeSet<_>>());
+        let [synonyms, taught] = self.taught()?;
+        let works = first(self.tx, "removed IS NULL", &[])?.into_iter();
         let mut all = Dictionary {
-            synonyms: self.synonyms()?,
+            works: works.map(|own| (own.0, word(own.2))).collect(),
+            taught,
+            synonyms,
             ..Dictionary::default()
         };
-        let mut found = self
-            .tx
-            .prepare_cached("SELECT work, word FROM work_words ORDER BY work, n")?;
-        let mut rows = found.query([])?;
-        while let Some(row) = rows.next()? {
-            let work = Work::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
-            all.works.push((work, word(row.get(1)?)));
-        }
         let sql = "SELECT 'kbp:knowledge/' || id || '@' || max(version), support, impact,
                           env_note IS NOT NULL, state
                    FROM knowledge JOIN knowledge_versions USING (id) GROUP BY id";

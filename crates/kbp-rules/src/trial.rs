@@ -81,8 +81,16 @@ fn moved<'a>(before: &'a Dictionary, after: &'a Dictionary) -> (BTreeSet<&'a str
         words.extend(synonyms.map(|own| own.1));
         words.extend(topics);
     }
-    let synonyms = tied[0].symmetric_difference(&tied[1]);
-    words.extend(synonyms.map(|own| own.1));
+    let works = sides.map(|own| -> BTreeSet<(&str, &str)> {
+        let first = own.works.iter().map(|own| (own.0.name(), &*own.1.even));
+        let taught = own.taught.iter();
+        first
+            .chain(taught.map(|own| (&*own.topic, &*own.word.even)))
+            .collect()
+    });
+    for [before, after] in [&tied, &works] {
+        words.extend(before.symmetric_difference(after).map(|own| own.1));
+    }
     (words, ids)
 }
 

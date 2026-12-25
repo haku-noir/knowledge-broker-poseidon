@@ -182,11 +182,11 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "show_restricted" => ("", "会話の今の値を厳しくするものも、題を出す"),
         "same_version" => ("", "同じ版に結んだものだけを返す"),
         "target" => ("知識@版", "対象の知識"),
-        "action" => ("種類", "new、revise、link、retire、scope のどれか"),
+        "action" => ("種類", "new、revise、link、retire、scope、words のどれか"),
         "state" => ("状態", "この状態のものだけを返す"),
         "file" => (
             "ファイル",
-            "変更案を書いたMarkdown。書ける項目は、proposal template で見られる。対象の語の同義語は、words に書く",
+            "変更案を書いたMarkdown。書ける項目は、proposal template で見られる。対象の語の同義語は、words に書く。外すときと、作業の種類を拾う語は、種類を words にする",
         ),
         "reason" => ("文", "理由"),
         "expect" => ("更新番号", "見ていた変更案の rev。変わっていれば断る"),

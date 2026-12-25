@@ -1,5 +1,6 @@
 //! 変更案の、読み込みと保存。
 
+use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 
 use kbp_rules::actors::By;
@@ -12,17 +13,17 @@ use kbp_rules::knowledge::{
     Depth, Draft, Evidence, Excerpt, Impact, Knowledge, NewEvidence, Proof, Relation, Sort,
     Support, Work,
 };
-use kbp_rules::matching::Side;
+use kbp_rules::matching::{Axis, Side};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{
-    Action, Added, Current, Examined, Looked, Proposal, Seen, Target, Version,
+    Action, Added, Current, Edit, Examined, Looked, Proposal, Seen, Target, Version,
 };
 use kbp_rules::quote::{Original, Words};
 use kbp_rules::reason::{Place, Reason};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::review::{Act, Review};
 use kbp_rules::scope::{Loosening, Wanted};
-use kbp_rules::visibility::{Ai, Permit, Scope};
+use kbp_rules::visibility::{Ai, Permit, Reader, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::change::{
@@ -184,15 +185,31 @@ pub(crate) fn save(
         write(tx, sql, (&id, action, &target, state.name(), restores, op))?;
     }
     let topic = |name| own.draft.topics.iter().position(|own| own == name);
-    let mut synonyms = own.synonyms().map(|own| topic(own.0).map(|at| at + 1));
+    let synonyms = own
+        .synonyms()
+        .map(|own| (topic(own.0).map(|at| at + 1), None));
+    // 結ぶ先の、対象の語の番号か、作業の種類
+    let ends = |all: fn(&Edit) -> &Vec<String>| {
+        let own = own.edits.iter().zip(1..);
+        own.flat_map(move |(own, at)| {
+            let to = match &own.to {
+                Axis::Topic(_) => (Some(at), None),
+                Axis::Work(own) => (None, Some(own.name())),
+            };
+            all(own).iter().map(move |_| to)
+        })
+    };
+    let (mut adds, mut cuts) = (synonyms.chain(ends(|own| &own.add)), ends(|own| &own.cut));
     for (field, at, body) in &new.texts {
-        let sql = "INSERT INTO proposal_texts(id, version, field, n, body, topic)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-        let topic = match field {
-            Field::Synonym => synonyms.next().flatten(),
-            _ => None,
+        let sql = "INSERT INTO proposal_texts(id, version, field, n, body, topic, work)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let (topic, work) = match field {
+            Field::Synonym => adds.next().unwrap_or_default(),
+            Field::Cut => cuts.next().unwrap_or_default(),
+            _ => (None, None),
         };
-        write(tx, sql, (&id, version, field.name(), at, text(body), topic))?;
+        let row = (&id, version, field.name(), at, text(body), topic, work);
+        write(tx, sql, row)?;
     }
     for (own, at) in new.evidence.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, ref, role, depth,
@@ -281,7 +298,7 @@ pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), S
         own.decided.map(|own| text(own.id())),
         adopted.map(|own| own.needed.name()),
         adopted.and_then(|own| own.why).map(|own| own.name()),
-        adopted.map(|own| text(own.knowledge)),
+        adopted.and_then(|own| own.knowledge).map(text),
         adopted.and_then(|own| own.made),
         adopted.and_then(|own| own.before),
         own.reason.map(text),
@@ -328,22 +345,32 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
         own.map(|own| words(conn, own.2)).collect()
     };
     let one = |field| Ok::<_, StoreError>(many(field)?.pop().unwrap_or_default());
-    let sql = "SELECT s.body, t.body FROM proposal_texts AS s JOIN proposal_texts AS t
+    // 同じ所に結ぶ語を、一つにまとめる
+    let sql = "SELECT s.field, s.body, s.work, t.body FROM proposal_texts AS s
+               LEFT JOIN proposal_texts AS t
                  ON (t.id, t.version, t.field, t.n) = (s.id, s.version, 'topic', s.topic)
-               WHERE (s.id, s.version, s.field) = (?1, ?2, 'synonym') ORDER BY s.n";
+               WHERE (s.id, s.version) = (?1, ?2) AND s.field IN ('synonym', 'cut')
+               ORDER BY s.field DESC, s.n";
     let mut found = conn.prepare_cached(sql)?;
     let mut rows = found.query((&key.0, key.1))?;
-    let mut added: Vec<Added> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
     while let Some(row) = rows.next()? {
-        let [word, topic] = [0, 1].map(|at| words(conn, id(row, at)?));
-        let (word, topic) = (word?, topic?);
-        match added.last_mut().filter(|own| own.topic == topic) {
-            Some(own) => own.add.push(word),
-            None => added.push(Added {
-                topic,
-                add: vec![word],
-            }),
-        }
+        let to = match (name(row, 2)?, id_or_none(row, 3)?) {
+            (Some(own), _) => Axis::Work(Work::from_name(&own).ok_or_else(broken)?),
+            (None, own) => Axis::Topic(words(conn, own.ok_or_else(broken)?)?),
+        };
+        let at = edits.iter().position(|own| own.to == to);
+        let at = at.unwrap_or_else(|| {
+            let [add, cut] = [vec![], vec![]];
+            edits.push(Edit { to, add, cut });
+            edits.len() - 1
+        });
+        let own = &mut edits[at];
+        let to = match &*row.get::<_, String>(0)? {
+            "cut" => &mut own.cut,
+            _ => &mut own.add,
+        };
+        to.push(words(conn, id(row, 1)?)?);
     }
 
     let (mut evidence, mut proofs) = (Vec::new(), Vec::new());
@@ -432,11 +459,24 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
         while let Some(row) = rows.next()? {
             basis.push(cited(conn, &row.get::<_, String>(0)?)?.map(|own| own.body));
         }
+        let action = Action::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        let (mut added, mut edits, mut topics) = (vec![], edits.clone(), many(Field::Topic)?);
+        if action == Action::Words {
+            topics.clear();
+        } else {
+            added.extend(edits.drain(..).filter_map(|own| match own.to {
+                Axis::Topic(topic) => Some(Added {
+                    topic,
+                    add: own.add,
+                }),
+                Axis::Work(_) => None,
+            }));
+        }
         Ok(Version {
             obj,
             author: read_by(&row.get::<_, String>(9)?, id(row, 10)?).ok_or_else(broken)?,
             own: Proposal {
-                action: Action::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
+                action,
                 draft: Draft {
                     sort: name(row, 5)?.and_then(|own| Sort::from_name(&own)),
                     title: one(Field::Title)?,
@@ -450,7 +490,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                     works: works
                         .map(|own| Work::from_name(own).ok_or_else(broken))
                         .collect::<Result<_, _>>()?,
-                    topics: many(Field::Topic)?,
+                    topics,
                     cues: many(Field::Cue)?,
                     support: name(row, 6)?.and_then(|own| Support::from_name(&own)),
                     impact: name(row, 7)?.and_then(|own| Impact::from_name(&own)),
@@ -466,6 +506,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
                 relations,
                 remove,
                 words: added,
+                edits,
                 show: many(Field::Show)?,
                 hide: many(Field::Hide)?,
                 forget,
@@ -624,7 +665,38 @@ impl View<'_> {
         };
         let target = own.target.as_ref().map(&mut held).transpose()?;
         let replaces = own.replaces.iter().map(held).collect::<Result<_, _>>()?;
-        Ok((Around { target, replaces }, masked))
+        let around = Around {
+            target,
+            replaces,
+            narrowed: self.losing(own, shown)?,
+        };
+        Ok((around, masked))
+    }
+
+    /// 外す同義語の対象の語を使う、影響が「大」の知識があれば、そのうち送れるもの。`shown` なら、送れるものだけで見る
+    fn losing(&self, own: &Proposal, shown: bool) -> Result<Option<Vec<Obj>>, StoreError> {
+        let topics = own.cuts().filter_map(|own| match own.0 {
+            Axis::Topic(own) => Some(crate::even(own)),
+            Axis::Work(_) => None,
+        });
+        let topics: BTreeSet<String> = topics.collect();
+        if topics.is_empty() {
+            return Ok(None);
+        }
+        let whole = View::new(self.tx, &Reader::Human);
+        let view = if shown { self } else { &whole };
+        let known = view.dictionary()?.known.iter().filter(|own| {
+            let mut all = own.topics.iter();
+            own.impact == Impact::High && all.any(|own| topics.contains(&own.even))
+        });
+        let known: Vec<Obj> = known.map(|own| own.obj).collect();
+        let mut sent = Vec::new();
+        for own in &known {
+            if let Found::Shown(()) = self.pass(*own, |_| Ok(()))? {
+                sent.push(*own);
+            }
+        }
+        Ok((!known.is_empty()).then_some(sent))
     }
 
     /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試す
@@ -986,19 +1058,25 @@ impl View<'_> {
         let before = seen.target.iter().flat_map(|own| &own.own.topics);
         let ours = own.synonyms().map(|own| own.1);
         let ours = own.draft.topics.iter().map(|own| &**own).chain(ours);
-        let ours = ours.map(|own| (own, true));
-        let all = ours.chain(before.map(|own| (&**own, false)));
-        for (own, mine) in all.filter(|_| !own.draft.topics.is_empty()) {
+        let before = before.filter(|_| !own.draft.topics.is_empty());
+        let ends = own.edits.iter().filter_map(|own| match &own.to {
+            Axis::Topic(own) => Some(&**own),
+            Axis::Work(_) => None,
+        });
+        let edits = own.adds().chain(own.cuts()).map(|own| own.1);
+        let ours = ours.chain(ends).chain(edits).map(|own| (own, true));
+        for (own, mine) in ours.chain(before.map(|own| (&**own, false))) {
             if seen.words.contains_key(own) {
                 continue;
             }
             let word = crate::word(own.into());
-            let tied = match mine {
-                true => self.dictionary()?.tied(&word),
-                false => Vec::new(),
-            };
+            let (mut tied, mut bound) = (Vec::new(), Vec::new());
+            if mine {
+                let all = self.dictionary()?;
+                (tied, bound) = (all.tied(&word), all.bound(&word));
+            }
             let even = word.even;
-            seen.words.insert(own.into(), Looked { even, tied });
+            seen.words.insert(own.into(), Looked { even, tied, bound });
         }
         Ok(seen)
     }
