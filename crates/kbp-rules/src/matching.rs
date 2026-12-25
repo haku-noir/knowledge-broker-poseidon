@@ -184,51 +184,136 @@ pub struct Example {
     pub text: String,
 }
 
-/// 文に語があるか。どちらも、文字をそろえたもの。英字で始まるか終わる語は、その外側に英字が続かないものだけ
-pub fn has(text: &str, word: &str) -> bool {
+/// `text` が語 `word` で始まるか。どちらも、文字をそろえたもの。英字で始まるか終わる語は、その外側に英字が続かないときだけ。
+/// `before` は、`text` の前の字
+fn starts(before: Option<char>, text: &str, word: &str) -> bool {
     let letter = |own: Option<char>| own.is_some_and(|own| own.is_ascii_lowercase());
-    let head = letter(word.chars().next());
-    let tail = letter(word.chars().next_back());
-    let mut from = 0;
-    while let Some(at) = text[from..].find(word).map(|own| from + own) {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        if !(head && letter(before) || tail && letter(after)) {
-            return true;
-        }
-        // 重なって始まるものも見る
-        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
-    }
-    false
+    text.strip_prefix(word).is_some_and(|after| {
+        let head = letter(word.chars().next()) && letter(before);
+        let tail = letter(word.chars().next_back()) && letter(after.chars().next());
+        !head && !tail
+    })
 }
 
-impl Dictionary {
+/// 文に語があるか。どちらも、文字をそろえたもの
+pub fn has(text: &str, word: &str) -> bool {
+    let mut before = None;
+    let mut all = text.char_indices();
+    word.is_empty()
+        || all.any(|(at, own)| {
+            let before = before.replace(own);
+            starts(before, &text[at..], word)
+        })
+}
+
+/// 語を引く索引。一つの辞書で、いくつもの文を照らすときに使い回す
+pub struct Index<'a> {
+    /// 文にあるかを見る語と、初めの字ごとの、語の長さ
+    words: BTreeSet<&'a str>,
+    sizes: BTreeMap<char, BTreeSet<usize>>,
+    works: &'a [(Work, Word)],
+    known: &'a [Condition],
+    /// 文字をそろえた語ごとの、対象の語の名前と、それを同義語に持つ対象の語（文字をそろえたもの）
+    names: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    topics: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// 対象の語（文字をそろえたもの）の同義語を、辞書の順に
+    synonyms: BTreeMap<&'a str, Vec<&'a Word>>,
+    /// 対象の語の名前と、場面の語（文字をそろえたもの）を持つ知識
+    named: BTreeMap<&'a str, Vec<usize>>,
+    cued: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Index<'a> {
+    pub fn new(all: &'a Dictionary) -> Self {
+        let mut own = Self {
+            words: BTreeSet::new(),
+            sizes: BTreeMap::new(),
+            works: &all.works,
+            known: &all.known,
+            names: BTreeMap::new(),
+            topics: BTreeMap::new(),
+            synonyms: BTreeMap::new(),
+            named: BTreeMap::new(),
+            cued: BTreeMap::new(),
+        };
+        for (known, at) in all.known.iter().zip(0..) {
+            for topic in &known.topics {
+                own.names
+                    .entry(&topic.even)
+                    .or_default()
+                    .insert(&topic.word);
+                own.named.entry(&topic.word).or_default().push(at);
+            }
+            for cue in &known.cues {
+                own.cued.entry(&cue.even).or_default().push(at);
+            }
+        }
+        for one in &all.synonyms {
+            let (topic, word) = (&*one.topic, &*one.word.even);
+            own.topics.entry(word).or_default().insert(topic);
+            own.synonyms.entry(topic).or_default().push(&one.word);
+        }
+        let words = own
+            .names
+            .keys()
+            .chain(own.topics.keys())
+            .chain(own.cued.keys());
+        let words = words
+            .copied()
+            .chain(all.works.iter().map(|own| &*own.1.even));
+        own.words = words.collect();
+        for word in &own.words {
+            if let Some(head) = word.chars().next() {
+                own.sizes.entry(head).or_default().insert(word.len());
+            }
+        }
+        own
+    }
+
+    /// 文にある語
+    fn within(&self, text: &str) -> BTreeSet<&'a str> {
+        let mut found: BTreeSet<&str> = self.words.get("").copied().into_iter().collect();
+        let mut before = None;
+        for (at, own) in text.char_indices() {
+            let sizes = self.sizes.get(&own).into_iter().flatten();
+            let here = sizes.filter_map(|size| self.words.get(text.get(at..at + size)?));
+            found.extend(here.filter(|word| starts(before, &text[at..], word)));
+            before = Some(own);
+        }
+        found
+    }
+
     /// 拾った語と、当てはまる知識を、並べて返す。点数は使わない。合わない知識をいくつ足しても、変わらない（KBP-13）
-    pub fn matched(&self, asked: &Asked) -> (Picked, Vec<Found<'_>>) {
-        let picked = self.pick(asked);
-        let found = self.known.iter().filter_map(|own| {
+    pub fn matched(&self, asked: &Asked) -> (Picked, Vec<Found<'a>>) {
+        let within = self.within(&asked.text);
+        let picked = self.pick(asked, &within);
+        let named = picked
+            .topics
+            .keys()
+            .filter_map(|own| self.named.get(&**own));
+        let cued = within.iter().filter_map(|own| self.cued.get(own));
+        let near: BTreeSet<usize> = named.chain(cued).flatten().copied().collect();
+        let found = near.into_iter().map(|at| {
+            let own = &self.known[at];
             let topics = own.topics.iter().map(|own| &*own.word);
             let topics: Vec<_> = topics
                 .filter(|own| picked.topics.contains_key(*own))
                 .collect();
-            let cues = own.cues.iter().filter(|own| has(&asked.text, &own.even));
+            let cues = own.cues.iter().filter(|own| within.contains(&*own.even));
             let cues: Vec<_> = cues.map(|own| &*own.word).collect();
-            if topics.is_empty() && cues.is_empty() {
-                return None;
-            }
             let works = own.works.iter().copied();
             let works: Vec<_> = works
                 .filter(|own| picked.works.contains_key(own.name()))
                 .collect();
             let fits = !works.is_empty() || own.works.is_empty();
-            Some(Found {
+            Found {
                 own,
                 full: !topics.is_empty() && fits && !own.env,
                 topics,
                 cues,
                 works,
                 fits,
-            })
+            }
         });
         let mut found: Vec<_> = found.collect();
         found.sort_by_key(|own| {
@@ -244,47 +329,39 @@ impl Dictionary {
         (picked, found)
     }
 
-    /// 対象の語の名前と、文字をそろえたもの
-    fn names(&self) -> BTreeMap<&str, &str> {
-        let all = self.known.iter().flat_map(|own| &own.topics);
-        all.map(|own| (&*own.word, &*own.even)).collect()
-    }
-
-    fn pick(&self, asked: &Asked) -> Picked {
+    fn pick(&self, asked: &Asked, within: &BTreeSet<&str>) -> Picked {
         let mut picked = Picked::default();
-        for (work, own) in &self.works {
-            if !picked.works.contains_key(work.name()) && has(&asked.text, &own.even) {
+        for (work, own) in self.works {
+            if !picked.works.contains_key(work.name()) && within.contains(&*own.even) {
                 picked.works.insert(work.name(), own.word.clone());
             }
         }
         for work in &asked.works {
             picked.works.insert(work.name(), work.name().into());
         }
-        let mut synonyms: BTreeMap<&str, Vec<&Word>> = BTreeMap::new();
-        for own in &self.synonyms {
-            synonyms.entry(&own.topic).or_default().push(&own.word);
-        }
-        let names = self.names();
-        let of = |even: &str| synonyms.get(even).into_iter().flatten();
-        for (name, even) in &names {
-            let hit = match has(&asked.text, even) {
-                true => Some((*name, None)),
-                false => of(even)
-                    .find(|own| has(&asked.text, &own.even))
-                    .map(|own| (&*own.word, Some(own.even.clone()))),
+        let topics = |even: &str| self.topics.get(even).into_iter().flatten();
+        let names = |even: &str| self.names.get(even).into_iter().flatten();
+        // 名前があれば、同義語より先に示す
+        for topic in within.iter().flat_map(|own| topics(own)) {
+            let mut all = self.synonyms[topic].iter();
+            let Some(own) = all.find(|own| within.contains(&*own.even)) else {
+                continue;
             };
-            if let Some((word, synonym)) = hit {
-                let word = word.into();
+            for name in names(topic) {
+                let (word, synonym) = (own.word.clone(), Some(own.even.clone()));
                 picked.topics.insert((*name).into(), Hit { word, synonym });
             }
         }
+        for name in within.iter().flat_map(|own| names(own)) {
+            let (word, synonym) = ((*name).into(), None);
+            picked.topics.insert((*name).into(), Hit { word, synonym });
+        }
         for own in &asked.topics {
             let mut known = false;
-            for (name, even) in &names {
-                let same = **even == *own.even;
-                if same || of(even).any(|one| one.even == own.even) {
-                    let synonym = (!same).then(|| own.even.clone());
-                    let word = own.word.clone();
+            for topic in topics(&own.even).copied().chain([&*own.even]) {
+                let synonym = (topic != own.even).then(|| own.even.clone());
+                for name in names(topic) {
+                    let (word, synonym) = (own.word.clone(), synonym.clone());
                     picked.topics.insert((*name).into(), Hit { word, synonym });
                     known = true;
                 }
@@ -299,25 +376,37 @@ impl Dictionary {
         }
         picked
     }
+}
+
+impl Dictionary {
+    /// [`Index::matched`]
+    pub fn matched(&self, asked: &Asked) -> (Picked, Vec<Found<'_>>) {
+        Index::new(self).matched(asked)
+    }
+
+    /// 対象の語の名前と、文字をそろえたもの
+    fn names(&self) -> BTreeMap<&str, &str> {
+        let all = self.known.iter().flat_map(|own| &own.topics);
+        all.map(|own| (&*own.word, &*own.even)).collect()
+    }
 
     /// `own` を、名前か同義語に持つ対象の語
     pub fn tied(&self, own: &Word) -> Vec<Tied> {
-        let asked = Asked {
-            topics: [own.clone()].into(),
-            ..Asked::default()
-        };
-        let names = self.names();
-        let all = self.pick(&asked).topics.into_iter();
-        // 知らない語は、渡されたまま入っている
-        let all = all.filter_map(|(name, hit)| {
-            let even = (*names.get(&*name)?).into();
-            let topics = [(name.clone(), hit)].into();
+        let rows = self.synonyms.iter().filter(|one| one.word.even == own.even);
+        let topics: BTreeSet<&str> = rows.map(|own| &*own.topic).collect();
+        let all = self.names().into_iter();
+        let all = all.filter(|(_, even)| *even == own.even || topics.contains(even));
+        let all = all.map(|(name, even)| {
+            let synonym = (even != own.even).then(|| own.even.clone());
+            let word = own.word.clone();
+            let topics = [(name.into(), Hit { word, synonym })].into();
             let works = BTreeMap::new();
             let told = self.beside(&Picked { works, topics }, &[], &Ai::OPEN);
-            Some(Tied {
-                topic: Word { word: name, even },
+            let (word, even) = (name.into(), even.into());
+            Tied {
+                topic: Word { word, even },
                 told: told.into_iter().collect(),
-            })
+            }
         });
         all.collect()
     }

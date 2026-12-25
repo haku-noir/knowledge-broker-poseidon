@@ -627,15 +627,20 @@ impl View<'_> {
         Ok((Around { target, replaces }, masked))
     }
 
-    /// 変更案の全体。`version` を省けば、今の版
-    pub fn plan(&self, id: Ulid, version: Option<u64>) -> Result<Found<Plan>, StoreError> {
+    /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試す
+    pub fn plan(
+        &self,
+        id: Ulid,
+        version: Option<u64>,
+        tries: bool,
+    ) -> Result<Found<Plan>, StoreError> {
         let newest = newest(self.tx, id)?;
         self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
-            self.whole(obj, value)
+            self.whole(obj, value, tries)
         })
     }
 
-    fn whole(&self, obj: Obj, value: Scope) -> Result<Plan, StoreError> {
+    fn whole(&self, obj: Obj, value: Scope, tries: bool) -> Result<Plan, StoreError> {
         let saved = version(self.tx, obj)?;
         let (mut own, head) = (saved.own, load(self, obj, value)?);
         let decisions = self.decisions(obj.id())?;
@@ -645,10 +650,13 @@ impl View<'_> {
         let adopted = decisions.iter().rev().find_map(|own| own.adopted);
         let adopted = adopted.filter(|_| head.state == State::Accepted);
         let (needed, why) = adopted.unwrap_or((now.needed, now.why));
-        let seen = match head.state {
+        let mut seen = match head.state {
             State::Open | State::Returned => Some(self.look(&own, true)?),
             _ => None,
         };
+        if let Some(seen) = seen.as_mut().filter(|_| tries) {
+            seen.tried = self.tried(&own, seen)?;
+        }
         let behind = seen.as_ref().is_some_and(|seen| own.is_behind(seen));
         let examined = seen.map(|seen| own.examined(true, &seen));
 
@@ -875,8 +883,13 @@ impl View<'_> {
     }
 
     /// 変更案に挙げられたものの、今の状態。**送れるかを先に見て、送れないものは、何も入れない**（KBP-11）
-    pub fn seen(&self, own: &Proposal) -> Result<Seen, StoreError> {
-        self.look(own, false)
+    /// `tries` なら、照合例も試す。すぐに採用するものは、当てた後に、だれでも同じに試す
+    pub fn seen(&self, own: &Proposal, tries: bool) -> Result<Seen, StoreError> {
+        let mut seen = self.look(own, false)?;
+        if tries {
+            seen.tried = self.tried(own, &seen)?;
+        }
+        Ok(seen)
     }
 
     /// `saved` は、もう出してある変更案か。そこに書かれた、取り消す根拠の指す先を送れなければ、送れないものとする。

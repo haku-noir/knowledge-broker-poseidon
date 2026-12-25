@@ -120,7 +120,7 @@ fn the_example_in_the_design_is_saved_the_same_from_either_format() {
         fs::write(place.dir.join(name), text).unwrap();
         let got = own.ok("proposal check", &[from, name], None);
         assert_eq!(failed(&got), [""; 0], "{got}");
-        assert_eq!(got["data"]["not_checked"], json!(["examples"]));
+        assert_eq!(got["data"]["not_checked"], json!([]));
         assert_eq!(got["data"]["similar"], json!([]));
         own.ok("proposal add", &[from, name], None);
     }
@@ -169,7 +169,7 @@ fn kbp_11_a_proposal_follows_what_its_writer_may_read() {
         fs::write(place.dir.join("a.json"), retire(target)).unwrap();
         let got = codex.ok("proposal check", &["--input", "a.json"], None);
         assert_eq!(failed(&got), ["refs"]);
-        let left = ["examples", "base", "cycle"];
+        let left = ["base", "cycle", "examples"];
         assert_eq!(got["data"]["not_checked"], json!(left));
         assert!(!got.to_string().contains("目印"));
     }

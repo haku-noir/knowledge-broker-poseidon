@@ -1,8 +1,13 @@
 //! 断る理由と、その文。文には、対象の題や中身、渡された値を入れない（KBP-11）。
 
+use std::borrow::Cow;
+
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_store::{ChangeError, ConfigError, StoreError};
+
+/// 外れる照合例を示す項目
+pub const EXAMPLES: &str = "examples";
 
 #[derive(Debug)]
 pub struct Refusal {
@@ -13,7 +18,7 @@ pub struct Refusal {
     /// `docs/detail.md` の12章の番号
     pub rule: Option<u8>,
     /// 足りない項目の名前と、説明
-    pub missing: Vec<(&'static str, &'static str)>,
+    pub missing: Vec<(&'static str, Cow<'static, str>)>,
     pub next: Vec<String>,
     /// 断る原因になった対象のうち、返事に示してよいもの
     pub refs: Vec<String>,
@@ -50,7 +55,7 @@ impl Refusal {
     /// 必ず要る項目がない
     pub fn lacking(field: &'static str, message: &str) -> Self {
         Self {
-            missing: vec![(field, hint(field))],
+            missing: vec![(field, hint(field).into())],
             ..Self::invalid(message)
         }
     }
@@ -137,6 +142,8 @@ impl From<Reason> for Refusal {
             Reason::KnowledgeMoved | Reason::WordsMoved | Reason::ExternalTightened => {
                 vec!["proposal revise".into()]
             }
+            Reason::ExamplesFall => vec!["proposal revise".into()],
+            Reason::HiddenExamplesFall => vec!["proposal return".into()],
             Reason::NoExamples => vec!["example add".into()],
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
@@ -167,11 +174,15 @@ impl From<Reject> for Refusal {
             (Reason::SecretFound, Some(place)) => format!("{place}に、{}", own.message),
             (_, Some(place)) => format!("{}（{place}）", own.message),
         };
-        if let Some(word) = reject.overlap.and_then(|own| own.word) {
+        let overlap = reject.overlap.unwrap_or_default();
+        if let Some(word) = overlap.word {
             message += &format!("。その対象の語は「{word}」");
         }
         let missing = reject.missing.iter();
-        let mut missing: Vec<_> = missing.map(|name| (*name, proposal_hint(name))).collect();
+        let missing = missing.map(|name| (*name, proposal_hint(name).into()));
+        let mut missing: Vec<_> = missing.collect();
+        let examples = overlap.examples.into_iter();
+        missing.extend(examples.map(|own| (EXAMPLES, own.into())));
         missing.extend(own.missing);
         let refs: Vec<_> = reject.shown.iter().filter_map(reference).collect();
         // 件数は示さない。使われている数などが分かるため（KBP-11）

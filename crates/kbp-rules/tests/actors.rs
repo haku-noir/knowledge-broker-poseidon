@@ -551,6 +551,8 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::NothingToLoosen, 7),
         (Reason::ExternalTightened, 7),
         (Reason::RestoringStays, 7),
+        (Reason::ExamplesFall, 14),
+        (Reason::HiddenExamplesFall, 14),
         (Reason::EntryHandled, 3),
         (Reason::NotCurrent, 3),
         (Reason::Cycle, 16),

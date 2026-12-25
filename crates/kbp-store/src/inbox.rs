@@ -52,7 +52,7 @@ impl View<'_> {
             if needed(&own, &self.around(&own, true)?.0).needed != Needed::Person {
                 continue;
             }
-            if let Found::Shown(plan) = self.plan(obj.id(), obj.part())? {
+            if let Found::Shown(plan) = self.plan(obj.id(), obj.part(), false)? {
                 all.push(Awaited {
                     plan,
                     by: read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?,

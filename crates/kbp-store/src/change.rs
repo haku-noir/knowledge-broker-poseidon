@@ -305,7 +305,7 @@ impl<'a> Work<'a> {
         })
     }
 
-    fn put(&mut self, change: &Change) -> Result<(), ChangeError> {
+    pub(crate) fn put(&mut self, change: &Change) -> Result<(), ChangeError> {
         let Self {
             tx,
             id,
@@ -590,12 +590,17 @@ pub(crate) fn apply(
         source: request.source.as_ref(),
         at: millis(request.at)?,
     };
+    let before = examples::before(tx, &outcome.changes)?;
     let mut work = Work::new(tx, request.op, request.at)?;
     for change in &outcome.changes {
         work.put(change)?;
     }
     for own in &work.proven {
         knowledge::check_evidence(tx, *own)?;
+    }
+    if let Some(before) = before {
+        let reader = request.given.named()?.reader;
+        examples::examine(&mut work, &before, &outcome.changes, &reader)?;
     }
     let asked = work.settle(&outcome.changes, &reply.stricter, who)?;
     let (values, marked) = (work.values, work.marked);

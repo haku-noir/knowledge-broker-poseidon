@@ -1,6 +1,7 @@
 //! 代理の記録を取り消す試験。戻した後の中身を、採用ごとに、変わった所の前と後を別に控えたものと比べる。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use kbp_rules::actors::{ActorKind, Claim, Name};
 use kbp_rules::change::{Operation, State};
@@ -8,14 +9,16 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Draft, Proof, Relation};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal};
+use kbp_rules::reason::Reason;
 use kbp_rules::review::{Act, Asked, Left, review as decide_review};
 use kbp_rules::setup::{NewActor, add};
 use kbp_rules::visibility::{Reader, Scope};
 use serde_json::json;
 
 use super::change::{applied, fresh, owner, request};
+use super::examples::{check_adopted, check_marked, holding};
 use super::knowledge::{evidence, made, prove, talk, write};
-use super::proposal::{added, decide, draft_of, propose, stopped_anywhere, whole};
+use super::proposal::{added, decide, draft_of, propose, stopped_anywhere, whole, write_plan};
 use super::scopes::{deny, dice, loosen, now, obj, reread, rows, rows_of, tighten};
 use super::*;
 use crate::{ChangeError, Done, Found, Reply};
@@ -218,6 +221,9 @@ fn free(now: &Parts, all: &[Past], at: usize) -> bool {
     (current || !writes) && !looped(&reversed(now, own))
 }
 
+/// 照合例が外れるので断った数
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+
 /// 無作為の変更案。断られるものは `None`
 fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize) -> Option<Obj> {
     let mark = format!("印{n}の");
@@ -310,6 +316,16 @@ fn random(store: &Store, roll: &mut dyn FnMut(u32) -> u32, now: &Parts, n: usize
     }
     match propose(store, &own, None) {
         Ok(done) => Some(applied(Ok(done)).items[0].obj),
+        // 出すときに試した結果と、当てた後に試した結果は同じ。断れば、何も変わらない
+        Err(ChangeError::Refused(refused)) if refused.reason == Reason::ExamplesFall => {
+            let own = applied(write_plan(store, &own, None, false)).items[0].obj;
+            let was = super::change::dump(store);
+            let done = decide(store, own, State::Accepted, fresh(), None).unwrap_err();
+            let same = matches!(done, ChangeError::Refused(own) if own.reason == refused.reason);
+            assert!(same && super::change::dump(store) == was);
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
         Err(ChangeError::Refused(_)) => None,
         other => panic!("{other:?}"),
     }
@@ -361,7 +377,7 @@ fn undo(
     why: &str,
 ) -> bool {
     let record = all[at].record.take().unwrap();
-    let was = parts(store);
+    let (was, held) = (parts(store), holding(store));
     let reply = applied(review(store, &[(record, Act::Cancel)], fresh()));
     let lefts = reply.left.iter().flat_map(|own| &own.1);
     lefts
@@ -370,7 +386,9 @@ fn undo(
     let expected = free(&was, all, at);
     // 残ったものを知らせた知識にだけ、判断した版をきっかけにした印が付く
     let plan = reply.items[0].obj;
-    let marked = format!("SELECT knowledge FROM review_marks WHERE cause = '{plan}'");
+    let marked = "SELECT knowledge FROM review_marks WHERE kind = 'manual' AND cause";
+    let marked = format!("{marked} = '{plan}'");
+    check_marked(store, &held, &holding(store), why);
     let marked = rows(store, &marked);
     let marked: BTreeSet<_> = marked.iter().filter_map(|own| Ulid::parse(own)).collect();
     assert_eq!(told(&reply), marked, "{why}");
@@ -446,7 +464,11 @@ fn histories(rounds: [u32; 3]) {
     }
     // 戻したものも、戻せなかったものもある。まれな訳は、`kbp-rules` と実際のコマンドの試験で確かめる
     let [done, left]: [u32; 2] = [undone.values().sum(), met.values().sum()];
-    assert!(done > 10 && left > 0, "{undone:?} {met:?}");
+    let refused = REFUSED.load(Ordering::Relaxed);
+    assert!(
+        done > 10 && left > 0 && refused > 0,
+        "{undone:?} {met:?} {refused}"
+    );
 }
 
 fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, u32>) {
@@ -487,7 +509,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
             continue;
         };
         let proxy = pure || roll(3) > 0;
-        let by = proxy.then(recorder);
+        let (by, held) = (proxy.then(recorder), holding(&store));
         applied(decide(&store, own, State::Accepted, fresh(), by));
         let id = last_record(&store, own);
         let sql = format!(
@@ -505,6 +527,7 @@ fn history(dir: &TempDir, round: u32) -> (BTreeMap<Left, u32>, BTreeMap<Action, 
             moves: moves(&was, &parts(&store)),
             undone: false,
         });
+        check_adopted(&store, &held, &why);
         super::restore::check_entries(&store, &why);
         super::mark::check(&store, &why);
         super::visible::check(&reader, &why);

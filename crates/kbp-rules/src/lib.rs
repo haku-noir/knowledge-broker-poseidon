@@ -28,5 +28,6 @@ pub mod review;
 pub mod scope;
 mod secrets;
 pub mod setup;
+pub mod trial;
 pub mod visibility;
 pub mod written;

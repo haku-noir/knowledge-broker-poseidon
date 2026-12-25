@@ -15,6 +15,7 @@ use kbp_rules::proposal::*;
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::Ref;
 use kbp_rules::scope::{Loosening, Wanted};
+use kbp_rules::trial::Tried;
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Reader, Scope};
 use kbp_rules::written::Basis;
 
@@ -170,6 +171,7 @@ fn seen() -> Seen {
         originals: BTreeMap::new(),
         words: BTreeMap::new(),
         saved: false,
+        tried: Some(Tried::default()),
     }
 }
 

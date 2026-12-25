@@ -21,6 +21,7 @@ use crate::reason::{Overlap, Place, Reason, Reject};
 use crate::refs::{Ref, Role};
 use crate::scope::{Loosening, Wanted};
 use crate::secrets;
+use crate::trial::{Fallen, Tried, refusal};
 use crate::visibility::{Ai, Conversation, Scope};
 use crate::written::{Basis, New, stricter, written};
 
@@ -44,6 +45,8 @@ names! {
         /// 引用と抜粋の照合
         Quote = "quote",
         Secret = "secret",
+        /// 照合例を試す
+        Examples = "examples",
     }
 }
 
@@ -102,6 +105,8 @@ pub struct Seen {
     pub words: BTreeMap<String, Looked>,
     /// もう出してある変更案か
     pub saved: bool,
+    /// 照合例を試した結果。まだ試せないか、採用のように、当てた後で試すなら `None`
+    pub tried: Option<Tried>,
 }
 
 /// 語を、辞書で引いた結果
@@ -130,6 +135,8 @@ pub struct Examined {
     pub skipped: Vec<Check>,
     /// 照らせなかった、引用と抜粋の場所
     pub unread: Vec<Place>,
+    /// 断る理由にはならないが、外れている、対象の知識の照合例
+    pub still: Vec<Fallen>,
 }
 
 /// 対象の知識の、今の版
@@ -345,12 +352,18 @@ impl Proposal {
             (Check::Base, unseen),
             (Check::Cycle, unseen),
             (Check::Quote, !unread.is_empty()),
+            (Check::Examples, seen.tried.is_none()),
         ];
         let skipped = skipped.into_iter().filter(|own| own.1);
         Examined {
             failed: self.examine(secret_checked, seen),
             skipped: skipped.map(|own| own.0).collect(),
             unread,
+            still: seen
+                .tried
+                .iter()
+                .flat_map(|own| own.still.clone())
+                .collect(),
         }
     }
 
@@ -484,7 +497,11 @@ impl Proposal {
                 // 同義語が、もう結ばれていることも分かる
                 let tied = self.synonyms().flat_map(|own| seen.tied(own.1));
                 let told = tied.flat_map(|own| own.told.clone()).collect();
-                let overlap = Some(Box::new(Overlap { word: None, told }));
+                let overlap = Overlap {
+                    told,
+                    ..Overlap::default()
+                };
+                let overlap = Some(Box::new(overlap));
                 let own = Reason::NoChange.into();
                 fail(Check::Fields, Reject { overlap, ..own });
             }
@@ -515,6 +532,9 @@ impl Proposal {
                 }
             }
         }
+        let tried = seen.tried.as_ref();
+        let fallen = tried.and_then(|own| refusal(&own.fallen, None));
+        all.extend(fallen.map(|own| (Check::Examples, own)));
         all.sort_by_key(|own| (own.1.reason != Reason::RefWithheld, own.0));
         all
     }
@@ -618,7 +638,12 @@ impl Proposal {
     fn overlaps(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
         let mut bad = |place, reason, word: Option<&str>, told: &[_]| {
             let (word, told) = (word.map(String::from), told.into());
-            let overlap = Some(Box::new(Overlap { word, told }));
+            let overlap = Overlap {
+                word,
+                told,
+                ..Overlap::default()
+            };
+            let overlap = Some(Box::new(overlap));
             let own = at(place, reason);
             fail(Check::Fields, Reject { overlap, ..own });
         };

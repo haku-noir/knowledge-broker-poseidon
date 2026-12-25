@@ -24,13 +24,16 @@ use crate::ops::page::{self, Hidden};
 use crate::ops::source::homes;
 use crate::ops::written::written;
 use crate::proposal_file::{self, symbol, tidy};
-use crate::refusal::Refusal;
+use crate::refusal::{EXAMPLES, Refusal};
 use crate::reply::{Reply, ai_json};
 use crate::stamp::{NewIds, rfc3339};
 use crate::value_file::{ValueFile, limited};
 
 /// 直すか取り下げる変更案の、引数の呼び名
 pub const REVISED: &str = "revised";
+
+/// 照合例を試す知識の、引数の呼び名
+pub const TESTED: &str = "tested";
 
 /// その種類で使える項目か。知らない項目は、ここでは断らない
 fn usable(action: Action, name: &str) -> bool {
@@ -230,7 +233,7 @@ fn home_path(own: &Proposal) -> Option<Value> {
 pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let (_, own) = given(call)?;
     let (store, _, reader) = call.opened()?;
-    let seen = store.view(&reader, |view| view.seen(&own))?;
+    let seen = store.view(&reader, |view| view.seen(&own, true))?;
     let examined = own.examined(call.args.has("secret_checked"), &seen);
     let mut reply = Reply {
         warnings: home_path(&own).into_iter().collect(),
@@ -245,17 +248,17 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
 
 /// 検査ごとの結果、見ていない検査、照らせなかった引用と抜粋の場所。検査していなければ `None`
 pub fn checks(own: Option<&Examined>) -> Value {
-    let mut not_checked = vec!["examples"];
     let Some(Examined {
         failed,
         skipped,
         unread,
+        still,
     }) = own
     else {
-        not_checked.extend(Check::ALL.map(Check::name));
-        return json!({"checks": [], "not_checked": not_checked, "not_checked_at": {}});
+        let all = Check::ALL.map(Check::name);
+        return json!({"checks": [], "not_checked": all, "not_checked_at": {}});
     };
-    not_checked.extend(skipped.iter().map(|own| own.name()));
+    let not_checked: Vec<_> = skipped.iter().map(|own| own.name()).collect();
     let mut checks = Vec::new();
     let told = |own: &(Check, Reject)| {
         // 示していない対象があることは、`hidden` で分かる
@@ -273,8 +276,14 @@ pub fn checks(own: Option<&Examined>) -> Value {
         let code = check.name();
         let bad: Vec<_> = failed.iter().filter(|own| own.0 == check).collect();
         checks.extend(bad.iter().filter(|own| !first(own)).map(|own| told(own)));
+        let mut message = String::from("通った");
+        if check == Check::Examples && !still.is_empty() {
+            let still: Vec<_> = still.iter().map(|own| own.message()).collect();
+            message += "。ただし、この知識には、外れている例がある：";
+            message += &still.join("、");
+        }
         if bad.is_empty() && !skipped.contains(&check) {
-            checks.push(json!({"code": code, "ok": true, "message": "通った"}));
+            checks.push(json!({"code": code, "ok": true, "message": message}));
         }
     }
     let mut places = Map::new();
@@ -287,8 +296,11 @@ pub fn checks(own: Option<&Examined>) -> Value {
 
 /// 検査の結果を返す前に、会話の値のファイルに書く参照と値
 pub fn told(own: Option<&Examined>) -> Vec<(String, Ai)> {
+    let still = own.into_iter().flat_map(|own| &own.still);
+    let still = still.flat_map(|own| &own.told);
+    let still = still.map(|own| (own.0.to_string(), own.1.clone()));
     let all = own.into_iter().flat_map(|own| &own.failed);
-    all.flat_map(|own| told_by(&own.1)).collect()
+    all.flat_map(|own| told_by(&own.1)).chain(still).collect()
 }
 
 fn told_by(own: &Reject) -> impl Iterator<Item = (String, Ai)> {
@@ -296,7 +308,7 @@ fn told_by(own: &Reject) -> impl Iterator<Item = (String, Ai)> {
     all.map(|own| (own.0.to_string(), own.1.clone()))
 }
 
-/// 辞書と比べた結果を返す前に、会話の値のファイルに書き、知らせを返す
+/// 辞書と比べるか、照合例を試した結果を返す前に、会話の値のファイルに書き、知らせを返す
 fn tell(reader: &Reader, told: &[(String, Ai)]) -> Result<Vec<Value>, Refusal> {
     let mut warnings = Vec::new();
     let all = told.iter().map(|(name, ai)| (&**name, ai));
@@ -304,7 +316,7 @@ fn tell(reader: &Reader, told: &[(String, Ai)]) -> Result<Vec<Value>, Refusal> {
         true => Ok(warnings),
         false => {
             let message =
-                "会話の値のファイルに書き足せないので、制限のある語と比べた結果は返さない";
+                "会話の値のファイルに書き足せないので、制限のある語や照合例と比べた結果は返さない";
             Err(Refusal::new("unavailable", message))
         }
     }
@@ -510,6 +522,55 @@ pub fn teach(call: &Call) -> Result<Reply, Refusal> {
     save(call, &input, &own, None, true)
 }
 
+/// 照合例を試した結果。知識を省けば、外れているものだけ
+pub fn test(call: &Call) -> Result<Reply, Refusal> {
+    let only = match call.args.value(TESTED) {
+        None => None,
+        Some(given) => match input::refs("引数", &[given.into()])?.pop() {
+            Some(Ref::Object {
+                kind: Target::KbpKnowledge,
+                id,
+                spot: None,
+                ..
+            }) => Some(id),
+            _ => return Err(Refusal::invalid("知識は、kbp:knowledge/<ID> で指す")),
+        },
+    };
+    let (store, _, reader) = call.opened()?;
+    let found = store.view(&reader, |view| {
+        let known = only.map(|id| view.knowledge(id, None)).transpose()?;
+        Ok((known, view.tested(only)?))
+    })?;
+    match found.0 {
+        Some(Found::Withheld) => return Err(Reason::RefWithheld.into()),
+        Some(Found::Missing | Found::Lost(_)) => return Err(Reason::NoKnowledge.into()),
+        Some(Found::Shown(own)) if own.state != State::Current => {
+            let message = "有効な知識ではないので、照合に出ず、照合例を試せない";
+            return Err(Refusal::new("blocked", message));
+        }
+        _ => {}
+    }
+    // 文の値は、足した変更案の版の値。知識より厳しければ、変更案の参照で知らせる
+    let rows = found.1.iter().map(|own| {
+        let ai = own.ai.combine(&own.own.ai);
+        let of = if ai == own.ai { own.obj } else { own.own.of };
+        (own, of, ai)
+    });
+    let rows: Vec<_> = rows.collect();
+    let items = rows.iter().map(|(own, of, ai)| {
+        let example = &own.own.own;
+        let item = json!({"ref": own.obj.to_string(), "title": own.title, "id": example.id.to_string(),
+                          "kind": example.side.name(), "text": example.text, "ok": own.ok, "ai": ai_json(ai)});
+        (*of, ai, item)
+    });
+    let whole = call.args.has("show_restricted");
+    let own = page::split(&ValueFile::read(&reader), items.collect(), whole);
+    Ok(Reply {
+        warnings: own.warnings,
+        ..Reply::new(json!({"items": own.items, "restricted": own.restricted}))
+    })
+}
+
 /// 根拠を1件足す変更案を、作って採用する
 pub fn prove(call: &Call) -> Result<Reply, Refusal> {
     let (target, mut fields) = (target(call)?, call.fields()?);
@@ -600,7 +661,7 @@ fn save(
         let last = revised.map(|own| looked(now, own)).transpose()?;
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
-        let seen = view.seen(own)?;
+        let seen = view.seen(own, !accept)?;
         let (caller, ids) = (&now.caller, &mut || ids.next());
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
         let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
@@ -627,6 +688,10 @@ fn save(
             own.message += "。--accept を付けずに出して、別の人に決めてもらう";
             own.next = vec!["proposal add".into()];
         }
+        if own.missing.iter().any(|own| own.0 == EXAMPLES) {
+            // 保存していないので、直すか差し戻す変更案はない
+            own.next.clear();
+        }
         own
     })?;
     let (Done::Applied(saved) | Done::Replayed(saved)) = &done;
@@ -648,7 +713,7 @@ fn save(
     Ok(reply)
 }
 
-/// 辞書と比べて断ったなら、返す前に、会話の値のファイルに書く。ファイルがなければ、元にするときに挙げるように、文と `refs` で
+/// 辞書と比べるか、照合例を試して断ったなら、返す前に、会話の値のファイルに書く。ファイルがなければ、元にするときに挙げるように、文と `refs` で
 /// 伝える。`reader` は、読む相手。決まる前に断ったなら `None`
 fn refuse(error: ChangeError, reader: Option<&Reader>) -> Refusal {
     let told: Vec<_> = match &error {

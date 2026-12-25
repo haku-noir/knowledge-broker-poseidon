@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kbp_rules::actors::Claim;
 use kbp_rules::change::{Operation, Request, State};
 use kbp_rules::ids::Ulid;
-use kbp_rules::knowledge::{Draft, Impact};
+use kbp_rules::knowledge::{Draft, Impact, Sort};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal};
 use kbp_rules::reason::Reason;
@@ -369,7 +369,7 @@ impl Looked {
     /// 確認待ちのものを見る。更新番号が同じなら、今決めても、前に見た所のほかは動かない
     fn look(&mut self, store: &Store, plans: &[Obj]) {
         for own in plans {
-            let found = store.view(&Reader::Human, |view| view.plan(own.id(), None));
+            let found = store.view(&Reader::Human, |view| view.plan(own.id(), None, true));
             let Found::Shown(plan) = found.unwrap() else {
                 panic!("{own}")
             };
@@ -671,6 +671,8 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                     let target = *live.last().unwrap();
                     let basis = [hidden.filter(|_| roll(4) > 0).unwrap_or(pick(roll, &own))];
                     let mut new = draft_of("元", Some(target), &basis, &[]);
+                    // 知見には、照合例が要らない
+                    new.draft.sort = Some(Sort::Finding);
                     if roll(3) == 0 {
                         new.draft.impact = Some(Impact::Normal);
                     }
@@ -682,7 +684,6 @@ fn history(root: &Path, roll: &mut impl FnMut(u32) -> u32, adopts: bool) -> [usi
                         }
                         1 | 2 => {
                             (new.action, new.target) = (Action::New, None);
-                            (new.show, new.hide) = (vec!["例".into()], vec!["外".into()]);
                             new.replaces = [target].into_iter().chain(more.take(1)).collect();
                         }
                         _ => {}

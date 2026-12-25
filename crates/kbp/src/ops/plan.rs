@@ -78,7 +78,7 @@ pub fn read(
     id: Ulid,
     version: Option<u64>,
 ) -> Result<Found<Whole>, StoreError> {
-    let found = view.plan(id, version)?;
+    let found = view.plan(id, version, true)?;
     let near = match &found {
         // 終わった変更案では探さない。採用でできた知識そのものが、似たものになる
         Found::Shown(own) if own.examined.is_some() => similar(view, &own.own, &[])?,

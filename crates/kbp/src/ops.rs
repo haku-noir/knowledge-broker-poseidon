@@ -51,6 +51,8 @@ pub struct Operation {
     pub target: Option<&'static str>,
     /// 対象を、並べて渡せるか
     pub many: bool,
+    /// 対象を、省けるか
+    pub optional: bool,
     /// 本人だけが行うことがあるか。`--decided-by` を、断る理由を示すためだけに受け、`--help` には出さない
     pub alone: bool,
 }
@@ -65,6 +67,7 @@ const PLAIN: Operation = Operation {
     flags: &[],
     target: None,
     many: false,
+    optional: false,
     alone: false,
 };
 
@@ -292,6 +295,15 @@ pub const OPERATIONS: &[Operation] = &[
         texts: &["reason"],
         lists: &["show", "hide"],
         target: Some(proposal::REVISED),
+        ..PLAIN
+    },
+    Operation {
+        name: "example test",
+        about: "知識の照合例を試し、結果を返す。省くと、有効な知識の全部のうち、外れているものだけを返す",
+        run: Run::Read(proposal::test),
+        flags: &["show_restricted"],
+        target: Some(proposal::TESTED),
+        optional: true,
         ..PLAIN
     },
     Operation {

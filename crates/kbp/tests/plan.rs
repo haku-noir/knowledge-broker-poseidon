@@ -2,7 +2,7 @@
 //! 行ごとの差の細かい所は `src/diff.rs` にある。
 //!
 //! `proposal-show.withdrawn` は `review.rs` で流す。流さない約束の例：`proposal-show.commit-evidence`（Gitの値を読む、
-//! 取り込み元の登録がまだない）。流す例でも、照合例の検査（`examples`）は、まだないので比べない。
+//! 取り込み元の登録がまだない）。
 
 mod common;
 
@@ -224,7 +224,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
 
     // 新規：項目の全部。根拠は、今も同じかが分かる
     let more = json!({
-        "replaces": [old], "basis": [REPORT], "body": "一\n二", "show": ["出る"], "hide": ["出ない"],
+        "replaces": [old], "basis": [REPORT], "body": "一\n二", "show": ["新しいの対象"], "hide": ["出ない"],
         "evidence": [proof(REPORT), proof(entry), proof(&near), proof(&near_next)],
     });
     let new = propose(&author, "new", "新しい", more);
@@ -238,7 +238,7 @@ fn a_proposal_stays_readable_after_it_is_decided() {
     assert_eq!((all[9].2, all[14].2), (&json!([REPORT]), &json!("一\n二")));
     assert_eq!(
         first["examples"],
-        json!({"show": ["出る"], "hide": ["出ない"]})
+        json!({"show": ["新しいの対象"], "hide": ["出ない"]})
     );
     assert_eq!(
         (&first["replaces"], &first["target"]),
@@ -261,13 +261,14 @@ fn a_proposal_stays_readable_after_it_is_decided() {
     let codes: Vec<_> = codes
         .map(|own| (own["code"].as_str().unwrap(), &own["ok"]))
         .collect();
-    let passed = ["fields", "refs", "base", "cycle", "secret"].map(|own| (own, &json!(true)));
+    let passed =
+        ["fields", "refs", "base", "cycle", "secret", "examples"].map(|own| (own, &json!(true)));
     assert_eq!(codes, passed);
     // WMHの報告は、まだ読めないので、抜粋と照らせない
     let at = json!({"quote": ["evidence の1番目の excerpt"]});
     assert_eq!(
         (&first["not_checked"], &first["not_checked_at"]),
-        (&json!(["examples", "quote"]), &at)
+        (&json!(["quote"]), &at)
     );
     assert_eq!(
         (&first["needed"], &first["authors"]),
@@ -357,10 +358,13 @@ fn a_proposal_stays_readable_after_it_is_decided() {
         // 終わったものは、検査も、直すように促すこともしない
         let open = state == "returned";
         assert_eq!(got["checks"] != json!([]), open, "{own}");
-        assert_eq!(
-            got["not_checked"].as_array().unwrap().len(),
-            if open { 1 } else { 7 }
-        );
+        // 差し戻したものは、対象の知識が先に改訂されたので、照合例をまだ試せない
+        let left = got["not_checked"].as_array().unwrap();
+        assert!(if open {
+            *left == ["examples"]
+        } else {
+            left.len() == 7
+        });
         assert_eq!(got["similar"], json!([]));
         assert!(got["target"].is_null() || got["target"]["stale"] == open);
     }

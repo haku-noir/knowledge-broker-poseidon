@@ -49,7 +49,7 @@ pub use config::{
     settings,
 };
 pub use error::StoreError;
-pub use examples::Exampled;
+pub use examples::{Exampled, Tested};
 pub use export::{Exported, Sum};
 pub use inbox::{Awaited, Unreviewed};
 pub use mark::Noted;

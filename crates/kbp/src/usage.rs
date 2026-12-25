@@ -67,7 +67,10 @@ fn list(group: Option<&str>) -> String {
 
 /// 呼び方の、操作の名前と、名前を付けずに渡す対象
 fn call(own: &Operation) -> String {
-    let target = own.target.map(|name| format!(" <{}>", explained(name).0));
+    let target = own.target.map(|name| match own.optional {
+        true => format!(" [<{}>]", explained(name).0),
+        false => format!(" <{}>", explained(name).0),
+    });
     let more = if own.many { "..." } else { "" };
     format!("kbp {}{}{more}", own.name, target.unwrap_or_default())
 }
@@ -111,7 +114,7 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "revised" => ("参照@今の版", ""),
         "proposal" => ("変更案", ""),
         "entries" => ("投入", ""),
-        "marked" => ("知識", ""),
+        "marked" | "tested" => ("知識", ""),
         "changed" => ("投入か資料か知識か変更案", ""),
         "backup-id" => ("控えの番号", ""),
         // 共通

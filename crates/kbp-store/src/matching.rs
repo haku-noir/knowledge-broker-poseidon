@@ -1,15 +1,17 @@
 //! 照合に使う語と知識を読む所。
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kbp_rules::change::State;
 use kbp_rules::knowledge::{Impact, Support, Work};
 use kbp_rules::matching::{Condition, Dictionary, KINDS, Synonym, Word};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use rusqlite::Transaction;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::change::{broken, write};
+use crate::revs::Revised;
 use crate::{Found, StoreError, View};
 
 /// 比べるために、文字をそろえる：NFKCの後に、小文字にする
@@ -61,7 +63,7 @@ impl View<'_> {
         if let Some(own) = self.words.get() {
             return Ok(own);
         }
-        let own = self.whole_dictionary()?;
+        let own = self.whole_dictionary(None)?;
         Ok(self.words.get_or_init(|| own))
     }
 
@@ -100,7 +102,12 @@ impl View<'_> {
         Ok(all)
     }
 
-    fn whole_dictionary(&self) -> Result<Dictionary, StoreError> {
+    /// `changed` があれば、知識は、それだけを入れる
+    pub(crate) fn whole_dictionary(
+        &self,
+        changed: Option<&Revised>,
+    ) -> Result<Dictionary, StoreError> {
+        let only = changed.map(|own| own.all(Kind::Knowledge).collect::<BTreeSet<_>>());
         let mut all = Dictionary {
             synonyms: self.synonyms()?,
             ..Dictionary::default()
@@ -114,15 +121,26 @@ impl View<'_> {
             all.works.push((work, word(row.get(1)?)));
         }
         let sql = "SELECT 'kbp:knowledge/' || id || '@' || max(version), support, impact,
-                          env_note IS NOT NULL
-                   FROM knowledge JOIN knowledge_versions USING (id)
-                   WHERE state = 'current' GROUP BY id";
+                          env_note IS NOT NULL, state
+                   FROM knowledge JOIN knowledge_versions USING (id) GROUP BY id";
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([])?;
         // 送れるものだけが入る。語は、ここにある版の分だけを足す
         let mut known = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            if only.as_ref().is_some_and(|own| !own.contains(&obj.id())) {
+                continue;
+            }
+            // この操作で決まった有効性は、まだ書いていない
+            let end = changed.and_then(|own| own.end(Kind::Knowledge, obj.id()));
+            let state = match end {
+                Some((state, _)) => Some(state),
+                None => State::from_name(&row.get::<_, String>(4)?),
+            };
+            if state != Some(State::Current) {
+                continue;
+            }
             let own = self.pass(obj, |value| {
                 Ok(Condition {
                     obj,

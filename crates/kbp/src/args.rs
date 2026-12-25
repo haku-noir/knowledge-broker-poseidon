@@ -186,7 +186,8 @@ fn leaf(name: &'static str, operation: &Operation) -> Command {
     let own = own.args(alone);
     own.args(operation.target.map(|name| {
         let most = if operation.many { usize::MAX } else { 1 };
-        Arg::new(name).required(true).num_args(1..=most)
+        let own = Arg::new(name).required(!operation.optional);
+        own.num_args(1..=most)
     }))
 }
 

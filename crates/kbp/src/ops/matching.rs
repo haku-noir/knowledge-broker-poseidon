@@ -47,7 +47,7 @@ fn asked(mut own: Fields) -> Result<Asked, Refusal> {
     own.finish()?;
     if texts.len() + topics.len() + works.len() == 0 {
         return Err(Refusal {
-            missing: vec![("title", "照合する文がない")],
+            missing: vec![("title", "照合する文がない".into())],
             ..Refusal::invalid("題、目的、範囲、語のどれかが要る")
         });
     }

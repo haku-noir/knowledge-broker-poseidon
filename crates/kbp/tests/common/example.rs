@@ -78,15 +78,18 @@ pub fn same(own: &Caller, example: &Value) -> Value {
 /// 変更案の全体のうち、例が一部だけを書いた並びを、例にあるものにそろえる。`own` は実際の返事
 fn plan(own: &mut Value, wanted: &mut Value) {
     let all = |own: &mut Value| own.take().as_array().unwrap().clone();
-    // 照合例の検査は、まだない。足りない項目は、例にはない
+    // 足りない項目は、例にはない
     let [mut checks, mut known] = [&mut own["checks"], &mut wanted["checks"]].map(all);
-    known.retain(|own| own["code"] != "examples");
     checks.retain(|own| known.iter().any(|one| one["code"] == own["code"]));
     let told = checks.iter_mut().chain(&mut known);
     told.for_each(|own| {
         assert_ne!(own["message"].take(), "");
         own.as_object_mut().unwrap().remove("missing");
     });
+    // 検査の並びは、決めていない
+    for all in [&mut checks, &mut known] {
+        all.sort_by_key(|own| own["code"].to_string());
+    }
     (own["checks"], wanted["checks"]) = (checks.into(), known.into());
     let mut changes = all(&mut own["changes"]);
     let known = wanted["changes"].as_array().unwrap();
@@ -112,6 +115,13 @@ fn even(mut reply: Value) -> Value {
         if let Some(own) = reply.pointer_mut(at) {
             assert_ne!(own.as_str().unwrap(), "");
             *own = Value::Null;
+        }
+    }
+    // 外れる照合例を示す文も、言い回しは決めていない
+    let missing = reply.pointer_mut("/error/missing");
+    for own in missing.and_then(Value::as_array_mut).into_iter().flatten() {
+        if own["field"] == "examples" {
+            assert_ne!(own["message"].take(), "");
         }
     }
     if let Some(data) = reply.get_mut("data") {

@@ -104,6 +104,10 @@ reasons! {
     LastExample,
     /// 照合例のない知見を、方法に変えようとした。どちらの側がないかは [`Reject::missing`]
     NoExamples,
+    /// 採用で、通っていた照合例か、作る知識の照合例が外れる
+    ExamplesFall,
+    /// 同じく、読む相手に送れない例もある
+    HiddenExamplesFall,
     /// もう使用済みか、不要にした投入を、不要にしようとした
     EntryHandled,
     /// 変更案に挙げた参照が、読む相手に送れない
@@ -377,6 +381,9 @@ impl Reason {
                 None,
                 "知見を方法に変えるには、照合例が要る。先に、出るべき作業と出るべきでない作業の例を足す",
             ),
+            Self::ExamplesFall | Self::HiddenExamplesFall => {
+                (Blocked, Some(14), "この変更で、照合例が外れる")
+            }
             Self::EntryHandled => (
                 Blocked,
                 Some(3),
@@ -803,15 +810,17 @@ pub struct Reject {
     pub place: Option<Place>,
     /// 足りない項目の名前のすべて
     pub missing: Vec<&'static str>,
-    /// 辞書と比べて断ったなら、分かること
+    /// 辞書と比べるか、照合例を試して断ったなら、分かること
     pub overlap: Option<Box<Overlap>>,
 }
 
-/// 辞書と比べて断ったことから分かること。読む相手に送れるものだけ
+/// 辞書と比べるか、照合例を試して断ったことから分かること。読む相手に送れるものだけ
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overlap {
     /// 重なる相手の、対象の語
     pub word: Option<String>,
+    /// 外れる照合例を、1件ずつ示す文
+    pub examples: Vec<String>,
     /// 示すときに、会話の値のファイルに書く参照と値
     pub told: Vec<(Obj, Ai)>,
 }

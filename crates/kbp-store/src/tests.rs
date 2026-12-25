@@ -25,6 +25,7 @@ mod after;
 mod backup;
 mod change;
 mod entry;
+mod examples;
 mod export;
 mod knowledge;
 mod mark;

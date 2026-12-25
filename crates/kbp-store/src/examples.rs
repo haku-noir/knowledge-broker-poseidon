@@ -1,13 +1,23 @@
-//! 知識に付いた照合例（`docs/detail.md` の5章「照合例」）の、読み込みと保存。
+//! 知識に付いた照合例（`docs/detail.md` の5章「照合例」）の、読み込みと保存と、採用の前と後で試す所。
+//!
+//! 採用と取り消しは、DBに当てた後、確定する前に、読む相手によらず全部で試す。`proposal check` のように何も残さない所では、
+//! もしもの辞書を組み立て、読む相手に送れる知識、語、例だけで試す。
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use kbp_rules::change::{Change, State};
 use kbp_rules::ids::Ulid;
-use kbp_rules::matching::{Example, Side};
-use kbp_rules::objects::Obj;
-use kbp_rules::visibility::Ai;
+use kbp_rules::knowledge::{Impact, Support};
+use kbp_rules::mark::Mark;
+use kbp_rules::matching::{Condition, Dictionary, Example, Index, Side, Synonym};
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::proposal::{Action, Proposal, Seen};
+use kbp_rules::trial::{Case, Fallen, Tried, refusal, trial};
+use kbp_rules::visibility::{Ai, Reader};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
-use crate::change::{broken, id, words, write};
-use crate::{Apart, Found, StoreError, View};
+use crate::change::{Work, broken, id, words, write};
+use crate::{Apart, ChangeError, Found, StoreError, View, even, knowledge, word};
 
 /// 例と、足した変更案の版
 fn read(row: &Row) -> Result<(Example, Obj), StoreError> {
@@ -56,7 +66,317 @@ pub(crate) fn turn(tx: &Transaction, own: Ulid, op: Option<&str>) -> Result<Ulid
     tx.query_row(sql, [key], |row| Ok(id(row, 0)))?
 }
 
+/// 試す例と、それを示すのに要るもの
+struct Kept {
+    id: Ulid,
+    case: Case,
+    text: String,
+    /// 足した変更案の版。まだ保存していない変更案の例なら `None`
+    of: Option<Obj>,
+}
+
+/// 外していない例の全部。`fresh` は、この操作で足すか戻した例
+fn every(conn: &Connection, fresh: &BTreeSet<Ulid>) -> Result<Vec<Kept>, StoreError> {
+    let sql = "SELECT e.id, field, body, obj, knowledge FROM examples AS e JOIN texts USING (id)
+               WHERE removed IS NULL ORDER BY knowledge, e.id";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (own, of) = read(row)?;
+        let case = Case {
+            knowledge: id(row, 4)?,
+            side: own.side,
+            even: even(&own.text),
+            fresh: fresh.contains(&own.id),
+        };
+        all.push(Kept {
+            id: own.id,
+            case,
+            text: own.text,
+            of: Some(of),
+        });
+    }
+    Ok(all)
+}
+
+fn cases(all: &[Kept]) -> Vec<Case> {
+    all.iter().map(|own| own.case.clone()).collect()
+}
+
+/// 採用か、採用の取り消しなら、変更案の版と、採用か
+fn adopted(changes: &[Change]) -> Option<(Obj, bool)> {
+    changes.iter().find_map(|own| match own {
+        Change::Decide(own) => own.adopted.as_ref().map(|_| (own.of, true)),
+        Change::Review(own) => own.to.map(|_| (own.of, false)),
+        _ => None,
+    })
+}
+
+/// 例を試すことになる操作なら、当てる前の辞書
+pub(crate) fn before(
+    tx: &Transaction,
+    changes: &[Change],
+) -> Result<Option<Dictionary>, StoreError> {
+    let matters = changes.iter().any(|own| {
+        use Change::{Exemplify, Knowledge, Recall, Teach, Unteach, Validity};
+        matches!(
+            own,
+            Knowledge { .. }
+                | Validity { .. }
+                | Exemplify { .. }
+                | Teach(_)
+                | Unteach(_)
+                | Recall(_)
+        )
+    });
+    let own = View::new(tx, &Reader::Human);
+    let read = adopted(changes).filter(|_| matters);
+    read.map(|_| own.whole_dictionary(None)).transpose()
+}
+
+/// すべてを当てた後に、全部の例を試す（KBP-14）。採用で、通っていた例か、作った知識の例が外れれば断る。どの例を試すかも、断るかも、
+/// `reader` によらない。足した時点で外れている例と、取り消しで外れた例には、断らずに、見直しの印を付ける
+pub(crate) fn examine(
+    work: &mut Work,
+    before: &Dictionary,
+    changes: &[Change],
+    reader: &Reader,
+) -> Result<(), ChangeError> {
+    let Some((of, adopts)) = adopted(changes) else {
+        return Ok(());
+    };
+    let fresh = changes.iter().filter_map(|own| match own {
+        Change::Exemplify { id, .. } | Change::Recall(id) => Some(*id),
+        _ => None,
+    });
+    let all = every(work.tx, &fresh.collect())?;
+    if all.is_empty() {
+        return Ok(());
+    }
+    // 変わった知識だけを読み直す
+    let mut after = View::new(work.tx, &Reader::Human).whole_dictionary(Some(&work.revised))?;
+    let changed: BTreeSet<Ulid> = work.revised.all(Kind::Knowledge).collect();
+    let same = before.known.iter();
+    let same = same.filter(|own| !changed.contains(&own.obj.id()));
+    after.known.extend(same.cloned());
+    let faults = trial(before, &after, None, &cases(&all));
+    let (mut fallen, mut hidden) = (Vec::new(), false);
+    let ours = changes.iter().find_map(|own| match own {
+        Change::Decide(own) => own.adopted.as_ref().map(|own| own.knowledge),
+        _ => None,
+    });
+    let view = View::new(work.tx, reader);
+    for (at, _) in faults.iter().filter(|own| adopts && own.1) {
+        match view.fallen(&all[*at], ours)? {
+            Some(own) => fallen.push(own),
+            None => hidden = true,
+        }
+    }
+    if let Some(own) = refusal(&fallen, hidden.then_some(reader)) {
+        return Err(own.into());
+    }
+    let marked = faults.iter().map(|(at, fell)| (&all[*at].case, fell));
+    let marked = marked.filter(|(case, fell)| case.fresh || **fell);
+    let marked: BTreeSet<Ulid> = marked.map(|own| own.0.knowledge).collect();
+    for knowledge in marked {
+        work.put(&Change::Mark {
+            knowledge,
+            kind: Mark::Example,
+            cause: Some(of),
+            reason: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// 変更案を採用したとしたときの辞書。知識 `id` の版の中身を、変更案のものにする
+fn supposed(now: &Dictionary, own: &Proposal, id: Ulid) -> Result<Dictionary, StoreError> {
+    let mut all = now.clone();
+    let draft = &own.draft;
+    let gone: BTreeSet<Ulid> = own
+        .replaces
+        .iter()
+        .map(|own| own.id())
+        .chain([id])
+        .collect();
+    all.known.retain(|own| !gone.contains(&own.obj.id()));
+    let words = |own: &[String]| own.iter().map(|own| word(own.clone())).collect();
+    let obj = knowledge::object(id, 1)?;
+    all.known.push(Condition {
+        obj,
+        ai: Ai::OPEN,
+        topics: words(&draft.topics),
+        cues: words(&draft.cues),
+        works: draft.works.clone(),
+        env: !draft.env_note.trim().is_empty(),
+        impact: draft.impact.unwrap_or(Impact::Normal),
+        support: draft.support.unwrap_or(Support::Hypothesis),
+    });
+    let synonyms = own.synonyms().map(|(topic, own)| Synonym {
+        topic: even(topic),
+        word: word(own.into()),
+        of: obj,
+        ai: Ai::OPEN,
+    });
+    all.synonyms.extend(synonyms);
+    Ok(all)
+}
+
+/// 試した例
+pub struct Tested {
+    /// 知識の今の版と、題、値
+    pub obj: Obj,
+    pub title: String,
+    pub ai: Ai,
+    pub own: Exampled,
+    pub ok: bool,
+}
+
 impl View<'_> {
+    /// 外れた例を示すのに要るもの。知識か文を送れなければ `None`。`ours` は、変更案の対象か、作る知識
+    fn fallen(&self, own: &Kept, ours: Option<Ulid>) -> Result<Option<Fallen>, StoreError> {
+        let mut told = Vec::new();
+        if let Some(of) = own.of {
+            let Found::Shown(ai) = self.pass(of, |value| Ok(value.ai))? else {
+                return Ok(None);
+            };
+            told.push((of, ai));
+        }
+        let id = own.case.knowledge;
+        let mut known = None;
+        if ours != Some(id) {
+            let Found::Shown(found) = self.knowledge(id, None)? else {
+                return Ok(None);
+            };
+            told.insert(0, (found.obj, found.value.ai));
+            known = Some((found.own.title, found.obj));
+        }
+        told.retain(|own| own.1 != Ai::OPEN);
+        Ok(Some(Fallen {
+            side: own.case.side,
+            text: own.text.clone(),
+            known,
+            told,
+        }))
+    }
+
+    /// 読む相手に送れる文の例の全部
+    fn readable_examples(&self) -> Result<Vec<Kept>, StoreError> {
+        let mut all = every(self.tx, &BTreeSet::new())?;
+        // 一つの変更案の版が、いくつもの例を持つ
+        let mut sent = BTreeMap::new();
+        for of in all.iter().filter_map(|own| own.of) {
+            if let std::collections::btree_map::Entry::Vacant(own) = sent.entry(of) {
+                own.insert(matches!(self.pass(of, |_| Ok(()))?, Found::Shown(())));
+            }
+        }
+        all.retain(|own| own.of.is_some_and(|of| sent[&of]));
+        Ok(all)
+    }
+
+    /// 変更案を採用したとして、例を試す。読む相手に送れる知識、語、例だけを使う。何度でも試せるので、送れないものを使うと、結果の
+    /// 違いから言い当てられるため（KBP-11）。挙げたものが使えないか、今の版でなければ、まだ試せないので `None`
+    pub(crate) fn tried(&self, own: &Proposal, seen: &Seen) -> Result<Option<Tried>, StoreError> {
+        let usable = own.current().all(|(_, obj)| {
+            let now = seen.newest.get(&obj.id());
+            now.is_some_and(|now| {
+                let live = now.1 == State::Current || own.action == Action::Link;
+                Some(now.0) == obj.part() && live
+            })
+        });
+        let lacking = own.target.is_none() && own.action != Action::New;
+        if !usable || lacking || !seen.closed.is_empty() {
+            return Ok(None);
+        }
+        let writes = matches!(own.action, Action::New | Action::Revise);
+        if !writes && own.show.len() + own.hide.len() == 0 {
+            // 廃止では、ほかの知識の順は上がるだけで、当たり方も変わらない
+            return Ok(Some(Tried::default()));
+        }
+        // 新しい知識のIDは、今あるどれよりも後になる
+        let id = own
+            .target
+            .map_or(Ulid::from_bits(u128::MAX), |own| own.id());
+        let mut all = match writes {
+            true => self.readable_examples()?,
+            false => Vec::new(),
+        };
+        for (side, texts) in own.examples() {
+            all.extend(texts.iter().map(|text| Kept {
+                id,
+                case: Case {
+                    knowledge: id,
+                    side,
+                    even: even(text),
+                    fresh: true,
+                },
+                text: text.clone(),
+                of: None,
+            }));
+        }
+        let before = self.dictionary()?;
+        let after = match writes {
+            true => &supposed(before, own, id)?,
+            false => before,
+        };
+        let mut tried = Tried::default();
+        for (at, fell) in trial(before, after, Some(id), &cases(&all)) {
+            let one = &all[at];
+            if let Some(found) = self.fallen(one, Some(id))? {
+                match fell {
+                    true => tried.fallen.push(found),
+                    false if one.case.knowledge == id => tried.still.push(found),
+                    false => {}
+                }
+            }
+        }
+        Ok(Some(tried))
+    }
+
+    /// 今の状態で、例を試した結果。`only` があれば、その知識の全部、なければ、外れているものだけ。[`Self::tried`] と同じに、読む相手に
+    /// 送れるものだけを使う
+    pub fn tested(&self, only: Option<Ulid>) -> Result<Vec<Tested>, StoreError> {
+        let index = Index::new(self.dictionary()?);
+        let live: BTreeSet<Ulid> = self
+            .dictionary()?
+            .known
+            .iter()
+            .map(|own| own.obj.id())
+            .collect();
+        let mut all = Vec::new();
+        for one in self.readable_examples()? {
+            let known = one.case.knowledge;
+            if !live.contains(&known) || only.is_some_and(|own| own != known) {
+                continue;
+            }
+            let ok = index.holds(&one.case);
+            if ok && only.is_none() {
+                continue;
+            }
+            let of = one.of.ok_or_else(broken)?;
+            let (Found::Shown(found), Found::Shown(ai)) = (
+                self.knowledge(known, None)?,
+                self.pass(of, |value| Ok(value.ai))?,
+            ) else {
+                return Err(broken());
+            };
+            let (id, side, text) = (one.id, one.case.side, one.text);
+            all.push(Tested {
+                obj: found.obj,
+                title: found.own.title,
+                ai: found.value.ai,
+                own: Exampled {
+                    own: Example { id, side, text },
+                    of,
+                    ai,
+                },
+                ok,
+            });
+        }
+        Ok(all)
+    }
+
     /// 知識の、外していない例を、足した順に。送れない文の例は `None`
     pub(crate) fn examples(&self, own: Ulid) -> Result<Vec<(Ulid, Option<Exampled>)>, StoreError> {
         let all = rows(self.tx, own)?.into_iter().map(|(own, of)| {

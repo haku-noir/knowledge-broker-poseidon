@@ -80,11 +80,21 @@ fn looked(now: &Now, own: Obj) -> Result<Revised, ChangeError> {
 
 /// 変更案を作るか、`last` を直す
 pub fn propose(store: &Store, own: &Proposal, last: Option<Obj>) -> Result<Done, ChangeError> {
+    write_plan(store, own, last, true)
+}
+
+/// `tries` でなければ、照合例を試さずに出す
+pub fn write_plan(
+    store: &Store,
+    own: &Proposal,
+    last: Option<Obj>,
+    tries: bool,
+) -> Result<Done, ChangeError> {
     change(store, Operation::ProposalAdd, |now, asked| {
         let last = last.map(|own| looked(now, own)).transpose()?;
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
-        let (seen, by) = (now.view().seen(own)?, &now.caller);
+        let (seen, by) = (now.view().seen(own, tries)?, &now.caller);
         proposal::write(&mut fresh, asked, by, own, last, &seen, talk(), |own| {
             Ok(now.known(own)?)
         })
@@ -181,7 +191,7 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
         ..request(Operation::ProposalAdd, Some(owner()))
     };
     judge(store, asked, |now, asked| {
-        let (seen, caller, ids) = (now.view().seen(&own)?, &now.caller, &mut fresh);
+        let (seen, caller, ids) = (now.view().seen(&own, false)?, &now.caller, &mut fresh);
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
         let made = proposal::write(ids, asked, caller, &own, None, &seen, talk(), known)?;
         let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
@@ -241,7 +251,7 @@ fn kbp_4_a_proposal_adopted_at_once_is_saved_whole() {
     let store = patient(&base);
     reread(&store, 1, obj(Kind::WmhReport, 1), deny(&[]));
     let k = made(&store, &write("元", deny(&[]), &[]));
-    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1 0 2 0");
+    let last = stopped_anywhere(&dir, &base, ("once", k), once, "1 1 0 1accepted 1 1 0 2 1");
     assert!(last > 15);
 }
 

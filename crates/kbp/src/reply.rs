@@ -8,7 +8,7 @@ use kbp_rules::visibility::{Ai, Permit};
 use kbp_store::Warning;
 use serde_json::{Value, json};
 
-use crate::refusal::Refusal;
+use crate::refusal::{EXAMPLES, Refusal};
 
 /// 製品間の約束の版
 pub const CONTRACT: &str = "0.9";
@@ -106,7 +106,11 @@ impl Refusal {
             rule.unwrap_or_default()
         );
         for (field, message) in &self.missing {
-            let _ = write!(out, "\n  足りない項目 {field}: {message}");
+            let head = match *field {
+                EXAMPLES => "照合例".into(),
+                _ => format!("足りない項目 {field}"),
+            };
+            let _ = write!(out, "\n  {head}: {message}");
         }
         for (label, all) in [
             ("次にできること", self.next.join("、")),
