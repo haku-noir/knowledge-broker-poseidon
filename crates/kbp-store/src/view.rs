@@ -23,7 +23,7 @@ use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
 use crate::{
     Apart, ChangeError, Noted, Reply, Store, StoreError, entry, knowledge, material, proposal,
-    scopes,
+    scopes, visible,
 };
 
 /// 一つの対象を読んだ結果
@@ -47,7 +47,8 @@ impl<T> Found<T> {
     }
 }
 
-/// 読む相手に返してよい形にした参照。[`View::reference`] だけが作る
+/// 読む相手に返してよい形にした参照。読めるものの中に出る参照は、どれも [`View::send`] を通ったこの形で持ち、伏せたものは
+/// `None` にする。`Ref` や `Obj` のままで返すと、送れないものの参照が漏れる
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown(pub(crate) Ref);
 
@@ -61,9 +62,9 @@ impl fmt::Display for Shown {
 pub struct Entry {
     pub value: Scope,
     pub body: String,
-    pub refs: Vec<Shown>,
-    /// 発端。送れない会話でも伏せない
-    pub source: Option<Shown>,
+    pub refs: Vec<Option<Shown>>,
+    /// 発端
+    pub source: Option<Option<Shown>>,
     pub by: By,
     pub at: Time,
     /// 更新番号が最後に上がった日時
@@ -71,7 +72,7 @@ pub struct Entry {
     pub rev: u64,
     pub state: State,
     /// 初めに採用した、使った変更案の版
-    pub used_in: Option<Shown>,
+    pub used_in: Option<Option<Shown>>,
     /// 今、不要であるなら、その理由
     pub dropped: Apart,
 }
@@ -96,7 +97,7 @@ pub struct Listed {
 /// 一覧の、返す分
 pub struct Page<T> {
     pub items: Vec<T>,
-    /// 上限で省いた件数と、送れずに省いた件数
+    /// 上限で省いた件数と、上限と続きの位置によらない、送れないものの全部の件数
     pub limited: usize,
     pub withheld: usize,
 }
@@ -110,13 +111,13 @@ pub struct Known {
     pub state: State,
     pub rev: u64,
     /// 置き換え先の、今の版
-    pub replaced_by: Option<Obj>,
+    pub replaced_by: Option<Option<Shown>>,
     /// 更新番号が最後に上がった日時
     pub at: Time,
     /// 初めて作った人と日時
     pub by: By,
     pub created: Time,
-    pub relations: Vec<(Relation, Obj)>,
+    pub relations: Vec<(Relation, Option<Shown>)>,
     /// 相手の側から、矛盾の関係で結ばれているか
     pub opposed: bool,
     /// 取り消していない根拠の、役割ごとの件数。指す先を送れないものは入れない
@@ -132,7 +133,7 @@ pub struct Proposed {
     pub value: Scope,
     pub action: Action,
     /// 対象の知識と、見ていた版
-    pub target: Option<Obj>,
+    pub target: Option<Option<Shown>>,
     pub title: String,
     /// 何を変えるか
     pub about: String,
@@ -273,9 +274,9 @@ impl View<'_> {
                 let own = knowledge::load(self.tx, obj)?;
                 let own = own.try_map(|_, id| words(self.tx, id))?;
                 let whole = knowledge::whole(self.tx, id)?.ok_or_else(broken)?;
-                let to = whole.replaced_by.map(|to| -> Result<Obj, StoreError> {
+                let to = whole.replaced_by.map(|to| {
                     let newest = knowledge::newest(self.tx, to)?.ok_or_else(broken)?;
-                    knowledge::object(to, newest)
+                    self.object(knowledge::object(to, newest)?)
                 });
                 let (by, created) = knowledge::written(self.tx, knowledge::object(id, 1)?)?;
                 let mut proofs = BTreeMap::new();
@@ -285,6 +286,7 @@ impl View<'_> {
                     }
                 }
                 let relations = knowledge::relations(self.tx, id)?.into_iter();
+                let relations = relations.map(|(_, kind, to)| Ok((kind, self.object(to)?)));
                 Ok(Known {
                     obj,
                     newest,
@@ -297,7 +299,7 @@ impl View<'_> {
                     by,
                     created: Time(created),
                     opposed: knowledge::opposed(self.tx, id)?,
-                    relations: relations.map(|(_, kind, to)| (kind, to)).collect(),
+                    relations: relations.collect::<Result<_, StoreError>>()?,
                     proofs,
                     marks: self.notes(id)?,
                 })
@@ -310,19 +312,19 @@ impl View<'_> {
         self.pass(obj, |value| self.whole_entry(obj, value))
     }
 
-    /// 投入を、新しい順に。送れない件数は、[`Self::sources`] と同じに、いつも全部を数える
+    /// 投入を、新しい順に。`after` と送れない件数は、[`Self::sources`] と同じ
     pub fn entries(
         &self,
         state: State,
         after: Option<Ulid>,
         limit: usize,
-    ) -> Result<Page<(Obj, Entry)>, StoreError> {
+    ) -> Result<Option<Page<(Obj, Entry)>>, StoreError> {
         let sql = format!(
             "SELECT 'kbp:entry/' || id, {} FROM entries ORDER BY id DESC",
             entry::STATE
         );
         let asked = |row: &Row| Ok(row.get::<_, String>(1)? == state.name());
-        self.page(&sql, asked, after, limit, |obj, value| {
+        self.page(&sql, asked, (Kind::Entry, after), limit, |obj, value| {
             Ok((obj, self.whole_entry(obj, value)?))
         })
     }
@@ -367,7 +369,8 @@ impl View<'_> {
         })
     }
 
-    /// 台帳の資料の今の版を、新しく登録した順に。`after` は、前に返した最後のもの。
+    /// 台帳の資料の今の版を、新しく登録した順に。`after` は、前に返した最後のもの。読む相手に送れないものか、ないものなら
+    /// `None` を返す。位置を変えて、送れないもののIDや順を言い当てられないようにするため。
     ///
     /// 送れない件数は、いつも全部を数える。`class` や `after` で変われば、送れない資料の種類や、登録した
     /// 順が分かる
@@ -376,14 +379,14 @@ impl View<'_> {
         class: Option<Class>,
         after: Option<Ulid>,
         limit: usize,
-    ) -> Result<Page<Listed>, StoreError> {
+    ) -> Result<Option<Page<Listed>>, StoreError> {
         let sql = "SELECT 'kbp:source/' || id || '@' || max(version), class
                    FROM source_versions GROUP BY id ORDER BY id DESC";
         let asked = |row: &Row| {
             let own: String = row.get(1)?;
             Ok(class.is_none_or(|class| class.name() == own))
         };
-        self.page(sql, asked, after, limit, |obj, value| {
+        self.page(sql, asked, (Kind::Source, after), limit, |obj, value| {
             let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
             Ok(Listed { obj, value, own })
         })
@@ -394,10 +397,17 @@ impl View<'_> {
         &self,
         sql: &str,
         asked: impl Fn(&Row) -> Result<bool, StoreError>,
-        after: Option<Ulid>,
+        (kind, after): (Kind, Option<Ulid>),
         limit: usize,
         load: impl Fn(Obj, Scope) -> Result<T, StoreError>,
-    ) -> Result<Page<T>, StoreError> {
+    ) -> Result<Option<Page<T>>, StoreError> {
+        if let Some(after) = after {
+            let last = visible::current(self.tx, kind, after)?;
+            let last = last.map(|own| self.pass(own, |_| Ok(()))).transpose()?;
+            if !matches!(last, Some(Found::Shown(()))) {
+                return Ok(None);
+            }
+        }
         let mut found = self.tx.prepare_cached(sql)?;
         let mut rows = found.query([])?;
         let mut page = Page {
@@ -421,25 +431,25 @@ impl View<'_> {
                 Found::Missing | Found::Lost(_) => return Err(broken()),
             }
         }
-        Ok(page)
+        Ok(Some(page))
     }
 
     /// 変更案。`version` を省けば、今の版
     pub fn proposal(&self, id: Ulid, version: Option<u64>) -> Result<Found<Proposed>, StoreError> {
         let newest = proposal::newest(self.tx, id)?;
         self.version(Kind::Proposal, id, version, newest, |obj, _, value| {
-            proposal::load(self.tx, obj, value)
+            proposal::load(self, obj, value)
         })
     }
 
-    /// 変更案の今の版を、新しく作った順に。送れない件数は、[`Self::sources`] と同じに、いつも全部を数える
+    /// 変更案の今の版を、新しく作った順に。`after` と送れない件数は、[`Self::sources`] と同じ
     pub fn proposals(
         &self,
         states: &[State],
         action: Option<Action>,
         after: Option<Ulid>,
         limit: usize,
-    ) -> Result<Page<Proposed>, StoreError> {
+    ) -> Result<Option<Page<Proposed>>, StoreError> {
         let sql = "SELECT 'kbp:proposal/' || id || '@' || max(version), state, action
                    FROM proposals JOIN proposal_versions USING (id)
                    GROUP BY id ORDER BY id DESC";
@@ -449,8 +459,8 @@ impl View<'_> {
             Ok(states.iter().any(|own| own.name() == state)
                 && action.is_none_or(|action| action.name() == own))
         };
-        self.page(sql, asked, after, limit, |obj, value| {
-            proposal::load(self.tx, obj, value)
+        self.page(sql, asked, (Kind::Proposal, after), limit, |obj, value| {
+            proposal::load(self, obj, value)
         })
     }
 
@@ -492,7 +502,7 @@ impl View<'_> {
     }
 
     /// 知識の、本文の元
-    pub fn basis(&self, obj: Obj) -> Result<Vec<Shown>, StoreError> {
+    pub fn basis(&self, obj: Obj) -> Result<Vec<Option<Shown>>, StoreError> {
         match self.pass(obj, |_| self.refs(obj, Role::Basis))? {
             Found::Shown(own) => Ok(own),
             _ => Ok(Vec::new()),
@@ -500,22 +510,72 @@ impl View<'_> {
     }
 
     /// 対象が使った参照を、書かれた順に
-    pub(crate) fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Shown>, StoreError> {
-        let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
-        let mut found = self.tx.prepare_cached(sql)?;
-        let mut rows = found.query([&*obj.to_string(), role.name()])?;
-        let mut all = Vec::new();
-        while let Some(row) = rows.next()? {
-            all.push(self.reference(&row.get::<_, String>(0)?)?);
-        }
-        Ok(all)
+    pub(crate) fn refs(&self, obj: Obj, role: Role) -> Result<Vec<Option<Shown>>, StoreError> {
+        let all = self.columns(obj, role)?;
+        all.iter().map(|own| self.reference(own)).collect()
     }
 
-    /// 参照を返せる形にする。参照は伏せないが、箇所とパスの文字は、送れないと分かっていれば除く。見出しから、
+    fn columns(&self, obj: Obj, role: Role) -> Result<Vec<String>, StoreError> {
+        let sql = "SELECT ref FROM refs WHERE obj = ?1 AND role = ?2 ORDER BY n";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let rows = found.query_map([&*obj.to_string(), role.name()], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// DBの列の形の参照を、[`Self::send`] に通す
+    pub(crate) fn reference(&self, column: &str) -> Result<Option<Shown>, StoreError> {
+        self.send(cited(self.tx, column)?.map(|own| own.body))
+    }
+
+    /// 対象を指す参照を、[`Self::send`] に通す
+    pub(crate) fn object(&self, own: Obj) -> Result<Option<Shown>, StoreError> {
+        self.send(Ref::parse(&own.to_string()).ok_or_else(broken)?)
+    }
+
+    /// 読めるものの中に出る参照を、返せる形にする。指す先を送れないと分かっていれば `None`（KBP-11）
+    fn send(&self, own: Ref) -> Result<Option<Shown>, StoreError> {
+        Ok(match self.hides(&own)? {
+            true => None,
+            false => Some(self.given(own)?),
+        })
+    }
+
+    /// 指す先に、読む相手に送れないと分かっているものがあるか。人と `index` では、いつも偽。KBPのものは、指した版の値で
+    /// 決め、版がないか失われていれば、今の版で見る。ほかの製品のものは、覚えている値で決める
+    pub fn hides(&self, own: &Ref) -> Result<bool, StoreError> {
+        let Some((target, id, version)) = own.object() else {
+            return Ok(false);
+        };
+        if matches!(self.reader, Reader::Human | Reader::Index) {
+            return Ok(false);
+        }
+        let kind = Kind::from_name(target.name()).filter(|own| own.is_own());
+        let known: Vec<Scope> = match (kind, own.basis()) {
+            (Some(kind), _) => {
+                let obj = Obj::new(kind, id, None).or_else(|| Obj::new(kind, id, version));
+                let value = |own: Option<Obj>| -> Result<_, StoreError> {
+                    let value = own.map(|own| scopes::value(self.tx, own)).transpose()?;
+                    Ok(value.flatten())
+                };
+                let own = match value(obj)? {
+                    None => value(visible::current(self.tx, kind, id)?)?,
+                    own => own,
+                };
+                own.into_iter().collect()
+            }
+            (None, Ok(Some(own))) => scopes::known(self.tx, &own)?.into_values().collect(),
+            (None, _) => {
+                let all = scopes::values_of(self.tx, &format!("{}/{id}", target.name()))?;
+                all.into_iter().map(|own| own.1).collect()
+            }
+        };
+        Ok(!known.iter().all(|own| self.readable(own)))
+    }
+
+    /// 呼ぶ側が渡した参照を、返せる形にする。伏せないが、箇所とパスの文字は、送れないと分かっていれば除く。見出しから、
     /// 中身が分かることがあるため。KBPのものでは、指した版の値が分かって送れるときのほかは、人だけに返す。
     /// 失われた版にも、送れなかったものがある
-    pub(crate) fn reference(&self, column: &str) -> Result<Shown, StoreError> {
-        let own = cited(self.tx, column)?.map(|own| own.body);
+    fn given(&self, own: Ref) -> Result<Shown, StoreError> {
         let Some((target, id, version)) = own.object() else {
             return Ok(Shown(own));
         };
@@ -554,12 +614,19 @@ impl View<'_> {
             reply.asked.extend(asked);
         }
         if let (Some(item), false) = (reply.items.first(), reply.stricter.is_empty()) {
-            let all = self.refs(item.obj, Role::Basis)?;
-            let of = |own: &Stricter| match own.made {
-                Some(made) => Ref::parse(&made.to_string()).map(Shown),
-                None => own.basis.and_then(|at| all.get(at).cloned()),
+            // 投入と変更案の元は、呼ぶ側が渡したもの。作った版は、`items` にもある
+            let all = self.columns(item.obj, Role::Basis)?;
+            let of = |own: &Stricter| -> Result<Option<Shown>, StoreError> {
+                let to = match own.made {
+                    Some(made) => return Ok(Ref::parse(&made.to_string()).map(Shown)),
+                    None => own.basis.and_then(|at| all.get(at)),
+                };
+                let to = to.map(|own| cited(self.tx, own)).transpose()?;
+                to.map(|own| self.given(own.map(|own| own.body)))
+                    .transpose()
             };
-            reply.cited = reply.stricter.iter().map(of).collect();
+            let all: Result<_, _> = reply.stricter.iter().map(of).collect();
+            reply.cited = all?;
         }
         Ok(())
     }
@@ -618,14 +685,14 @@ impl View<'_> {
                 true => self.evidence(&raw)?,
                 false => Some(Scope::OPEN),
             };
+            let to = self.reference(&column)?.filter(|_| pointed.is_some());
             let shown = self.pass(obj, |_| Ok(()))?;
-            if pointed.is_none() || !matches!(shown, Found::Shown(())) {
+            let (Some(to), Found::Shown(())) = (to, shown) else {
                 // 箇所で比べると、件数の変わり方から、送れないものが使った見出しを言い当てられる
                 let found = asked.whole().finds(&raw.whole());
                 withheld += usize::from(found.is_some_and(|own| !(same_version && own.1)));
                 continue;
-            }
-            let to = self.reference(&column)?;
+            };
             // 文字を除いた後のもので比べる。元のもので比べると、合い方から見出しを言い当てられる
             let Some((how, other_version)) = asked.finds(&to.0) else {
                 continue;
@@ -640,7 +707,7 @@ impl View<'_> {
             let own = self.pass(obj, |value| {
                 let (title, state, impact) = match obj.kind() {
                     Kind::Proposal => {
-                        let own = proposal::load(self.tx, obj, value.clone())?;
+                        let own = proposal::load(self, obj, value.clone())?;
                         (own.title, own.state, None)
                     }
                     Kind::Knowledge => {

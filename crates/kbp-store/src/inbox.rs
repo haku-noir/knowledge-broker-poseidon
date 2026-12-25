@@ -30,9 +30,9 @@ pub struct Unreviewed {
     /// 記録したエージェント
     pub by: By,
     pub at: Time,
-    pub source: Option<Shown>,
+    pub source: Option<Option<Shown>>,
     /// 採用なら、変えた知識の、作った版か、採用したときの版。ほかは、変更案の対象
-    pub target: Option<Obj>,
+    pub target: Option<Option<Shown>>,
 }
 
 impl View<'_> {
@@ -82,12 +82,12 @@ impl View<'_> {
                 continue;
             }
             let of = Obj::new(Kind::Proposal, id(row, 1)?, row.get(2)?).ok_or_else(broken)?;
-            let head = self.pass(of, |value| proposal::load(self.tx, of, value))?;
+            let head = self.pass(of, |value| proposal::load(self, of, value))?;
             let Found::Shown(head) = head else {
                 continue;
             };
             let known = id_or_none(row, 9)?;
-            let known = known.map(|own| knowledge::object(own, row.get(10)?));
+            let known = known.map(|own| self.object(knowledge::object(own, row.get(10)?)?));
             let source: Option<String> = row.get(8)?;
             all.push(Unreviewed {
                 record: id(row, 0)?,
@@ -96,7 +96,7 @@ impl View<'_> {
                 by: by(row, 5)?,
                 at: Time(unsigned(row, 7)?),
                 source: source.map(|own| self.reference(&own)).transpose()?,
-                target: known.transpose()?.or(head.target),
+                target: known.transpose()?.or_else(|| head.target.clone()),
                 head,
             });
         }

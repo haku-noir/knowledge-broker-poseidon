@@ -619,6 +619,17 @@ fn a_revision_or_withdrawal_is_refused_in_order() {
         assert_eq!(withdraw(who, last, Reader::AnyAi), expected, "{who}");
     }
     assert_eq!(withdraw(70, open(true), Reader::Human), gone);
+    // 「元に戻す」変更案は、だれも取り下げられない。エージェントには、採否と同じに、人が決めることを示す
+    for (who, reader, reason) in [
+        (60, Reader::AnyAi, Reason::RestoringNeedsPerson),
+        (61, Reader::AnyAi, Reason::RestoringNeedsPerson),
+        (70, Reader::Human, Reason::RestoringStays),
+        (70, Reader::AnyAi, Reason::RestoringStays),
+    ] {
+        let mut last = open(true);
+        last.now.as_mut().unwrap().restores = Some(known(1, 1));
+        assert_eq!(withdraw(who, last, reader), Err(reason), "{who}");
+    }
 }
 
 /// KBP-3、6、7。採否は、送れるか、見ていた版と更新番号か、状態、決めてよい人か、機械検査、の順に断る。人は、自分の案も

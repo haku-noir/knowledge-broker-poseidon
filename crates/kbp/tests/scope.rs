@@ -623,7 +623,7 @@ fn kbp_7_only_a_person_answers_whether_to_restore() {
         told(&who.refused("proposal return", &judge, None, "needs_person"));
         told(&who.refused("proposal reject", &judge, None, "needs_person"));
         told(&who.refused("proposal revise", &[&plan], Some(&fix), "needs_person"));
-        who.refused("proposal withdraw", &[&plan], None, "blocked");
+        told(&who.refused("proposal withdraw", &[&plan], None, "needs_person"));
     }
     for (op, args, input) in [
         ("withdraw", &judge[..1], None),

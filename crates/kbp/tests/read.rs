@@ -133,9 +133,10 @@ fn each_reference_gets_its_own_answer() {
     }
 }
 
-/// KBP-11。送れない投入を指す参照は、見出しなどの文字を除いて返す。参照そのものは伏せない
+/// KBP-11。読める投入の中の、送れない投入を指す参照は伏せる。逆引きでは断る。呼ぶ側が渡した参照は、見出しなどの文字を
+/// 除いて返す
 #[test]
-fn kbp_11_words_pointing_into_a_withheld_entry_are_left_out() {
+fn kbp_11_references_into_a_withheld_entry_are_left_out() {
     let place = place();
     let claude = agent(&place, "ai:claude");
     let codex = agent(&place, "ai:codex");
@@ -163,10 +164,12 @@ fn kbp_11_words_pointing_into_a_withheld_entry_are_left_out() {
     let known = json!([head, refs[1], refs[2], refs[3], unread]);
     assert_eq!((&shown["refs"], &shown["source"]), (&known, &json!(head)));
     let shown = detail(&codex);
-    let plain = json!([a, format!("{a}#line=3"), a, format!("{a}@2"), unread]);
-    assert_eq!((&shown["refs"], &shown["source"]), (&plain, &json!(a)));
+    assert_eq!(
+        (&shown["refs"], &shown["source"], &shown["hidden"]),
+        (&json!([unread]), &Value::Null, &json!(["refs", "source"]))
+    );
 
-    // 逆引きでも除く。合い方からも、見出しを言い当てられない
+    // 逆引きは断る。見出しも、使われているかも、言い当てられない
     let linked = |own: &Caller, asked: &str| {
         let got = own.ok("links", &[asked], None);
         let rows = got["data"]["results"][0]["items"]
@@ -180,9 +183,11 @@ fn kbp_11_words_pointing_into_a_withheld_entry_are_left_out() {
     assert_eq!(linked(&claude, &head), [(json!(head), json!("overlap"))]);
     assert_eq!(linked(&claude, &format!("{a}#sec=外れ")), []);
     for guess in ["見出し", "外れ"] {
+        let asked = format!("{a}#sec={guess}");
+        let error = codex.refused("links", &[&b, &asked], None, "withheld");
         assert_eq!(
-            linked(&codex, &format!("{a}#sec={guess}")),
-            [(json!(a), json!("whole"))]
+            (&error["rule"], &error["refs"]),
+            (&json!("KBP-11"), &json!([asked]))
         );
     }
 
@@ -507,9 +512,12 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
                 args.extend(plans.iter().map(|own| &*own.0));
             }
             "list" => args = vec!["source", "list", "--limit", "50"],
+            // 送れないものが一つでもあれば、全体を断る
             "links" => {
                 args.extend([THREAD, TURN, "new:目印"]);
-                args.extend(&refs);
+                let whole = roll(4) == 0;
+                let asked = entries.iter().filter(|own| whole || may(&own.2));
+                args.extend(asked.map(|own| &*own.0));
             }
             _ => args.extend(&refs),
         }
@@ -522,7 +530,10 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         }
         let out = own.run(&args, Some(input.as_bytes()));
         let (.., own) = entries.iter().find(|own| own.0 == *target).unwrap();
-        let refused = op == "template" && !may(own);
+        let closed = entries
+            .iter()
+            .any(|own| args.contains(&&*own.0) && !may(&own.2));
+        let refused = op == "template" && !may(own) || op == "links" && closed && reader != "index";
         assert_eq!(out.code, i32::from(refused), "{}", out.stderr);
         let told = out.stdout + &out.stderr;
         let open = op == "show" && plans.iter().any(|own| may(&own.2));

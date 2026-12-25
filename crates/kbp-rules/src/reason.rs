@@ -313,7 +313,7 @@ impl Reason {
             Self::RestoringNeedsPerson => (
                 NeedsPerson,
                 Some(7),
-                "伏せられた知識を元に戻すかは、人が本人として決める。エージェントは、差し戻し、却下、直しのどれもできず、代わりにも記録できない",
+                "伏せられた知識を元に戻すかは、人が本人として決める。エージェントは、差し戻し、却下、直し、取り下げのどれもできず、代わりにも記録できない",
             ),
             Self::RestoringStays => (
                 Blocked,
@@ -352,11 +352,7 @@ impl Reason {
                 Some(3),
                 "もう変更案に使ったか、不要にした投入がある",
             ),
-            Self::RefWithheld => (
-                Withheld,
-                Some(11),
-                "読む相手に送れないものを指している。人が本人として行うなら、--for human を付ける",
-            ),
+            Self::RefWithheld => (Withheld, Some(11), "読む相手に送れないものを指している"),
             Self::RefMissing => (NotFound, None, "指しているものがないか、失われた"),
             Self::KnowledgeChanged => (
                 Conflict,
@@ -467,7 +463,7 @@ impl Reason {
             Self::ReviewNeedsPerson => (
                 NeedsPerson,
                 Some(31),
-                "代理の記録を確かめられるのは、判断したとされた本人が、本人として行うとき（--for human）だけ",
+                "代理の記録を確かめられるのは、判断したとされた本人が、本人として行うときだけ",
             ),
             Self::NoRecord => (NotFound, None, "その代理の記録はない"),
             Self::AlreadyReviewed => (Blocked, Some(31), "もう確かめた代理の記録がある"),

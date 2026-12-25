@@ -281,6 +281,11 @@ impl Actors {
             || matches!((by(caller), by(decided)), (Ok(a), Ok(b)) if self.same_person(a, b))
     }
 
+    /// 人だと覚えている担当か
+    pub fn is_person(&self, own: &Claim) -> bool {
+        matches!(self.claimed(own), Ok((_, Some(ActorKind::Person))))
+    }
+
     /// 名乗りか、挙げられた担当と、覚えている種別。会話は、エージェントとみなす
     fn claimed(&self, own: &Claim) -> Result<(By, Option<ActorKind>), Reason> {
         Ok(match own {

@@ -14,7 +14,7 @@ use crate::scopes::{self, Values};
 use crate::{Reply, StoreError, entry, knowledge, mark, material, proposal, revs};
 
 /// 今の版。版のない種類なら、そのもの。なければ `None`
-fn current(conn: &Connection, kind: Kind, id: Ulid) -> Result<Option<Obj>, StoreError> {
+pub(crate) fn current(conn: &Connection, kind: Kind, id: Ulid) -> Result<Option<Obj>, StoreError> {
     let newest = match kind {
         Kind::Knowledge => knowledge::newest(conn, id)?,
         Kind::Proposal => proposal::newest(conn, id)?,

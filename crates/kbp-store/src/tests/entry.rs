@@ -169,12 +169,13 @@ fn an_entry_with_erased_words_can_be_read() {
     let Ok(Found::Shown(own)) = read else {
         panic!("開けない");
     };
-    let refs: Vec<String> = own.refs.iter().map(Shown::to_string).collect();
+    let refs = own.refs.iter().flatten().map(Shown::to_string);
+    let refs: Vec<String> = refs.collect();
     let git = "git:1111aaaa@2222bbbb:［消去］#［消去］";
     let task = "wmh:task/01QAP4EMF01XGQQACED87M4S8Q";
     assert_eq!(refs, ["erased:［消去］", git, task]);
     assert_eq!(
-        (&*own.body, own.source.unwrap().to_string()),
+        (&*own.body, own.source.flatten().unwrap().to_string()),
         ("［消去］", "erased:［消去］".into())
     );
 }

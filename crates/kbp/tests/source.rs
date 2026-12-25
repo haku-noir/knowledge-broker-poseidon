@@ -285,12 +285,12 @@ fn entries_can_be_based_on_a_source() {
         linked(&own, &[&one, "--same-version"]),
         [role(0, "basis", &one)]
     );
-    // KBP-11。送れない版と、値の分からない版を指す参照からは、見出しを除く
+    // KBP-11。版を省けば、今の版で見て断る。前の版で引けば、送れない版に結んだものは件数になる。値の分からない版を指す
+    // 参照からは、見出しを除く
     let codex = agent(&place, "ai:codex");
-    assert_eq!(
-        linked(&codex, &[&whole]),
-        [role(0, "basis", &one), role(0, "source", &two)]
-    );
+    codex.refused("links", &[&whole], None, "withheld");
+    assert_eq!(linked(&codex, &[&one]), [role(0, "basis", &one)]);
+    assert_eq!(codex.ok("links", &[&one], None)["more"]["withheld"], 3);
     let far = format!("{whole}@9#sec=見出し");
     let entry = made(&own.ok("capture", &["--body", "a", "--refs", &far], None));
     assert_eq!(
@@ -353,7 +353,8 @@ fn kbp_33_a_lost_version_is_never_reused() {
     assert_eq!(revise(&own, &versions[0], &tool("続き")), versions[3]);
 }
 
-/// KBP-11。指した版の値が分からなければ、どの書き方の参照からも、文字を除く。資料ごと、投入ごと失われても同じ
+/// KBP-11。指した版の値が分からなければ、どの書き方の参照からも、文字を除く。資料ごと、投入ごと失われても同じ。送れないと
+/// 分かっている間は、伏せる
 #[test]
 fn kbp_11_words_pointing_at_a_lost_version_are_left_out() {
     let place = place();
@@ -389,7 +390,7 @@ fn kbp_11_words_pointing_at_a_lost_version_are_left_out() {
     ];
     let to_entry = [format!("{entry}#sec=見出し"), format!("{entry}/見出し")];
     // 発端は、一つずつ別の投入で確かめる
-    let check = |lost: &dyn Fn(&str) -> bool, readers: &[&str]| {
+    let check = |lost: &dyn Fn(&str) -> bool, known: bool, readers: &[&str]| {
         let mut refs: Vec<(String, String)> = to_lost.to_vec();
         refs.extend(to_first.iter().map(|own| (own.clone(), one.clone())));
         refs.extend(to_entry.iter().map(|own| (own.clone(), entry.clone())));
@@ -414,14 +415,17 @@ fn kbp_11_words_pointing_at_a_lost_version_are_left_out() {
         for reader in readers {
             let reading = agent(&place, reader);
             let got = show(&reading, &whole);
-            assert_eq!(got["detail"]["refs"], json!(expected(false)), "{reader}");
+            // 書かれた順の、初めのものほど失われている
+            let at = refs.iter().filter(|own| known && lost(&own.1)).count();
+            assert_eq!(
+                got["detail"]["refs"],
+                json!(expected(false)[at..]),
+                "{reader}"
+            );
             for (at, source) in sources.iter().enumerate() {
                 let got = show(&reading, source);
-                assert_eq!(
-                    got["detail"]["source"],
-                    json!(expected(false)[at]),
-                    "{reader}"
-                );
+                let expected = (!known).then(|| expected(false)[at].clone());
+                assert_eq!(got["detail"]["source"], json!(expected), "{reader}");
             }
         }
         let got = person.ok("show", &["--as", ADMIN, &whole], None);
@@ -429,15 +433,15 @@ fn kbp_11_words_pointing_at_a_lost_version_are_left_out() {
         assert_eq!(*shown, json!(expected(true)));
     };
     let ends = |own: &str| own.ends_with("@1") || own == entry;
-    check(&|own| !ends(own), &["ai:codex"]);
+    check(&|own| !ends(own), true, &["ai:codex"]);
     let restore = |id: &str| {
         let args = ["--as", ADMIN, "--backup", id];
         person.ok("backup restore", &args, None);
     };
     restore(&first);
-    check(&|own| !ends(own), &["ai:codex", "ai:claude", "ai"]);
+    check(&|own| !ends(own), false, &["ai:codex", "ai:claude", "ai"]);
     restore(&empty);
-    check(&|_| true, &["ai:codex", "ai:claude", "ai"]);
+    check(&|_| true, false, &["ai:codex", "ai:claude", "ai"]);
 }
 
 /// 断る文は、場所だけを知らせ、渡されたものを出さない（KBP-11、KBP-30）
@@ -520,19 +524,23 @@ fn the_list_is_paged_and_never_tightens_the_conversation() {
         };
         all.insert(0, add(&own, &with(tool(&format!("道具{at:02}")), more)));
     }
-    // 送れない資料の件数は、種類で絞っても、続きを読んでも変わらない。種類も、登録した順も分からない
+    // 送れない資料の件数は、続きを読んでも変わらず、種類で絞れば示さない。種類も、登録した順も分からない
     let plain = agent(&place, "ai:claude");
     let hidden = |args: &[&str]| plain.ok("source list", args, None)["more"]["withheld"].clone();
     let after = |at: usize| all[at].replace("kbp:source/", "").replace("@1", "");
+    for class in ["tool", "skill", "paper"] {
+        assert_eq!(hidden(&["--class", class]), Value::Null, "{class}");
+    }
     for args in [
-        vec!["--class", "tool"],
-        vec!["--class", "skill"],
-        vec!["--class", "paper"],
+        vec![],
         vec!["--after", &after(0)],
         vec!["--after", &after(11)],
     ] {
         assert_eq!(hidden(&args), 1, "{args:?}");
     }
+    let refused = [&*after(7), "01QAP8QZ00YYPN7BZNJT28ZW04"]
+        .map(|own| plain.refused("source list", &["--after", own], None, "not_found"));
+    assert_eq!(refused[0], refused[1]);
     let last = revise(&own, &all[0], &tool("改めた道具"));
     all[0] = last;
     let list = |own: &Caller, args: &[&str]| own.ok("source list", args, None);

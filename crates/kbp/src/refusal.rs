@@ -167,10 +167,10 @@ impl From<Reject> for Refusal {
         let mut missing: Vec<_> = missing.map(|name| (*name, proposal_hint(name))).collect();
         missing.extend(own.missing);
         let refs: Vec<_> = reject.shown.iter().filter_map(reference).collect();
-        let hidden = reject.refs.iter().filter_map(reference).count() - refs.len();
-        let message = match hidden {
-            0 => message,
-            _ => format!("{message}（示していない対象は{hidden}件）"),
+        // 件数は示さない。使われている数などが分かるため（KBP-11）
+        let message = match reject.refs.iter().filter_map(reference).count() > refs.len() {
+            true => format!("{message}（示していない対象がある）"),
+            false => message,
         };
         Self {
             missing,

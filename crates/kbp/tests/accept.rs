@@ -886,7 +886,7 @@ fn kbp_11_a_merge_takes_over_every_piece_of_evidence() {
     assert_eq!(rows(&author, TURN), []);
     assert_eq!(rows(&author, HIDDEN), [row("counter", "隠れた抜粋")]);
     let plain = agent(&place, OTHER, "ai:codex");
-    assert_eq!(rows(&plain, HIDDEN), []);
+    plain.refused("links", &[HIDDEN], None, "withheld");
     let counts = |own: &Caller| show(own, &made)["detail"]["evidence_counts"].clone();
     let all = json!({"origin": 1, "support": 1, "case": 1, "counter": 1});
     assert_eq!(counts(&author), all);
@@ -941,30 +941,32 @@ fn kbp_11_a_refusal_names_only_what_was_given_or_can_be_sent() {
     hide(&next(&s));
     let replaces = plan("new", "まとめ", json!({"replaces": [next(&k)]})).to_string();
     let cited = || vec![p.clone()];
-    // 操作、引数、入力、記号、出す参照、件数だけにする数
+    // 操作、引数、入力、記号、出す参照、示していない対象があるか
     #[rustfmt::skip]
     let cases = [
-        ("mark add", format!("{k} --reason 訳"), None, "withheld", vec![k.clone()], 0),
-        ("mark add", format!("{} --reason 訳", whole(&k)), None, "withheld", vec![], 1),
-        ("mark add", format!("{open} --reason 訳"), None, "conflict", vec![next(&open)], 0),
-        ("proposal accept", format!("{p} --expect 1"), None, "withheld", cited(), 0),
-        ("proposal accept", format!("{p} --expect 1 {}", PROXY.join(" ")), None, "withheld", cited(), 0),
-        ("proposal return", format!("{p} --expect 1 --reason 訳"), None, "withheld", cited(), 0),
-        ("proposal accept", format!("{moved} --expect 1"), None, "conflict", vec![next(&moved)], 0),
-        ("proposal revise", p.clone(), Some(again("別")), "withheld", cited(), 0),
-        ("proposal withdraw", p.clone(), None, "withheld", cited(), 0),
-        ("proposal add", "--show-restricted".into(), Some(replaces), "withheld", vec![next(&k)], 0),
-        ("visibility", format!("{} --ai deny", whole(&k)), None, "withheld", vec![], 1),
-        ("source version", s.clone(), Some(tool("別")), "conflict", vec![], 1),
+        ("mark add", format!("{k} --reason 訳"), None, "withheld", vec![k.clone()], false),
+        ("mark add", format!("{} --reason 訳", whole(&k)), None, "withheld", vec![], true),
+        ("mark add", format!("{open} --reason 訳"), None, "conflict", vec![next(&open)], false),
+        ("proposal accept", format!("{p} --expect 1"), None, "withheld", cited(), false),
+        ("proposal accept", format!("{p} --expect 1 {}", PROXY.join(" ")), None, "withheld", cited(), false),
+        ("proposal return", format!("{p} --expect 1 --reason 訳"), None, "withheld", cited(), false),
+        ("proposal accept", format!("{moved} --expect 1"), None, "conflict", vec![next(&moved)], false),
+        ("proposal revise", p.clone(), Some(again("別")), "withheld", cited(), false),
+        ("proposal withdraw", p.clone(), None, "withheld", cited(), false),
+        ("proposal add", "--show-restricted".into(), Some(replaces), "withheld", vec![next(&k)], false),
+        ("visibility", format!("{} --ai deny", whole(&k)), None, "withheld", vec![], true),
+        ("source version", s.clone(), Some(tool("別")), "conflict", vec![], true),
     ];
     for (op, args, input, code, shown, hidden) in cases {
         let args: Vec<&str> = args.split(' ').collect();
         let error = codex.refused(op, &args, input.as_deref(), code);
         assert_eq!(error["refs"], json!(shown), "{op} {args:?}");
         let told = error["message"].as_str().unwrap();
-        let count = format!("（示していない対象は{hidden}件）");
-        assert_eq!(told.contains(&count), hidden > 0, "{op} {args:?} {told}");
-        assert!(hidden > 0 || !told.contains("示していない"), "{told}");
+        // 件数も、`--for human` も示さない
+        let ended = told.ends_with("（示していない対象がある）");
+        assert_eq!(ended, hidden, "{op} {args:?} {told}");
+        assert!(hidden || !told.contains("示していない"), "{told}");
+        assert!(!told.contains("--for"), "{told}");
     }
     let args = [&[&*s], &PERSON[..]].concat();
     let error = person.refused("source version", &args, Some(&tool("別")), "conflict");

@@ -223,12 +223,13 @@ fn what_cannot_be_reapplied_matches_the_example() {
     wanted["stdout"]["error"]["refs"] = json!([known]);
     same(&own, &wanted);
 
-    // 読む相手が人でなければ、件数だけを示す（KBP-11）
+    // 読む相手が人でなければ、あることだけを示す（KBP-11）
     let args = ["--as", ADMIN, "--place", copied];
     let ai = place.with(&[]);
     let error = ai.refused("backup restore", &args, None, "blocked");
     assert_eq!(error["refs"], json!([]));
-    assert!(error["message"].as_str().unwrap().contains("1件"));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("示していない対象がある"));
     let dry = [&args[..], &["--dry-run"]].concat();
     let shown = ai.ok("backup restore", &dry, None)["data"].take();
     let part = ["readable", "numbers", "unknown", "unknown_count"].map(|key| shown[key].clone());

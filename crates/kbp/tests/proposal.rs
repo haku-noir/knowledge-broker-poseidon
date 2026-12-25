@@ -165,6 +165,7 @@ fn kbp_11_a_proposal_follows_what_its_writer_may_read() {
         assert_eq!(error["refs"], json!([target]));
         let told = error.to_string();
         assert!(!told.contains('目') && (*target == k || !told.contains("@2")));
+        assert!(!told.contains("--for"), "{told}");
         fs::write(place.dir.join("a.json"), retire(target)).unwrap();
         let got = codex.ok("proposal check", &["--input", "a.json"], None);
         assert_eq!(failed(&got), ["refs"]);
@@ -279,7 +280,7 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
             None,
             "unsupported",
         );
-        codex.ok("links", &[basis], None);
+        codex.refused("links", &[basis], None, "withheld");
     }
     let mut own = finding();
     own["evidence"] = json!([{"ref": endless, "role": "case", "depth": "unchecked"}]);
@@ -688,7 +689,7 @@ fn a_template_of_knowledge_is_accepted_as_it_is() {
     );
 }
 
-/// 一覧は、確認待ちと差し戻しを、新しい順に。送れない件数は、絞っても、続きを読んでも変わらない
+/// 一覧は、確認待ちと差し戻しを、新しい順に。送れない件数は、続きを読んでも変わらず、絞れば示さない
 #[test]
 fn proposals_are_listed_from_the_newest() {
     let place = place();
@@ -742,14 +743,23 @@ fn proposals_are_listed_from_the_newest() {
     for args in [
         &[][..],
         &["--limit", "1"],
-        &["--action", "retire"],
-        &["--state", "withdrawn"],
-        &["--state", "accepted"],
         &["--after", &id(&all[0])],
         &["--after", &id(&all[11])],
     ] {
         assert_eq!(list(&codex, args).1["more"]["withheld"], 2, "{args:?}");
     }
+    for args in [
+        ["--action", "retire"],
+        ["--state", "withdrawn"],
+        ["--state", "accepted"],
+    ] {
+        let got = list(&codex, &args).1;
+        assert_eq!(got["more"]["withheld"], Value::Null, "{args:?}");
+    }
+    // 送れないものは、続きの位置にできない。ないものと見分けられない
+    let refused = [&id(&all[4]), OP]
+        .map(|own| codex.refused("proposal list", &["--after", own], None, "not_found"));
+    assert_eq!(refused[0], refused[1]);
     let (_, got) = list(&own, &["--action", "retire"]);
     let mut found = got["data"]["items"][0].clone();
     assert!(found["updated_at"].take().is_string());

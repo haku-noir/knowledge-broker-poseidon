@@ -1833,11 +1833,11 @@ pub fn check_entries(store: &Store, why: &str) -> usize {
     let expected: BTreeMap<String, String> = rows(store, sql).iter().filter_map(split).collect();
     let page = |state| {
         let all = store.view(&Reader::Human, |view| view.entries(state, None, 1000));
-        all.unwrap().items.into_iter()
+        all.unwrap().unwrap().items.into_iter()
     };
     let used = page(State::Used).map(|(obj, own)| {
         assert!(own.dropped.is_none());
-        (obj.to_string(), own.used_in.unwrap().to_string())
+        (obj.to_string(), own.used_in.flatten().unwrap().to_string())
     });
     assert_eq!(used.collect::<BTreeMap<_, _>>(), expected, "{why}");
     for (obj, own) in page(State::Dropped).chain(page(State::Unhandled)) {

@@ -191,7 +191,7 @@ fn reading_matches_the_examples() {
     assert_eq!(&ai_file(&own), lines("after"));
 }
 
-/// `links` の約束の例のうち、会話と、送れない文書で引くもの。投入、知識、変更案を、例のIDと同じ順に作る
+/// `links` の約束の例のうち、会話で引くものと、`codex` の担当が引いたもの。投入、知識、変更案を、例のIDと同じ順に作る
 #[test]
 fn links_match_the_examples() {
     let place = place();
@@ -301,6 +301,8 @@ fn links_match_the_examples() {
         json!({}),
     );
     let title = "撮影日は、写真の中の記録から読む";
+    let more = json!({"title": title, "target": k1});
+    world::propose(&other, "revise", "別の", more);
     propose(
         14,
         title,
@@ -321,12 +323,7 @@ fn links_match_the_examples() {
     );
 
     let caller = place.with(&[]);
-    for own in [
-        whole,
-        example("links.range"),
-        example("links.codex"),
-        example("links.restricted"),
-    ] {
+    for own in [whole, example("links.range"), example("links.restricted")] {
         let text = own.to_string();
         let ids = ids.iter().filter(|(from, _)| text.contains(&**from));
         let ids: Vec<_> = ids.map(|(from, to)| (&**from, &**to)).collect();
@@ -335,6 +332,28 @@ fn links_match_the_examples() {
             false => drop(same_with_file(&caller, &replaced(&own, &ids))),
         }
     }
+
+    // `links.codex` は、送れない文書を渡しても件数を返すので、流さない。今は断る。次の束の `links.withheld` と、書き直した
+    // `links.codex` の場面を確かめる
+    let codex = place.with(&[("KBP_ACTOR", OTHER), ("KBP_FOR", "ai:codex"), AI_FILE]);
+    let line = json!({"ai": {"all": "allow", "except": {}}});
+    write_ai_file(&codex, std::slice::from_ref(&line));
+    let mut error = codex.refused("links", &[&n3], None, "withheld");
+    error["message"].take();
+    let wanted = json!({"code": "withheld", "message": null, "rule": "KBP-11", "refs": [n3],
+                        "missing": [], "next": []});
+    assert_eq!((error, ai_file(&codex)), (wanted, vec![line]));
+    let got = codex.ok("links", &[&k1], None);
+    let rows = got["data"]["results"][0]["items"].as_array().unwrap();
+    let row = |own: &Value| json!([own["state"], own["to"], own["other_version"]]);
+    let old = k1.replace("@2", "@1");
+    assert_eq!(row(&rows[0]), json!(["open", k1, false]));
+    assert_eq!(row(&rows[1]), json!(["open", old, true]));
+    assert_eq!(row(&rows[2]), json!(["accepted", old, true]));
+    let told = ai_file(&codex);
+    let told = told[1..].iter().zip(rows);
+    assert!(told.clone().all(|(told, own)| told["ref"] == own["ref"]) && told.len() == 3);
+    assert_eq!((rows.len(), &got["more"]["withheld"]), (3, &json!(1)));
 }
 
 /// 根拠と本文の元は、変更案の今の版だけ、発端は全部の版から返す。状態は、どの行でも今のもの。対象も本文の元になる
@@ -501,7 +520,7 @@ fn links_follow_the_current_version() {
     assert!(!got.to_string().contains('二'));
 }
 
-/// KBP-11。指す先を送れない根拠は、`show` の件数に入れず、`links` では省いた件数に入れる。抜粋だけを送れない
+/// KBP-11。指す先を送れない根拠は、`show` の件数に入れず、`links` で、その指す先を引けば断る。抜粋だけを送れない
 /// ときは、大きさを返さない。`--show-restricted` では、根拠の値も、会話の値のファイルに書く
 #[test]
 fn kbp_11_evidence_that_cannot_be_sent_is_not_counted() {
@@ -522,7 +541,7 @@ fn kbp_11_evidence_that_cannot_be_sent_is_not_counted() {
     assert_eq!(counts("ai:claude"), json!({"case": 2, "counter": 1}));
     for reader in ["ai:codex", "ai"] {
         assert_eq!(counts(reader), json!({"case": 1}), "{reader}");
-        assert_eq!(linked(&agent(&place, reader), &[&n3]), (vec![], json!(2)));
+        agent(&place, reader).refused("links", &[&k, &n3], None, "withheld");
     }
     let own = agent(&place, "ai:claude").set(AI_FILE.0, AI_FILE.1);
     let start = || write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
@@ -594,7 +613,11 @@ fn kbp_11_the_count_does_not_reveal_a_heading() {
     let places =
         |own: &str| ["", "#sec=目印", "#sec=外れ", "#line=3"].map(|at| format!("{own}{at}"));
     same(&places(R2), 5);
-    same(&places(&format!("{N3}@1")), 2);
+    // 送れない対象を渡せば、件数も返さずに断る
+    for asked in places(&format!("{N3}@1")) {
+        let mut error = codex.refused("links", &[&asked], None, "withheld");
+        assert_eq!(error["refs"].take(), json!([asked]));
+    }
     same(&places(&format!("{git}:目印.md")), 2);
     same(&places(&format!("{git}:外れ.md")), 2);
     same(&places(git), 2);

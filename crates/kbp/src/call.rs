@@ -95,10 +95,28 @@ impl Call {
                         own.next = vec![format!("{name} --op {op}")];
                     }
                 }
+                Some(Reason::RefWithheld | Reason::ReviewNeedsPerson) if self.may_be_human() => {
+                    own.message += "。人が本人として行うなら、--for human を付ける";
+                }
                 _ => {}
             }
             own
         })
+    }
+
+    /// 人が、読む相手を示さずに行ったか。エージェントは読む相手を替えられないので、`--for human` を勧めない
+    fn may_be_human(&self) -> bool {
+        let Ok(given) = self.given() else {
+            return false;
+        };
+        let person = |own: &Claim| {
+            let actors = self.store().and_then(|own| Ok(own.actors()?));
+            actors.is_ok_and(|all| all.is_person(own))
+        };
+        let fixed = given.actor_env.is_some() || given.reader_env.is_some();
+        !fixed
+            && given.reader_arg != Some(Reader::Human)
+            && given.actor_arg.is_some_and(|own| person(&own))
     }
 
     /// 読む相手が人か。送れない対象の参照を出してよいのは、このときだけ（KBP-11）

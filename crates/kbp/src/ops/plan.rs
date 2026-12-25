@@ -7,14 +7,15 @@ use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::review::Act;
 use kbp_rules::visibility::Ai;
-use kbp_store::{Apart, Found, Plan, Proposed, Similar, StoreError, View};
+use kbp_store::{Apart, Found, Plan, Proposed, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
 use crate::diff::unified;
 use crate::input;
+use crate::ops::page::Hidden;
 use crate::ops::proposal::{checks, fill, similar, with_similar};
-use crate::ops::read::writer;
+use crate::ops::read::{relation, writer};
 use crate::proposal_file;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, ai_json};
@@ -94,7 +95,7 @@ pub struct Hiding {
     /// 会話の値のファイルがないか。変更案を元に挙げるだけでは、文章の不可を引き継げないので、変更案より
     /// 厳しいものを伏せる
     bare: bool,
-    pub hidden: Vec<String>,
+    pub hidden: Hidden,
     /// 返した根拠の、指す先と値
     told: Vec<(String, Ai)>,
 }
@@ -104,7 +105,7 @@ impl Hiding {
         Self {
             ai: ai.clone(),
             bare,
-            hidden: Vec::new(),
+            hidden: Hidden::default(),
             told: Vec::new(),
         }
     }
@@ -121,7 +122,7 @@ impl Hiding {
             }
             Some(None) => {}
         }
-        self.hidden.push(name);
+        self.hidden.add(name);
         Value::Null
     }
 }
@@ -130,7 +131,7 @@ impl Hiding {
 pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
     let masked = ["needed", "why"].into_iter().filter(|_| own.masked);
     let mut hiding = Hiding::new(&own.head.value.ai, bare);
-    hiding.hidden.extend(masked.map(String::from));
+    masked.for_each(|name| hiding.hidden.add(name));
     let mut evidence = Vec::new();
     for (at, own) in own.evidence.iter().enumerate() {
         hiding.told.push((own.to.to_string(), own.ai.clone()));
@@ -155,14 +156,17 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
         let withdrawn = cancel.map(|own| {
             let by = writer(own.by, actors);
             let reason = hiding.text(format!("decisions.{at}.withdrawn.reason"), &own.reason);
+            let name = format!("decisions.{at}.withdrawn.source");
+            let source = hiding.hidden.one(name, &own.source);
             json!({"decided_by": by, "recorded_by": by, "channel": own.channel,
-                   "source": own.source.as_ref().map(ToString::to_string), "at": rfc3339(own.at),
+                   "source": source, "at": rfc3339(own.at),
                    "op": own.op.to_string(), "reason": reason})
         });
         decisions.push(json!({
             "result": own.result.name(), "decided_by": writer(own.decided.unwrap_or(own.by), actors),
             "recorded_by": writer(own.by, actors),
-            "channel": own.channel, "source": own.source.as_ref().map(ToString::to_string),
+            "channel": own.channel,
+            "source": hiding.hidden.one(format!("decisions.{at}.source"), &own.source),
             "at": rfc3339(own.at), "op": own.op.to_string(), "withdrawn": withdrawn, "proxy": proxy,
             "reason": hiding.text(format!("decisions.{at}.reason"), &own.reason),
             "by_author": own.by_author, "record": own.id.to_string(),
@@ -170,14 +174,21 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
     }
     // 終わった変更案は、知識が先へ進んでも、直すことはない
     let behind = |base| own.examined.is_some() && own.current != base;
-    let target = own.own.target.map(|base| {
-        json!({"ref": base.to_string(), "base_version": base.part(),
-               "current_version": own.current, "stale": behind(base.part())})
-    });
-    let basis = own.basis.iter();
+    let hidden = &mut hiding.hidden;
+    let target = match hidden.one("target", &own.head.target) {
+        Value::Null => Value::Null,
+        to => {
+            let base = own.own.target.and_then(|own| own.part());
+            json!({"ref": to, "base_version": base, "current_version": own.current,
+                   "stale": behind(base)})
+        }
+    };
+    let basis = hidden.many("basis", own.basis.iter().map(Option::as_ref));
+    let basis = basis.iter();
     let basis = basis.map(|(to, ai)| json!({"ref": to.to_string(), "ai": ai_json(ai)}));
+    let replaces = hidden.many("replaces", own.replaces.iter().map(Option::as_ref));
+    let replaces = replaces.iter().map(ToString::to_string);
     let checks = checks(own.examined.as_ref());
-    let replaces = own.own.replaces.iter().map(ToString::to_string);
     let authors = own.authors.iter().map(|by| writer(*by, actors));
     let head = own.head;
     let mut data = json!({
@@ -194,9 +205,7 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
     if head.action == Action::New {
         data["examples"] = json!({"show": own.own.show, "hide": own.own.hide});
     }
-    if !hiding.hidden.is_empty() {
-        data["hidden"] = hiding.hidden.into();
-    }
+    hiding.hidden.put(&mut data);
     let told = [(head.obj.to_string(), hiding.ai)].into_iter();
     Whole {
         data,
@@ -210,38 +219,58 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
 /// 変わる項目の、前と後。`new` では項目の全部
 fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
     let (mut before, mut after) = (Map::new(), Map::new());
+    let text = |own: Option<&Shown>| own.map(ToString::to_string);
+    let shown = |all: &[Option<String>]| all.iter().flatten().cloned().collect::<Vec<_>>();
+    // 本文の元の、前と後。伏せたものは `None`
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     if let Some(content) = own.own.draft.content() {
-        let basis = own.basis[..own.cited].iter().map(|own| own.0.to_string());
-        fill(&mut after, content, &basis.collect::<Vec<_>>());
+        let basis = own.basis[..own.cited].iter();
+        now.extend(basis.map(|own| text(own.as_ref().map(|own| &own.0))));
+        fill(&mut after, content, &shown(&now));
     }
     if let Some((content, basis)) = &own.base {
-        let basis: Vec<_> = basis.iter().map(ToString::to_string).collect();
-        fill(&mut before, content.clone(), &basis);
+        was.extend(basis.iter().map(|own| text(own.as_ref())));
+        fill(&mut before, content.clone(), &shown(&was));
     }
-    let mut all = Vec::new();
-    let mut put = |field, before, after| {
+    let mut all: Vec<Value> = Vec::new();
+    let put = |all: &mut Vec<Value>, field, before, after| {
         all.push(json!({"field": field, "before": before, "after": after}));
     };
     for (name, _) in proposal_file::names() {
         let old = before.remove(name).unwrap_or_default();
-        if let Some(new) = after.remove(name).filter(|new| *new != old) {
-            put(name, old, new);
+        // 伏せたものだけが変わったときも、変わったことは示す
+        let moved = |new: &Value| *new != old || name == "basis" && was != now;
+        if let Some(new) = after.remove(name).filter(moved) {
+            if name == "basis" {
+                let at = all.len();
+                hiding.hidden.many(
+                    &format!("changes.{at}.before"),
+                    was.iter().map(Option::as_ref),
+                );
+                hiding.hidden.many(
+                    &format!("changes.{at}.after"),
+                    now.iter().map(Option::as_ref),
+                );
+            }
+            put(&mut all, name, old, new);
         }
     }
     if own.own.action == Action::Retire {
-        put("state", json!("current"), json!("retired"));
-        if let Some(next) = own.own.replaced_by {
-            put("replaced_by", Value::Null, json!(next.to_string()));
+        put(&mut all, "state", json!("current"), json!("retired"));
+        if own.replaced_by.is_some() {
+            let name = format!("changes.{}.after", all.len());
+            let next = hiding.hidden.one(name, &own.replaced_by);
+            put(&mut all, "replaced_by", Value::Null, next);
         }
     }
     if let Some((now, then)) = &own.scope {
         if now.ai != then.ai {
-            put("ai", ai_json(&now.ai), ai_json(&then.ai));
+            put(&mut all, "ai", ai_json(&now.ai), ai_json(&then.ai));
         }
         if now.external != then.external {
             let names = [now, then].map(|own| json!(own.external.name()));
             let [now, then] = names;
-            put("external", now, then);
+            put(&mut all, "external", now, then);
         }
     }
     for change in &mut all {
@@ -257,7 +286,8 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
         for (at, (id, shown)) in own.cancelled.iter().enumerate() {
             let name = |part| format!("changes.{}.before.{at}.{part}", all.len());
             let Some((to, ai, role, reason)) = shown else {
-                hiding.hidden.extend(["ref", "role", "reason"].map(name));
+                let names = ["ref", "role", "reason"].map(name);
+                names.into_iter().for_each(|own| hiding.hidden.add(own));
                 gone.push(json!({"id": id.to_string(), "ref": null, "role": null, "reason": null}));
                 continue;
             };
@@ -275,13 +305,20 @@ fn changes(own: &Plan, hiding: &mut Hiding) -> Vec<Value> {
         let new: Vec<_> = new.collect();
         all.push(json!({"field": "evidence", "before": gone, "after": new}));
     }
-    if own.own.relations.len() + own.removed.len() > 0 {
+    if own.relations.len() + own.removed.len() > 0 {
         let gone = own.removed.iter().map(|(id, kind, to)| {
-            json!({"id": id.to_string(), "kind": kind.name(), "ref": to.to_string()})
+            let mut own = relation(*kind, to.as_ref()?);
+            own["id"] = id.to_string().into();
+            Some(own)
         });
-        let new = own.own.relations.iter();
-        let new = new.map(|(kind, to)| json!({"kind": kind.name(), "ref": to.to_string()}));
-        let (gone, new) = (gone.collect::<Vec<_>>(), new.collect::<Vec<_>>());
+        let new = own.relations.iter();
+        let new = new.map(|(kind, to)| Some(relation(*kind, to.as_ref()?)));
+        let gone = hiding
+            .hidden
+            .many(&format!("changes.{}.before", all.len()), gone);
+        let new = hiding
+            .hidden
+            .many(&format!("changes.{}.after", all.len()), new);
         all.push(json!({"field": "relations", "before": gone, "after": new}));
     }
     all

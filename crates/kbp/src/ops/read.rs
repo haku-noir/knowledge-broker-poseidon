@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
+use kbp_rules::knowledge::Relation;
 use kbp_rules::objects::Obj;
+use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::Ai;
 use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
@@ -12,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input;
+use crate::ops::page::Hidden;
 use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
 use crate::refusal::Refusal;
@@ -231,15 +234,15 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
     });
     if let Some(actors) = whole {
         let by = writer(own.by, actors);
+        let hidden = &mut hiding.hidden;
+        let refs = hidden.many("refs", own.refs.iter().map(Option::as_ref));
+        let refs: Vec<_> = refs.iter().map(ToString::to_string).collect();
         item["detail"] = json!({
-            "body": own.body, "refs": own.refs.iter().map(Shown::to_string).collect::<Vec<_>>(),
-            "source": own.source.as_ref().map(Shown::to_string), "created_by": by, "created_at": at,
-            "used_in": own.used_in.as_ref().map(Shown::to_string),
+            "body": own.body, "refs": refs, "source": hidden.one("source", &own.source),
+            "created_by": by, "created_at": at, "used_in": hidden.one("used_in", &own.used_in),
             "dropped_reason": hiding.text("dropped_reason".into(), &own.dropped),
         });
-        if !hiding.hidden.is_empty() {
-            item["detail"]["hidden"] = hiding.hidden.into();
-        }
+        hiding.hidden.put(&mut item["detail"]);
     }
     Open {
         ai: hiding.ai,
@@ -253,18 +256,21 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
 fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bare: bool) -> Open {
     let mut hiding = Hiding::new(&found.value.ai, bare);
     let (own, value, version) = (&found.own, &found.value, found.obj.part());
+    let mut hidden = Hidden::default();
     let mut item = json!({
         "ref": given, "status": "ok", "title": own.title, "summary": own.summary,
         "state": found.state.name(), "version": version, "current_version": found.newest,
         "changed": version != Some(found.newest), "rev": found.rev,
-        "replaced_by": found.replaced_by.map(|own| own.to_string()),
+        "replaced_by": hidden.one("replaced_by", &found.replaced_by),
         "updated_at": rfc3339(found.at), "ai": ai_json(&value.ai),
         "external": value.external.name(),
     });
+    // 見出しの項目を伏せたことは、`resolve` でも分かるように、`detail` の外に示す
+    hidden.put(&mut item);
     if let Some(actors) = whole {
         let relations = found.relations.iter();
-        let relations =
-            relations.map(|(kind, to)| json!({"kind": kind.name(), "ref": to.to_string()}));
+        let relations = relations.map(|(kind, to)| Some(relation(*kind, to.as_ref()?)));
+        let relations = hiding.hidden.many("relations", relations);
         let proofs = found.proofs.iter();
         let proofs = proofs.map(|(role, count)| (role.name().to_owned(), (*count).into()));
         let text = |own: &Option<String>| own.clone().unwrap_or_default();
@@ -274,7 +280,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
             "exceptions": own.exceptions, "checked_scope": own.checked_scope, "body": own.body,
             "works": own.works.iter().map(|own| own.name()).collect::<Vec<_>>(),
             "topics": own.topics, "cues": own.cues, "support": own.support.name(),
-            "impact": own.impact.name(), "marks": marks(found), "relations": relations.collect::<Vec<_>>(),
+            "impact": own.impact.name(), "marks": marks(found), "relations": relations,
             "evidence_counts": Value::Object(proofs.collect()),
             "created_by": writer(found.by, actors), "created_at": rfc3339(found.created),
         });
@@ -287,9 +293,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         if !notes.is_empty() {
             item["detail"]["mark_notes"] = notes.into();
         }
-        if !hiding.hidden.is_empty() {
-            item["detail"]["hidden"] = hiding.hidden.into();
-        }
+        hiding.hidden.put(&mut item["detail"]);
     }
     Open {
         ai: hiding.ai,
@@ -297,6 +301,10 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         item,
         plan: None,
     }
+}
+
+pub fn relation(kind: Relation, to: &Shown) -> Value {
+    json!({"kind": kind.name(), "ref": to.to_string()})
 }
 
 /// 消していない印の種類を、重ねずに
@@ -364,8 +372,22 @@ pub fn links(call: &Call) -> Result<Reply, Refusal> {
     let [same_version, all] = ["same_version", "show_restricted"].map(|own| call.args.has(own));
     let (store, _, reader) = call.opened()?;
     let found = store.view(&reader, |view| {
+        let mut closed = Vec::new();
+        for (given, own) in given.iter().zip(&refs) {
+            if view.hides(own)? {
+                closed.push(given.clone());
+            }
+        }
+        if !closed.is_empty() {
+            return Ok(Err(closed));
+        }
         let all = refs.iter().map(|own| view.linked(own, same_version));
-        all.collect::<Result<Vec<_>, _>>()
+        all.collect::<Result<Vec<_>, _>>().map(Ok)
+    })?;
+    // 件数だけでも、使われているかが分かるので、渡されたものの一つでも送れなければ、全体を断る
+    let found = found.map_err(|refs| Refusal {
+        refs,
+        ..Reason::RefWithheld.into()
     })?;
     let file = ValueFile::read(&reader);
     // 参照ごとに、返すものと、題を出さずに分けるもの

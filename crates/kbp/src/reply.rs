@@ -69,7 +69,7 @@ impl Reply {
         } else if self.limited > 0 {
             let _ = writeln!(out, "ほかに{}件（--limit で増やせる）", self.limited);
         }
-        if self.withheld > 0 {
+        if self.withheld > 0 && !self.uncounted {
             let _ = writeln!(out, "参照を示していない対象の件数: {}", self.withheld);
         }
         if let Some(op) = op {

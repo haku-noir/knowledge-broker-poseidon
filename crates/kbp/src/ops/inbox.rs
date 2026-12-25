@@ -6,7 +6,7 @@ use kbp_rules::actors::Actors;
 use kbp_rules::change::State;
 use kbp_rules::decision::Why;
 use kbp_rules::proposal::Action;
-use kbp_store::{Awaited, Unreviewed};
+use kbp_store::{Awaited, Shown, Unreviewed};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -137,6 +137,11 @@ impl Heads {
     }
 }
 
+/// 人だけに返すので、伏せたものはない
+fn shown(own: &Option<Option<Shown>>) -> Option<String> {
+    own.iter().flatten().next().map(ToString::to_string)
+}
+
 fn proxy(own: &Unreviewed, actors: &Actors) -> Value {
     let judgment = match own.result {
         State::Accepted => "proposal accept",
@@ -147,8 +152,8 @@ fn proxy(own: &Unreviewed, actors: &Actors) -> Value {
         "kind": "proxy_review", "ref": own.head.obj.to_string(), "rev": own.head.rev,
         "title": own.head.title, "summary": own.head.about, "record": own.record.to_string(),
         "judgment": judgment, "by_author": own.by_author, "from": writer(own.by, actors),
-        "since": rfc3339(own.at), "source": own.source.as_ref().map(ToString::to_string),
-        "target": own.target.map(|own| own.to_string()),
+        "since": rfc3339(own.at), "source": shown(&own.source),
+        "target": shown(&own.target),
     })
 }
 

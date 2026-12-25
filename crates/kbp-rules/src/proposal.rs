@@ -5,7 +5,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::actors::{Actors, By, Caller};
+use crate::actors::{ActorKind, Actors, By, Caller};
 use crate::change::{Change, Event, EventKind, Field, Item, Outcome, Request, Source, State};
 use crate::decision::Decision;
 use crate::ids::Ulid;
@@ -755,10 +755,16 @@ pub fn withdraw(
     let mut authors = last.now.iter().flat_map(|own| &own.authors);
     let author = authors.any(|own| actors.same_person(*own, caller.by));
     let (of, now) = last.unfinished(author)?;
-    if now.restores.is_some() {
+    if let Some(target) = now.restores {
+        // 採用と却下を断るときと同じに、エージェントには、対象の知識を示す
+        let (reason, own) = match caller.kind {
+            ActorKind::Person => (Reason::RestoringStays, of),
+            _ => (Reason::RestoringNeedsPerson, target),
+        };
+        let refs = [own].into();
         return Err(Reject {
-            refs: [of].into(),
-            ..Reason::RestoringStays.into()
+            refs,
+            ..reason.into()
         });
     }
     if !author {

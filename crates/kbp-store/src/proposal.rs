@@ -131,7 +131,8 @@ pub(crate) fn current(view: &View, own: Ulid) -> Result<Option<Current>, StoreEr
 }
 
 /// 見出し
-pub(crate) fn load(conn: &Connection, obj: Obj, value: Scope) -> Result<Proposed, StoreError> {
+pub(crate) fn load(view: &View, obj: Obj, value: Scope) -> Result<Proposed, StoreError> {
+    let conn = view.tx;
     let own = whole(conn, obj.id())?.ok_or_else(broken)?;
     let key = (obj.id().to_string(), obj.part());
     let text = |field: &str| -> Result<String, StoreError> {
@@ -144,7 +145,7 @@ pub(crate) fn load(conn: &Connection, obj: Obj, value: Scope) -> Result<Proposed
                WHERE id = ?1 AND version = ?2";
     let mut found = conn.prepare_cached(sql)?;
     let target: Option<String> = found.query_row((&key.0, key.1), |row| row.get(0))?;
-    let target = target.map(|own| Obj::parse(&own).ok_or_else(broken));
+    let target = target.map(|own| view.reference(&own));
     Ok(Proposed {
         obj,
         newest: newest(conn, obj.id())?.ok_or_else(broken)?,
@@ -482,20 +483,24 @@ pub type Apart = Option<Option<(String, Ai)>>;
 /// 変更案の、一つの版の全体
 pub struct Plan {
     pub head: Proposed,
-    /// 本文の元、根拠、取り消す根拠には、送れない文字があり得るので、空にし、下の項目で返す
+    /// ほかの対象を指す項目は、送れないものがあり得るので、空にし、下の項目で返す。`target` だけは、似た知識から除くために
+    /// 残す。返すのは `head` のもの
     pub own: Proposal,
-    /// 初めの `cited` 件は書き手が挙げたもので、残りは、対象と置き換える知識
-    pub basis: Vec<(Shown, Ai)>,
+    pub replaces: Vec<Option<Shown>>,
+    pub replaced_by: Option<Option<Shown>>,
+    pub relations: Vec<(Relation, Option<Shown>)>,
+    /// 初めの `cited` 件は書き手が挙げたもので、残りは、対象と置き換える知識。どれも、伏せたものは `None`
+    pub basis: Vec<Option<(Shown, Ai)>>,
     pub cited: usize,
     pub evidence: Vec<Proved>,
     /// 指す先を送れずに省いた根拠の件数
     pub withheld: usize,
     pub cancelled: Vec<Cancelled>,
-    pub removed: Vec<(Ulid, Relation, Obj)>,
+    pub removed: Vec<(Ulid, Relation, Option<Shown>)>,
     /// どれかの版を書いた担当を、書いた順に
     pub authors: Vec<By>,
     /// 見ていた版の対象の、中身と本文の元
-    pub base: Option<(Knowledge, Vec<Shown>)>,
+    pub base: Option<(Knowledge, Vec<Option<Shown>>)>,
     /// 対象の今の版
     pub current: Option<u64>,
     /// 公開範囲を緩める変更案の、今の値と、採用した後の値。終わったものと、対象を今は送れないものでは、書いたときの値で示す。ほかの
@@ -543,7 +548,7 @@ pub struct Decided {
     pub review: Option<Reviewed>,
     pub by: By,
     pub channel: String,
-    pub source: Option<Shown>,
+    pub source: Option<Option<Shown>>,
     pub at: Time,
     /// 採用で要った判断
     adopted: Option<(Needed, Option<Why>)>,
@@ -556,7 +561,7 @@ pub struct Reviewed {
     pub op: Ulid,
     pub by: By,
     pub channel: String,
-    pub source: Option<Shown>,
+    pub source: Option<Option<Shown>>,
     pub at: Time,
 }
 
@@ -587,7 +592,7 @@ impl View<'_> {
 
     fn whole(&self, obj: Obj, value: Scope) -> Result<Plan, StoreError> {
         let saved = version(self.tx, obj)?;
-        let (mut own, head) = (saved.own, load(self.tx, obj, value)?);
+        let (mut own, head) = (saved.own, load(self, obj, value)?);
         let decisions = self.decisions(obj.id())?;
         let (around, masked) = self.around(&own, true)?;
         let now = needed(&own, &around);
@@ -604,20 +609,24 @@ impl View<'_> {
 
         let mut basis = Vec::new();
         for to in self.refs(obj, Role::Basis)? {
-            let value = knowledge::pointed(self.tx, &to.0)?;
-            basis.push((to, value.map_or(Ai::new(Permit::Deny, []), |own| own.ai)));
+            let ai = |to: Shown| -> Result<_, StoreError> {
+                let value = knowledge::pointed(self.tx, &to.0)?;
+                Ok((to, value.map_or(Ai::new(Permit::Deny, []), |own| own.ai)))
+            };
+            basis.push(to.map(ai).transpose()?);
         }
         let (mut evidence, mut withheld) = (Vec::new(), 0);
         for own in saved.evidence {
             let to = own.to.clone().map(|own| own.body);
-            let Some(value) = self.evidence(&to)? else {
+            let shown = self.reference(&own.to.column())?;
+            let Some((value, shown)) = self.evidence(&to)?.zip(shown) else {
                 withheld += 1;
                 continue;
             };
             evidence.push(Proved {
                 id: own.id,
                 now: self.still(&to)?,
-                to: self.reference(&own.to.column())?,
+                to: shown,
                 ai: value.ai,
                 role: own.role,
                 depth: own.depth,
@@ -629,21 +638,21 @@ impl View<'_> {
         for (id, reason) in saved.cancel {
             let (column, role) = knowledge::proof(self.tx, id)?;
             let to = cited(self.tx, &column)?.map(|own| own.body);
-            let shown = match self.evidence(&to)? {
-                Some(value) => {
-                    let reason = self.apart(Some(reason))?;
-                    Some((self.reference(&column)?, value.ai, role, reason))
-                }
+            let shown = match self.evidence(&to)?.zip(self.reference(&column)?) {
+                Some((value, to)) => Some((to, value.ai, role, self.apart(Some(reason))?)),
                 None => None,
             };
             cancelled.push((id, shown));
         }
         let removed = own.remove.iter();
-        let removed = removed.map(|own| knowledge::relation(self.tx, *own));
+        let removed = removed.map(|own| {
+            let (id, kind, to) = knowledge::relation(self.tx, *own)?;
+            Ok::<_, StoreError>((id, kind, self.object(to)?))
+        });
         let (mut base, mut current) = (None, None);
         if let Some(target) = own.target {
             current = knowledge::newest(self.tx, target.id())?;
-            // 変更案の値には、見ていた版の値も合わせてあるので、いつも送れる
+            // 変更案の値には、見ていた版の値も合わせてあるが、変更案だけを人が緩めれば、送れないこともある
             if let Found::Shown(known) = self.knowledge(target.id(), target.part())? {
                 base = Some((known.own, self.refs(target, Role::Basis)?));
             }
@@ -664,10 +673,18 @@ impl View<'_> {
             }
         }
         let (cited, removed) = (own.basis.len(), removed.collect::<Result<_, _>>()?);
+        let replaces = std::mem::take(&mut own.replaces).into_iter();
+        let replaces = replaces.map(|own| self.object(own));
+        let relations = std::mem::take(&mut own.relations).into_iter();
+        let relations = relations.map(|(kind, to)| Ok((kind, self.object(to)?)));
+        let replaced_by = own.replaced_by.take().map(|own| self.object(own));
         (own.basis, own.evidence, own.cancel) = Default::default();
         Ok(Plan {
             head,
             own,
+            replaces: replaces.collect::<Result<_, _>>()?,
+            replaced_by: replaced_by.transpose()?,
+            relations: relations.collect::<Result<_, StoreError>>()?,
             basis,
             cited,
             evidence,
@@ -877,7 +894,7 @@ impl View<'_> {
                 now,
                 own: own.try_map(|_, id| words(self.tx, id))?,
                 value,
-                basis: basis.iter().map(ToString::to_string).collect(),
+                basis: basis.iter().flatten().map(ToString::to_string).collect(),
             });
         }
         if !own.relations.is_empty() || own.replaced_by.is_some() {

@@ -214,7 +214,8 @@ fn kbp_11_a_reason_and_an_entry_are_hidden_apart() {
         let got = codex.ok("entry list", &["--state", state], None);
         assert_eq!(
             (&got["data"]["items"], &got["more"]["withheld"]),
-            (&json!([]), &json!(3))
+            (&json!([]), &Value::Null)
         );
     }
+    assert_eq!(codex.ok("entry list", &[], None)["more"]["withheld"], 3);
 }

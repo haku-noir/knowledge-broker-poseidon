@@ -29,7 +29,7 @@ pub const AGENT: &str = "wmh:actor/01QAP36BD0GTZ9MNBP5MRPMC16";
 pub const OTHER: &str = "wmh:actor/01QAP34GT0EBFWZC64E2P2AQ6Y";
 
 /// 呼ぶたびに違うID
-fn fresh() -> Ulid {
+pub fn fresh() -> Ulid {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ulid::from_bits(u128::from(now().0) << 80 | u128::from(next))

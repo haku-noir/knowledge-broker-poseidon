@@ -218,7 +218,7 @@ fn kbp_11_a_hidden_version_does_not_change_the_answer() {
         let error = codex.refused("visibility", &[given, "--ai", "deny"], None, "withheld");
         assert_eq!(error["refs"], shown);
         let told = error["message"].as_str().unwrap();
-        assert_eq!(told.contains("示していない対象は1件"), shown == json!([]));
+        assert_eq!(told.contains("示していない対象がある"), shown == json!([]));
     }
     codex.refused(
         "visibility",

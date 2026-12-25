@@ -15,12 +15,12 @@ use kbp_rules::refs::{Ref, Target};
 use kbp_rules::scope::{Loosening, Wanted};
 use kbp_rules::visibility::{External, Reader};
 use kbp_rules::written::Basis;
-use kbp_store::{ChangeError, Done, Found, Now, Shown, Similar, StoreError, View};
+use kbp_store::{ChangeError, Done, Found, Now, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::{Call, claim, read_input};
 use crate::input::{self, Fields};
-use crate::ops::page;
+use crate::ops::page::{self, Hidden};
 use crate::ops::source::homes;
 use crate::ops::written::written;
 use crate::proposal_file::{self, symbol, tidy};
@@ -242,7 +242,12 @@ pub fn checks(own: Option<&Examined>) -> Value {
     not_checked.extend(skipped.iter().map(|own| own.name()));
     let mut checks = Vec::new();
     let told = |own: &(Check, Reject)| {
-        let (code, own) = (own.0.name(), Refusal::from(own.1.clone()));
+        // 示していない対象があることは、`hidden` で分かる
+        let (code, reject) = (own.0.name(), own.1.clone());
+        let own = Refusal::from(Reject {
+            refs: Vec::new(),
+            ..reject
+        });
         json!({"code": code, "ok": false, "message": own.message, "missing": own.missing_json()})
     };
     // 送れない参照だけを先に示し、残りは検査の順に並べる
@@ -314,7 +319,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
         .map(|(name, list)| (name.into(), if list { json!([]) } else { json!("") }))
         .collect();
     own.insert("action".into(), action.name().into());
-    let mut warnings = Vec::new();
+    let (mut warnings, mut hidden) = (Vec::new(), Hidden::default());
     if let Some(target) = target {
         let (store, _, reader) = call.opened()?;
         let read = |view: &View| {
@@ -339,15 +344,18 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
             own.insert("external".into(), found.value.external.name().into());
         }
         if action == Action::Revise {
-            let basis: Vec<_> = basis.iter().map(Shown::to_string).collect();
+            let basis = hidden.many("basis", basis.iter().map(Option::as_ref));
+            let basis: Vec<_> = basis.iter().map(ToString::to_string).collect();
             fill(&mut own, found.own, &basis);
         }
     }
     let text = proposal_file::write(&own);
+    let mut data = json!({"text": text});
+    hidden.put(&mut data);
     Ok(Reply {
         warnings,
         text: Some(text.trim_end().into()),
-        ..Reply::new(json!({"text": text}))
+        ..Reply::new(data)
     })
 }
 
@@ -379,12 +387,14 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
         call,
         |view, after, limit| view.proposals(&states, action, after, limit),
         |own| {
-            let item = json!({
+            let mut hidden = Hidden::default();
+            let mut item = json!({
                 "ref": own.obj.to_string(), "action": own.action.name(), "title": own.title,
                 "summary": own.about, "state": own.state.name(), "rev": own.rev,
-                "target": own.target.map(|own| own.to_string()), "updated_at": rfc3339(own.at),
+                "target": hidden.one("target", &own.target), "updated_at": rfc3339(own.at),
                 "ai": ai_json(&own.value.ai),
             });
+            hidden.put(&mut item);
             (own.obj, &own.value.ai, item)
         },
     )
