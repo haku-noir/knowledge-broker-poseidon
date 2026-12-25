@@ -155,7 +155,9 @@ fn claiming_leaves_files_it_did_not_make() {
     let dir = TempDir::new("leftover");
     let places = places(&dir);
     let id = std::process::id();
-    let names = ["", "-0", "-1"].map(|n| format!("{COSMOS}.{id}{n}.new"));
+    // 番号は使い回さないので、同じプロセスのほかの試験が先に進めていても、当たるだけ置く
+    let names = (0..100).map(|n| format!("{COSMOS}.{id}-{n}.new"));
+    let names: Vec<_> = names.collect();
     for name in &names {
         write(&places, name, "ほかの誰かの中身");
     }
@@ -166,7 +168,8 @@ fn claiming_leaves_files_it_did_not_make() {
         let left = fs::read_to_string(places.config_dir.join(name));
         assert_eq!(left.unwrap(), "ほかの誰かの中身");
     }
-    assert_eq!(fs::read_dir(&places.config_dir).unwrap().count(), 4);
+    let left = fs::read_dir(&places.config_dir).unwrap().count();
+    assert_eq!(left, names.len() + 1);
 }
 
 /// 別の場所を指すか、OSが読み替える名前は、領域の名前にできない
