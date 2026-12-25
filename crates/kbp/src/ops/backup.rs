@@ -95,17 +95,29 @@ pub fn restore(call: &Call) -> Result<Reply, Refusal> {
     let store = call.store()?;
     let actors = readable_actors(&store)?;
     let request = call.request(actors.as_ref())?;
-    let counts = |visibility, redacted| json!({"visibility": visibility, "redacted": redacted});
+    let counts = |visibility, redacted, collections: &[String]| {
+        let mut own = json!({"visibility": visibility, "redacted": redacted});
+        if !collections.is_empty() {
+            own["collections"] = collections.into();
+        }
+        own
+    };
     if !call.args.dry_run() {
         let generation = NewIds::new(request.at)?.next();
         let done = store.restore(&request, generation, which, accept_loss == Some(true))?;
+        let all = match done.spread.is_empty() {
+            true => Vec::new(),
+            false => store.collections()?,
+        };
+        let spread = all.into_iter().filter(|own| done.spread.contains(&own.id));
+        let spread: Vec<_> = spread.map(|own| own.settings.name).collect();
         let previous = done.previous.as_deref().map(|own| place_of(&store, own));
         return Ok(Reply {
-            warnings: warnings(&done.warnings),
+            warnings: [warnings(&done.warnings), too_strict(&spread)].concat(),
             ..Reply::new(json!({
                 "backup": shown(&store, &done.backup),
                 "position": done.position.to_string(), "numbers": numbers(done.carried),
-                "reapplied": counts(done.tightened, done.redacted), "previous_place": previous,
+                "reapplied": counts(done.tightened, done.redacted, &spread), "previous_place": previous,
             }))
         });
     }
@@ -126,16 +138,29 @@ pub fn restore(call: &Call) -> Result<Reply, Refusal> {
     let tightened = own.tightened.iter().filter(|own| own.kind().is_own());
     Ok(Reply {
         withheld,
+        warnings: too_strict(&own.spread),
         ..Reply::new(json!({
             "backup": shown(&store, &(&own.backup).into()), "readable": own.readable,
             "numbers": numbers(own.carried),
-            "reapplied": counts(tightened.count() as u64, own.redacted.len() as u64),
+            "reapplied": counts(tightened.count() as u64, own.redacted.len() as u64, &own.spread),
             "lost": lost, "lost_count": own.lost.len(),
             "lost_actors": lost_actors.collect::<Vec<_>>(),
             // 参照を示さないときも、当て直せないものがあることは、戻す前に分かるようにする（KBP-34）
             "unknown": unknown, "unknown_count": own.unknown.len(), "unknown_texts": own.unknown_texts.len(),
         }))
     })
+}
+
+/// 控えの後の記録には、どの型を厳しくしたかがないので、全体と、すべての型に当てる。そのことを人に知らせる
+fn too_strict(names: &[String]) -> Vec<Value> {
+    let told = names.iter().map(|name| {
+        let message = format!(
+            "取り込み元「{name}」は、控えの後に不可にした分を当て直す。どの型の分かは残っていないので、\
+             全体と、すべての型を不可にする。厳しすぎるなら、戻した後に collection edit で直す"
+        );
+        json!({"code": "collection_too_strict", "message": message, "next": ["collection edit"]})
+    });
+    told.collect()
 }
 
 fn numbers(carried: bool) -> &'static str {

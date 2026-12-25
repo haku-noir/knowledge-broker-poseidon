@@ -37,7 +37,7 @@ mod tests {
         let ours = ours.filter(|name| {
             let write = "template list check add revise withdraw".split(' ');
             let write = write.map(|own| format!("proposal {own}"));
-            let ours = "actor ,entry ,source ,evidence ,example ,mark ".split(',');
+            let ours = "actor ,entry ,source ,evidence ,example ,mark ,collection ".split(',');
             let mut ours = ours.map(String::from).chain(write);
             !ours.any(|own| name.starts_with(&own))
         });

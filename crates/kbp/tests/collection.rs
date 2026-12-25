@@ -1,0 +1,445 @@
+//! 取り込み元の登録。架空のリポジトリを一時フォルダに作り、コマンドを起動して確かめる。
+
+mod common;
+
+use std::fs;
+use std::process::Command;
+
+use common::world::ruin;
+use common::{Caller, OWNER, Place};
+use serde_json::{Value, json};
+
+const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
+
+fn git(place: &Place, args: &[&str]) -> String {
+    let who = ["-c", "user.name=架空", "-c", "user.email=a@example.invalid"];
+    let mut own = Command::new("git");
+    own.current_dir(&place.dir).args(who).args(args);
+    own.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let out = own.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+
+/// 空のコミットを一つ持つリポジトリ。名前が違えば、別のリポジトリになる
+fn repository(place: &Place, name: &str) -> String {
+    git(place, &["init", "-q", "-b", "main", name]);
+    git(
+        place,
+        &["-C", name, "commit", "-q", "--allow-empty", "-m", name],
+    );
+    place.path(name)
+}
+
+/// 領域と、`git` の場所の設定
+fn place() -> Place {
+    let place = Place::new();
+    place.init();
+    let file = format!("git{}", std::env::consts::EXE_SUFFIX);
+    let paths = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&paths)
+        .map(|own| own.join(&file))
+        .find(|own| own.is_file());
+    let config = place.root_of("APPDATA");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("kbp.toml"),
+        format!("git = {}\n", json!(git.unwrap())),
+    )
+    .unwrap();
+    place
+}
+
+/// 人が本人として行う
+fn person(place: &Place) -> Caller<'_> {
+    place.with(&[("KBP_FOR", "human")])
+}
+
+fn me() -> String {
+    format!("name:{OWNER}")
+}
+
+/// 項目は `--input` で渡し、取り込み元一つの返事を返す
+fn run(own: &Caller, op: &str, args: &[&str], input: Value) -> Value {
+    let me = me();
+    let args = [args, &["--as", &me]].concat();
+    let input = (!input.is_null()).then(|| input.to_string());
+    own.ok(op, &args, input.as_deref())["data"]["items"][0].take()
+}
+
+fn refused(own: &Caller, op: &str, args: &[&str], input: Value, code: &str) -> String {
+    let me = me();
+    let args = [args, &["--as", &me]].concat();
+    let error = own.refused(op, &args, Some(&input.to_string()), code);
+    error["message"].as_str().unwrap().into()
+}
+
+fn new(name: &str, place: &str) -> Value {
+    json!({"name": name, "place": place, "ai": {"all": "allow"}})
+}
+
+fn with(mut own: Value, more: Value) -> Value {
+    own.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    own
+}
+
+/// KBP-11。場所と値と型は人にだけ、分類は、送れないものがあり得なければ示す
+#[test]
+fn kbp_11_only_a_person_sees_the_place_and_the_rules() {
+    let place = place();
+    let folder = repository(&place, "甲");
+    let own = person(&place);
+    let made = run(&own, "collection add", &[], new("甲の記録", &folder));
+    let root = git(&place, &["-C", "甲", "rev-parse", "main"]);
+    #[rustfmt::skip]
+    let expected = json!({
+        "ref": "collection:甲の記録", "state": "active", "version": null, "rev": null, "made": true,
+        "name": "甲の記録", "form": "git", "branch": "main", "classes": ["design", "report", "document"],
+        "place": folder, "repo_id": root, "repo_id_assigned": false,
+        "ai": {"all": "allow", "except": {}}, "external": "none", "first_rules": true,
+        "rules": [
+            {"pattern": "docs/design/**", "class": "design", "ai": null, "external": null},
+            {"pattern": "docs/ai-context/*/RESULT.md", "class": "report", "ai": null, "external": null},
+            {"pattern": "README.md", "class": "document", "ai": null, "external": null},
+            {"pattern": "docs/**", "class": "document", "ai": null, "external": null},
+        ],
+    });
+    assert_eq!(made, expected);
+    let list = |reader: &str| {
+        let own = place.with(&[("KBP_FOR", reader)]);
+        let me = me();
+        let args: &[&str] = if reader == "human" {
+            &["--as", &me]
+        } else {
+            &[]
+        };
+        own.ok("collection list", args, None)["data"]["items"][0].take()
+    };
+    let seen = |classes: Value| json!({"name": "甲の記録", "form": "git", "branch": "main", "classes": classes});
+    assert_eq!(list("human")["place"], json!(folder));
+    assert_eq!(
+        list("ai:codex"),
+        seen(json!(["design", "report", "document"]))
+    );
+    let rules = json!([{"pattern": "内/**", "class": "report", "ai": {"all": "allow", "except": {"codex": "deny"}}},
+                       {"pattern": "**", "class": "document"}]);
+    run(
+        &own,
+        "collection edit",
+        &["甲の記録"],
+        json!({"rules": rules}),
+    );
+    assert_eq!(list("ai:claude"), seen(json!(["report", "document"])));
+    for reader in ["ai:codex", "ai"] {
+        assert_eq!(list(reader), seen(Value::Null), "{reader}");
+    }
+    // 読む相手を人としなければ、登録した人への返事にも、場所を出さない
+    let removed = run(
+        &place.with(&[]),
+        "collection remove",
+        &["甲の記録"],
+        Value::Null,
+    );
+    assert_eq!(
+        (&removed["state"], &removed["place"]),
+        (&json!("removed"), &Value::Null)
+    );
+}
+
+/// KBP-19、KBP-41
+#[test]
+fn kbp_41_a_repository_is_registered_once_by_a_person() {
+    let place = place();
+    let folder = repository(&place, "甲");
+    let own = person(&place);
+    let add = "collection add";
+    let first = run(&own, add, &["--op", OP], new("一", &folder));
+    git(&place, &["clone", "-q", "--bare", "甲", "写し"]);
+    git(
+        &place,
+        &["-C", "甲", "worktree", "add", "-q", "-b", "side", "../木"],
+    );
+    for (copy, branch) in [("写し", "main"), ("木", "side"), ("甲", "side")] {
+        let input = with(new("二", &place.path(copy)), json!({"branch": branch}));
+        let message = refused(&own, add, &[], input, "blocked");
+        assert!(
+            message.contains("「一」") && !message.contains(&folder),
+            "{message}"
+        );
+    }
+    let other = repository(&place, "乙");
+    refused(&own, add, &[], new("一", &other), "blocked");
+
+    // エージェントと代理には、させない。場所を調べもしない
+    own.ok(
+        "actor add",
+        &["--as", &me(), "--name", "係", "--kind", "agent"],
+        None,
+    );
+    let input = new("二", &place.path("ない")).to_string();
+    for (env, args) in [
+        (&[][..], &["--as", "name:係"][..]),
+        (&[("KBP_ACTOR", "name:係"), ("KBP_FOR", "ai:codex")], &[]),
+        (
+            &[("KBP_FOR", "human")],
+            &["--as", &me(), "--decided-by", &me()],
+        ),
+    ] {
+        place
+            .with(env)
+            .refused(add, args, Some(&input), "needs_person");
+    }
+    // 外しても行は残り、同じリポジトリなら、同じ行を使う。空いた名前は使える
+    run(&own, "collection remove", &["一"], Value::Null);
+    refused(&own, "collection remove", &["一"], json!({}), "not_found");
+    assert_eq!(run(&own, add, &[], new("一", &other))["made"], true);
+    let again = run(&own, add, &[], new("二", &place.path("写し")));
+    assert_eq!(
+        (&again["made"], &again["repo_id"]),
+        (&json!(false), &first["repo_id"])
+    );
+    // KBP-5。場所がなくなった後の送り直しにも答え、二度は行わない
+    fs::rename(&folder, place.path("移した")).unwrap();
+    assert_eq!(
+        run(&own, add, &["--op", OP], new("一", &folder))["name"],
+        "二"
+    );
+    refused(&own, add, &["--op", OP], new("三", &folder), "op_mismatch");
+}
+
+#[test]
+fn an_id_is_assigned_when_it_cannot_be_decided() {
+    let place = place();
+    let own = person(&place);
+    let add = "collection add";
+    repository(&place, "甲");
+    git(&place, &["-C", "甲", "checkout", "-q", "--orphan", "other"]);
+    git(
+        &place,
+        &["-C", "甲", "commit", "-q", "--allow-empty", "-m", "別"],
+    );
+    let merge = [
+        "-C",
+        "甲",
+        "merge",
+        "-q",
+        "--allow-unrelated-histories",
+        "-m",
+        "合",
+        "main",
+    ];
+    git(&place, &merge);
+    let from = format!(
+        "file:///{}",
+        place.path("甲").replace('\\', "/").trim_start_matches('/')
+    );
+    git(
+        &place,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth=1",
+            "-b",
+            "main",
+            &from,
+            "浅い",
+        ],
+    );
+    let shallow = place.path("浅い");
+    git(&place, &["init", "-q", "-b", "main", "空"]);
+    // 履歴が一つだけなら、浅く写しても全部ある
+    assert_eq!(
+        run(&own, add, &[], new("浅い", &shallow))["repo_id_assigned"],
+        false
+    );
+    for (folder, branch, words) in [
+        ("甲", "other", "二つ以上"),
+        ("空", "main", "コミットがない"),
+    ] {
+        let input = with(new(folder, &place.path(folder)), json!({"branch": branch}));
+        let message = refused(&own, add, &[], input.clone(), "blocked");
+        assert!(
+            message.contains(words) && message.contains("--repo-id"),
+            "{message}"
+        );
+        let id = if folder == "甲" { "ko" } else { "kara" };
+        let made = run(&own, add, &[], with(input, json!({"repo_id": id})));
+        assert_eq!(
+            (&made["repo_id"], &made["repo_id_assigned"]),
+            (&json!(id), &json!(true))
+        );
+    }
+    for (folder, more, code) in [
+        ("甲", json!({"repo_id": "ko"}), "blocked"),
+        (
+            "甲",
+            json!({"branch": "none", "repo_id": "x"}),
+            "invalid_input",
+        ),
+        ("ない", json!({"repo_id": "x"}), "invalid_input"),
+        ("甲", json!({"repo_id": "大"}), "invalid_input"),
+    ] {
+        refused(
+            &own,
+            add,
+            &[],
+            with(new("新", &place.path(folder)), more),
+            code,
+        );
+    }
+    // 割り当てたものは、場所か枝を変えるときに、同じIDをもう一度渡す
+    let edit = |more: Value| with(json!({"branch": "main"}), more);
+    refused(&own, "collection edit", &["甲"], edit(json!({})), "blocked");
+    refused(
+        &own,
+        "collection edit",
+        &["甲"],
+        edit(json!({"repo_id": "kara"})),
+        "blocked",
+    );
+    refused(
+        &own,
+        "collection edit",
+        &["甲"],
+        json!({"repo_id": "ko"}),
+        "invalid_input",
+    );
+    let done = run(
+        &own,
+        "collection edit",
+        &["甲"],
+        edit(json!({"repo_id": "ko"})),
+    );
+    assert_eq!(done["branch"], "main");
+}
+
+#[test]
+fn only_what_is_given_is_changed() {
+    let place = place();
+    let own = person(&place);
+    let (one, other) = (repository(&place, "甲"), repository(&place, "乙"));
+    let edit = "collection edit";
+    let mut now = run(&own, "collection add", &[], new("一", &one));
+    now.as_object_mut().unwrap().remove("first_rules");
+    run(&own, "collection add", &[], new("二", &other));
+    git(&place, &["clone", "-q", "甲", "写し"]);
+    for more in [
+        json!({"name": "三"}),
+        json!({"place": place.path("写し")}),
+        json!({"ai": {"all": "deny", "except": {"claude": "allow"}}, "external": "limited"}),
+        json!({"rules": [{"pattern": "*.md", "class": "report", "external": "public"}]}),
+    ] {
+        let name = now["name"].as_str().unwrap().to_owned();
+        let done = run(&own, edit, &[&name], more.clone());
+        now = with(now, json!({"made": false}));
+        now = with(now, more);
+        now["ref"] = format!("collection:{}", now["name"].as_str().unwrap()).into();
+        if now["rules"].as_array().unwrap().len() == 1 {
+            now["rules"][0]["ai"] = Value::Null;
+            now["classes"] = json!(["report"]);
+        }
+        assert_eq!(done, now);
+    }
+}
+
+#[test]
+fn what_cannot_be_registered_is_refused() {
+    let place = place();
+    let own = person(&place);
+    let (one, other) = (repository(&place, "甲"), repository(&place, "乙"));
+    let edit = "collection edit";
+    run(&own, "collection add", &[], new("三", &one));
+    run(&own, "collection add", &[], new("二", &other));
+    let rule = |own: &str| json!({"rules": [{"pattern": own, "class": "report"}]});
+    #[rustfmt::skip]
+    let bad = [
+        (json!({"name": "三"}), "invalid_input"),
+        (json!({"name": "二"}), "blocked"),
+        (json!({"place": other}), "blocked"),
+        (json!({"branch": "none"}), "invalid_input"),
+        (json!({"place": "relative"}), "invalid_input"),
+        (json!({"name": "改\n行"}), "invalid_input"),
+        (json!({"name": "字".repeat(81)}), "invalid_input"),
+        (json!({"rules": []}), "invalid_input"),
+        (json!({"rules": vec![rule("a")["rules"][0].clone(); 51]}), "invalid_input"),
+        (json!({"rules": [{"pattern": "a", "class": "tool"}]}), "invalid_input"),
+        (json!({"rules": [{"pattern": "a", "class": "report", "size": 1}]}), "invalid_input"),
+        (json!({"name": format!("sk-ant-{}", "a".repeat(30))}), "blocked"),
+        (rule(&format!("sk-ant-{}/**", "a".repeat(30))), "blocked"),
+    ];
+    for (input, code) in bad {
+        refused(&own, edit, &["三"], input, code);
+    }
+    for own_rule in [
+        "", "/a", "a/", "a//b", "../a", "a/./b", "a**", "C:/a", "a\\b", " a",
+    ] {
+        let message = refused(&own, edit, &["三"], rule(own_rule), "invalid_input");
+        assert!(message.contains("rules の1番目"), "{own_rule}: {message}");
+    }
+    refused(&own, edit, &["ない"], json!({"name": "四"}), "not_found");
+    let mut lacking = new("五", &other);
+    lacking.as_object_mut().unwrap().remove("ai");
+    let message = refused(&own, "collection add", &[], lacking, "invalid_input");
+    assert!(message.contains("公開範囲"));
+}
+
+/// 今のDBが読めれば、今の登録のまま。読めなければ、控えの後の不可を広く当て、そのことを、試すときにも示す
+#[test]
+fn kbp_34_restoring_keeps_registrations_or_tells_it_is_too_strict() {
+    let place = place();
+    let own = person(&place);
+    let me = me();
+    let [one, two] = ["甲", "乙"].map(|name| repository(&place, name));
+    run(&own, "collection add", &[], new("一", &one));
+    let made = own.ok("backup create", &["--as", &me], None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap();
+    let mut rules = json!([{"pattern": "内/**", "class": "report", "ai": {"all": "allow", "except": {"codex": "deny"}}},
+                           {"pattern": "**", "class": "document"}]);
+    run(&own, "collection edit", &["一"], json!({"rules": rules}));
+    run(&own, "collection add", &[], new("二", &two));
+    let args = ["--as", &me, "--backup", backup];
+    let list = || own.ok("collection list", &["--as", &me], None)["data"]["items"].take();
+    let restore = |more: &[&str]| {
+        let done = own.ok("backup restore", &[&args[..], more].concat(), None);
+        let codes: Vec<_> = done["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|own| own["code"].clone())
+            .collect();
+        let told = codes.contains(&json!("collection_too_strict"));
+        (done["data"]["reapplied"]["collections"].clone(), told)
+    };
+    let before = list();
+    assert_eq!(restore(&["--dry-run"]), (Value::Null, false));
+    assert_eq!(restore(&[]), (Value::Null, false));
+    assert_eq!(list(), before);
+
+    // 今のDBが読めない。控えにある登録に、型の分だった不可を、全体にも当てる
+    ruin(&place);
+    assert_eq!(restore(&["--dry-run"]), (json!(["一"]), true));
+    assert_eq!(restore(&[]), (json!(["一"]), true));
+    let now = list();
+    assert_eq!(now.as_array().unwrap().len(), 1);
+    assert_eq!(
+        now[0]["ai"],
+        json!({"all": "allow", "except": {"codex": "deny"}})
+    );
+    assert_eq!(now[0]["rules"].as_array().unwrap().len(), 4);
+    // 人が、元の決め方に直せる
+    rules[1]["ai"] = json!({"all": "allow"});
+    run(
+        &own,
+        "collection edit",
+        &["一"],
+        json!({"ai": {"all": "allow"}, "rules": rules}),
+    );
+}

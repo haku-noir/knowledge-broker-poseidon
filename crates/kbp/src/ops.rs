@@ -2,6 +2,7 @@
 
 mod backup;
 mod capture;
+mod collection;
 mod inbox;
 mod mark;
 mod matching;
@@ -393,6 +394,37 @@ pub const OPERATIONS: &[Operation] = &[
         alone: true,
         texts: &["backup", "place"],
         flags: &["accept_loss"],
+        ..PLAIN
+    },
+    Operation {
+        name: "collection add",
+        about: "Gitのリポジトリの枝を、文書の取り込み元に登録する。公開範囲（--ai）は必ず要る。パスの型は、--input の rules（pattern、class、ai、external）で渡し、省くと、初めに用意したものを使う。人だけができる",
+        run: Run::Change(collection::add),
+        alone: true,
+        texts: &["name", "place", "branch", "ai", "external", "repo_id"],
+        ..PLAIN
+    },
+    Operation {
+        name: "collection edit",
+        about: "取り込み元の登録を変える。省いた項目は、今のまま。rules は、全部を渡し直す。人だけができる",
+        run: Run::Change(collection::edit),
+        alone: true,
+        texts: &["name", "place", "branch", "ai", "external", "repo_id"],
+        target: Some(collection::NAMED),
+        ..PLAIN
+    },
+    Operation {
+        name: "collection remove",
+        about: "取り込み元を外す。登録の行は残り、同じリポジトリをもう一度登録できる。人だけができる",
+        run: Run::Change(collection::remove),
+        alone: true,
+        target: Some(collection::NAMED),
+        ..PLAIN
+    },
+    Operation {
+        name: "collection list",
+        about: "取り込み元を並べる。場所、公開範囲、型は、人が --for human で見るときだけ示す",
+        run: Run::Read(collection::list),
         ..PLAIN
     },
 ];

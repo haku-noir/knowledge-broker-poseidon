@@ -100,6 +100,7 @@ fn hint(field: &str) -> &'static str {
         "backup" => "控えの番号。ほかの場所へ写した控えなら、place",
         "as" => "--as か KBP_ACTOR が要る",
         "automation" => "WMHを読む自動処理の担当の、WMHのActor",
+        "ai" => "どのAIに送ってよいか。allow,codex=deny の形",
         _ => "必ず要る",
     }
 }
