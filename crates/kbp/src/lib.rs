@@ -4,7 +4,9 @@
 
 mod args;
 mod call;
+mod child;
 mod diff;
+pub mod git;
 mod input;
 mod ops;
 mod peer;
