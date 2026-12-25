@@ -134,7 +134,7 @@ fn quote(rest: &str) -> Option<(String, Ref, usize)> {
 }
 
 /// 入れ子を数えて、囲みの中と、その後
-fn enclosed(text: &str, open: char, close: char) -> Option<(&str, &str)> {
+pub(crate) fn enclosed(text: &str, open: char, close: char) -> Option<(&str, &str)> {
     let own = text.strip_prefix(open)?;
     let mut depth = 1;
     let end = own.char_indices().find(|(_, c)| {
