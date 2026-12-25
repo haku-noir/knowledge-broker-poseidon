@@ -23,7 +23,7 @@ use super::*;
 use crate::value::read_scope;
 use crate::{ChangeError, Done, Found};
 
-/// 持ち主が本人として（`agent` なら、エージェントが）、公開範囲を変える。知識は、版を省いて指す
+/// 持ち主が本人として（`agent` なら、エージェントが）、公開範囲を変える。知識と、ほかのものの今の版は、版を省いて指す
 pub fn set(
     store: &Store,
     own: Obj,
@@ -41,7 +41,9 @@ pub fn set(
     let asked: &Request = &asked;
     let (ai, external) = (Some(to.ai.clone()), Some(to.external));
     store.change(asked, &json!({}), |now| {
-        let version = own.part().filter(|_| own.kind() != Kind::Knowledge);
+        let head = now.pointed(own.kind(), own.id(), None)?.map(|own| own.head);
+        let whole = own.kind() == Kind::Knowledge || head == Some(own);
+        let version = own.part().filter(|_| !whole);
         let all = [now.pointed(own.kind(), own.id(), version)?];
         let (wanted, why) = (Wanted { ai, external }, "甲の話、乙の話");
         let done = scope::set(&mut fresh, asked, &now.caller, &all, &wanted, why, talk())?;

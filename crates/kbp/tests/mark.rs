@@ -193,7 +193,7 @@ fn kbp_11_a_reason_for_a_mark_is_hidden_with_its_version() {
         assert!(!got.to_string().contains("目印"), "{got}");
         let detail = &got["detail"];
         assert_eq!(
-            (&detail["marks"], &detail["hidden"]),
+            (&detail["marks"], &got["hidden"]),
             (&json!(["manual"]), &json!(["mark_notes.0.reason"]))
         );
         assert_eq!(
@@ -209,10 +209,7 @@ fn kbp_11_a_reason_for_a_mark_is_hidden_with_its_version() {
         assert_eq!(show(&file, &k)["detail"]["mark_notes"][0]["reason"], why);
         assert_eq!(ai_file(&file)[1]["ai"]["except"]["codex"], "deny");
         // ファイルがなければ、版を元に挙げても引き継がれないので伏せる
-        assert_eq!(
-            show(&own, &k)["detail"]["hidden"],
-            json!(["mark_notes.0.reason"])
-        );
+        assert_eq!(show(&own, &k)["hidden"], json!(["mark_notes.0.reason"]));
         got["detail"]["mark_notes"][0]["reason"].clone()
     });
     assert_eq!(shown[0], shown[1]);

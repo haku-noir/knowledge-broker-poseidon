@@ -75,7 +75,7 @@ pub struct Pointed {
     /// 版を省いて指したものでは、今の版
     pub head: Obj,
     pub state: State,
-    /// 値を変えるものと、今の値。版を省いて指した知識では、すべての版
+    /// 厳しくするものと、今の値。版を省いて指したものでは、すべての版。緩めるのは `head` だけ
     pub all: BTreeMap<Obj, Scope>,
 }
 
@@ -127,12 +127,14 @@ pub fn set(
         }
     }
 
-    let to = rows().map(|(_, obj, now)| (obj, wanted.on(now)));
+    // 緩めるのは、指した版（省けば今の版）だけ。一度に全部の版が緩むのを防ぐため
+    let aimed = || rows().filter(|(head, obj, _)| !loosening || head == obj);
+    let to = aimed().map(|(_, obj, now)| (obj, wanted.on(now)));
     let to: BTreeMap<Obj, Scope> = to.collect();
-    let moved = match loosening {
-        true => true,
-        false => rows().any(|own| tightens(own.2)),
-    };
+    let moved = aimed().any(|own| match loosening {
+        true => loosens(own.2),
+        false => tightens(own.2),
+    });
     // 変わる所がなくても、理由を確かめる。送れない版だけが変わることが、断るかどうかから分かるのを防ぐため（KBP-11）
     let (reason, mut changes) = decision::told(ids, request, Field::Reason, why, conversation)?;
     // 何も変えなければ、理由を残す所がない

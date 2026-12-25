@@ -1,10 +1,11 @@
 //! まだコマンドでは作れない状態を、保存の側で直に作る。
 
 use std::fs;
+use std::num::NonZeroU32;
 
 use kbp_rules::actors::{ActorKind, By, Claim, Found, Given};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{Change, Channel, Operation, Outcome, Request, State};
+use kbp_rules::change::{Change, Channel, EventKind, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     Depth, Draft, Excerpt, Impact, NewEvidence, Proof, Relation, Sort, Support, Write,
@@ -272,6 +273,16 @@ pub fn read_from_peer(place: &Place, obj: &str, denied: Option<&str>) {
         },
     };
     store.reread(fresh(), now(), &[read]).unwrap();
+}
+
+/// `act` の間に残った、公開範囲の変化の記録の対象
+pub fn narrowed(place: &Place, act: impl FnOnce()) -> Vec<String> {
+    let store = store(place);
+    let from = store.position().unwrap();
+    act();
+    let kinds = [EventKind::Visibility];
+    let all = store.changes(from, &kinds, NonZeroU32::MAX).unwrap().items;
+    all.iter().map(|own| own.event.obj.to_string()).collect()
 }
 
 /// 今のDBを読めなくする

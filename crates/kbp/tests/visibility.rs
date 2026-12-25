@@ -4,10 +4,11 @@ mod common;
 
 use std::fs;
 
-use common::example::{example, replaced, same, same_with_file, write_ai_file};
+use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, propose, prove, version};
 use common::{Caller, Place, copy_folder};
 use kbp_rules::knowledge::{Impact, Proof};
+use kbp_rules::visibility::Ai;
 use serde_json::{Value, json};
 
 const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
@@ -245,6 +246,147 @@ fn kbp_11_a_hidden_version_does_not_change_the_answer() {
         (refs(&tight), &tight["more"]["withheld"]),
         (vec![&*k], &json!(0))
     );
+}
+
+/// 版が二つある資料と変更案の、前の版、今の版、前の版を元に書いた、影響が「大」の知識
+fn twice(place: &Place) -> [[String; 3]; 2] {
+    let own = agent(place, AGENT, "ai:claude");
+    let run = |op: &str, args: &[&str], input: Value| {
+        let done = own.ok(op, args, Some(&input.to_string()));
+        refs(&done)[0].to_owned()
+    };
+    let tool = |mark| json!({"class": "tool", "title": mark, "summary": "用途", "place": "tool"});
+    let plan = |mark| world::plan("new", mark, json!({}));
+    let source = run("source add", &[], tool("一つ目"));
+    let next = run("source version", &[&source], tool("二つ目"));
+    let first = run("proposal add", &[], plan("一つ目"));
+    let second = run("proposal revise", &[&first], plan("二つ目"));
+    [[source, next], [first, second]].map(|[old, now]| {
+        let k = world::write(&world::draft("元のある"), Ai::OPEN, &[&old]);
+        let k = world::knows(place, None, &k);
+        [old, now, k]
+    })
+}
+
+/// それぞれ、codex に送れないか
+fn denied(place: &Place, all: &[String]) -> Vec<bool> {
+    let all: Vec<&str> = all.iter().map(|own| &**own).collect();
+    let args = [&all[..], &PERSON].concat();
+    let shown = place.with(&[]).ok("resolve", &args, None);
+    let all = shown["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| denies(own, "codex")).collect()
+}
+
+/// 資料と変更案も、版を省いて厳しくすれば、すべての版に効き、前の版を元にした知識まで伝わる。返事では、今の版の1件にまとめ、変化は、
+/// 変わった版ごとに残す
+#[test]
+fn an_omitted_version_reaches_what_was_written_from_an_earlier_one() {
+    let place = place();
+    let own = agent(&place, OTHER, "ai:claude");
+    for all in twice(&place) {
+        let [_, now, k] = &all;
+        let op = world::fresh().to_string();
+        let args = [bare(now), "--ai", CODEX, "--op", &op];
+        let mut done = Value::Null;
+        let mut moved = world::narrowed(&place, || done = own.ok("visibility", &args, None));
+        // 終わりは、知識を「元に戻す」変更案
+        let [one, two, asked] = items(&done)[..] else {
+            panic!("{done}")
+        };
+        assert_eq!([one.0, two.0, asked.1], [now, k, "open"]);
+        assert_eq!(done["warnings"][0]["code"], "restore_proposed");
+        assert_eq!(done["more"]["withheld"], 0);
+        moved.sort();
+        let mut each = all.clone();
+        each.sort();
+        assert_eq!(moved, each);
+        assert_eq!(denied(&place, &all), [true; 3]);
+        assert_eq!(own.ok("visibility", &args, None), done);
+    }
+}
+
+/// 版を付ければ、その版だけに効く。緩めるときは、版を省いても、今の版だけが緩む
+#[test]
+fn a_given_version_and_loosening_change_only_one_version() {
+    let place = place();
+    let (own, person) = (agent(&place, AGENT, "ai:claude"), place.with(&[]));
+    for all in twice(&place) {
+        let [old, now, k] = &all;
+        let done = own.ok("visibility", &[now, "--ai", CODEX], None);
+        assert_eq!(refs(&done), [now]);
+        assert_eq!(denied(&place, &all), [false, true, false]);
+        let done = own.ok("visibility", &[old, "--ai", CODEX], None);
+        assert_eq!(refs(&done)[..2], [old, k]);
+        assert_eq!(denied(&place, &all), [true; 3]);
+
+        let loosen = [bare(now), "--ai", "allow"];
+        let error = own.refused("visibility", &loosen, None, "needs_person");
+        assert_eq!(error["refs"], json!([now]));
+        let args = [&loosen[..], &PERSON].concat();
+        // 二度目は、前の版だけが厳しく、変わる所がない
+        for expected in [vec![now.clone()], vec![]] {
+            let mut done = Value::Null;
+            let moved = world::narrowed(&place, || done = person.ok("visibility", &args, None));
+            assert_eq!((refs(&done), moved), (vec![&**now], expected));
+            assert_eq!(denied(&place, &all), [true, false, true]);
+        }
+        let args = [&[&**old, "--ai", "allow"][..], &PERSON].concat();
+        person.ok("visibility", &args, None);
+        assert_eq!(denied(&place, &all), [false, false, true]);
+    }
+}
+
+/// KBP-11。送れない前の版は、返事にも件数にも出ない。厳しくする操作か、緩める操作かも、送れる版だけで決める
+#[test]
+fn kbp_11_an_earlier_version_that_cannot_be_sent_is_not_told() {
+    let place = place();
+    let [claude, codex] = ["ai:claude", "ai:codex"].map(|own| agent(&place, OTHER, own));
+    for all in twice(&place) {
+        let [old, now, _] = &all;
+        let loosen = [bare(now), "--ai", "allow"];
+        let before = codex.ok("visibility", &loosen, None);
+        // 変更案では、今の版が前の版を元にしているので、伝わった分を緩める
+        for (own, ai) in [(old, CODEX), (now, "allow")] {
+            let args = [&[&**own, "--ai", ai][..], &PERSON].concat();
+            place.with(&[]).ok("visibility", &args, None);
+        }
+        let after = codex.ok("visibility", &loosen, None);
+        assert_eq!(
+            (refs(&before), &before["more"]),
+            (refs(&after), &after["more"])
+        );
+        claude.refused("visibility", &loosen, None, "needs_person");
+
+        let op = world::fresh().to_string();
+        let args = [bare(now), "--ai", "allow,agy=deny", "--op", &op];
+        let mut done = Value::Null;
+        let moved = world::narrowed(&place, || done = codex.ok("visibility", &args, None));
+        assert!(all.iter().all(|own| moved.contains(own)), "{moved:?}");
+        // 件数は、伝わった知識と、それを「元に戻す」変更案。前の版は数えない
+        assert_eq!(
+            (refs(&done), &done["more"]["withheld"]),
+            (vec![&**now], &json!(2))
+        );
+        assert_eq!(codex.ok("visibility", &args, None), done);
+    }
+}
+
+/// 約束の次の束の例 `visibility.source` と、同じ中身
+#[test]
+fn a_source_is_hidden_in_every_version_and_listed_once() {
+    let place = place();
+    let [[_, now, _], _] = twice(&place);
+    let own = agent(&place, OTHER, "ai:claude").set("KBP_AI", "@run/thread-K/ai.jsonl");
+    let talk = [json!({"ai": {"all": "allow", "except": {}}})];
+    write_ai_file(&own, &talk);
+    let narrow = json!({"all": "allow", "except": {"codex": "deny"}});
+    let input = json!({"ai": narrow}).to_string();
+    let done = own.ok("visibility", &[bare(&now)], Some(&input));
+    assert_eq!(
+        done["data"]["items"][0],
+        json!({"ref": now, "state": "available", "version": 2, "rev": null, "made": false, "ai": narrow})
+    );
+    assert_eq!(ai_file(&own), talk);
 }
 
 /// KBP-11。抜粋だけが変わった知識は、その抜粋を送れるときだけ並べ、ほかは件数にする。送れない資料とのつながりを示さない
@@ -498,9 +640,13 @@ fn kbp_34_a_denial_after_the_backup_survives_a_restore() {
         let (own, person) = (agent(&place, AGENT, "ai:claude"), place.with(&[]));
         let k = version(&place, None, "元", Impact::Normal);
         let next = propose(&own, "revise", "次", json!({"target": k}));
+        // 資料と変更案では、前の版と、それを元にした知識も
+        let more = twice(&place);
         let made = own.ok("backup create", &[], None);
         let id = made["data"]["backup"]["id"].as_str().unwrap();
-        own.ok("visibility", &[bare(&k), "--ai", "allow,claude=deny"], None);
+        for of in [&k, &more[0][1], &more[1][1]] {
+            own.ok("visibility", &[bare(of), "--ai", "allow,claude=deny"], None);
+        }
         if broken {
             world::ruin(&place);
         }
@@ -509,7 +655,9 @@ fn kbp_34_a_denial_after_the_backup_survives_a_restore() {
             &[&["--backup", id][..], &PERSON].concat(),
             None,
         );
-        let shown = person.ok("resolve", &[&[&*k, &*next][..], &PERSON].concat(), None);
+        let mut all = vec![&*k, &*next];
+        all.extend(more.iter().flatten().map(|own| &**own));
+        let shown = person.ok("resolve", &[&all[..], &PERSON].concat(), None);
         let all = shown["data"]["items"].as_array().unwrap();
         assert!(
             all.iter().all(|own| denies(own, "claude")),

@@ -164,7 +164,7 @@ fn kbp_11_a_reason_and_an_entry_are_hidden_apart() {
     let got = codex.ok("show", &[&dropped], None);
     let detail = &got["data"]["items"][0]["detail"];
     assert_eq!(
-        (&detail["body"], &detail["hidden"]),
+        (&detail["body"], &got["data"]["items"][0]["hidden"]),
         (&json!("一"), &json!(["dropped_reason"]))
     );
     assert!(!got.to_string().contains("秘めた訳"));

@@ -15,7 +15,7 @@ use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, likeness};
-use kbp_rules::refs::{Match, Ref, Role};
+use kbp_rules::refs::{Match, Ref, Role, Target};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::{OptionalExtension, Row, Transaction};
 use serde_json::Value;
@@ -67,7 +67,8 @@ pub struct Entry {
     pub refs: Vec<Option<Shown>>,
     /// 発端
     pub source: Option<Option<Shown>>,
-    pub by: By,
+    /// 書いた人。担当のない会話で、その会話を送れなければ `None`
+    pub by: Option<By>,
     pub at: Time,
     /// 更新番号が最後に上がった日時
     pub changed: Time,
@@ -350,12 +351,15 @@ impl View<'_> {
              JOIN operations AS last ON last.op_id = changed WHERE id = ?1";
         let read = |row: &Row| {
             let by = read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?;
+            let source = self.columns(obj, Role::Source)?.pop();
+            let source = source.map(|own| cited(self.tx, &own)).transpose()?;
+            let source = source.map(|own| own.map(|own| own.body));
             Ok(Entry {
                 value,
                 body: words(self.tx, id(row, 0)?)?,
                 refs: self.refs(obj, Role::Cited)?,
-                source: self.refs(obj, Role::Source)?.pop(),
-                by,
+                by: self.writer(by, source.as_ref())?,
+                source: source.map(|own| self.send(own)).transpose()?,
                 at: Time(unsigned(row, 4)?),
                 changed: Time(unsigned(row, 5)?),
                 rev: row.get(1)?,
@@ -367,6 +371,22 @@ impl View<'_> {
         let mut found = self.tx.prepare_cached(sql)?;
         let found = found.query_row([obj.id().to_string()], |row| Ok(read(row)));
         found.optional()?.ok_or_else(broken)?
+    }
+
+    /// 書いた人が会話なら、送れるかを確かめる。発端が同じ会話なら、発端と一緒に伏せるか返す。片方だけを伏せると、もう片方から会話が
+    /// 分かるため。ほかは、会話の全体で決める
+    fn writer(&self, by: By, source: Option<&Ref>) -> Result<Option<By>, StoreError> {
+        let By::Thread(id) = by else {
+            return Ok(Some(by));
+        };
+        let whole = format!("{}/{id}", Target::AczThread.name());
+        let whole = Ref::parse(&whole).ok_or_else(broken)?;
+        let same = |own: &&Ref| {
+            let own = own.object();
+            own.is_some_and(|own| (own.0, own.1) == (Target::AczThread, id))
+        };
+        let from = source.filter(same).unwrap_or(&whole);
+        Ok((!self.hides(from)?).then_some(by))
     }
 
     /// 資料。`version` を省けば、今の版

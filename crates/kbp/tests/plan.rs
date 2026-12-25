@@ -493,7 +493,10 @@ fn kbp_11_each_part_is_hidden_without_a_trace() {
         for (own, hidden) in &plans {
             let [shown, item] = ["proposal show", "show"].map(|op| codex.ok(op, &[own], None));
             let got = &shown["data"];
-            assert_eq!(item["data"]["items"][0]["detail"], *got);
+            // `show` では、伏せた項目の名前だけを、件の直下に置く
+            let mut whole = item["data"]["items"][0]["detail"].clone();
+            whole["hidden"] = item["data"]["items"][0]["hidden"].clone();
+            assert_eq!(whole, *got);
             let names = got["hidden"].as_array().unwrap().iter();
             let names: Vec<_> = names.map(|own| own.as_str().unwrap()).collect();
             assert_eq!(names.join(" "), *hidden, "{got}");

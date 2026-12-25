@@ -35,7 +35,7 @@ fn state(conn: &Connection, own: Obj) -> Result<Option<State>, StoreError> {
     }
 }
 
-/// 指した対象の、今の値。知識の版を省けば、すべての版。ないか、失われていれば `None`
+/// 指した対象の、今の値。版を省けば、すべての版。ないか、失われていれば `None`
 pub(crate) fn pointed(
     conn: &Connection,
     kind: Kind,
@@ -49,12 +49,12 @@ pub(crate) fn pointed(
     let Some(head) = head else {
         return Ok(None);
     };
-    let all: BTreeMap<_, _> = match (kind, version) {
-        (Kind::Knowledge, None) => {
+    let all: BTreeMap<_, _> = match version {
+        None => {
             let all = scopes::values_of(conn, &format!("{}/{id}", kind.name()))?;
             all.into_iter().collect()
         }
-        _ => {
+        Some(_) => {
             let own = scopes::value(conn, head)?;
             own.into_iter().map(|own| (head, own)).collect()
         }
@@ -67,7 +67,7 @@ pub(crate) fn pointed(
 }
 
 /// 指した対象の後に、値の変わったものを、参照の文字の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている
-/// 対象として並べる。版を省いて指した知識の、ほかの版は、指した1件に含める。
+/// 対象として並べる。版を省いて指したものの、ほかの版は、指した1件に含める。
 ///
 /// 印の付いた知識 `marked` も、値の変わったものと同じに並べる。二度は並べず、二度は数えない。
 ///
@@ -98,7 +98,7 @@ pub(crate) fn complete(
     let marked = marked.iter().map(|own| mark::object(conn, *own));
     let mut more: BTreeSet<Obj> = marked.collect::<Result<_, _>>()?;
     for own in changed {
-        let within = own.kind() == Kind::Knowledge && values.is_direct(own) && whole(&heads, own);
+        let within = values.is_direct(own) && whole(&heads, own);
         if own.kind() == Kind::Proposal {
             // 直に指した変更案の、変わっていない今の版は足さない
             let now = current(conn, own.kind(), own.id())?.filter(|own| !same(*own));

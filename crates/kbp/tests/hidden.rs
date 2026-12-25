@@ -120,6 +120,9 @@ fn scene() -> Scene {
     let holder = first(&writer.ok("capture", &[], Some(&input)));
     pointed.iter().take(7).for_each(|to| put(&holder, "detail/refs", to));
     put(&holder, "detail/source", TURN);
+    let said = first(&writer.set("KBP_ACTOR", THREAD).ok("capture", &["--body", "会話の投入"], None));
+    put(&said, "detail/source", TURN);
+    put(&said, "detail/created_by", THREAD);
 
     let old = known("前の");
     world::supersede(&place, &k, &old);
@@ -216,12 +219,7 @@ impl Scene {
                 !hidden,
                 "{why} {at} {item}"
             );
-            let place = if at.starts_with("/detail") {
-                &item["detail"]
-            } else {
-                item
-            };
-            let names = place["hidden"].as_array().into_iter().flatten();
+            let names = item["hidden"].as_array().into_iter().flatten();
             let names: Vec<_> = names.map(|own| own.as_str().unwrap()).collect();
             // 取り消す根拠では、`changes.0.before.0.ref` のように、続きが付く
             let count = names.iter().filter(|own| own.starts_with(&**name)).count();
@@ -261,6 +259,99 @@ fn kbp_11_references_to_what_cannot_be_sent_are_hidden() {
     peers(&own.place, None);
     set(&own.place, &own.closed, false);
     own.check("ai:codex", false, "緩めた後");
+}
+
+/// 投入の1件を、日時を除いて返す
+fn item(place: &Place, own: &str) -> Value {
+    let got = agent(place, OTHER, "ai:codex").ok("show", &[own], None);
+    let mut item = got["data"]["items"][0].clone();
+    item.as_object_mut().unwrap().remove("updated_at");
+    item["detail"].as_object_mut().unwrap().remove("created_at");
+    item
+}
+
+/// 約束の次の束の例 `show.hidden-refs` と `show.hidden-thread` と、同じ中身
+#[test]
+fn hidden_names_are_shown_once_beside_the_heading() {
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    world::read_from_peer(&place, TURN, None);
+    let own = agent(&place, AGENT, "ai:claude");
+    let k = version(&place, None, "狭い", Impact::Normal);
+    let input = json!({"body": "撮影日のない写真がある。", "refs": [k, "wp:goal/g-1"]});
+    let linked = first(&own.ok("capture", &[], Some(&input.to_string())));
+    let said = own.set("KBP_ACTOR", THREAD).set("KBP_SOURCE", TURN);
+    let body = "一覧の色分けは、三つまでが見やすい。";
+    let said = first(&said.ok("capture", &["--body", body], None));
+    world::deny_codex(&place, ADMIN, &k);
+    world::read_from_peer(&place, TURN, Some("codex"));
+    let expected = |own: &str, body: &str, hidden: Value, refs: Value, by: Value| {
+        json!({
+            "ref": own, "status": "ok", "title": body.trim_end_matches('。'), "summary": null,
+            "state": "unhandled", "version": null, "current_version": null, "changed": false,
+            "rev": 1, "replaced_by": null, "ai": {"all": "allow", "except": {}}, "external": "none",
+            "hidden": hidden,
+            "detail": {"body": body, "refs": refs, "source": null, "created_by": by,
+                       "used_in": null, "dropped_reason": null},
+        })
+    };
+    let (refs, by) = (json!(["wp:goal/g-1"]), json!(AGENT));
+    let wanted = expected(
+        &linked,
+        "撮影日のない写真がある。",
+        json!(["refs"]),
+        refs,
+        by,
+    );
+    assert_eq!(item(&place, &linked), wanted);
+    let names = json!(["source", "created_by"]);
+    let wanted = expected(&said, body, names, json!([]), Value::Null);
+    assert_eq!(item(&place, &said), wanted);
+}
+
+/// KBP-11。会話が書いた投入では、発端が同じ会話なら、書いた人も、発端と一緒に伏せるか返す。発端が別のものか、なければ、会話の全体で決める
+#[test]
+fn kbp_11_a_thread_that_wrote_an_entry_is_hidden_with_its_source() {
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    for own in [TURN, OPEN] {
+        world::read_from_peer(&place, own, None);
+    }
+    let writer = agent(&place, THREAD, "ai:claude");
+    let both = json!(["source", "created_by"]);
+    let cases = [
+        (Some(TURN), both.clone()),
+        (Some(THREAD), both),
+        // 送れないのは、別のTurnだけ
+        (Some(OPEN), Value::Null),
+        (Some("wp:goal/g-1"), json!(["created_by"])),
+        (None, json!(["created_by"])),
+    ];
+    let made = cases.map(|(source, hidden)| {
+        let own = source.map_or(writer.clone(), |own| writer.clone().set("KBP_SOURCE", own));
+        let made = first(&own.ok("capture", &["--body", "話"], None));
+        let shown = item(&place, &made);
+        assert_eq!(shown["detail"]["created_by"], THREAD);
+        assert_eq!(
+            (&shown["detail"]["source"], &shown["hidden"]),
+            (&json!(source), &Value::Null)
+        );
+        (made, source, hidden)
+    });
+    world::read_from_peer(&place, TURN, Some("codex"));
+    for (own, source, hidden) in made {
+        let shown = item(&place, &own);
+        assert_eq!(shown["hidden"], hidden, "{source:?}");
+        for (name, own) in [("source", json!(source)), ("created_by", json!(THREAD))] {
+            let gone = hidden.to_string().contains(name);
+            let own = if gone { Value::Null } else { own };
+            assert_eq!(shown["detail"][name], own, "{source:?} {name}");
+        }
+        let got = writer.ok("show", &[&own], None);
+        assert_eq!(got["data"]["items"][0]["detail"]["created_by"], THREAD);
+    }
 }
 
 /// KBP-11。どの読む操作の返事にも、人向けの表示にも、送れない対象のIDと題が出ない。渡すのは、読めるものだけにする

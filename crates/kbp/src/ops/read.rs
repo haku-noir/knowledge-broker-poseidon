@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input;
-use crate::ops::page::Hidden;
 use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
 use crate::refusal::Refusal;
@@ -197,6 +196,11 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
                 ..Reply::new(plan.data)
             };
             with_similar(call, &mut part, &reader, Some(plan.near));
+            // 伏せた項目の名前は、件の直下だけに示す
+            let data = part.data.as_object_mut();
+            if let Some(hidden) = data.and_then(|own| own.remove("hidden")) {
+                own.item["hidden"] = hidden;
+            }
             (own.item["detail"], warnings) = (part.data, part.warnings);
             omitted += plan.withheld;
         }
@@ -233,17 +237,21 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
         "external": own.value.external.name(),
     });
     if let Some(actors) = whole {
-        let by = writer(own.by, actors);
         let hidden = &mut hiding.hidden;
         let refs = hidden.many("refs", own.refs.iter().map(Option::as_ref));
         let refs: Vec<_> = refs.iter().map(ToString::to_string).collect();
+        let source = hidden.one("source", &own.source);
+        let by = own.by.map(|by| writer(by, actors));
+        if by.is_none() {
+            hidden.add("created_by");
+        }
         item["detail"] = json!({
-            "body": own.body, "refs": refs, "source": hidden.one("source", &own.source),
+            "body": own.body, "refs": refs, "source": source,
             "created_by": by, "created_at": at, "used_in": hidden.one("used_in", &own.used_in),
             "dropped_reason": hiding.text("dropped_reason".into(), &own.dropped),
         });
-        hiding.hidden.put(&mut item["detail"]);
     }
+    hiding.hidden.put(&mut item);
     Open {
         ai: hiding.ai,
         told: given.into(),
@@ -256,17 +264,14 @@ fn entry(given: &str, own: &Entry, whole: Option<&Actors>, bare: bool) -> Open {
 fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bare: bool) -> Open {
     let mut hiding = Hiding::new(&found.value.ai, bare);
     let (own, value, version) = (&found.own, &found.value, found.obj.part());
-    let mut hidden = Hidden::default();
     let mut item = json!({
         "ref": given, "status": "ok", "title": own.title, "summary": own.summary,
         "state": found.state.name(), "version": version, "current_version": found.newest,
         "changed": version != Some(found.newest), "rev": found.rev,
-        "replaced_by": hidden.one("replaced_by", &found.replaced_by),
+        "replaced_by": hiding.hidden.one("replaced_by", &found.replaced_by),
         "updated_at": rfc3339(found.at), "ai": ai_json(&value.ai),
         "external": value.external.name(),
     });
-    // 見出しの項目を伏せたことは、`resolve` でも分かるように、`detail` の外に示す
-    hidden.put(&mut item);
     if let Some(actors) = whole {
         let relations = found.relations.iter();
         let relations = relations.map(|(kind, to)| Some(relation(*kind, to.as_ref()?)));
@@ -293,8 +298,8 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         if !notes.is_empty() {
             item["detail"]["mark_notes"] = notes.into();
         }
-        hiding.hidden.put(&mut item["detail"]);
     }
+    hiding.hidden.put(&mut item);
     Open {
         ai: hiding.ai,
         told: told.to_string(),

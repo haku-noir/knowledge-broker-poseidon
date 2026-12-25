@@ -60,7 +60,21 @@ pub fn check(op: &str, reply: &Value, exit: i32) {
     if let (true, Some(data)) = (ok, data) {
         compare(&reply["data"], &defs[data], defs, "$.data", &mut found);
     }
+    if misplaced(&reply["data"], false) {
+        wrong(&mut found, "$.data", "hidden が、detail の中にある");
+    }
     assert!(found.is_empty(), "{op}: {found:#?}\n{reply}");
+}
+
+/// `detail` の中の、どこかの深さに、`hidden` があるか。伏せた項目の名前は、件の直下だけに示す
+fn misplaced(own: &Value, within: bool) -> bool {
+    match own {
+        Value::Array(all) => all.iter().any(|own| misplaced(own, within)),
+        Value::Object(all) => all.iter().any(|(name, own)| {
+            within && name == "hidden" || misplaced(own, within || name == "detail")
+        }),
+        _ => false,
+    }
 }
 
 fn compare(value: &Value, shape: &Value, defs: &Value, at: &str, found: &mut Vec<String>) {

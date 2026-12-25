@@ -598,11 +598,9 @@ fn kbp_11_a_reason_for_cancelling_is_hidden_with_its_version() {
         let ids = Regex::new("[0-9A-HJKMNP-TV-Z]{26}|2[0-9]{3}-[0-9T:.-]+Z").unwrap();
         let all = ["proposal show", "show"].map(|op| {
             let got = codex.ok(op, &[&first], None);
-            let data = got["data"]
-                .pointer("/items/0/detail")
-                .unwrap_or(&got["data"]);
-            assert_eq!(data["hidden"], json!(["decisions.0.withdrawn.reason"]));
-            let told = &data["decisions"][0];
+            let item = got["data"].pointer("/items/0").unwrap_or(&got["data"]);
+            assert_eq!(item["hidden"], json!(["decisions.0.withdrawn.reason"]));
+            let told = &item.get("detail").unwrap_or(item)["decisions"][0];
             assert_eq!(told["withdrawn"]["reason"], Value::Null);
             assert_eq!(
                 (&told["decided_by"], &told["proxy"]),

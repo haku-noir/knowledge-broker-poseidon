@@ -2262,6 +2262,16 @@ fn history(dir: &TempDir, round: u32) -> [usize; 21] {
                 let more = denied(&values[&obj], &levels(&to));
                 let whole = whole && more != OPEN;
                 truth.counts[18] += usize::from(whole);
+                // 今の版は、版を省いて指すので、すべての版に効く
+                let same = |one: &&Obj| (one.kind(), one.id()) == (obj.kind(), obj.id());
+                let all = own.iter().filter(same).copied();
+                let every = whole && all.clone().all(|one| one <= obj);
+                let all: Vec<Obj> = all.filter(|one| every || *one == obj).collect();
+                let mut happen = |done| {
+                    for one in &all {
+                        happen(*one, denied(&values[one], &levels(&to)), done);
+                    }
+                };
                 let send = || {
                     drop(applied(match whole {
                         true => super::visible::set(&store, obj, &to, false, op),
@@ -2275,17 +2285,18 @@ fn history(dir: &TempDir, round: u32) -> [usize; 21] {
                     "claim:written"
                 };
                 if crash_at(point, send) {
-                    happen(obj, more, false);
+                    happen(false);
                     let again = roll(3) > 0;
                     if again {
                         send();
-                        happen(obj, more, true);
+                        happen(true);
                     } else {
-                        truth.past.last_mut().unwrap().gone = Some(false);
+                        let lost = truth.past.iter_mut().rev().take(all.len());
+                        lost.for_each(|own| own.gone = Some(false));
                     }
                     (truth.gapped, truth.stale) = (true, truth.stale || !again);
                 } else {
-                    happen(obj, more, true);
+                    happen(true);
                 }
             }
             8 | 9 if !own.is_empty() => {
