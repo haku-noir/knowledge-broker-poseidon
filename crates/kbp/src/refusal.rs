@@ -152,7 +152,7 @@ impl From<Reason> for Refusal {
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],
             Reason::ImpactNeedsPerson
-            | Reason::ConflictNeedsPerson
+            | Reason::PersonDecides
             | Reason::ScopeNeedsPerson
             | Reason::RestoringNeedsPerson => {
                 vec!["inbox".into()]

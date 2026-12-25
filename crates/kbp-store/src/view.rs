@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use kbp_rules::actors::By;
+use kbp_rules::cause::Cause;
 use kbp_rules::change::{State, Stricter};
 use kbp_rules::collection::Collection;
 use kbp_rules::entry::title;
@@ -72,7 +73,7 @@ pub struct Entry {
     /// 書いた人。担当のない会話で、その会話を送れなければ `None`
     pub by: Option<By>,
     pub at: Time,
-    /// 更新番号が最後に上がった日時
+    /// 読む相手に見えるもので、最後に変わった日時
     pub changed: Time,
     pub rev: u64,
     pub state: State,
@@ -117,17 +118,17 @@ pub struct Known {
     pub rev: u64,
     /// 置き換え先の、今の版
     pub replaced_by: Option<Option<Shown>>,
-    /// 更新番号が最後に上がった日時
+    /// 読む相手に見えるもので、最後に変わった日時
     pub at: Time,
     /// 初めて作った人と日時
     pub by: By,
     pub created: Time,
     pub relations: Vec<(Relation, Option<Shown>)>,
-    /// 相手の側から、矛盾の関係で結ばれているか
-    pub opposed: bool,
+    /// どちらかの側から、送れる知識と、矛盾の関係で結ばれているか
+    pub conflict: bool,
     /// 取り消していない根拠の、役割ごとの件数。指す先を送れないものは入れない
     pub proofs: BTreeMap<Proof, usize>,
-    /// 消していない、見直しの印
+    /// 消していない、見直しの印のうち、きっかけを送れるもの
     pub marks: Vec<Noted>,
     /// 外していない照合例。送れない文の例は `None`
     pub examples: Vec<Option<Exampled>>,
@@ -146,7 +147,7 @@ pub struct Proposed {
     pub about: String,
     pub state: State,
     pub rev: u64,
-    /// 更新番号が最後に上がった日時
+    /// 読む相手に見えるもので、最後に変わった日時
     pub at: Time,
 }
 
@@ -357,9 +358,20 @@ impl View<'_> {
                         *proofs.entry(role).or_default() += 1;
                     }
                 }
-                let relations = knowledge::relations(self.tx, id)?.into_iter();
-                let relations = relations.map(|(_, kind, to)| Ok((kind, self.object(to)?)));
+                let of = (obj, &value);
+                let mut conflict = false;
+                for own in knowledge::opposed(self.tx, id)? {
+                    conflict = conflict || self.sends(&Cause::one(own), of)?;
+                }
+                let mut relations = Vec::new();
+                for (_, kind, to) in knowledge::relations(self.tx, id)? {
+                    let tied = kind == Relation::Conflict && !conflict;
+                    conflict = conflict || tied && self.sends(&Cause::one(to), of)?;
+                    relations.push((kind, self.object(to)?));
+                }
                 Ok(Known {
+                    at: self.moved_at(of)?,
+                    marks: self.notes(of)?,
                     obj,
                     newest,
                     value,
@@ -367,13 +379,11 @@ impl View<'_> {
                     state: whole.state,
                     rev: whole.rev,
                     replaced_by: to.transpose()?,
-                    at: Time(whole.at),
                     by,
                     created: Time(created),
-                    opposed: knowledge::opposed(self.tx, id)?,
-                    relations: relations.collect::<Result<_, StoreError>>()?,
+                    conflict,
+                    relations,
                     proofs,
-                    marks: self.notes(id)?,
                     examples: self.examples(id)?.into_iter().map(|own| own.1).collect(),
                 })
             },
@@ -396,17 +406,26 @@ impl View<'_> {
             "SELECT 'kbp:entry/' || id, {} FROM entries ORDER BY id DESC",
             entry::STATE
         );
-        let asked = |row: &Row| Ok(row.get::<_, String>(1)? == state.name());
+        let asked = |row: &Row| {
+            let now: String = row.get(1)?;
+            if now != State::Used.name() {
+                return Ok(now == state.name());
+            }
+            // 使った変更案を送れるかで、状態の見え方が違う
+            let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            let value = scopes::value(self.tx, obj)?.ok_or_else(broken)?;
+            Ok(self.handling((obj, &value))?.state == state)
+        };
         self.page(&sql, asked, (Kind::Entry, after), limit, |obj, value| {
             Ok((obj, self.whole_entry(obj, value)?))
         })
     }
 
     fn whole_entry(&self, obj: Obj, value: Scope) -> Result<Entry, StoreError> {
-        let (state, used_in, reason) = entry::results(self.tx, obj.id())?;
-        let sql = "SELECT body, rev, made.by_kind, made.by_id, made.at, last.at FROM entries
-             JOIN operations AS made USING (op_id)
-             JOIN operations AS last ON last.op_id = changed WHERE id = ?1";
+        let own = self.handling((obj, &value))?;
+        let changed = self.handled_at((obj, &value))?;
+        let sql = "SELECT body, rev, made.by_kind, made.by_id, made.at FROM entries
+             JOIN operations AS made USING (op_id) WHERE id = ?1";
         let read = |row: &Row| {
             let by = read_by(&row.get::<_, String>(2)?, id(row, 3)?).ok_or_else(broken)?;
             let source = self.columns(obj, Role::Source)?.pop();
@@ -419,11 +438,11 @@ impl View<'_> {
                 by: self.writer(by, source.as_ref())?,
                 source: source.map(|own| self.send(own)).transpose()?,
                 at: Time(unsigned(row, 4)?),
-                changed: Time(unsigned(row, 5)?),
+                changed,
                 rev: row.get(1)?,
-                state,
-                used_in: used_in.map(|own| self.reference(&own)).transpose()?,
-                dropped: self.apart(reason)?,
+                state: own.state,
+                used_in: own.used_in.map(|own| self.object(own)).transpose()?,
+                dropped: self.apart(own.reason)?,
             })
         };
         let mut found = self.tx.prepare_cached(sql)?;
@@ -832,7 +851,7 @@ impl View<'_> {
                     }
                     _ => {
                         let body = entry::body(self.tx, obj.id())?;
-                        let state = entry::state(self.tx, obj.id())?.ok_or_else(broken)?;
+                        let state = self.handling((obj, &value))?.state;
                         (title(&body), state, None)
                     }
                 };

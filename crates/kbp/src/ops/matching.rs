@@ -1,6 +1,6 @@
 //! 照合（`match`）と、作業の種類の一覧（`kinds`）。
 
-use kbp_rules::knowledge::{Relation, Work};
+use kbp_rules::knowledge::Work;
 use kbp_rules::matching::{Asked, KINDS, Picked};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::{Ai, Reader};
@@ -122,15 +122,11 @@ fn look(view: &View, asked: &Asked, limit: usize, now: &Ai) -> Result<Answer, St
 /// 知識の見出し（`docs/detail.md` の6章の段1）
 pub fn heading(found: &Known) -> Value {
     let (own, version) = (&found.own, found.obj.part());
-    let conflict = found
-        .relations
-        .iter()
-        .any(|own| own.0 == Relation::Conflict);
     json!({
         "ref": found.obj.to_string(), "title": own.title, "summary": own.summary,
         "kind": own.sort.name(), "works": own.works.iter().map(|own| own.name()).collect::<Vec<_>>(),
         "topics": own.topics, "applies_when": own.applies_when.clone().unwrap_or_default(),
-        "has_exceptions": !own.exceptions.is_empty(), "has_conflict": conflict || found.opposed,
+        "has_exceptions": !own.exceptions.is_empty(), "has_conflict": found.conflict,
         "support": own.support.name(), "state": found.state.name(), "impact": own.impact.name(),
         "marks": marks(found), "version": version, "current_version": found.newest,
         "updated_at": rfc3339(found.at), "ai": ai_json(&found.value.ai),

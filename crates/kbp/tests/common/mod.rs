@@ -9,7 +9,7 @@ pub mod shape;
 pub mod world;
 
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -59,13 +59,19 @@ impl Out {
 impl Place {
     pub fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "kbp-cli-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir(&dir).unwrap();
+        // プロセスの番号は使い回されるので、途中で止まった試験の残りと、名前が重なることがある
+        let dir = loop {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("kbp-cli-{}-{next}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            match fs::create_dir(&dir) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                made => {
+                    made.unwrap();
+                    break dir;
+                }
+            }
+        };
         let env = PLACES.map(|name| (name.into(), dir.join(name).to_str().unwrap().into()));
         let mut own = Self {
             dir,

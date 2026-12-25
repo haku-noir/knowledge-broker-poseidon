@@ -1,7 +1,8 @@
 //! 代理の記録を確かめるときに読むもの。採用で足したか外した行は、採用した操作のIDで分かる。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kbp_rules::cause::Cause;
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::Relation;
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 use crate::change::{broken, id, id_or_none, read_by, words};
 use crate::revs::{Counter, next_number};
-use crate::{StoreError, View, knowledge, matching, proposal, scopes};
+use crate::{StoreError, View, cause, knowledge, matching, proposal, scopes};
 
 /// 採用で変えた知識と、作った版、前の版、採用した操作
 struct Adopted {
@@ -158,16 +159,20 @@ fn since(
         conn.prepare_cached(&format!("{} SELECT version FROM same", knowledge::SAME))?;
     let same = found.query_map((&key, now.version), |row| row.get(0))?;
     let same = same.collect::<Result<BTreeSet<u64>, _>>()?;
-    let changed = "SELECT 1 FROM decisions WHERE knowledge = ?1 AND op_id <> ?2
-                   AND rowid > (SELECT rowid FROM decisions WHERE op_id = ?2)
-                   AND id NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)";
-    let changed = conn.prepare_cached(changed)?.exists([&*key, op])?;
+    let sql = "SELECT 'kbp:proposal/' || proposal || '@' || version FROM decisions
+               WHERE knowledge = ?1 AND op_id <> ?2
+                 AND rowid > (SELECT rowid FROM decisions WHERE op_id = ?2)
+                 AND id NOT IN (SELECT decision FROM decision_reviews WHERE restored = 1)";
+    let mut found = conn.prepare_cached(sql)?;
+    let changed = found.query_map([&*key, op], |row| row.get::<_, String>(0))?;
+    let changed = changed.map(|own| cause::read(&own?));
+    let changed = changed.collect::<Result<BTreeSet<_>, _>>()?;
     let next = "SELECT next FROM proposal_versions WHERE id = ?1 AND version = ?2";
     let next = conn.query_row(next, (of.id().to_string(), of.part()), |row| {
         Ok(id_or_none(row, 0))
     })??;
 
-    let (mut evidence, mut copies) = (Vec::new(), BTreeSet::new());
+    let (mut evidence, mut copies) = (Vec::new(), BTreeMap::<Obj, BTreeSet<Cause>>::new());
     let added = "SELECT id FROM evidence WHERE knowledge = ?1 AND op_id = ?2 ORDER BY id";
     for from in ids(conn, added, [&*key, op])? {
         evidence.push(live(conn, "evidence", "cancelled", from)?);
@@ -177,7 +182,8 @@ fn since(
                    JOIN knowledge AS k ON k.id = knowledge
                    WHERE cancelled IS NULL AND k.id <> ?2 AND state <> 'retired'";
         for own in ids(conn, sql, [&from.to_string(), &key])? {
-            copies.insert(newest(own)?);
+            let to = knowledge::pointing(conn, from)?;
+            copies.entry(newest(own)?).or_default().insert(to);
         }
     }
     // 足したものは、これから取り消すので、同じものとは数えない
@@ -186,12 +192,16 @@ fn since(
     let others: BTreeSet<_> = others.map(|own| (own.1.to_string(), own.2)).collect();
     let cancelled = knowledge::kept(conn, target, Some(op))?;
     // 戻すと、この知識でまた有効になる根拠
-    let mut copied = false;
+    let mut copied = BTreeSet::new();
     for own in cancelled.iter().filter(|_| now.state != State::Retired) {
-        copied |= stale(conn, own.id)?;
+        if stale(conn, own.id)? {
+            copied.insert(knowledge::pointing(conn, own.id)?);
+        }
     }
     for own in now.evidence.iter().filter(|_| action == Action::Retire) {
-        copied |= stale(conn, own.0)?;
+        if stale(conn, own.0)? {
+            copied.insert(knowledge::pointing(conn, own.0)?);
+        }
     }
     let cancelled = cancelled.into_iter().map(|own| {
         let again = others.contains(&(own.to.to_string(), own.role));

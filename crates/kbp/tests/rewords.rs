@@ -232,8 +232,9 @@ fn kbp_7_only_a_person_takes_a_synonym_from_a_heavy_topic() {
     );
     let args = [&[&*made, "--expect", "1"][..], &PERSON].concat();
     person.ok("proposal accept", &args, None);
-    // 決めたときの記録は、そのまま返す
-    assert_eq!(needed("ai:codex"), heavy);
+    // 決めたときの記録も、送れる訳だけを返す
+    assert_eq!(needed("ai:claude"), heavy);
+    assert_eq!(needed("ai:codex"), json!(["other", null, null]));
 }
 
 /// codex の担当が、語を外し、別の担当が採用するまでの、返事の全部。参照、操作ID、日時は除く

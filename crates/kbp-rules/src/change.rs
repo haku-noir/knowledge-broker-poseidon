@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::{Actor, Answer, By, Given};
+use crate::cause::Cause;
 use crate::collection::Collection;
 use crate::decision::Decision;
 use crate::entry::Handled;
@@ -238,14 +239,15 @@ pub enum Change {
     Mark {
         knowledge: Ulid,
         kind: Mark,
-        cause: Option<Obj>,
+        /// 二つ以上なら、どれか一つを送れる相手に、一つの印として見せる
+        causes: Vec<Cause>,
         /// 文章のID。値が厳しくなって付いた印にはない
         reason: Option<Ulid>,
     },
-    /// その種類の印を、すべて消す。`kind` を省けば、全部
+    /// 印の行を消す
     Unmark {
         knowledge: Ulid,
-        kind: Option<Mark>,
+        rows: Vec<u64>,
         reason: Ulid,
     },
     /// 知識の有効性と、置き換え先

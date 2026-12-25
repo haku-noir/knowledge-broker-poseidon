@@ -110,7 +110,7 @@ pub struct Seen {
     pub target: Option<Target>,
     /// 対象、置き換える知識、置き換え先の、今の版と有効性
     pub newest: BTreeMap<Ulid, (u64, State)>,
-    /// 今ある前提、一般化、置き換え
+    /// 今ある前提、一般化、置き換えのうち、両方の知識を送れるもの
     pub edges: Vec<Edge>,
     /// 引用と抜粋の指す先を読んだもの。鍵は、書かれたままの参照（[`Proposal::quoted`]）
     pub originals: BTreeMap<String, Original>,
@@ -644,7 +644,7 @@ impl Proposal {
             if let Some((check, reason)) = now.and_then(|own| self.scope.fault(&own.value)) {
                 fail(check, reason.into());
             }
-            self.cycles(seen, &mut fail);
+            self.cycles(&seen.edges, &mut fail);
         }
         for (place, own) in self.matched(seen) {
             if let Err(reason) = own {
@@ -907,12 +907,19 @@ impl Proposal {
         }
     }
 
+    /// `edges` を今ある関係として、循環するか
+    pub fn loops(&self, edges: &[Edge]) -> bool {
+        let mut found = false;
+        self.cycles(edges, &mut |_, _| found = true);
+        found
+    }
+
     /// 足す関係の先から、同じ種類の関係をたどって、対象に戻らないか。新しい知識を指すものは、まだない
-    fn cycles(&self, seen: &Seen, fail: &mut dyn FnMut(Check, Reject)) {
+    fn cycles(&self, edges: &[Edge], fail: &mut dyn FnMut(Check, Reject)) {
         let Some(target) = self.target.map(|own| own.id()) else {
             return;
         };
-        let reaches = |kind, from, to| reaches(&seen.edges, kind, from, to);
+        let reaches = |kind, from, to| reaches(edges, kind, from, to);
         for ((kind, to), at_) in self.relations.iter().zip(1..) {
             let known = matches!(kind, Relation::Premise | Relation::General);
             if known && to.id() != target && reaches(*kind, to.id(), target) {

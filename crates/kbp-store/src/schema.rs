@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 37] = [
+const KEPT: [(&str, &str); 39] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -29,7 +29,9 @@ const KEPT: [(&str, &str); 37] = [
     ("proposal_relations", "(id, version, act, n)"),
     ("decisions", "id"),
     ("decision_reviews", "decision"),
+    ("decision_causes", "(decision, n)"),
     ("review_marks", "(knowledge, n)"),
+    ("touches", "(obj, rev, cause)"),
     ("work_words", "(work, n)"),
     ("topic_words", "(proposal, version, n)"),
     ("examples", "id"),
@@ -76,7 +78,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 23] = [
+const FIXED: [&str; 25] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -91,6 +93,8 @@ const FIXED: [&str; 23] = [
     "proposal_relations",
     "decisions",
     "decision_reviews",
+    "decision_causes",
+    "touches",
     "basis",
     "refs",
     "scope_changes",
@@ -324,8 +328,11 @@ CREATE TABLE knowledge(
   -- 人が認めた公開範囲。すべて不可から始め、作る操作の終わりに、今の版の値まで広げる。今の版の値より厳しくはしない。返事にも変化にも
   -- 出ないので、これだけが変わっても、更新番号は上げない
   agreed TEXT NOT NULL DEFAULT '{\"ai\":{\"all\":\"deny\",\"except\":{}},\"external\":\"none\"}',
-  -- 最後に変えた操作と、作った操作
+  -- 最後に変えた操作。その対象を送れる相手なら、いつも見せる操作のうち、最後のものと、そのときの更新番号。
+  -- 作った操作
   changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  shown TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  shown_rev INTEGER NOT NULL CHECK (shown_rev BETWEEN 1 AND rev),
   op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   first INTEGER AS (1),
   CHECK (replaced_by <> id),
@@ -429,6 +436,8 @@ CREATE TABLE evidence(
   reason    TEXT UNIQUE,
   -- 統合か取り消しで写したなら、写した元の根拠
   copied_from TEXT REFERENCES evidence DEFERRABLE INITIALLY DEFERRED,
+  -- 指す先。`touches` の `cause` と同じ書き方で、`ref` の中の文字を消しても、日時と印を見せてよい相手が決まる
+  cause     TEXT NOT NULL CHECK (length(cause) > 0 AND cause NOT GLOB '*[^a-zA-Z0-9:/#=@ -]*'),
   target    TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
                        WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
                        ELSE '' END),
@@ -454,8 +463,11 @@ CREATE TABLE proposals(
   -- KBPが作った、「元に戻す」ものか
   restores INTEGER NOT NULL DEFAULT 0 CHECK (restores IN (0, 1)),
   rev     INTEGER NOT NULL CHECK (rev >= 1),
-  -- 最後に変えた操作と、作った操作
+  -- 最後に変えた操作。その対象を送れる相手なら、いつも見せる操作のうち、最後のものと、そのときの更新番号。
+  -- 作った操作
   changed TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  shown TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  shown_rev INTEGER NOT NULL CHECK (shown_rev BETWEEN 1 AND rev),
   op_id   TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   first   INTEGER AS (1),
   CHECK ((action IN ('new', 'words')) = (target IS NULL)),
@@ -532,6 +544,8 @@ CREATE TABLE proposal_evidence(
   excerpt   TEXT,
   note      TEXT,
   reason    TEXT,
+  -- 足す根拠か、取り消す根拠の指す先。`evidence` と同じ
+  cause     TEXT NOT NULL CHECK (length(cause) > 0 AND cause NOT GLOB '*[^a-zA-Z0-9:/#=@ -]*'),
   target    TEXT AS (CASE WHEN ref GLOB 'git:*' THEN substr(ref, 1, instr(ref, '@') - 1)
                        WHEN instr(ref, '/') > 0 THEN substr(ref, 1, instr(ref, '/') + 26)
                        ELSE '' END),
@@ -621,13 +635,36 @@ CREATE TRIGGER decision_reviews_proxy BEFORE INSERT ON decision_reviews
 WHEN NOT EXISTS (SELECT 1 FROM decisions WHERE id = NEW.decision AND decided_id IS NOT NULL)
 BEGIN SELECT RAISE(ABORT, '代理の記録ではない'); END;
 
--- 見直しの印。`cause` は、きっかけになった参照。`cleared` は、消した操作。理由は、どちらも別の値を持つ文章
+-- 採用で、影響か矛盾のために人が決めることになった、訳のすべて。`cause` は `touches` と同じで、送れる訳だけを見せる
+CREATE TABLE decision_causes(
+  decision TEXT NOT NULL REFERENCES decisions DEFERRABLE INITIALLY DEFERRED,
+  n     INTEGER NOT NULL CHECK (n >= 1),
+  why   TEXT NOT NULL CHECK (why IN ('high_impact', 'conflict')),
+  cause TEXT NOT NULL CHECK (cause NOT GLOB '*[^a-zA-Z0-9:/#=@ -]*'),
+  PRIMARY KEY (decision, n)
+) STRICT, WITHOUT ROWID;
+
+-- 知識と変更案の更新番号を上げた操作のうち、送れない相手には日時を見せないものの、きっかけ。一つの操作に二つ以上あれば、どれかを
+-- 送れる相手に見せる。いつも見せる操作は、ここには入れず、対象の行の `shown` に持つ。
+--
+-- `cause` は、すべてを送れるときだけ見せる、対象と版の参照を、空白で並べたもの。`document/<ID>` は、Gitの文書。文章は入れない
+CREATE TABLE touches(
+  obj   TEXT NOT NULL CHECK (obj GLOB 'kbp:knowledge/*' OR obj GLOB 'kbp:proposal/*'),
+  rev   INTEGER NOT NULL CHECK (rev >= 2),
+  cause TEXT NOT NULL CHECK (length(cause) > 0 AND cause NOT GLOB '*[^a-zA-Z0-9:/#=@ -]*'),
+  op_id TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (obj, rev, cause)
+) STRICT, WITHOUT ROWID;
+
+-- 見直しの印。きっかけごとに1行とし、一緒に付けた行を `mark`（初めの行の番号）でまとめて、一つの印として見せる。`cause` は
+-- `touches` と同じで、空ならいつも見せる。`cleared` は、消した操作。理由は、どちらも別の値を持つ文章
 CREATE TABLE review_marks(
   knowledge TEXT NOT NULL REFERENCES knowledge DEFERRABLE INITIALLY DEFERRED,
   n        INTEGER NOT NULL CHECK (n >= 1),
   kind     TEXT NOT NULL CHECK (kind IN ('scope', 'counter', 'conflict', 'source_changed',
                                          'source_lost', 'example', 'manual')),
-  cause    TEXT CHECK (cause NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
+  mark     INTEGER NOT NULL CHECK (mark BETWEEN 1 AND n),
+  cause    TEXT NOT NULL CHECK (cause NOT GLOB '*[^a-zA-Z0-9:/#=@ -]*'),
   reason   TEXT,
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   cleared  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -640,12 +677,12 @@ CREATE TABLE review_marks(
   FOREIGN KEY (reason, reason_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (cleared_reason, cleared_own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
 ) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX review_marks_once ON review_marks(knowledge, kind, ifnull(cause, ''))
+CREATE UNIQUE INDEX review_marks_once ON review_marks(knowledge, kind, cause)
   WHERE cleared IS NULL;
 CREATE TRIGGER review_marks_cleared BEFORE UPDATE ON review_marks
 WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL
   OR (NEW.knowledge, NEW.n, NEW.kind, NEW.op_id) <> (OLD.knowledge, OLD.n, OLD.kind, OLD.op_id)
-  OR NEW.cause IS NOT OLD.cause OR NEW.reason IS NOT OLD.reason
+  OR (NEW.mark, NEW.cause) <> (OLD.mark, OLD.cause) OR NEW.reason IS NOT OLD.reason
 BEGIN SELECT RAISE(ABORT, '一度だけ、消せる'); END;
 
 -- 作業の種類ごとの、文から拾う語の、初めの分。製品が持つ決まったものなので、`texts` に置かず、値も持たない。`removed` は、
@@ -801,6 +838,15 @@ BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER proposal_versions_target BEFORE INSERT ON proposal_versions
 WHEN NEW.target IS NOT (SELECT target FROM proposals WHERE id = NEW.id)
 BEGIN SELECT RAISE(ABORT, '変更案と違う対象の版は書けない'); END;
+CREATE TRIGGER knowledge_shown BEFORE UPDATE OF shown, shown_rev ON knowledge
+WHEN (NEW.shown, NEW.shown_rev) <> (NEW.changed, NEW.rev) OR NEW.shown_rev <= OLD.shown_rev
+BEGIN SELECT RAISE(ABORT, 'いつも見せるのは、最後に変えた操作だけ'); END;
+CREATE TRIGGER proposals_shown BEFORE UPDATE OF shown, shown_rev ON proposals
+WHEN (NEW.shown, NEW.shown_rev) <> (NEW.changed, NEW.rev) OR NEW.shown_rev <= OLD.shown_rev
+BEGIN SELECT RAISE(ABORT, 'いつも見せるのは、最後に変えた操作だけ'); END;
+CREATE TRIGGER touches_now BEFORE INSERT ON touches
+WHEN NOT EXISTS (SELECT 1 FROM numbers WHERE key = NEW.obj AND last = NEW.rev)
+BEGIN SELECT RAISE(ABORT, '今の更新番号ではない'); END;
 CREATE TRIGGER relations_removed BEFORE UPDATE ON relations
 WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
   OR (NEW.id, NEW.knowledge, NEW.kind, NEW.other, NEW.version, NEW.op_id)
@@ -809,8 +855,8 @@ WHEN OLD.removed IS NOT NULL OR NEW.removed IS NULL
 BEGIN SELECT RAISE(ABORT, '一度だけ、外せる'); END;
 CREATE TRIGGER evidence_cancelled BEFORE UPDATE ON evidence
 WHEN OLD.cancelled IS NOT NULL OR NEW.cancelled IS NULL
-  OR (NEW.id, NEW.knowledge, NEW.ref, NEW.role, NEW.depth, NEW.op_id)
-     <> (OLD.id, OLD.knowledge, OLD.ref, OLD.role, OLD.depth, OLD.op_id)
+  OR (NEW.id, NEW.knowledge, NEW.ref, NEW.cause, NEW.role, NEW.depth, NEW.op_id)
+     <> (OLD.id, OLD.knowledge, OLD.ref, OLD.cause, OLD.role, OLD.depth, OLD.op_id)
   OR NEW.excerpt IS NOT OLD.excerpt OR NEW.note IS NOT OLD.note
   OR NEW.copied_from IS NOT OLD.copied_from
 BEGIN SELECT RAISE(ABORT, '一度だけ、取り消せる'); END;

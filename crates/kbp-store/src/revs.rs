@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use kbp_rules::cause::Cause;
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, LARGEST, Obj};
@@ -10,8 +11,8 @@ use kbp_rules::reason::Reason;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::after::use_number;
-use crate::change::{id_or_none, internal};
-use crate::{ChangeError, StoreError, knowledge, proposal};
+use crate::change::{broken, internal, write};
+use crate::{ChangeError, StoreError, cause, knowledge, proposal};
 
 /// 番号の数え方。`numbers` の鍵になる
 #[derive(Clone, Copy)]
@@ -43,7 +44,7 @@ pub(crate) fn next_number(conn: &Connection, own: Counter) -> Result<u64, StoreE
 }
 
 /// 更新番号のある表
-fn table(kind: Kind) -> Option<&'static str> {
+pub(crate) fn table(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Knowledge => Some("knowledge"),
         Kind::Entry => Some("entries"),
@@ -57,7 +58,8 @@ fn table(kind: Kind) -> Option<&'static str> {
 pub(crate) struct Revised {
     /// この操作で作ったもの。番号は1のまま
     made: BTreeSet<(Kind, Ulid)>,
-    changed: BTreeSet<(Kind, Ulid)>,
+    /// 変わったものと、日時を見せてよい相手を決める、きっかけのすべて
+    changed: BTreeMap<(Kind, Ulid), BTreeSet<Cause>>,
     /// 知識の、終わりの有効性と置き換え先。変更案の、終わりの状態
     states: BTreeMap<(Kind, Ulid), (State, Option<Ulid>)>,
 }
@@ -67,8 +69,14 @@ impl Revised {
         self.made.insert((kind, id));
     }
 
+    /// 対象を送れる相手には、いつも見せる変化
     pub(crate) fn changed(&mut self, kind: Kind, id: Ulid) {
-        self.changed.insert((kind, id));
+        self.touched(kind, id, Cause::always());
+    }
+
+    /// `cause` を送れる相手だけに見せる変化
+    pub(crate) fn touched(&mut self, kind: Kind, id: Ulid, cause: Cause) {
+        self.changed.entry((kind, id)).or_default().insert(cause);
     }
 
     pub(crate) fn state(&mut self, kind: Kind, id: Ulid, state: State, to: Option<Ulid>) {
@@ -77,7 +85,7 @@ impl Revised {
 
     /// 作ったか、変わったもの
     pub(crate) fn all(&self, kind: Kind) -> impl Iterator<Item = Ulid> {
-        let changed = self.made.iter().chain(&self.changed);
+        let changed = self.made.iter().chain(self.changed.keys());
         let all = changed.chain(self.states.keys());
         all.filter(move |own| own.0 == kind).map(|own| own.1)
     }
@@ -104,10 +112,12 @@ impl Revised {
     ) -> Result<(), ChangeError> {
         for obj in values {
             if obj.kind() != Kind::Text {
-                self.changed(obj.kind(), obj.id());
+                self.touched(obj.kind(), obj.id(), Cause::one(obj));
                 continue;
             }
-            self.changed.extend(holders(tx, obj.id())?);
+            for (kind, id, cause) in holders(tx, obj.id())? {
+                self.touched(kind, id, cause);
+            }
         }
         for (own @ (kind, id), end) in &self.states {
             let before = match kind {
@@ -126,10 +136,14 @@ impl Revised {
                 if self.made.contains(own) {
                     return Err(internal("作ったばかりのものの状態を変えた").into());
                 }
-                self.changed.insert(*own);
+                let causes = self.changed.entry(*own).or_default();
+                causes.insert(Cause::always());
             }
         }
-        for (kind, id) in self.changed.difference(&self.made) {
+        for ((kind, id), causes) in &self.changed {
+            if self.made.contains(&(*kind, *id)) {
+                continue;
+            }
             let Some(table) = table(*kind) else {
                 continue;
             };
@@ -147,7 +161,7 @@ impl Revised {
                 Some((state, _)) if *kind == Kind::Proposal => {
                     let sql =
                         "UPDATE proposals SET rev = ?2, changed = ?3, state = ?4 WHERE id = ?1";
-                    let row = (key, next, op, state.name());
+                    let row = (&key, next, op, state.name());
                     tx.prepare_cached(sql)?.execute(row)?
                 }
                 Some((state, to)) => {
@@ -159,34 +173,57 @@ impl Revised {
                 }
                 None => {
                     let sql = format!("UPDATE {table} SET rev = ?2, changed = ?3 WHERE id = ?1");
-                    tx.prepare_cached(&sql)?.execute((key, next, op))?
+                    tx.prepare_cached(&sql)?.execute((&key, next, op))?
                 }
             };
+            // 投入の日時は、片付けた記録から決める
+            if *kind == Kind::Entry {
+                continue;
+            }
+            if causes.iter().any(Cause::is_always) {
+                let sql = format!("UPDATE {table} SET shown = ?2, shown_rev = rev WHERE id = ?1");
+                tx.prepare_cached(&sql)?.execute((&key, op))?;
+                continue;
+            }
+            for cause in causes {
+                let sql = "INSERT INTO touches(obj, rev, cause, op_id) VALUES (?1, ?2, ?3, ?4)";
+                let obj = format!("{}/{key}", kind.name());
+                write(tx, sql, (obj, next, cause.column(), op))?;
+            }
         }
         Ok(())
     }
 }
 
-/// 別の値を持つ文章（抜粋、補足、理由）を持つ対象
-pub(crate) fn holders(conn: &Connection, text: Ulid) -> Result<Vec<(Kind, Ulid)>, StoreError> {
-    let sql = "SELECT knowledge, NULL, NULL FROM evidence
+/// 別の値を持つ文章（抜粋、補足、理由）を持つ対象と、文章の値が変わったことを見せてよい相手を決める、きっかけ：根拠なら指す先、変更案なら
+/// その版、印の理由なら印のきっかけ
+pub(crate) fn holders(
+    conn: &Connection,
+    text: Ulid,
+) -> Result<Vec<(Kind, Ulid, Cause)>, StoreError> {
+    // 列は、持つ対象、きっかけ
+    let sql = "SELECT 'kbp:knowledge/' || knowledge || '@1', cause FROM evidence
                  WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-               UNION SELECT knowledge, NULL, NULL FROM review_marks
+               UNION SELECT 'kbp:knowledge/' || knowledge || '@1', cause FROM review_marks
                  WHERE reason = ?1 OR cleared_reason = ?1
-               UNION SELECT NULL, id, NULL FROM proposal_evidence
-                 WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
-               UNION SELECT NULL, proposal, NULL FROM decisions WHERE reason = ?1
-               UNION SELECT NULL, proposal, NULL FROM decision_reviews AS r
-                 JOIN decisions ON decisions.id = decision WHERE r.reason = ?1
-               UNION SELECT NULL, NULL, entry FROM entry_results WHERE reason = ?1";
+               UNION SELECT 'kbp:proposal/' || id || '@' || version,
+                            cause || ' kbp:proposal/' || id || '@' || version
+                 FROM proposal_evidence WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+               UNION SELECT 'kbp:proposal/' || proposal || '@' || version,
+                            'kbp:proposal/' || proposal || '@' || version
+                 FROM decisions WHERE reason = ?1
+               UNION SELECT 'kbp:proposal/' || proposal || '@' || version,
+                            'kbp:proposal/' || proposal || '@' || version
+                 FROM decision_reviews AS r JOIN decisions ON decisions.id = decision
+                 WHERE r.reason = ?1
+               UNION SELECT 'kbp:entry/' || entry, '' FROM entry_results WHERE reason = ?1";
     let mut found = conn.prepare_cached(sql)?;
     let mut rows = found.query([text.to_string()])?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
-        let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Entry];
-        for (at, kind) in kinds.into_iter().enumerate() {
-            all.extend(id_or_none(row, at)?.map(|id| (kind, id)));
-        }
+        let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        let own = cause::read(&row.get::<_, String>(1)?)?;
+        all.push((obj.kind(), obj.id(), own));
     }
     Ok(all)
 }

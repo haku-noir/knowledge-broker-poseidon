@@ -19,7 +19,7 @@ use crate::{Found as Read, StoreError, View, even};
 pub struct Texts {
     pub obj: Obj,
     pub value: Scope,
-    /// 知識は、最後に変わった日時、資料は、今の版を書いた日時
+    /// 知識は、読む相手に見えるもので最後に変わった日時、資料は、今の版を書いた日時
     pub at: Time,
     title: String,
     /// 対象の語か、目次の見出し
@@ -123,9 +123,11 @@ impl View<'_> {
         let sql = "SELECT 'kbp:knowledge/' || k.id || '@' || max(version), at, state
                    FROM knowledge AS k JOIN knowledge_versions AS v ON v.id = k.id
                    JOIN operations AS o ON o.op_id = changed GROUP BY k.id";
-        self.texts(Kind::Knowledge, sql, |own| {
+        let mut all = self.texts(Kind::Knowledge, sql, |own| {
             all || own == State::Current.name()
-        })
+        })?;
+        self.move_all(&mut all)?;
+        Ok(all)
     }
 
     /// 台帳の資料の今の版。写しは「今の文書」ではないので、入れない（KBP-25）

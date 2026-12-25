@@ -1,7 +1,7 @@
 //! 変更案の、読み込みと保存。
 
-use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::actors::By;
 use kbp_rules::change::{Field, State};
@@ -17,7 +17,7 @@ use kbp_rules::knowledge::{
 use kbp_rules::matching::{Axis, Side};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{
-    Action, Added, Current, Edit, Examined, Looked, Proposal, Seen, Target, Version,
+    Action, Added, Current, Edge, Edit, Examined, Looked, Proposal, Seen, Target, Version,
 };
 use kbp_rules::quote::{Original, Words};
 use kbp_rules::reason::{Place, Reason, Reject};
@@ -34,8 +34,8 @@ use crate::change::{
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
 use crate::{
-    Found, Proposed, Shown, StoreError, View, documents, entry, examples, knowledge, material,
-    scopes,
+    Found, Proposed, Shown, StoreError, View, cause, documents, entry, examples, knowledge,
+    material, scopes,
 };
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -71,8 +71,6 @@ struct Whole {
     target: Option<Ulid>,
     state: State,
     rev: u64,
-    /// 最後に変えた操作の日時
-    at: u64,
 }
 
 /// ない変更案なら `None`
@@ -87,15 +85,13 @@ pub(crate) fn state(conn: &Connection, own: Ulid) -> Result<Option<State>, Store
 
 /// ない変更案なら `None`
 fn whole(conn: &Connection, own: Ulid) -> Result<Option<Whole>, StoreError> {
-    let sql = "SELECT action, target, state, rev, at FROM proposals
-               JOIN operations ON operations.op_id = changed WHERE id = ?1";
+    let sql = "SELECT action, target, state, rev FROM proposals WHERE id = ?1";
     let read = |row: &Row| {
         Ok(Whole {
             action: Action::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?,
             target: id_or_none(row, 1)?,
             state: State::from_name(&row.get::<_, String>(2)?).ok_or_else(broken)?,
             rev: row.get(3)?,
-            at: unsigned(row, 4)?,
         })
     };
     let mut found = conn.prepare_cached(sql)?;
@@ -156,6 +152,7 @@ pub(crate) fn load(view: &View, obj: Obj, value: Scope) -> Result<Proposed, Stor
     let target: Option<String> = found.query_row((&key.0, key.1), |row| row.get(0))?;
     let target = target.map(|own| view.reference(&own));
     Ok(Proposed {
+        at: view.moved_at((obj, &value))?,
         obj,
         newest: newest(conn, obj.id())?.ok_or_else(broken)?,
         value,
@@ -165,7 +162,6 @@ pub(crate) fn load(view: &View, obj: Obj, value: Scope) -> Result<Proposed, Stor
         about: text("about")?,
         state: own.state,
         rev: own.rev,
-        at: Time(own.at),
     })
 }
 
@@ -182,8 +178,9 @@ pub(crate) fn save(
     let text = |own: &Ulid| own.to_string();
     let [target, next] = [own.target, own.replaced_by].map(|own| own.map(|own| text(&own.id())));
     if version == 1 {
-        let sql = "INSERT INTO proposals(id, action, target, state, restores, rev, changed, op_id)
-                   VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)";
+        let sql = "INSERT INTO proposals(id, action, target, state, restores, rev, changed, shown,
+                                         shown_rev, op_id)
+                   VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, 1, ?6)";
         let (action, restores) = (own.action.name(), own.scope.restores);
         write(tx, sql, (&id, action, &target, state.name(), restores, op))?;
     }
@@ -216,8 +213,9 @@ pub(crate) fn save(
     }
     for (own, at) in new.evidence.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, ref, role, depth,
-                                                 excerpt, note)
-                   VALUES (?1, ?2, 'add', ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+                                                 excerpt, note, cause)
+                   VALUES (?1, ?2, 'add', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+        let to = own.to.clone().map(|own| own.body);
         let row = params![
             id,
             version,
@@ -227,14 +225,16 @@ pub(crate) fn save(
             own.role.name(),
             own.depth.name(),
             own.excerpt.as_ref().map(text),
-            own.note.as_ref().map(text)
+            own.note.as_ref().map(text),
+            cause::of(tx, &to)?.column()
         ];
         write(tx, sql, row)?;
     }
     for ((own, reason), at) in new.cancel.iter().zip(1_u32..) {
-        let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, reason)
-                   VALUES (?1, ?2, 'cancel', ?3, ?4, ?5)";
-        write(tx, sql, (&id, version, at, text(own), text(reason)))?;
+        let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, reason, cause)
+                   VALUES (?1, ?2, 'cancel', ?3, ?4, ?5, ?6)";
+        let cause = knowledge::pointing(tx, *own)?.column();
+        write(tx, sql, (&id, version, at, text(own), text(reason), cause))?;
     }
     let added = own.relations.iter().zip(1_u32..);
     let added = added.map(|((kind, to), at)| ("add", at, Some(kind.name()), Some(*to), None, None));
@@ -311,7 +311,13 @@ pub(crate) fn decide(tx: &Transaction, own: &Decision, op: &str) -> Result<(), S
                                      decided_id, needed, why, knowledge, made, before, reason,
                                      op_id)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
-    write(tx, sql, row)
+    write(tx, sql, row)?;
+    let causes = adopted.map_or(&[][..], |own| &own.causes).iter();
+    for ((why, cause), n) in causes.zip(1_u32..) {
+        let sql = "INSERT INTO decision_causes(decision, n, why, cause) VALUES (?1, ?2, ?3, ?4)";
+        write(tx, sql, (text(own.id), n, why.name(), cause.column()))?;
+    }
+    Ok(())
 }
 
 /// 代理の記録を確かめた結果を残す
@@ -545,7 +551,9 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     }
     let mut used = Vec::new();
     for own in saved.own.entries() {
-        if entry::state(view.tx, own)? == Some(State::Used) {
+        let obj = Obj::entry(own);
+        let value = scopes::value(view.tx, obj)?.ok_or_else(broken)?;
+        if view.handling((obj, &value))?.state == State::Used {
             used.push(own);
         }
     }
@@ -560,7 +568,11 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
         let whole = knowledge::current(view.tx, id)?.ok_or_else(broken)?;
         own.now.relations = whole.relations;
     }
+    // 送れない関係も合わせた循環は、採用でだけ見る
+    let ties = !saved.own.relations.is_empty() || saved.own.replaced_by.is_some();
+    let loops = ties && saved.own.loops(&knowledge::edges(view.tx)?);
     Ok(Adoption {
+        loops_unseen: loops && !saved.own.loops(&seen.edges),
         now,
         seen,
         around: view.around(&saved.own, false)?.0,
@@ -661,7 +673,8 @@ pub struct Reviewed {
 }
 
 impl View<'_> {
-    /// 対象と置き換える知識の、今の版。`shown` なら、今の版を送れない知識は、見ていた版にし、そうしたかも返す
+    /// 対象と置き換える知識の、今の版。`shown` なら、今の版を送れない知識は、見ていた版にし、そうしたかも返す。相手を送れない矛盾と、
+    /// 指す先を送れない根拠は、ないものとする
     pub(crate) fn around(&self, own: &Proposal, shown: bool) -> Result<(Around, bool), StoreError> {
         let mut masked = false;
         let mut held = |own: &Obj| {
@@ -670,7 +683,12 @@ impl View<'_> {
             if shown && !matches!(self.pass(obj, |_| Ok(()))?, Found::Shown(())) {
                 (obj, masked) = (*own, true);
             }
-            knowledge::held(self.tx, obj)
+            let mut held = knowledge::held(self.tx, obj)?;
+            if shown {
+                let of = held.own.value.clone();
+                held.hide(|own| self.sends(own, (obj, &of)))?;
+            }
+            Ok::<_, StoreError>(held)
         };
         let target = own.target.as_ref().map(&mut held).transpose()?;
         let replaces = own.replaces.iter().map(held).collect::<Result<_, _>>()?;
@@ -682,15 +700,15 @@ impl View<'_> {
         Ok((around, masked))
     }
 
-    /// 外す同義語の対象の語を使う、影響が「大」の知識があれば、そのうち送れるもの。`shown` なら、送れるものだけで見る
-    fn losing(&self, own: &Proposal, shown: bool) -> Result<Option<Vec<Obj>>, StoreError> {
+    /// 外す同義語の対象の語を使う、影響が「大」の知識と、送れるか。`shown` なら、送れるものだけを入れる
+    fn losing(&self, own: &Proposal, shown: bool) -> Result<Vec<(Obj, bool)>, StoreError> {
         let topics = own.cuts().filter_map(|own| match own.0 {
             Axis::Topic(own) => Some(crate::even(own)),
             Axis::Work(_) => None,
         });
         let topics: BTreeSet<String> = topics.collect();
         if topics.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let whole = View::new(self.tx, &Reader::Human);
         let view = if shown { self } else { &whole };
@@ -698,14 +716,11 @@ impl View<'_> {
             let mut all = own.topics.iter();
             own.impact == Impact::High && all.any(|own| topics.contains(&own.even))
         });
-        let known: Vec<Obj> = known.map(|own| own.obj).collect();
-        let mut sent = Vec::new();
-        for own in &known {
-            if let Found::Shown(()) = self.pass(*own, |_| Ok(()))? {
-                sent.push(*own);
-            }
-        }
-        Ok((!known.is_empty()).then_some(sent))
+        let sent = known.map(|own| {
+            let found = self.pass(own.obj, |_| Ok(()))?;
+            Ok((own.obj, matches!(found, Found::Shown(()))))
+        });
+        sent.collect()
     }
 
     /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試す
@@ -724,7 +739,7 @@ impl View<'_> {
     fn whole(&self, obj: Obj, value: Scope, tries: bool) -> Result<Plan, StoreError> {
         let saved = version(self.tx, obj)?;
         let (mut own, head) = (saved.own, load(self, obj, value)?);
-        let decisions = self.decisions(obj.id())?;
+        let decisions = self.decisions((obj, &head.value))?;
         let (around, masked) = self.around(&own, true)?;
         let now = needed(&own, &around);
         // 採用した後は、知識が案と同じ中身になっているので、採用したときの判断を返す
@@ -899,7 +914,55 @@ impl View<'_> {
         })
     }
 
-    fn decisions(&self, own: Ulid) -> Result<Vec<Decided>, StoreError> {
+    /// 今ある前提、一般化、置き換えのうち、両方の知識を送れるもの
+    fn edges(&self) -> Result<Vec<Edge>, StoreError> {
+        let mut known = BTreeMap::new();
+        let mut sent = |own: Ulid| -> Result<bool, StoreError> {
+            if let Some(own) = known.get(&own) {
+                return Ok(*own);
+            }
+            let newest = knowledge::newest(self.tx, own)?.ok_or_else(broken)?;
+            let found = self.pass(knowledge::object(own, newest)?, |_| Ok(()))?;
+            let found = matches!(found, Found::Shown(()));
+            known.insert(own, found);
+            Ok(found)
+        };
+        let mut all = Vec::new();
+        for own in knowledge::edges(self.tx)? {
+            if sent(own.1)? && sent(own.2)? {
+                all.push(own);
+            }
+        }
+        Ok(all)
+    }
+
+    /// 採用で要った判断のうち、送れる訳だけで決めたもの。人が決める訳を一つも送れなければ、ふつうの「別の人」とする
+    fn judged(
+        &self,
+        decision: Ulid,
+        (needed, why): (Needed, Option<Why>),
+        of: (Obj, &Scope),
+    ) -> Result<(Needed, Option<Why>), StoreError> {
+        let sql = "SELECT why, cause FROM decision_causes WHERE decision = ?1 ORDER BY n";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let mut rows = found.query([decision.to_string()])?;
+        let mut hidden = false;
+        while let Some(row) = rows.next()? {
+            if self.sends(&cause::read(&row.get::<_, String>(1)?)?, of)? {
+                let why = Why::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+                return Ok((Needed::Person, Some(why)));
+            }
+            hidden = true;
+        }
+        Ok(match hidden {
+            true => (Needed::Other, None),
+            false => (needed, why),
+        })
+    }
+
+    /// `head` は、開いている変更案の版と、その値
+    fn decisions(&self, head: (Obj, &Scope)) -> Result<Vec<Decided>, StoreError> {
+        let own = head.0.id();
         let sql = "SELECT id, result, by_author, reason, op_id, by_kind, by_id, channel, source,
                           at, needed, why, version, decided_kind, decided_id
                    FROM decisions JOIN operations USING (op_id) WHERE proposal = ?1
@@ -922,6 +985,11 @@ impl View<'_> {
             let both = |((body, ai), of): ((String, Ai), &Ai)| (body, ai.combine(of));
             // 理由には、判断した版の値を合わせる
             let within = |own: Apart| own.map(|own| own.zip(of.as_ref()).map(both));
+            let adopted = needed.filter(|_| of.is_some());
+            let adopted = adopted.map(|own| {
+                let why = why.and_then(|own| Why::from_name(&own));
+                self.judged(id(row, 0)?, (own, why), head)
+            });
             let review = self.reviewed(id(row, 0)?)?.map(|own| Reviewed {
                 reason: within(own.reason),
                 ..own
@@ -938,9 +1006,7 @@ impl View<'_> {
                 channel: row.get(7)?,
                 source: source.map(|own| self.reference(&own)).transpose()?,
                 at: Time(unsigned(row, 9)?),
-                adopted: needed
-                    .filter(|_| of.is_some())
-                    .map(|own| (own, why.and_then(|own| Why::from_name(&own)))),
+                adopted: adopted.transpose()?,
             });
         }
         Ok(all)
@@ -1089,7 +1155,7 @@ impl View<'_> {
             });
         }
         if !own.relations.is_empty() || own.replaced_by.is_some() {
-            seen.edges = knowledge::edges(self.tx)?;
+            seen.edges = self.edges()?;
         }
         for to in own.quoted() {
             if let Entry::Vacant(own) = seen.originals.entry(to.to_string()) {

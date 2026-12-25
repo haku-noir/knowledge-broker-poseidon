@@ -943,10 +943,11 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             around: Around {
                 target: Some(held(9)),
                 replaces: vec![],
-                narrowed: None,
+                narrowed: vec![],
             },
             kept: vec![],
             used: vec![],
+            loops_unseen: false,
             saved: Version {
                 obj: Obj::new(Kind::Proposal, id(40), Some(2)).unwrap(),
                 own: Proposal {
@@ -1012,7 +1013,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (61, ai(), |_| {}, Ok(())),
         (60, ai(), hidden, Err(RefWithheld)),
         (60, ai(), untie, Err(OwnProposal)),
-        (61, ai(), untie, Err(ConflictNeedsPerson)),
+        (61, ai(), untie, Err(PersonDecides)),
         (70, Reader::Human, untie, Ok(())),
         (0, ai(), untie, Ok(())),
         (0, ai(), hidden, Err(RefWithheld)),
@@ -1162,7 +1163,7 @@ fn kbp_31_only_the_word_of_a_person_is_recorded() {
 fn held(number: u128) -> Held {
     let mut own = seen().target.unwrap();
     own.own.impact = Impact::Normal;
-    let (obj, opposed, slip) = (known(number, 2), false, false);
+    let (obj, opposed, slip) = (known(number, 2), vec![], false);
     Held {
         obj,
         own,
@@ -1271,14 +1272,14 @@ fn kbp_7_who_decides_follows_the_design() {
         (Link, untie, CONFLICT),
         (Revise, untie, CONFLICT),
         (Retire, |_, held| conflict(held), CONFLICT),
-        (Retire, |_, held| held.opposed = true, CONFLICT),
-        (Retire, |_, held| { high(held); held.opposed = true }, IMPACT),
-        (New, |_, held| held.opposed = true, CONFLICT),
-        (New, |own, held| { held.opposed = true; add(own, NEW) }, OTHER),
+        (Retire, |_, held| held.opposed = vec![known(8, 1)], CONFLICT),
+        (Retire, |_, held| { high(held); held.opposed = vec![known(8, 1)] }, IMPACT),
+        (New, |_, held| held.opposed = vec![known(8, 1)], CONFLICT),
+        (New, |own, held| { held.opposed = vec![known(8, 1)]; add(own, NEW) }, OTHER),
         (Link, |own, held| { untie(own, held); add(own, NEW) }, OTHER),
         (Link, |own, held| { untie(own, held); add(own, NEW); own.evidence[0].depth = Depth::Secondary }, CONFLICT),
         // 写した根拠と、箇所だけを変えた根拠は、新しくない。新しい版なら、新しい
-        (New, |own, held| { held.opposed = true; add(own, REPORT) }, CONFLICT),
+        (New, |own, held| { held.opposed = vec![known(8, 1)]; add(own, REPORT) }, CONFLICT),
         (Link, |own, held| { untie(own, held); add(own, &format!("{REPORT}#sec=別")) }, CONFLICT),
         (Link, |own, held| { untie(own, held); held.own.now.evidence[0].1 = to(DOC); add(own, &DOC.replace("@1", "@2")) }, OTHER),
         (Link, |own, held| { untie(own, held); held.own.now.evidence[0].1 = to(DOC); add(own, &format!("{DOC}#line=3")) }, CONFLICT),
@@ -1323,7 +1324,7 @@ fn kbp_7_who_decides_agrees_with_a_plain_reading() {
         let action = Action::ALL[roll(4)];
         let (mut own, mut held) = (plain(action), held(9));
         let (is_high, tied, opposed) = (roll(3) == 0, roll(3) == 0, roll(4) == 0);
-        (held.slip, held.opposed) = (roll(6) == 0, opposed);
+        (held.slip, held.opposed) = (roll(6) == 0, some(opposed, known(8, 1)));
         if is_high {
             keep_high(&mut own, &mut held);
         }

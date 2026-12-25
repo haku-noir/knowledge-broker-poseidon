@@ -55,7 +55,7 @@ pub fn any(store: &Store, roll: &mut dyn FnMut(u32) -> u32) {
 
 /// 反例と矛盾の印は、足されたことのある根拠と関係から決めたものと、過不足なく同じ。消していないものは、重ならない
 pub fn check(store: &Store, why: &str) {
-    let expected = "SELECT knowledge || ' counter ' || ref FROM evidence WHERE role = 'counter'
+    let expected = "SELECT knowledge || ' counter ' || cause FROM evidence WHERE role = 'counter'
                     UNION SELECT knowledge || ' conflict kbp:knowledge/' || other FROM relations
                       WHERE kind = 'conflict'
                     UNION SELECT other || ' conflict kbp:knowledge/' || knowledge FROM relations

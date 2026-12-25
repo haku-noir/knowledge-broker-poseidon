@@ -7,11 +7,11 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::scope::Pointed;
 use kbp_rules::visibility::{Reader, Scope};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 
 use crate::change::broken;
 use crate::scopes::{self, Values};
-use crate::{Reply, StoreError, entry, knowledge, mark, material, proposal, revs};
+use crate::{Reply, StoreError, View, knowledge, mark, material, proposal, revs};
 
 /// 今の版。版のない種類なら、そのもの。なければ `None`
 pub(crate) fn current(conn: &Connection, kind: Kind, id: Ulid) -> Result<Option<Obj>, StoreError> {
@@ -25,11 +25,15 @@ pub(crate) fn current(conn: &Connection, kind: Kind, id: Ulid) -> Result<Option<
 }
 
 /// 返事に出す状態。操作の行がまだないこともあるので、状態だけを読む
-fn state(conn: &Connection, own: Obj) -> Result<Option<State>, StoreError> {
+fn state(view: &View, own: Obj) -> Result<Option<State>, StoreError> {
+    let conn = view.tx;
     match own.kind() {
         Kind::Knowledge => mark::beside(conn, own.id()).map(|own| own.state),
         Kind::Proposal => proposal::state(conn, own.id()),
-        Kind::Entry => entry::state(conn, own.id()),
+        Kind::Entry => {
+            let value = scopes::value(conn, own)?.ok_or_else(broken)?;
+            Ok(Some(view.handling((own, &value))?.state))
+        }
         Kind::Source => Ok(Some(State::Available)),
         _ => Ok(None),
     }
@@ -37,11 +41,12 @@ fn state(conn: &Connection, own: Obj) -> Result<Option<State>, StoreError> {
 
 /// 指した対象の、今の値。版を省けば、すべての版。ないか、失われていれば `None`
 pub(crate) fn pointed(
-    conn: &Connection,
+    view: &View,
     kind: Kind,
     id: Ulid,
     version: Option<u64>,
 ) -> Result<Option<Pointed>, StoreError> {
+    let conn = view.tx;
     let head = match version {
         Some(_) => Obj::new(kind, id, version),
         None => current(conn, kind, id)?,
@@ -62,7 +67,7 @@ pub(crate) fn pointed(
     if all.is_empty() {
         return Ok(None);
     }
-    let state = state(conn, head)?.ok_or_else(broken)?;
+    let state = state(view, head)?.ok_or_else(broken)?;
     Ok(Some(Pointed { head, state, all }))
 }
 
@@ -77,7 +82,7 @@ pub(crate) fn pointed(
 ///
 /// 送れるかは、変わる前の値で決め、送れないものは件数にする。文章だけが変わった持ち主は、変わった文章のどれかも送れるときだけ並べる。返事と一緒に残すので、送り直しでも同じになる
 pub(crate) fn complete(
-    conn: &Connection,
+    conn: &Transaction,
     reader: &Reader,
     values: &Values,
     (marked, muted): (&[Ulid], &[(Ulid, Obj)]),
@@ -113,7 +118,7 @@ pub(crate) fn complete(
     for text in texts {
         let known = values.before(text);
         let known = known.is_some_and(|was| was.ai.readable_by(reader));
-        for (kind, id) in revs::holders(conn, text.id())? {
+        for (kind, id, _) in revs::holders(conn, text.id())? {
             let own = current(conn, kind, id)?.ok_or_else(broken)?;
             if !whole(&heads, own) && !whole(&more, own) {
                 *holders.entry(own).or_default() |= known;
@@ -146,7 +151,7 @@ pub(crate) fn complete(
         }
         reply.items.push(Item {
             obj: *obj,
-            state: state(conn, *obj)?,
+            state: state(&View::new(conn, reader), *obj)?,
             rev: revs::rev(conn, *obj)?,
             made: false,
             ai: Some(now.ai),

@@ -5,6 +5,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::actors::{ActorKind, Actors, By, Caller};
+use crate::cause::Cause;
 use crate::change::{Change, Field, Item, Outcome, Request, State, Stricter};
 use crate::entry::Handled;
 use crate::ids::Ulid;
@@ -48,8 +49,8 @@ names! {
 pub struct Held {
     pub obj: Obj,
     pub own: Target,
-    /// 相手の側から、矛盾の関係で結ばれているか
-    pub opposed: bool,
+    /// 相手の側から、矛盾の関係で結んだ知識の、今の版
+    pub opposed: Vec<Obj>,
     /// この版が、誤字の直しでできたか
     pub slip: bool,
 }
@@ -60,8 +61,8 @@ pub struct Around {
     /// `new` のほかにある
     pub target: Option<Held>,
     pub replaces: Vec<Held>,
-    /// `words` で外す同義語の対象の語を使う、影響が「大」の知識があれば、そのうち、読む相手に送れるもの
-    pub narrowed: Option<Vec<Obj>>,
+    /// `words` で外す同義語の対象の語を使う、影響が「大」の知識と、読む相手に送れるか
+    pub narrowed: Vec<(Obj, bool)>,
 }
 
 /// 要る判断と、人が決める訳、その元になった知識
@@ -70,6 +71,8 @@ pub struct Judgment {
     pub needed: Needed,
     pub why: Option<Why>,
     pub of: Vec<Obj>,
+    /// 影響と矛盾のために人が決めるなら、当てはまる訳のすべてと、それぞれのきっかけ
+    pub causes: Vec<(Why, Cause)>,
 }
 
 /// 採否を決めるときに読むもの。`seen` には、送れないものがあることも入る
@@ -82,8 +85,10 @@ pub struct Adoption {
     pub around: Around,
     /// 置き換える知識の、取り消していない根拠。読む相手に送れないものも入る
     pub kept: Vec<Kept>,
-    /// 挙げた投入のうち、もう使用済みのもの
+    /// 挙げた投入のうち、操作する人から見て、もう使用済みのもの
     pub used: Vec<Ulid>,
+    /// 読む相手に送れない関係も合わせると、循環するか
+    pub loops_unseen: bool,
 }
 
 /// `decisions` の行。`reason` は、文章のID
@@ -107,6 +112,8 @@ pub struct Decision {
 pub struct Adopted {
     pub needed: Needed,
     pub why: Option<Why>,
+    /// [`Judgment::causes`]
+    pub causes: Vec<(Why, Cause)>,
     /// `words` のほかにある
     pub knowledge: Option<Ulid>,
     /// 作った版
@@ -116,9 +123,33 @@ pub struct Adopted {
 }
 
 impl Held {
-    fn conflicts(&self) -> bool {
-        let mut own = self.own.now.relations.iter();
-        self.opposed || own.any(|own| own.1 == Relation::Conflict)
+    /// 矛盾の関係で結ばれた相手
+    fn conflicts(&self) -> impl Iterator<Item = Obj> {
+        let own = self.own.now.relations.iter();
+        let own = own.filter(|own| own.1 == Relation::Conflict);
+        self.opposed.iter().copied().chain(own.map(|own| own.2))
+    }
+
+    /// 相手を送れない矛盾と、指す先を送れない根拠を、ないものとする
+    pub fn hide<E>(&mut self, mut sent: impl FnMut(&Cause) -> Result<bool, E>) -> Result<(), E> {
+        let mut kept = Vec::new();
+        for own in core::mem::take(&mut self.own.now.evidence) {
+            kept.extend(sent(&pointing(&own.1))?.then_some(own));
+        }
+        self.own.now.evidence = kept;
+        let mut kept = Vec::new();
+        for own in core::mem::take(&mut self.opposed) {
+            kept.extend(sent(&Cause::one(own))?.then_some(own));
+        }
+        self.opposed = kept;
+        let mut kept = Vec::new();
+        for own in core::mem::take(&mut self.own.now.relations) {
+            if own.1 != Relation::Conflict || sent(&Cause::one(own.2))? {
+                kept.push(own);
+            }
+        }
+        self.own.now.relations = kept;
+        Ok(())
     }
 
     /// 影響が「大」の知識を、`own` への改訂で弱めるか
@@ -195,6 +226,14 @@ fn is_digit(own: &char) -> bool {
     own.is_numeric() || "〇零一二三四五六七八九十百千万億兆壱弐参拾".contains(*own)
 }
 
+/// 根拠の指す先。Gitの文書は、比べる相手と同じ値になるので、いつも送れるとみなす
+fn pointing(to: &Ref) -> Cause {
+    match to.basis() {
+        Ok(Some(Basis::Objects { first, last })) => Cause::turns(first, last),
+        _ => Cause::always(),
+    }
+}
+
 /// 要る判断。どれも、採用するときと見せるときの、今の状態で決める
 pub fn needed(own: &Proposal, around: &Around) -> Judgment {
     use Action::{Link, New, Retire, Revise};
@@ -207,23 +246,35 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
                 false => Why::Loosen,
             }),
             of: target.map(|own| own.obj).collect(),
+            causes: Vec::new(),
         };
     }
-    if let Some(of) = &around.narrowed {
+    if !around.narrowed.is_empty() {
+        let all = around.narrowed.iter();
         return Judgment {
             needed: Needed::Person,
             why: Some(Why::HighImpact),
-            of: of.clone(),
+            of: all.clone().filter(|own| own.1).map(|own| own.0).collect(),
+            causes: all
+                .map(|own| (Why::HighImpact, Cause::one(own.0)))
+                .collect(),
         };
     }
     let all = || target.clone().chain(&around.replaces);
-    let known = |to: &Ref| {
-        let mut all = all().flat_map(|own| &own.own.now.evidence);
-        all.any(|own| own.1.same_source(to))
+    let known = |to: &Ref| -> BTreeSet<Cause> {
+        let all = all().flat_map(|own| &own.own.now.evidence);
+        let all = all.filter(|own| own.1.same_source(to));
+        all.map(|own| pointing(&own.1)).collect()
     };
-    // 写した根拠や、箇所だけを変えた根拠は、新しい根拠ではない
-    let mut proofs = own.evidence.iter();
-    let proven = proofs.any(|own| own.depth == Depth::Checked && !known(&own.to));
+    // 写した根拠や、箇所だけを変えた根拠は、新しい根拠ではない。新しくないことは、前からの根拠を送れる相手にだけ分かる
+    let proofs = own.evidence.iter();
+    let proofs = proofs.filter(|own| own.depth == Depth::Checked);
+    let stale = proofs.map(|own| known(&own.to));
+    let stale = stale.fold(BTreeSet::from([Cause::always()]), |sum, own| {
+        let both = |a: &Cause| own.iter().map(|b| a.and(b)).collect::<Vec<_>>();
+        sum.iter().flat_map(both).collect()
+    });
+    let proven = stale.is_empty();
 
     let weakened = all().filter(|held| {
         let weakened = match own.action {
@@ -237,20 +288,42 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
         };
         weakened && held.own.own.impact == Impact::High
     });
-    let settled = all().filter(|held| match own.action {
-        New | Retire => held.conflicts(),
-        Revise | Link | Action::Scope | Action::Words => {
-            let mut all = held.own.now.relations.iter();
-            all.any(|tie| tie.1 == Relation::Conflict && own.remove.contains(&tie.0))
-        }
+    let settled = all().map(|held| -> (Obj, Vec<Obj>) {
+        let others = match own.action {
+            New | Retire => held.conflicts().collect(),
+            Revise | Link | Action::Scope | Action::Words => {
+                let all = held.own.now.relations.iter();
+                let all =
+                    all.filter(|tie| tie.1 == Relation::Conflict && own.remove.contains(&tie.0));
+                all.map(|tie| tie.2).collect()
+            }
+        };
+        (held.obj, others)
     });
-    let settled = settled.filter(|_| !proven);
+    let settled = settled.filter(|own| !proven && !own.1.is_empty());
     let weakened: Vec<Obj> = weakened.map(|own| own.obj).collect();
-    let settled: Vec<Obj> = settled.map(|own| own.obj).collect();
+    let settled: Vec<(Obj, Vec<Obj>)> = settled.collect();
+    // 弱める知識は、変更案が挙げたもの。矛盾の相手は、送れないことがある
+    let ours = weakened
+        .iter()
+        .take(1)
+        .map(|_| (Why::HighImpact, Cause::always()));
+    let theirs = settled.iter().flat_map(|own| &own.1);
+    let theirs = theirs.flat_map(|own| {
+        let all = stale.iter().map(|old| old.and(&Cause::one(*own)));
+        all.map(|own| (Why::Conflict, own))
+    });
+    let causes: Vec<_> = ours.chain(theirs).collect();
+    let settled = settled.iter().map(|own| own.0).collect();
     for (why, of) in [(Why::HighImpact, weakened), (Why::Conflict, settled)] {
         if !of.is_empty() {
             let (needed, why) = (Needed::Person, Some(why));
-            return Judgment { needed, why, of };
+            return Judgment {
+                needed,
+                why,
+                of,
+                causes,
+            };
         }
     }
     let changed = own.cancel.len() + own.relations.len() + own.remove.len() + own.forget.len() > 0;
@@ -263,6 +336,7 @@ pub fn needed(own: &Proposal, around: &Around) -> Judgment {
         },
         why: None,
         of: Vec::new(),
+        causes: Vec::new(),
     }
 }
 
@@ -500,7 +574,11 @@ pub fn accept<E: From<Reject>>(
     if alone && judgment.needed != Needed::Author {
         let (reason, refs) = match judgment.why {
             _ if by_author => (Some(Reason::OwnProposal), [of].into()),
-            Some(Why::Conflict) => (Some(Reason::ConflictNeedsPerson), judgment.of),
+            // 送れるもののためでも、同じ文にする。違えば、送れないもののためだと分かる
+            Some(Why::Conflict) => (Some(Reason::PersonDecides), judgment.of),
+            Some(Why::HighImpact) if own.action == Action::Words => {
+                (Some(Reason::PersonDecides), judgment.of)
+            }
             Some(Why::HighImpact) => (Some(Reason::ImpactNeedsPerson), judgment.of),
             Some(Why::Loosen | Why::HiddenHighImpact) => {
                 (Some(Reason::ScopeNeedsPerson), judgment.of)
@@ -513,6 +591,11 @@ pub fn accept<E: From<Reject>>(
     }
     if let Some(own) = failed {
         return Err(read.refuse(own).into());
+    }
+    if read.loops_unseen {
+        let around = read.around.target.iter().chain(&read.around.replaces);
+        let refs = around.map(|own| own.obj).collect();
+        return Err(refused(Reason::PersonDecides, refs).into());
     }
     if let Some(place) = read.seen.unread.first().copied() {
         let own = Reject::from(Reason::DocumentUnread);
@@ -573,6 +656,7 @@ pub fn accept<E: From<Reject>>(
         adopted: Some(Adopted {
             needed: judgment.needed,
             why: judgment.why,
+            causes: judgment.causes,
             knowledge: target.map(|own| own.id()),
             made: made.and_then(|own| own.part()),
             before,

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use kbp_rules::cause::Cause;
 use kbp_rules::change::{Change, State};
 use kbp_rules::decision::Needed;
 use kbp_rules::ids::Ulid;
@@ -117,13 +118,13 @@ fn adopted(changes: &[Change]) -> Option<(Obj, bool)> {
 /// 作成者が一人で採用できる変更で足した例のうち、外れているもの。書き手に送れる知識と語だけで見る。例は何度でも足せるので、送れない
 /// ものを使うと、印の付き方から言い当てられる（KBP-11）。書き手が採用したのでなければ、書き手に何を送れるかは分からないので、
 /// 変更案の版 `of` を送れるどの相手にも送れるものだけで見る
-fn missed(
+fn missed<'a>(
     conn: &Connection,
     mut all: Dictionary,
     of: Obj,
     writer: Option<&Reader>,
-    kept: &[Kept],
-) -> Result<BTreeSet<Ulid>, StoreError> {
+    kept: &'a [Kept],
+) -> Result<Vec<&'a Kept>, StoreError> {
     let written = scopes::value(conn, of)?.ok_or_else(broken)?.ai;
     let sent = |ai: &Ai| match writer {
         Some(own) => ai.readable_by(own),
@@ -134,9 +135,9 @@ fn missed(
     all.taught.retain(|own| sent(&own.ai));
     let live: BTreeSet<Ulid> = all.known.iter().map(|own| own.obj.id()).collect();
     let index = Index::new(&all);
-    let fresh = kept.iter().map(|own| &own.case).filter(|own| own.fresh);
-    let missed = fresh.filter(|own| live.contains(&own.knowledge) && !index.holds(own));
-    Ok(missed.map(|own| own.knowledge).collect())
+    let fresh = kept.iter().filter(|own| own.case.fresh);
+    let missed = fresh.filter(|own| live.contains(&own.case.knowledge) && !index.holds(&own.case));
+    Ok(missed.collect())
 }
 
 /// 例を試すことになる操作なら、当てる前の辞書
@@ -208,21 +209,27 @@ pub(crate) fn examine(
         Change::Decide(own) => Some((own.by_author, own.adopted.as_ref()?.needed)),
         _ => None,
     });
-    let marked = match decided {
+    let marked: Vec<&Kept> = match decided {
         Some((by_author, Needed::Author)) => {
             missed(work.tx, after, of, by_author.then_some(reader), &all)?
         }
         _ => {
-            let marked = faults.iter().map(|(at, fell)| (&all[*at].case, fell));
-            let marked = marked.filter(|(case, fell)| case.fresh || **fell);
-            marked.map(|own| own.0.knowledge).collect()
+            let marked = faults.iter().map(|(at, fell)| (&all[*at], fell));
+            let marked = marked.filter(|(own, fell)| own.case.fresh || **fell);
+            marked.map(|own| own.0).collect()
         }
     };
-    for knowledge in marked {
+    let mut causes: BTreeMap<Ulid, BTreeSet<Cause>> = BTreeMap::new();
+    for own in marked {
+        let text = own.of.map_or(Cause::always(), Cause::one);
+        let both = Cause::one(of).and(&text);
+        causes.entry(own.case.knowledge).or_default().insert(both);
+    }
+    for (knowledge, causes) in causes {
         work.put(&Change::Mark {
             knowledge,
             kind: Mark::Example,
-            cause: Some(of),
+            causes: causes.into_iter().collect(),
             reason: None,
         })?;
     }
