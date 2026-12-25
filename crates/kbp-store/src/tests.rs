@@ -28,6 +28,7 @@ mod collection;
 mod entry;
 mod examples;
 mod export;
+mod index;
 mod knowledge;
 mod mark;
 mod material;
@@ -194,6 +195,7 @@ fn child_process() {
                 review::cancel(&patient(root), own, change::id(change::OP))
             );
         }
+        "index" => index::child(&patient(root)),
         "link" => change::child(&patient(root), "link"),
         "collection" => drop(collection::register(
             &patient(root),

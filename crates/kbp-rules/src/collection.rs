@@ -2,12 +2,14 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::actors::Caller;
 use crate::change::{Change, Field, NewText, Outcome, Request};
 use crate::ids::Ulid;
+use crate::markdown::RULES_VERSION;
 use crate::names::names;
 use crate::objects::Obj;
 use crate::reason::{Place, Reason, Reject};
@@ -22,6 +24,18 @@ names! {
         Design = "design",
         Report = "report",
         Document = "document",
+    }
+    /// 文書を索引に入れない訳
+    Skipped {
+        Link = "link",
+        Submodule = "submodule",
+        /// 名前がUTF-8でない
+        BadName = "bad_name",
+        TooLarge = "too_large",
+        /// 中身がUTF-8でない
+        NotText = "not_text",
+        /// 一部だけの複製などで、手元にない
+        Missing = "missing",
     }
 }
 
@@ -220,6 +234,15 @@ impl Settings {
     pub fn indexed(&self, path: &str) -> Option<Class> {
         let own = self.rule(path).filter(|_| is_markdown(path));
         own.map(|own| own.class)
+    }
+
+    /// 同じ文書から同じ索引ができるかを、比べるための文字。公開範囲は、索引に入れないので、含めない
+    pub fn indexing(&self) -> String {
+        let mut out = format!("{RULES_VERSION}\n");
+        for own in &self.rules {
+            out += &format!("{} {}\n", own.class.name(), own.pattern);
+        }
+        out
     }
 
     /// `before` から変えて、新しく不可になった分。型の並びが変われば、どのファイルの値が変わったかは
@@ -533,4 +556,31 @@ pub fn restored(
         });
     }
     out
+}
+
+/// 索引に入れるファイル。パスごとの、中身の照合値と分類
+pub type Files = BTreeMap<String, (String, Class)>;
+
+/// 読み直しの前と今の違い。名前を変えたものは、外して足したとみなす
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Difference {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl Difference {
+    pub fn between(before: &Files, now: &Files) -> Self {
+        let mut own = Self::default();
+        for (path, file) in now {
+            match before.get(path) {
+                None => own.added.push(path.clone()),
+                Some(was) if was != file => own.changed.push(path.clone()),
+                Some(_) => {}
+            }
+        }
+        let gone = before.keys().filter(|path| !now.contains_key(*path));
+        own.removed = gone.cloned().collect();
+        own
+    }
 }

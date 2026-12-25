@@ -219,7 +219,7 @@ impl From<StoreError> for Refusal {
             StoreError::NewerSchema { .. } => {
                 Self::new("unsupported", message + "。KBPを更新してください")
             }
-            StoreError::Unavailable(_) | StoreError::Damaged(_) => {
+            StoreError::Unavailable(_) | StoreError::Damaged(_) | StoreError::Index(_) => {
                 Self::new("unavailable", message)
             }
             StoreError::Internal(_) => Self::new("internal", message),

@@ -15,6 +15,8 @@ pub enum StoreError {
     Unavailable(String),
     /// DBの中身が、壊れているか、KBPのこの領域のものではない（`unavailable`）。控えから戻せる
     Damaged(String),
+    /// 索引を開けない、読み書きできない（`unavailable`）。原本は使える
+    Index(String),
     /// 起こらないはずの失敗（`internal`）
     Internal(String),
 }
@@ -30,6 +32,7 @@ impl fmt::Display for StoreError {
                 "DBの形は第{found}版で、このKBPは第{known}版までしか扱えない"
             ),
             Self::Unavailable(why) | Self::Damaged(why) => write!(f, "DBを開けない（{why}）"),
+            Self::Index(why) => write!(f, "索引を開けない（{why}）"),
             Self::Internal(why) => write!(f, "保存の中で失敗した（{why}）"),
         }
     }

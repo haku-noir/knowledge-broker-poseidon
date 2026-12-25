@@ -8,6 +8,9 @@ use core::ops::Range;
 
 use crate::quote::enclosed;
 
+/// 節の規則と、文字をそろえる決まりの版。分け方、題、要点、そろえ方のどれかが変わる直しで、1つ上げる。
+/// 上げると、索引を読み直す
+pub const RULES_VERSION: u32 = 1;
 /// 要点の長さの上限。文字の数
 const SUMMARY: usize = 240;
 /// 字下げに使う文字

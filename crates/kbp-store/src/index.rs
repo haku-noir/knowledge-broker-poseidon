@@ -1,0 +1,426 @@
+//! 文書の索引（`docs/detail.md` の3章「索引」、7章「読み直し」）。原本とは別のDBで、消しても作り直せる。
+//!
+//! 書くのは、索引の鍵を取った一つのプロセスだけ。読むときは、鍵を取らない。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use kbp_rules::collection::{Class, Files, Settings, Skipped};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::markdown::Document;
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+use crate::change::millis;
+use crate::lock::Lock;
+use crate::store::{
+    Store, configure, connect, read_header, remove_database, set_journal_mode, settled,
+};
+use crate::{StoreError, even};
+
+const DB: &str = "index.sqlite3";
+/// 索引のファイルの先頭に書く印（`KBPi`）
+const APPLICATION_ID: i32 = 0x4b42_5069;
+/// 索引の表の形の版。変わったら、消して作り直す
+const INDEX_VERSION: i32 = 1;
+
+/// `evened` は、探すために、文字をそろえた本文。`sections` の行に入れると、端から読む量が増えて遅くなる
+const TABLES: &str = "
+CREATE TABLE index_state(
+    collection TEXT PRIMARY KEY,
+    commit_id TEXT, commit_at INTEGER, read_at INTEGER, indexing TEXT,
+    checked_at INTEGER NOT NULL, unread TEXT
+) STRICT, WITHOUT ROWID;
+CREATE TABLE documents(
+    id INTEGER PRIMARY KEY,
+    collection TEXT NOT NULL, path TEXT NOT NULL, blob TEXT NOT NULL, class TEXT NOT NULL,
+    title TEXT NOT NULL, summary TEXT NOT NULL, size INTEGER NOT NULL,
+    UNIQUE (collection, path)
+) STRICT;
+CREATE TABLE sections(
+    id INTEGER PRIMARY KEY,
+    document INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE, n INTEGER NOT NULL,
+    depth INTEGER, heading TEXT, first INTEGER NOT NULL, last INTEGER NOT NULL, body TEXT NOT NULL,
+    UNIQUE (document, n)
+) STRICT;
+CREATE TABLE evened(
+    section INTEGER PRIMARY KEY REFERENCES sections ON DELETE CASCADE, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE skipped(collection TEXT NOT NULL, path TEXT NOT NULL, why TEXT NOT NULL) STRICT;
+";
+
+/// 取り込み元一つの、索引の状態
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Indexed {
+    /// 最後に読めたコミットと、その日時。まだ読めていなければ `None`
+    pub commit: Option<(String, Time)>,
+    pub read_at: Option<Time>,
+    /// 読めなかったときも含めて、最後に確かめた日時
+    pub checked_at: Time,
+    /// 読んだときの [`indexing`]
+    pub indexing: Option<String>,
+    /// 今読めない訳
+    pub unread: Option<String>,
+    /// 入れなかったファイルの、人に示す名前と訳
+    pub skipped: Vec<(String, Skipped)>,
+}
+
+/// 索引に入れる文書
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    /// 中身の照合値
+    pub blob: String,
+    pub class: Class,
+    pub text: String,
+}
+
+/// 取り込み元一つを読み直した結果
+pub struct Renewed<'a> {
+    pub commit: (&'a str, Time),
+    pub at: Time,
+    pub indexing: &'a str,
+    /// 外す文書のパス
+    pub removed: &'a [String],
+    /// 入れるか、入れ替える文書
+    pub files: &'a [File],
+    pub skipped: &'a [(String, Skipped)],
+}
+
+/// 登録と規則から決まる照合値。同じなら、同じコミットから同じ索引ができる
+pub fn indexing(own: &Settings) -> String {
+    let hash = Sha256::digest(own.indexing());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 書くために開いた索引。捨てると、鍵を放す
+pub struct Index {
+    conn: Connection,
+    path: PathBuf,
+    until: Instant,
+    /// 壊れているか、前の形だったので、消して作り直したか
+    pub remade: bool,
+    _lock: Lock,
+}
+
+impl Store {
+    /// 鍵を取って、索引を開く。なければ作り、壊れているか、前の形なら、消して作り直す。ほかの `kbp` が
+    /// 読み直していれば、待たずに `None`
+    pub fn index(&self) -> Result<Option<Index>, StoreError> {
+        let lock = match Lock::acquire(&self.folder.join("index.lock"), Instant::now()) {
+            Err(StoreError::Busy) => return Ok(None),
+            own => own?,
+        };
+        #[cfg(test)]
+        crate::stop::at("index:locked");
+        let path = self.folder.join(DB);
+        let until = self.deadline();
+        let (conn, remade) = match open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, until) {
+            Ok(Some(own)) => (own, false),
+            Ok(None) => (create(&path, until)?, false),
+            Err(StoreError::Damaged(_)) => (create(&path, until)?, true),
+            Err(other) => return Err(other),
+        };
+        Ok(Some(Index {
+            conn,
+            path,
+            until,
+            remade,
+            _lock: lock,
+        }))
+    }
+
+    /// 取り込み元ごとの、索引の状態。鍵を取らず、何も変えない。索引がなければ空
+    pub fn indexed(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
+        let path = self.folder.join(DB);
+        let conn = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline());
+        let read = |own: Option<Connection>| own.map(|own| told(states(&own))).transpose();
+        match conn.and_then(read) {
+            // 原本が壊れたとは示さない
+            Err(StoreError::Damaged(why)) => Err(StoreError::Index(why)),
+            own => Ok(own?.unwrap_or_default()),
+        }
+    }
+}
+
+/// 今ある索引を開く。なければ `None`。壊れているか、前の形なら `Damaged`
+fn open(path: &Path, access: OpenFlags, until: Instant) -> Result<Option<Connection>, StoreError> {
+    let header = read_header(path).map_err(|_| StoreError::Index("先頭を読めない".into()))?;
+    if header.is_empty() {
+        return Ok(None);
+    }
+    let number = |at: usize| {
+        let own = header.get(at..at + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(own))
+    };
+    let ours = header.starts_with(b"SQLite format 3\0") && number(68) == Some(APPLICATION_ID);
+    match number(60).filter(|_| ours) {
+        Some(INDEX_VERSION) => {}
+        Some(newer) if newer > INDEX_VERSION => {
+            let why = "形が、この kbp より新しい。新しい kbp を使う";
+            return Err(StoreError::Index(why.into()));
+        }
+        _ => return Err(StoreError::Damaged("索引の形が違う".into())),
+    }
+    let conn = connect(path, access, until).map_err(indexes)?;
+    if access.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        told(conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true))?;
+    } else {
+        prepare(&conn)?;
+        set_journal_mode(&conn, "wal").map_err(indexes)?;
+    }
+    // 作る途中で止まったものは、開くと空に戻る
+    match told(conn.pragma_query_value(None, "user_version", |row| row.get(0)))? {
+        INDEX_VERSION => Ok(Some(conn)),
+        _ => Err(StoreError::Damaged("索引の形が違う".into())),
+    }
+}
+
+/// 今あるものを消して、空の索引を作る。途中で止まれば、次に作り直す
+fn create(path: &Path, until: Instant) -> Result<Connection, StoreError> {
+    // 読んでいるほかのプロセスが、閉じるのを待つ
+    settled(|| remove_database(path)).map_err(unusable)?;
+    let access = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+    let mut conn = connect(path, access, until).map_err(indexes)?;
+    prepare(&conn)?;
+    let tx = told(conn.transaction())?;
+    told((|| {
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", INDEX_VERSION)?;
+        tx.execute_batch(TABLES)
+    })())?;
+    #[cfg(test)]
+    crate::stop::at("index:made");
+    told(tx.commit())?;
+    set_journal_mode(&conn, "wal").map_err(indexes)?;
+    Ok(conn)
+}
+
+fn prepare(conn: &Connection) -> Result<(), StoreError> {
+    configure(conn).map_err(indexes)?;
+    // 作り直せる写しなので、停電で最後の確定を失ってもよい。WALなら、壊れはしない
+    told(conn.pragma_update(None, "synchronous", 1))
+}
+
+fn unusable(error: io::Error) -> StoreError {
+    StoreError::Index(format!("OS: {}", error.kind()))
+}
+
+/// 原本の失敗と取り違えないようにする。消してよいのは、壊れていると分かるときだけ
+fn indexes(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Unavailable(why) => StoreError::Index(why),
+        other => other,
+    }
+}
+
+fn told<T>(done: rusqlite::Result<T>) -> Result<T, StoreError> {
+    done.map_err(|error| match error.sqlite_error_code() {
+        // 読み書きの失敗は、中身の誤りとは限らない
+        Some(ErrorCode::SystemIoFailure) => StoreError::Index("読み書きできない".into()),
+        _ => indexes(error.into()),
+    })
+}
+
+impl Index {
+    /// 読む間に壊れていると分かった索引を、消して作り直す。鍵は持ったままにする
+    pub fn remake(self) -> Result<Self, StoreError> {
+        let Self {
+            conn,
+            path,
+            until,
+            _lock,
+            ..
+        } = self;
+        // 壊れたものは、閉じられなくても消す
+        drop(conn);
+        Ok(Self {
+            conn: create(&path, until)?,
+            path,
+            until,
+            remade: true,
+            _lock,
+        })
+    }
+
+    /// `all` にない取り込み元の行を消す
+    pub fn keep(&mut self, all: &BTreeSet<Ulid>) -> Result<(), StoreError> {
+        let known = told(states(&self.conn))?;
+        let gone = known.keys().filter(|own| !all.contains(own));
+        let gone: Vec<String> = gone.map(Ulid::to_string).collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            for own in &gone {
+                for table in ["documents", "skipped", "index_state"] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE collection = ?1"), [own])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn states(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
+        told(states(&self.conn))
+    }
+
+    /// 今ある文書
+    pub fn files(&self, collection: Ulid) -> Result<Files, StoreError> {
+        told((|| {
+            let sql = "SELECT path, blob, class FROM documents WHERE collection = ?1";
+            let mut found = self.conn.prepare(sql)?;
+            let all = found.query_map([collection.to_string()], |row| {
+                let class = named(row.get::<_, String>(2)?, Class::from_name)?;
+                Ok((row.get(0)?, (row.get(1)?, class)))
+            })?;
+            all.collect()
+        })())
+    }
+
+    /// 一つの取り込み元の読み直しを、全部当てるか、何も当てない
+    pub fn renew(&mut self, collection: Ulid, own: &Renewed) -> Result<(), StoreError> {
+        let id = collection.to_string();
+        let (at, commit_at) = (millis(own.at)?, millis(own.commit.1)?);
+        self.write(|tx| {
+            let paths = own.files.iter().map(|own| &own.path);
+            for path in own.removed.iter().chain(paths) {
+                let sql = "DELETE FROM documents WHERE collection = ?1 AND path = ?2";
+                tx.prepare_cached(sql)?.execute((&id, path))?;
+            }
+            for file in own.files {
+                put(tx, &id, file)?;
+            }
+            tx.execute("DELETE FROM skipped WHERE collection = ?1", [&id])?;
+            for (path, why) in own.skipped {
+                let sql = "INSERT INTO skipped(collection, path, why) VALUES (?1, ?2, ?3)";
+                tx.prepare_cached(sql)?.execute((&id, path, why.name()))?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO index_state(collection, commit_id, commit_at, read_at,
+                                                    indexing, checked_at, unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?4, NULL)",
+                (&id, own.commit.0, commit_at, at, own.indexing),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 変わっていないか、読めないと確かめたことだけを書く。文書には触れない（KBP-17）
+    pub fn checked(
+        &mut self,
+        collection: Ulid,
+        at: Time,
+        unread: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let at = millis(at)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO index_state(collection, checked_at, unread) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET checked_at = ?2, unread = ?3,
+                                           read_at = iif(?3 IS NULL, ?2, read_at)",
+                (collection.to_string(), at, unread),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn write(
+        &mut self,
+        work: impl FnOnce(&Transaction) -> rusqlite::Result<()>,
+    ) -> Result<(), StoreError> {
+        let begun = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate);
+        let tx = told(begun)?;
+        #[cfg(test)]
+        crate::stop::at("index:begun");
+        told(work(&tx))?;
+        #[cfg(test)]
+        crate::stop::at("index:applied");
+        told(tx.commit())?;
+        #[cfg(test)]
+        crate::stop::at("index:committed");
+        Ok(())
+    }
+}
+
+/// 文書を、節に分けて入れる
+fn put(tx: &Transaction, collection: &str, file: &File) -> rusqlite::Result<()> {
+    let own = Document::parse(&file.text);
+    let name = file.path.rsplit('/').next();
+    tx.prepare_cached(
+        "INSERT INTO documents(collection, path, blob, class, title, summary, size)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        collection,
+        file.path,
+        file.blob,
+        file.class.name(),
+        own.title.as_deref().or(name),
+        own.summary,
+        file.text.len(),
+    ])?;
+    let document = tx.last_insert_rowid();
+    for (n, section) in own.sections.iter().enumerate() {
+        let body = &file.text[section.own.bytes.clone()];
+        tx.prepare_cached(
+            "INSERT INTO sections(document, n, depth, heading, first, last, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            document,
+            n + 1,
+            section.heading.map(|own| own.depth),
+            section.heading.map(|own| own.text),
+            section.own.lines.0,
+            section.own.lines.1,
+            body,
+        ])?;
+        tx.prepare_cached("INSERT INTO evened(section, body) VALUES (?1, ?2)")?
+            .execute((tx.last_insert_rowid(), even(body)))?;
+    }
+    Ok(())
+}
+
+fn states(conn: &Connection) -> rusqlite::Result<BTreeMap<Ulid, Indexed>> {
+    let mut all = BTreeMap::new();
+    let mut found = conn.prepare(
+        "SELECT collection, commit_id, commit_at, read_at, checked_at, indexing, unread
+         FROM index_state",
+    )?;
+    let mut rows = found.query([])?;
+    let time = |own: Option<i64>| own.map(|own| Time(own.unsigned_abs()));
+    while let Some(row) = rows.next()? {
+        let commit: Option<String> = row.get(1)?;
+        let own = Indexed {
+            commit: commit.zip(time(row.get(2)?)),
+            read_at: time(row.get(3)?),
+            checked_at: Time(row.get::<_, i64>(4)?.unsigned_abs()),
+            indexing: row.get(5)?,
+            unread: row.get(6)?,
+            skipped: Vec::new(),
+        };
+        all.insert(named(row.get::<_, String>(0)?, Ulid::parse)?, own);
+    }
+    let mut found = conn.prepare("SELECT collection, path, why FROM skipped ORDER BY path, why")?;
+    let mut rows = found.query([])?;
+    while let Some(row) = rows.next()? {
+        let own: Option<&mut Indexed> = all.get_mut(&named(row.get(0)?, Ulid::parse)?);
+        if let Some(own) = own {
+            let why = named(row.get::<_, String>(2)?, Skipped::from_name)?;
+            own.skipped.push((row.get(1)?, why));
+        }
+    }
+    Ok(all)
+}
+
+/// 決まった形で書いた値。読めなければ、索引が壊れている
+fn named<T>(own: String, read: impl FnOnce(&str) -> Option<T>) -> rusqlite::Result<T> {
+    let corrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+    read(&own).ok_or(rusqlite::Error::SqliteFailure(corrupt, None))
+}
