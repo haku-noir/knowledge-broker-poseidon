@@ -230,6 +230,15 @@ reasons! {
     /// 同じく、値を読む所がまだない
     WmhUnread,
     AczUnread,
+    /// 相手の製品に、その記録か版がない
+    MissingRecord,
+    /// 記録か、その実体が失われている。本文の元には、値が分かれば挙げられる
+    RecordLost,
+    /// 初めて使う記録の値を、尋ねられない
+    RecordUnread,
+    /// 同じく、約束の版が合わない。古い方を更新するまで、送り直しても通らない
+    RecordOutdated,
+    RecordKbpOutdated,
     /// 登録していないか、外したリポジトリの文書
     NotCollected,
     /// コミットか、その中のファイルがない
@@ -678,7 +687,28 @@ impl Reason {
             Self::WmhUnread => (
                 Unsupported,
                 None,
-                "この版では、WMHの記録の公開範囲を読めないので、元にも根拠にも挙げられない",
+                "WMHにつないでいない領域では、WMHの記録の公開範囲を読めないので、元にも根拠にも挙げられない",
+            ),
+            Self::MissingRecord => (NotFound, None, "挙げられた記録か、その版が、元の製品にない"),
+            Self::RecordLost => (
+                NotFound,
+                None,
+                "挙げられた記録の中身が、元の製品で失われているので、根拠にも引用にも挙げられない",
+            ),
+            Self::RecordUnread => (
+                Unavailable,
+                Some(8),
+                "挙げられた記録の公開範囲を、元の製品に尋ねられず、まだ一度も確かめていない",
+            ),
+            Self::RecordOutdated => (
+                Unsupported,
+                None,
+                "WMHと約束の版が合わないので、記録を確かめられない。WMH を更新する",
+            ),
+            Self::RecordKbpOutdated => (
+                Unsupported,
+                None,
+                "WMHと約束の版が合わないので、記録を確かめられない。KBP を更新する",
             ),
             Self::AczUnread => (
                 Unsupported,
@@ -880,7 +910,7 @@ impl Reason {
         self.facts().2
     }
 
-    /// 値の分からない元を断る理由。`whose` は、参照か、対象の種類の名前。ほかの製品の値は、読む所がまだなく、
+    /// 値の分からない元を断る理由。`whose` は、参照か、対象の種類の名前。ほかの製品のものは、尋ねる先がなく、
     /// 送り直しても通らないので、分けて断る
     pub fn unknown_source(whose: &str) -> Self {
         match whose.split(':').next() {

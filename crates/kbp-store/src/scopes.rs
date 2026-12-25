@@ -142,6 +142,28 @@ fn row(conn: &Connection, obj: Obj) -> Result<Option<Saved>, StoreError> {
     Ok(found.transpose()?.map(|(_, own)| own))
 }
 
+/// 相手の記録の、覚えている値
+pub(crate) struct Mirrored {
+    pub(crate) theirs: Scope,
+    pub(crate) ours: Scope,
+    pub(crate) reads: u64,
+    pub(crate) restored: bool,
+}
+
+/// 覚えていないか、KBPのものなら `None`
+pub(crate) fn mirrored(conn: &Connection, obj: Obj) -> Result<Option<Mirrored>, StoreError> {
+    let found = row(conn, obj)?.and_then(|own| Some((own.value, own.peer?)));
+    let read = |(ours, peer): (Scope, Peer)| {
+        Ok(Mirrored {
+            theirs: peer.theirs,
+            ours,
+            reads: peer.reads.try_into().map_err(|_| broken())?,
+            restored: peer.restored,
+        })
+    };
+    found.map(read).transpose()
+}
+
 /// KBPが使う値。知らなければ `None`
 pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreError> {
     Ok(row(conn, obj)?.map(|own| own.value))
@@ -362,11 +384,16 @@ impl<'a> Values<'a> {
         Ok(())
     }
 
-    /// 初めて使う文書を、今の登録の値で覚える
-    pub(crate) fn begin(mut self, obj: Obj, value: Scope) -> Result<(), StoreError> {
+    /// 初めて使う文書か記録を、決まった値で覚える。`generation` は、記録を尋ねる前に見た、相手の世代
+    pub(crate) fn begin(
+        mut self,
+        obj: Obj,
+        value: Scope,
+        generation: Option<Ulid>,
+    ) -> Result<(), StoreError> {
         let peer = Peer {
             theirs: value.clone(),
-            generation: None,
+            generation,
             reads: 1,
             at: self.at,
             restored: false,

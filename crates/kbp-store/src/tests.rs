@@ -34,6 +34,7 @@ mod knowledge;
 mod mark;
 mod material;
 mod proposal;
+mod records;
 mod restore;
 mod review;
 mod scopes;
@@ -157,6 +158,7 @@ fn child_process() {
         "backup" => backup::child(&patient(root), root, &value),
         "restore" => restore::child(&patient(root), root, &value),
         "scopes" => scopes::child(&patient(root), &value),
+        "records" => records::child(&patient(root), &value),
         "capture" => println!(
             "result={:?}",
             entry::put(&patient(root), change::id(change::OP), "架空の気づき")

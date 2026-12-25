@@ -26,6 +26,7 @@ pub mod proposal;
 pub mod quote;
 pub mod reading;
 pub mod reason;
+pub mod record;
 pub mod refs;
 pub mod restore;
 pub mod review;

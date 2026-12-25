@@ -35,7 +35,7 @@ use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
 use crate::{
     Found, Proposed, Shown, StoreError, View, cause, documents, entry, examples, knowledge,
-    material, scopes,
+    material, records, scopes,
 };
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -881,10 +881,14 @@ impl View<'_> {
         Ok(narrower.then_some((before, after)))
     }
 
+    /// 元の記録で本文が消された抜粋は、だれにも送れないものとする
     pub(crate) fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
         let Some(id) = own else {
             return Ok(None);
         };
+        if records::erased(self.tx, id)? {
+            return Ok(Some(None));
+        }
         let found = self.pass(Obj::text(id), |value| Ok((words(self.tx, id)?, value.ai)))?;
         Ok(Some(match found {
             Found::Shown(own) => Some(own),
@@ -892,10 +896,13 @@ impl View<'_> {
         }))
     }
 
-    /// KBPのものは、今の版と、Gitのものは、索引と比べる。ほかは、読み直しがまだないので、分からない
+    /// KBPのものは、今の版と、Gitのものは、索引と、ほかの製品の記録は、最後に確かめた様子と比べる
     pub(crate) fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
         if to.is_git() {
             return documents::still(self, to);
+        }
+        if let Some(own) = records::still(self, to)? {
+            return Ok(own);
         }
         let Some((target, id, version)) = to.object() else {
             return Ok("unknown");

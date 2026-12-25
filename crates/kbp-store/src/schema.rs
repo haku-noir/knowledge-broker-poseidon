@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 39] = [
+const KEPT: [(&str, &str); 41] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -44,6 +44,8 @@ const KEPT: [(&str, &str); 39] = [
     ("collection_rules", "(id, version, n)"),
     ("documents", "id"),
     ("document_commits", "(document, commit_id)"),
+    ("record_versions", "(record, version)"),
+    ("erased_excerpts", "text"),
 ];
 
 /// 版か更新番号を持つ列と、`numbers` の鍵、番号。鍵が空の行には、番号がない。
@@ -78,7 +80,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 25] = [
+const FIXED: [&str; 26] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -104,6 +106,7 @@ const FIXED: [&str; 25] = [
     "collection_rules",
     "documents",
     "document_commits",
+    "erased_excerpts",
 ];
 
 /// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
@@ -272,6 +275,8 @@ CREATE TABLE scopes(
   checked_at     INTEGER CHECK (checked_at >= 0),
   -- 控えから戻した後、まだ読み直していないか
   restored       INTEGER NOT NULL DEFAULT 0 CHECK (restored IN (0, 1)),
+  -- 相手で変わったと読んだのに、まだ尋ね直していないか
+  due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
@@ -280,7 +285,7 @@ CREATE TABLE scopes(
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
   CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
   CHECK ((side = 'peer') = (reads IS NOT NULL)),
-  CHECK (side = 'peer' OR restored = 0),
+  CHECK (side = 'peer' OR (restored = 0 AND due = 0)),
   CHECK ((side = 'peer') = (checked_at IS NOT NULL))
 ) STRICT;
 
@@ -980,6 +985,34 @@ CREATE TABLE document_commits(
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (document, commit_id)
 ) STRICT, WITHOUT ROWID;
+
+-- ほかの製品の変化を、どこまで読んだか。値を覚えているのに行がなければ、今の位置から始め直す
+CREATE TABLE positions(
+  product    TEXT PRIMARY KEY CHECK (product IN ('wmh', 'acz')),
+  generation TEXT NOT NULL CHECK (length(generation) = 26),
+  seq        INTEGER NOT NULL CHECK (seq >= 0)
+) STRICT;
+
+-- 元か根拠に使った記録の、版ごとの、最後に確かめた様子。版のない種類は0。題は持たない
+CREATE TABLE record_versions(
+  record  TEXT NOT NULL CHECK (record GLOB 'wmh:*' OR record GLOB 'acz:*')
+          REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  version INTEGER NOT NULL CHECK (version >= 0),
+  status  TEXT NOT NULL CHECK (status IN ('ok', 'lost', 'not_found', 'withheld', 'unread')),
+  state   TEXT CHECK (state NOT GLOB '*[^a-z_]*'),
+  newest  INTEGER CHECK (newest >= 1),
+  -- 後の記録で訂正されたか
+  corrected INTEGER NOT NULL CHECK (corrected IN (0, 1)),
+  PRIMARY KEY (record, version)
+) STRICT, WITHOUT ROWID;
+
+-- 元の記録で本文が消されたので、だれにも返さない抜粋
+CREATE TABLE erased_excerpts(
+  text TEXT PRIMARY KEY,
+  at   INTEGER NOT NULL CHECK (at >= 0),
+  own  TEXT AS ('kbp:text/' || text),
+  FOREIGN KEY (text, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
 ";
 
 /// あるはずの表の名前

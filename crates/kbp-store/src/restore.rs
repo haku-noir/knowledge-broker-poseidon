@@ -39,7 +39,7 @@ use crate::store::{
     BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
     set_journal_mode, unavailable,
 };
-use crate::{Backup, ChangeError, Position, StoreError, Warning, documents};
+use crate::{Backup, ChangeError, Position, StoreError, Warning, documents, records};
 
 /// 一度に書き戻すページの数。すべて書き終えるまで、読む側には前の内容が見える
 const PAGES: i32 = 64;
@@ -339,7 +339,7 @@ impl Store {
         configure(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
-        let clear = "DELETE FROM backup; DELETE FROM unwritten; 
+        let clear = "DELETE FROM backup; DELETE FROM unwritten; DELETE FROM positions;
                      UPDATE meta SET note_lost = 0, note_gap = NULL;";
         tx.execute_batch(clear)?;
         use_number(&tx, own.plan.floor)?;
@@ -355,6 +355,7 @@ impl Store {
         }
         if let Some(live) = &live {
             keep_copies(live, &tx)?;
+            records::carry(live, &tx)?;
         }
         // 控えの後に、活動を終えたと分かったことも引き継ぐ。時計が戻っていることもあるので、時刻によらない
         for own in own.current.iter().flat_map(|own| own.actors.all.values()) {

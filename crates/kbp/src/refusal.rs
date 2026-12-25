@@ -244,6 +244,7 @@ impl From<ChangeError> for Refusal {
                 }
                 own
             }
+            ChangeError::Again => Self::new("busy", ChangeError::Again.to_string()),
             ChangeError::Store(error) => error.into(),
         }
     }

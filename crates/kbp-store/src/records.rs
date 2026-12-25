@@ -1,0 +1,565 @@
+//! ほかの製品の記録の、変化を読んだ所と、使った版の様子（`docs/detail.md` の8章「変化の読み方」「元と根拠に使う」）。
+//! 公開範囲の値は、[`crate::scopes`] が持つ。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kbp_rules::cause::Cause;
+use kbp_rules::change::{Change, State};
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::mark::Mark;
+use kbp_rules::objects::Obj;
+use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
+use kbp_rules::refs::{Ref, Role};
+use kbp_rules::visibility::{Reader, Scope};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+use crate::after::Tightened;
+use crate::change::{Work, broken, cited, id, millis, write};
+use crate::changes::{self, unsigned};
+use crate::scopes::{self, Values};
+use crate::store::Now;
+use crate::{
+    ChangeError, Position, Reading, Reads, Seen, Store, StoreError, View, Warning, knowledge,
+};
+
+/// ほかの製品に尋ねた結果。尋ねていないものは入らない
+#[derive(Clone, Debug, Default)]
+pub struct Records {
+    /// 尋ねる前に読み終えていた所
+    pub positions: BTreeMap<Product, Position>,
+    pub answers: BTreeMap<Used, Answer>,
+}
+
+/// 覚えている記録があるときの、読んだ所
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub position: Option<Position>,
+    /// 変化を読んだか、相手かKBPが控えから戻ったのに、まだ尋ね直していない記録があるか
+    pub due: bool,
+}
+
+/// 尋ね直す記録の、尋ねる前の様子
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asking {
+    pub obj: Obj,
+    reads: Reads,
+    /// 相手から最後に読んだ値と、KBPが使う値
+    theirs: Scope,
+    ours: Scope,
+    /// 控えから戻した後、まだ読み直していないか
+    restored: bool,
+    conditions: Vec<(Option<u64>, Condition)>,
+}
+
+impl Asking {
+    /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
+    pub fn all(&self) -> Vec<Used> {
+        let used = |version| Used {
+            obj: self.obj,
+            version,
+        };
+        match &*self.conditions {
+            [] => vec![used(None)],
+            all => all.iter().map(|own| used(own.0)).collect(),
+        }
+    }
+}
+
+/// 尋ね直した記録
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub own: Asking,
+    /// 使っている版ごとの答え。まだ尋ねていなければ空
+    pub told: Vec<(Used, Told)>,
+    /// 尋ねている間に、相手が控えから戻っていないことを確かめたか。確かめられなければ、厳しくなる向きだけを取り込み、まだ尋ね直して
+    /// いないものとして残す
+    pub sure: bool,
+}
+
+impl Asked {
+    /// 取り込む値。答えに値がなければ、前に読んだまま
+    fn value(&self) -> Scope {
+        let all = self.told.iter().filter_map(|own| own.1.value.as_ref());
+        let now = all.fold(None, |sum: Option<Scope>, own| {
+            Some(sum.map_or_else(|| own.clone(), |sum| sum.combine(own)))
+        });
+        match now {
+            Some(now) if self.sure => now,
+            Some(now) => self.own.theirs.combine(&now),
+            None => self.own.theirs.clone(),
+        }
+    }
+
+    /// 厳しくなったか。使う値が変わらなくても、元にしたものへ伝わる
+    fn tightens(&self) -> bool {
+        let now = self.value();
+        let same = |own: &Scope| own.combine(&now) == *own;
+        !(same(&self.own.theirs) && same(&self.own.ours))
+    }
+
+    /// 確かめられた様子の、前と後
+    fn conditions(&self) -> impl Iterator<Item = (Used, &Condition, Condition)> {
+        let told = self.told.iter().filter(|_| self.sure);
+        told.filter_map(|(used, told)| {
+            let mut all = self.own.conditions.iter();
+            let before = &all.find(|own| own.0 == used.version)?.1;
+            Some((*used, before, before.then(told.condition.clone())))
+        })
+    }
+}
+
+/// 変化を、`from` の後から `to` まで読んだ結果。一つの取引で保存する
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Followed {
+    pub product: Product,
+    pub from: Position,
+    pub to: Position,
+    /// 変わったと分かった記録と、まだ尋ね直していなかった記録
+    pub asked: Vec<Asked>,
+    /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる
+    pub erased: Vec<Used>,
+}
+
+impl Followed {
+    /// 保存できなければ、返事を返せないか。厳しくなったか、本文が消されたとき
+    pub fn is_urgent(&self) -> bool {
+        self.erases() || self.asked.iter().any(Asked::tightens)
+    }
+
+    fn erases(&self) -> bool {
+        let mut erased = self.erased.iter();
+        erased.any(|own| self.asked.iter().any(|asked| asked.own.obj == own.obj))
+    }
+
+    /// 値か印が変わり、操作として残すか。ほかは、控えも、控えの後の記録も作らずに書く
+    fn is_change(&self) -> bool {
+        self.erases()
+            || self.asked.iter().any(|own| {
+                let marked = |(used, before, now): (Used, &Condition, Condition)| {
+                    now.mark(before, used.version).is_some()
+                };
+                own.value() != own.own.theirs || own.conditions().any(marked)
+            })
+    }
+
+    fn save(&self, tx: &Transaction, op: Ulid, at: Time) -> Result<((), Tightened), ChangeError> {
+        if position(tx, self.product)? != Some(self.from) {
+            return Err(ChangeError::Again);
+        }
+        let mut work = Work::new(tx, op, at)?;
+        let told = self.asked.iter().filter(|own| !own.told.is_empty());
+        let read = told.map(|own| Reading {
+            obj: own.own.obj,
+            reads: own.own.reads,
+            seen: Some(Seen {
+                before: self.to.generation,
+                after: self.to.generation,
+            }),
+            value: own.value(),
+        });
+        if !work.values.reread(&read.collect::<Vec<_>>())?.is_empty() {
+            return Err(ChangeError::Again);
+        }
+        let mut marks: Vec<(Used, Mark)> = Vec::new();
+        for own in &self.asked {
+            for (used, before, now) in own.conditions() {
+                marks.extend(now.mark(before, used.version).map(|own| (used, own)));
+                if now != *before {
+                    put(tx, &used, &now, true)?;
+                }
+            }
+            let key = own.own.obj.to_string();
+            let due = own.told.is_empty() || !own.sure;
+            tx.prepare_cached("UPDATE scopes SET due = ?2 WHERE key = ?1 AND due <> ?2")?
+                .execute((&key, due))?;
+            if !own.told.is_empty() && !own.sure && own.own.restored {
+                flag(tx, "key = ?1", [&key])?;
+            }
+        }
+        for own in &self.erased {
+            erase(tx, own, at)?;
+            marks.push((*own, Mark::SourceChanged));
+        }
+        for (used, kind) in marks {
+            for knowledge in citing(tx, &used)? {
+                work.put(&Change::Mark {
+                    knowledge,
+                    kind,
+                    causes: [Cause::one(used.obj)].into(),
+                    reason: None,
+                })?;
+            }
+        }
+        move_to(tx, self.product, self.to)?;
+        let (_, tightened) = work.reread()?;
+        Ok(((), tightened))
+    }
+}
+
+/// 製品の記録の鍵の範囲
+fn range(own: Product) -> [String; 2] {
+    // `;` は、`:` の次の文字
+    [":", ";"].map(|end| format!("{}{end}", own.name()))
+}
+
+fn position(conn: &Connection, own: Product) -> Result<Option<Position>, StoreError> {
+    let sql = "SELECT generation, seq FROM positions WHERE product = ?1";
+    let read = |row: &Row| {
+        let (generation, seq) = (id(row, 0)?, unsigned(row, 1)?);
+        Ok(Position { generation, seq })
+    };
+    let mut found = conn.prepare_cached(sql)?;
+    let found = found.query_row([own.name()], |row| Ok(read(row)));
+    found.optional()?.transpose()
+}
+
+fn move_to(tx: &Transaction, own: Product, to: Position) -> Result<(), StoreError> {
+    let sql = "INSERT INTO positions(product, generation, seq) VALUES (?1, ?2, ?3)
+               ON CONFLICT DO UPDATE SET generation = excluded.generation, seq = excluded.seq";
+    let seq = i64::try_from(to.seq).map_err(|_| broken())?;
+    write(tx, sql, (own.name(), to.generation.to_string(), seq))
+}
+
+/// 値を覚えている記録があるか
+fn holds(conn: &Connection, own: Product) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM scopes WHERE key >= ?1 AND key < ?2 LIMIT 1";
+    Ok(conn.prepare_cached(sql)?.exists(range(own))?)
+}
+
+/// 次に読むときは、相手が控えから戻ったときと同じに扱うものとする
+fn flag<const N: usize>(tx: &Transaction, which: &str, given: [&str; N]) -> Result<(), StoreError> {
+    let sql = format!("UPDATE scopes SET restored = 1, reads = reads + 1 WHERE {which}");
+    tx.prepare_cached(&sql)?
+        .execute(rusqlite::params_from_iter(given))?;
+    Ok(())
+}
+
+/// 版のない種類は0とする
+fn number(version: Option<u64>) -> u64 {
+    version.unwrap_or(0)
+}
+
+/// 使った版ごとの、最後に確かめた様子
+fn conditions(conn: &Connection, own: Obj) -> Result<Vec<(Option<u64>, Condition)>, StoreError> {
+    let sql =
+        "SELECT version, status, state, newest, corrected FROM record_versions WHERE record = ?1
+               ORDER BY version";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([own.to_string()])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let status = Status::from_name(&row.get::<_, String>(1)?).ok_or_else(broken)?;
+        let version: u64 = row.get(0)?;
+        let own = Condition {
+            status,
+            state: row.get(2)?,
+            newest: row.get(3)?,
+            corrected: row.get(4)?,
+        };
+        all.push(((version > 0).then_some(version), own));
+    }
+    Ok(all)
+}
+
+fn put(tx: &Transaction, used: &Used, own: &Condition, known: bool) -> Result<(), StoreError> {
+    let sql = match known {
+        true => {
+            "UPDATE record_versions SET status = ?3, state = ?4, newest = ?5,
+                                        corrected = ?6
+             WHERE (record, version) = (?1, ?2)"
+        }
+        false => {
+            "INSERT INTO record_versions(record, version, status, state, newest, corrected)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        }
+    };
+    let row = params![
+        used.obj.to_string(),
+        number(used.version),
+        own.status.name(),
+        own.state,
+        own.newest,
+        own.corrected
+    ];
+    write(tx, sql, row)
+}
+
+/// 指した記録が、確かめたときから変わったか
+pub(crate) fn still(view: &View, to: &Ref) -> Result<Option<&'static str>, StoreError> {
+    let Some(used) = Used::of(to) else {
+        return Ok(None);
+    };
+    let mut all = conditions(view.tx, used.obj)?.into_iter();
+    let own = all.find(|own| own.0 == used.version).map(|own| own.1);
+    let still = own.map_or("unknown", |own| own.still(used.version).name());
+    Ok(Some(still))
+}
+
+/// 参照の版が、`used` に当たるか。`used` に版がなければ、どの版でも当たる
+fn meets(conn: &Connection, used: &Used, column: &str) -> Result<bool, StoreError> {
+    let Some(version) = used.version else {
+        return Ok(true);
+    };
+    let to = cited(conn, column)?.map(|own| own.body);
+    Ok(to.object().is_some_and(|own| own.2 == Some(version)))
+}
+
+/// 記録を直に、本文の元か根拠に挙げた、有効な知識。元は、今の版のものだけを見る
+fn citing(conn: &Connection, used: &Used) -> Result<BTreeSet<Ulid>, StoreError> {
+    let sql = "SELECT 'kbp:knowledge/' || knowledge || '@1', ref, 1 FROM evidence
+                 WHERE target = ?1 AND cancelled IS NULL
+               UNION ALL SELECT obj, ref, 0 FROM refs
+                 WHERE target = ?1 AND role = ?2 AND obj GLOB 'kbp:knowledge/*'";
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query([&*used.obj.to_string(), Role::Basis.name()])?;
+    let mut all = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+        let proof: bool = row.get(2)?;
+        if !proof && knowledge::newest(conn, obj.id())? != obj.part() {
+            continue;
+        }
+        let whole = knowledge::whole(conn, obj.id())?.ok_or_else(broken)?;
+        if whole.state == State::Current && meets(conn, used, &row.get::<_, String>(1)?)? {
+            all.insert(obj.id());
+        }
+    }
+    Ok(all)
+}
+
+/// 消された版を指す根拠の、今ある抜粋を、だれにも返さないものにする。これから写すものには付けない
+fn erase(tx: &Transaction, used: &Used, at: Time) -> Result<(), StoreError> {
+    let sql = "SELECT excerpt, ref FROM evidence WHERE target = ?1 AND excerpt IS NOT NULL
+               UNION SELECT excerpt, ref FROM proposal_evidence
+                 WHERE target = ?1 AND excerpt IS NOT NULL";
+    let mut found = tx.prepare_cached(sql)?;
+    let mut rows = found.query([used.obj.to_string()])?;
+    let mut all = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        if meets(tx, used, &row.get::<_, String>(1)?)? {
+            all.insert(id(row, 0)?);
+        }
+    }
+    for own in all {
+        if !erased(tx, own)? {
+            let sql = "INSERT INTO erased_excerpts(text, at) VALUES (?1, ?2)";
+            write(tx, sql, (own.to_string(), millis(at)?))?;
+        }
+    }
+    Ok(())
+}
+
+/// 元の記録で本文が消されたので、返さない抜粋か
+pub(crate) fn erased(conn: &Connection, text: Ulid) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM erased_excerpts WHERE text = ?1";
+    Ok(conn.prepare_cached(sql)?.exists([text.to_string()])?)
+}
+
+/// 写した抜粋 `to` に、写した元の根拠 `from` の抜粋の印を引き継ぐ
+pub(crate) fn inherit(tx: &Transaction, from: Ulid, to: Ulid) -> Result<(), StoreError> {
+    let sql = "INSERT INTO erased_excerpts(text, at) SELECT ?2, erased_excerpts.at
+               FROM evidence JOIN erased_excerpts ON text = excerpt WHERE id = ?1";
+    tx.prepare_cached(sql)?
+        .execute([from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
+/// 控えから戻すとき、消された抜粋の印を、今のDBから引き継ぐ
+pub(crate) fn carry(from: &Connection, to: &Transaction) -> Result<(), StoreError> {
+    let mut found = from.prepare("SELECT text, at FROM erased_excerpts")?;
+    let mut rows = found.query([])?;
+    while let Some(row) = rows.next()? {
+        let sql = "INSERT INTO erased_excerpts(text, at) SELECT id, ?2 FROM texts
+                   WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM erased_excerpts WHERE text = ?1)";
+        to.execute(sql, (row.get::<_, String>(0)?, row.get::<_, i64>(1)?))?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// 挙げられた記録のうち、値を覚えているものを、最後に確かめた日時の、最も古いもの
+    pub fn checked_at(&self, all: &BTreeSet<Obj>) -> Result<Option<Time>, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let sql = "SELECT checked_at FROM scopes WHERE key = ?1";
+            let mut first = None::<Time>;
+            for own in all {
+                let mut found = tx.prepare_cached(sql)?;
+                let at = found.query_row([own.to_string()], |row| Ok(unsigned(row, 0)));
+                if let Some(at) = at.optional()? {
+                    let at = Time(at?);
+                    first = Some(first.map_or(at, |own| own.min(at)));
+                }
+            }
+            Ok(first)
+        })
+    }
+
+    /// 覚えている記録がなければ `None`。そのときは、相手を呼ばない
+    pub fn held(&self, own: Product) -> Result<Option<Held>, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            if !holds(tx, own)? {
+                return Ok(None);
+            }
+            let sql = "SELECT 1 FROM scopes WHERE key >= ?1 AND key < ?2
+                                              AND (restored = 1 OR due = 1) LIMIT 1";
+            Ok(Some(Held {
+                position: position(tx, own)?,
+                due: tx.prepare_cached(sql)?.exists(range(own))?,
+            }))
+        })
+    }
+
+    /// `named` のうち覚えているものを先に、まだ尋ね直していないものを、確かめたのが古い順に。相手に尋ねる前に控える
+    pub fn asking(&self, own: Product, named: &BTreeSet<Obj>) -> Result<Vec<Asking>, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let sql = "SELECT key FROM scopes WHERE key >= ?1 AND key < ?2
+                         AND (restored = 1 OR due = 1) ORDER BY checked_at, key";
+            let mut all: Vec<Obj> = named.iter().copied().collect();
+            let mut found = tx.prepare_cached(sql)?;
+            let mut rows = found.query(range(own))?;
+            while let Some(row) = rows.next()? {
+                let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+                all.extend((!named.contains(&obj)).then_some(obj));
+            }
+            let generation = changes::position(tx)?.generation;
+            let mut asking = Vec::new();
+            for obj in all {
+                let Some(own) = scopes::mirrored(tx, obj)? else {
+                    continue;
+                };
+                asking.push(Asking {
+                    obj,
+                    reads: Reads {
+                        generation,
+                        count: Some(own.reads),
+                    },
+                    theirs: own.theirs,
+                    ours: own.ours,
+                    restored: own.restored,
+                    conditions: conditions(tx, obj)?,
+                });
+            }
+            Ok(asking)
+        })
+    }
+
+    /// 読む相手に送れる記録を、最後に確かめた日時。初めは、まだ尋ね直していないもののうち、最も古いもの。送れないもののことは、返さない
+    pub fn confirmed(
+        &self,
+        own: Product,
+        reader: &Reader,
+    ) -> Result<(Option<Time>, Option<Time>), StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let sql = "SELECT key, checked_at, restored = 1 OR due = 1 FROM scopes
+                       WHERE key >= ?1 AND key < ?2";
+            let view = View::new(tx, reader);
+            let mut found = tx.prepare_cached(sql)?;
+            let mut rows = found.query(range(own))?;
+            let (mut due, mut last) = (None::<Time>, None::<Time>);
+            while let Some(row) = rows.next()? {
+                let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+                let value = scopes::value(tx, obj)?.ok_or_else(broken)?;
+                if !view.readable(&value) {
+                    continue;
+                }
+                let at = Time(unsigned(row, 1)?);
+                last = last.max(Some(at));
+                if row.get(2)? {
+                    due = Some(due.map_or(at, |own| own.min(at)));
+                }
+            }
+            Ok((due, last))
+        })
+    }
+
+    /// 相手が控えから戻ったか、読んだ所が分からないときに、今の位置 `to` から始め直す。覚えている記録のすべてを、まだ尋ね直していない
+    /// ものにする。`from` から動いていれば、何も変えずに偽を返す
+    pub fn restart(
+        &self,
+        own: Product,
+        from: Option<Position>,
+        to: Position,
+    ) -> Result<bool, ChangeError> {
+        self.light(|tx| {
+            if position(tx, own)? != from {
+                return Ok(false);
+            }
+            let [first, last] = range(own);
+            flag(tx, "key >= ?1 AND key < ?2", [&first, &last])?;
+            move_to(tx, own, to)?;
+            Ok(true)
+        })
+    }
+
+    /// 読んだ変化を、値、様子、印、位置とも、一つの取引で保存する。間に別の読み取りが位置を進めたか、値を読んでいれば、何も変えずに
+    /// `None` を返す。人やエージェントの操作ではないので、操作した人は [`Self::reread`] と同じになる
+    pub fn follow(
+        &self,
+        op: Ulid,
+        at: Time,
+        own: &Followed,
+    ) -> Result<Option<Vec<Warning>>, ChangeError> {
+        let done = match own.is_change() {
+            true => self
+                .locked(op, at, |tx| own.save(tx, op, at))
+                .map(|own| own.1),
+            false => self.light(|tx| own.save(tx, op, at)).map(|_| Vec::new()),
+        };
+        match done {
+            Err(ChangeError::Again) => Ok(None),
+            done => done.map(Some),
+        }
+    }
+}
+
+impl Now<'_> {
+    /// 挙げられた記録を、この操作で使うものとして覚える。初めて使うものは、尋ねた値で入れる。使えるかは、見ない。断る操作では、一緒に
+    /// 取り消される。
+    ///
+    /// 尋ねる前に控えた位置から動いていれば、間の変化を、まだ使っていない記録のものとして読み飛ばされたかもしれないので、
+    /// [`ChangeError::Again`] で返す
+    pub fn use_records<'a>(
+        &self,
+        refs: impl IntoIterator<Item = &'a Ref>,
+        looked: &Records,
+    ) -> Result<(), ChangeError> {
+        let used: BTreeSet<Used> = refs.into_iter().filter_map(Used::of).collect();
+        let products: BTreeSet<Product> =
+            used.iter().filter_map(|own| Product::of(own.obj)).collect();
+        for own in products {
+            let Some(at) = looked.positions.get(&own) else {
+                continue;
+            };
+            match position(self.tx, own)? {
+                Some(now) if now == *at => {}
+                None if !holds(self.tx, own)? => move_to(self.tx, own, *at)?,
+                _ => return Err(ChangeError::Again),
+            }
+        }
+        for used in used {
+            let answer = looked.answers.get(&used);
+            if scopes::value(self.tx, used.obj)?.is_none() {
+                let at = Product::of(used.obj).and_then(|own| looked.positions.get(&own));
+                let (Some(value), Some(at)) = (answer.and_then(Answer::value), at) else {
+                    continue;
+                };
+                let values = Values::new(self.tx, self.op.to_string(), millis(self.at)?);
+                values.begin(used.obj, value.clone(), Some(at.generation))?;
+            }
+            let known = conditions(self.tx, used.obj)?;
+            if known.iter().any(|own| own.0 == used.version) {
+                continue;
+            }
+            let told = answer.and_then(Answer::told);
+            let own = told.map(|own| own.condition.clone());
+            let own = own.unwrap_or_else(|| Condition::only(Status::Unread));
+            put(self.tx, &used, &own, false)?;
+            if own.status == Status::Unread {
+                // 様子を、次に読むときに尋ねる
+                let sql = "UPDATE scopes SET due = 1 WHERE key = ?1";
+                write(self.tx, sql, [used.obj.to_string()])?;
+            }
+        }
+        Ok(())
+    }
+}

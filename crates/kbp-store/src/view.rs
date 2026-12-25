@@ -846,14 +846,8 @@ impl View<'_> {
                         (title(&body), state, None)
                     }
                 };
-                let excerpt = excerpt.and_then(|id| Some((Obj::new(Kind::Text, id, None)?, id)));
-                let excerpt = match excerpt {
-                    None => 0,
-                    Some((obj, id)) => match self.pass(obj, |_| Ok(words(self.tx, id)?.len()))? {
-                        Found::Shown(size) => size,
-                        _ => 0,
-                    },
-                };
+                let excerpt = self.apart(excerpt)?.flatten();
+                let excerpt = excerpt.map_or(0, |own| own.0.len());
                 let both = pointed.as_ref().map(|own| value.combine(own));
                 let both = both.unwrap_or_else(|| value.clone());
                 Ok(Linked {

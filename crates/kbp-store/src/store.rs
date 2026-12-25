@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::after::{After, Entry, Tightened};
 use crate::asked::Who;
-use crate::change::{self, Key, Work, apply, millis, read_actors, seen};
+use crate::change::{Key, Work, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
@@ -334,29 +334,10 @@ impl Store {
     /// 相手が控えから戻ったかは、対象ごとに、覚えている世代と [`Reading::seen`] から決める。
     /// 戻っていれば、厳しくなる向きだけを取り込む
     pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
-        let millis = millis(at)?;
         let ((changed, again), warnings) = self.locked(op, at, |tx| {
             let mut work = Work::new(tx, op, at)?;
             let again = work.values.reread(read)?;
-            if work.values.changed() {
-                let automation = read_actors(tx)?.automation.map(By::Wmh);
-                let who = Who {
-                    author: automation,
-                    ..Who::default()
-                };
-                work.settle(&[], &[], who)?;
-                let entry = change::Entry {
-                    op,
-                    operation: "reread",
-                    key: None,
-                    by: automation,
-                    channel: None,
-                    source: None,
-                    at: millis,
-                };
-                entry.write(tx, &Reply::default())?;
-            }
-            let (changed, tightened) = work.values.record()?;
+            let (changed, tightened) = work.reread()?;
             Ok(((changed, again), tightened))
         })?;
         Ok(Reread {
@@ -421,6 +402,30 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("change:committed");
         Ok((done, warnings))
+    }
+
+    /// 鍵と書き込みの権利を取って `work` を行い、確定する。控えも、控えの後の記録も作らないので、KBPのものの値と、番号を変えない
+    /// ことだけに使う
+    pub(crate) fn light<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> Result<T, ChangeError>,
+    ) -> Result<T, ChangeError> {
+        let (_lock, mut conn) = self.hold(false)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = work(&tx)?;
+        #[cfg(test)]
+        crate::stop::at("light:applied");
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// 鍵とDBを待つ上限を、`wait` までに縮めたもの
+    #[must_use]
+    pub fn within(&self, wait: Duration) -> Self {
+        Self {
+            wait: self.wait.min(wait),
+            ..self.clone()
+        }
     }
 
     /// 担当の一覧
