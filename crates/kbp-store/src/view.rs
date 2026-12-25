@@ -8,6 +8,7 @@ use std::fmt;
 
 use kbp_rules::actors::By;
 use kbp_rules::change::{State, Stricter};
+use kbp_rules::collection::Collection;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
@@ -24,8 +25,8 @@ use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
 use crate::{
-    Apart, ChangeError, Exampled, Noted, Reply, Store, StoreError, entry, knowledge, material,
-    proposal, scopes, visible,
+    Apart, ChangeError, Exampled, Noted, Reply, Store, StoreError, documents, entry, knowledge,
+    material, proposal, scopes, visible,
 };
 
 /// 一つの対象を読んだ結果
@@ -180,6 +181,8 @@ pub struct View<'a> {
     pub(crate) reader: &'a Reader,
     /// 読んだ辞書
     pub(crate) words: OnceCell<Dictionary>,
+    /// 読んだ、取り込み元の登録
+    collections: OnceCell<Vec<Collection>>,
 }
 
 impl<'a> View<'a> {
@@ -188,6 +191,7 @@ impl<'a> View<'a> {
             tx,
             reader,
             words: OnceCell::new(),
+            collections: OnceCell::new(),
         }
     }
 }
@@ -207,8 +211,8 @@ impl Store {
 fn named(input: &Value, all: &mut BTreeSet<Obj>) {
     match input {
         Value::String(own) => {
-            let own = Ref::parse(own).and_then(|own| own.basis().ok().flatten());
-            all.extend(own.map(|own| own.first()));
+            let own = Ref::parse(own).and_then(|own| own.basis().ok()??.first());
+            all.extend(own);
         }
         Value::Array(own) => own.iter().for_each(|own| named(own, all)),
         Value::Object(own) => own.values().for_each(|own| named(own, all)),
@@ -250,9 +254,30 @@ impl View<'_> {
         own.ai.readable_by(self.reader)
     }
 
+    /// 取り込み元の登録のすべて。外したものも入れる
+    pub fn collections(&self) -> Result<&[Collection], StoreError> {
+        if self.collections.get().is_none() {
+            let _ = self.collections.set(crate::collection::all(self.tx)?);
+        }
+        Ok(self.collections.get().map_or(&[], |own| own))
+    }
+
+    /// 参照の指す先の値。範囲の中に、値を知らないものが一つでもあれば `None`。まだ使っていないGitの文書でも、登録してあれば分かる
+    pub(crate) fn pointed(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
+        if let Some(own) = to.document() {
+            return Ok(documents::scope(self.collections()?, &own));
+        }
+        let Some(basis) = to.basis().ok().flatten() else {
+            return Ok(None);
+        };
+        let known = scopes::known(self.tx, &basis)?;
+        let whole = basis.unknown(&known).is_none();
+        Ok(whole.then(|| Scope::combine_all(&Scope::OPEN, known.values())))
+    }
+
     /// 根拠の指す先の値。送れないか、値が分からなければ `None`。人には、分からなくても返す
     pub(crate) fn evidence(&self, to: &Ref) -> Result<Option<Scope>, StoreError> {
-        let own = knowledge::pointed(self.tx, to)?;
+        let own = self.pointed(to)?;
         Ok(match own {
             None if *self.reader == Reader::Human => Some(Scope::OPEN),
             own => own.filter(|own| self.readable(own)),
@@ -578,14 +603,18 @@ impl View<'_> {
     }
 
     /// 指す先に、読む相手に送れないと分かっているものがあるか。人と `index` では、いつも偽。KBPのものは、指した版の値で
-    /// 決め、版がないか失われていれば、今の版で見る。ほかの製品のものは、覚えている値で決める
+    /// 決め、版がないか失われていれば、今の版で見る。Gitのものは今の登録で、ほかの製品のものは、覚えている値で決める
     pub fn hides(&self, own: &Ref) -> Result<bool, StoreError> {
-        let Some((target, id, version)) = own.object() else {
-            return Ok(false);
-        };
         if matches!(self.reader, Reader::Human | Reader::Index) {
             return Ok(false);
         }
+        if let Some(own) = own.document() {
+            let known = documents::scope(self.collections()?, &own);
+            return Ok(known.is_some_and(|own| !self.readable(&own)));
+        }
+        let Some((target, id, version)) = own.object() else {
+            return Ok(false);
+        };
         let kind = Kind::from_name(target.name()).filter(|own| own.is_own());
         let known: Vec<Scope> = match (kind, own.basis()) {
             (Some(kind), _) => {
@@ -613,6 +642,14 @@ impl View<'_> {
     /// 中身が分かることがあるため。KBPのものでは、指した版の値が分かって送れるときのほかは、人だけに返す。
     /// 失われた版にも、送れなかったものがある
     fn given(&self, own: Ref) -> Result<Shown, StoreError> {
+        if let Some(of) = own.document().filter(|_| *self.reader != Reader::Human) {
+            let known = documents::scope(self.collections()?, &of);
+            return Ok(Shown(match known.is_none_or(|own| self.readable(&own)) {
+                true => own,
+                false if matches!(own, Ref::Git { .. }) => own.without_words(),
+                false => Ref::Unknown(format!("git:{}", of.repo.as_str())),
+            }));
+        }
         let Some((target, id, version)) = own.object() else {
             return Ok(Shown(own));
         };

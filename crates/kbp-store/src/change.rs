@@ -29,7 +29,9 @@ use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::{damaged, hashed_id};
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
-use crate::{CosmosFile, Shown, StoreError, examples, knowledge, mark, proposal, visible};
+use crate::{
+    CosmosFile, Shown, StoreError, documents, examples, knowledge, mark, proposal, visible,
+};
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -490,7 +492,11 @@ impl<'a> Work<'a> {
             Change::Automation(id) => {
                 write(tx, "UPDATE meta SET automation = ?1", [id.to_string()])
             }
-            Change::Collection { own, .. } => crate::collection::save(tx, own, op),
+            Change::Collection { own, .. } => {
+                crate::collection::save(tx, own, op)?;
+                // 値は、いつも今の登録と同じなので、尋ね直すものはない
+                values.reread(&documents::readings(tx, own.id)?).map(drop)
+            }
             Change::Event(own) if own.kind == EventKind::Visibility => {
                 Err(internal("公開範囲の変化は、値を書く所だけが残す"))
             }

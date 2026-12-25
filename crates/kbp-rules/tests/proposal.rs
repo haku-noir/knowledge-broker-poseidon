@@ -722,7 +722,7 @@ fn ids() -> impl FnMut() -> Ulid {
 
 /// 一つだけの元を、どこにも送れるものとする
 fn open(own: &Basis) -> BTreeMap<Obj, Scope> {
-    [(own.first(), Scope::OPEN)].into()
+    [(own.first().unwrap(), Scope::OPEN)].into()
 }
 
 fn written(own: &Proposal, last: Option<&Revised>) -> Result<Outcome, Reject> {
@@ -764,7 +764,7 @@ fn kbp_8_a_proposal_is_tied_to_everything_it_shows() {
             match change {
                 Change::Create(new) => {
                     for (obj, own) in new.iter().filter(|own| own.0.kind() == Kind::Proposal) {
-                        all.extend(own.basis.iter().map(|own| own.first().to_string()));
+                        all.extend(own.basis.iter().map(|own| own.first().unwrap().to_string()));
                         assert_eq!(obj.part(), Some(if last.is_some() { 5 } else { 1 }));
                     }
                 }

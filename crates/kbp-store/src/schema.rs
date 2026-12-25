@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 35] = [
+const KEPT: [(&str, &str); 37] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -40,6 +40,8 @@ const KEPT: [(&str, &str); 35] = [
     ("collections", "id"),
     ("collection_versions", "(id, version)"),
     ("collection_rules", "(id, version, n)"),
+    ("documents", "id"),
+    ("document_commits", "(document, commit_id)"),
 ];
 
 /// 版か更新番号を持つ列と、`numbers` の鍵、番号。鍵が空の行には、番号がない。
@@ -74,7 +76,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 21] = [
+const FIXED: [&str; 23] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -96,6 +98,8 @@ const FIXED: [&str; 21] = [
     "collections",
     "collection_versions",
     "collection_rules",
+    "documents",
+    "document_commits",
 ];
 
 /// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
@@ -203,6 +207,7 @@ CREATE TABLE operations(
 CREATE TABLE texts(
   id       TEXT PRIMARY KEY CHECK (length(id) = 26),
   obj      TEXT NOT NULL CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'collection/*'
+                                OR obj GLOB 'document/*'
                                 OR (obj = 'operation/' || op_id AND field = 'reference')),
   field    TEXT NOT NULL CHECK ((field = 'name') = (obj GLOB 'actor/*')),
   body     TEXT NOT NULL,
@@ -214,9 +219,12 @@ CREATE TABLE texts(
            REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
   collection TEXT AS (CASE WHEN obj GLOB 'collection/*' THEN substr(obj, 12) END)
            REFERENCES collections DEFERRABLE INITIALLY DEFERRED,
+  document TEXT AS (CASE WHEN obj GLOB 'document/*' THEN substr(obj, 10) END)
+           REFERENCES documents DEFERRABLE INITIALLY DEFERRED,
   UNIQUE (id, actor),
   UNIQUE (id, own),
-  UNIQUE (id, collection)
+  UNIQUE (id, collection),
+  UNIQUE (id, document)
 ) STRICT;
 
 CREATE TABLE actors(
@@ -904,6 +912,27 @@ CREATE TABLE collection_rules(
   PRIMARY KEY (id, version, n),
   FOREIGN KEY (id, version) REFERENCES collection_versions DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (pattern, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+
+-- 元か根拠に使った、Gitの文書。コミットの全体なら、パスがない
+CREATE TABLE documents(
+  id         TEXT PRIMARY KEY CHECK (length(id) = 26),
+  collection TEXT NOT NULL REFERENCES collections DEFERRABLE INITIALLY DEFERRED,
+  path       TEXT UNIQUE,
+  op_id      TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  own        TEXT AS ('document/' || id) REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (path, id) REFERENCES texts(id, document) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX documents_collection ON documents(collection);
+CREATE UNIQUE INDEX documents_whole ON documents(collection) WHERE path IS NULL;
+
+-- 使ったコミットごとの、中身の照合値。ファイルを確かめられたときに書く
+CREATE TABLE document_commits(
+  document  TEXT NOT NULL REFERENCES documents DEFERRABLE INITIALLY DEFERRED,
+  commit_id TEXT NOT NULL CHECK (length(commit_id) IN (40, 64) AND commit_id NOT GLOB '*[^0-9a-f]*'),
+  blob      TEXT NOT NULL CHECK (length(blob) = length(commit_id) AND blob NOT GLOB '*[^0-9a-f]*'),
+  op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  PRIMARY KEY (document, commit_id)
 ) STRICT, WITHOUT ROWID;
 ";
 

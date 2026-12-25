@@ -13,7 +13,6 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::Target;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::refs::{Ref, Worded};
-use kbp_rules::visibility::Scope;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, words, write};
@@ -236,8 +235,10 @@ pub(crate) fn save(
 pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), ChangeError> {
     let to = own.to.clone().map(|own| own.body);
     let basis = to.basis()?.ok_or_else(|| to.unknown_source())?;
-    if let Some(obj) = basis.unknown(&scopes::known(tx, &basis)?) {
-        return Err(refused(Reason::unknown_source(obj.kind().name()), obj));
+    if let Some(own) = basis.unknown(&scopes::known(tx, &basis)?) {
+        let refs = own.obj.into_iter().collect();
+        let own = Reject::from(own.reason);
+        return Err(Reject { refs, ..own }.into());
     }
     write(
         tx,
@@ -451,14 +452,4 @@ pub(crate) fn author(conn: &Connection, own: Obj) -> Result<By, StoreError> {
     let mut found = conn.prepare_cached(sql)?;
     let key = (own.id().to_string(), own.part());
     found.query_row(key, |row| Ok(read(row)))?
-}
-
-/// 参照が指す対象の、合わせた値。消去で範囲が読めなくなったか、値を知らないものがあれば `None`
-pub(crate) fn pointed(conn: &Connection, to: &Ref) -> Result<Option<Scope>, StoreError> {
-    let Some(basis) = to.basis().ok().flatten() else {
-        return Ok(None);
-    };
-    let known = scopes::known(conn, &basis)?;
-    let whole = basis.unknown(&known).is_none();
-    Ok(whole.then(|| Scope::combine_all(&Scope::OPEN, known.values())))
 }

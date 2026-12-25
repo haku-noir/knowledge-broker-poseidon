@@ -682,8 +682,8 @@ impl Proposal {
         let now = now.as_ref();
         let held = now.map_or(&[][..], |own| &own.evidence);
         for own in knowledge::evidence_faults(held, &self.evidence) {
-            use Reason::{BadBasis, GitUnread, SourceUnknown, WholeCommit};
-            let refs = [WholeCommit, BadBasis, SourceUnknown, GitUnread].contains(&own.reason);
+            use Reason::{BadBasis, NoDocument, SourceUnknown, WholeCommit};
+            let refs = [WholeCommit, BadBasis, SourceUnknown, NoDocument].contains(&own.reason);
             fail(if refs { Check::Refs } else { Check::Fields }, own);
         }
         // 新しい知識には、まだIDがない

@@ -54,7 +54,9 @@ const UNFINISHED: &str = "kbp.sqlite3.init-";
 pub struct Now<'a> {
     pub actors: Actors,
     pub caller: Caller,
-    tx: &'a Transaction<'a>,
+    pub(crate) tx: &'a Transaction<'a>,
+    pub(crate) op: Ulid,
+    pub(crate) at: Time,
 }
 
 impl Now<'_> {
@@ -271,7 +273,13 @@ impl Store {
                 agent: caller.kind == ActorKind::Agent,
                 itself: caller.is_person_itself(),
             };
-            let now = Now { actors, caller, tx };
+            let now = Now {
+                actors,
+                caller,
+                tx,
+                op: request.op,
+                at: request.at,
+            };
             let decided = decide(&now).map_err(|own| view.told(own.into(), input))?;
             outcome.changes.extend(decided.changes);
             outcome.items.extend(decided.items);

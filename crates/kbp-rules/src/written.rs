@@ -4,21 +4,31 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::change::Stricter;
+use crate::collection::Document;
 use crate::ids::Ulid;
 use crate::objects::{Kind, Obj};
 use crate::reason::{Reason, Reject};
 use crate::visibility::{Conversation, Scope, written_value};
 
-/// 元にした資料。会話の範囲は、中のTurnのそれぞれとつながる
+/// 元にした資料
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Basis {
-    first: Obj,
-    last: Option<u64>,
+pub enum Basis {
+    /// 会話の範囲は、`first` から、Turnが `last` のものまでの、それぞれとつながる
+    Objects { first: Obj, last: Option<u64> },
+    /// Gitの文書。IDは、使うときに保存の側で付ける
+    Document(Document),
+}
+
+/// 値の分からない元。対象を決められないこともある
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unknown {
+    pub reason: Reason,
+    pub obj: Option<Obj>,
 }
 
 impl Basis {
     pub fn one(obj: Obj) -> Self {
-        Self {
+        Self::Objects {
             first: obj,
             last: obj.part(),
         }
@@ -28,33 +38,38 @@ impl Basis {
     pub fn turns(thread: Ulid, from: u64, to: u64) -> Option<Self> {
         let first = Obj::new(Kind::Turn, thread, Some(from))?;
         let last = Obj::new(Kind::Turn, thread, Some(to))?.part();
-        (from <= to).then_some(Self { first, last })
+        (from <= to).then_some(Self::Objects { first, last })
     }
 
-    /// 初めのもの
-    pub fn first(&self) -> Obj {
-        self.first
-    }
-
-    /// 終わりのものの、版かTurn
-    pub fn last(&self) -> Option<u64> {
-        self.last
+    /// 初めのもの。Gitの文書では `None`
+    pub fn first(&self) -> Option<Obj> {
+        match self {
+            Self::Objects { first, .. } => Some(*first),
+            Self::Document(_) => None,
+        }
     }
 
     /// `known`（この範囲の中の、値の分かるもの）にない、初めのもの。範囲は渡された数だけで決まり、とても長い
     /// ことがあるので、中を一つずつは数えない
-    pub fn unknown(&self, known: &BTreeMap<Obj, Scope>) -> Option<Obj> {
-        let mut next = self.first;
+    pub fn unknown(&self, known: &BTreeMap<Obj, Scope>) -> Option<Unknown> {
+        let Self::Objects { first, last } = self else {
+            let (reason, obj) = (Reason::NotCollected, None);
+            return known.is_empty().then_some(Unknown { reason, obj });
+        };
+        let mut next = *first;
         for own in known.keys() {
             if *own != next {
                 break;
             }
-            if next.part() == self.last {
+            if next.part() == *last {
                 return None;
             }
             next = Obj::new(next.kind(), next.id(), next.part().map(|own| own + 1))?;
         }
-        Some(next)
+        Some(Unknown {
+            reason: Reason::unknown_source(next.kind().name()),
+            obj: Some(next),
+        })
     }
 }
 
@@ -87,14 +102,14 @@ pub fn written<E: From<Reject>>(
     for (obj, own) in new {
         let (mut sources, mut values) = (BTreeSet::new(), Vec::new());
         for basis in &own.basis {
-            if new.contains_key(&basis.first) {
-                sources.insert(basis.first);
+            if let Some(first) = basis.first().filter(|own| new.contains_key(own)) {
+                sources.insert(first);
                 continue;
             }
             let found = known(basis)?;
             if let Some(source) = basis.unknown(&found) {
-                let refs = [source].into();
-                let own = Reason::unknown_source(source.kind().name()).into();
+                let refs = source.obj.into_iter().collect();
+                let own = source.reason.into();
                 return Err(Reject { refs, ..own }.into());
             }
             let found = found.into_iter().filter(|own| sources.insert(own.0));

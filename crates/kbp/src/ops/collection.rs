@@ -18,9 +18,10 @@ use crate::call::Call;
 use crate::git::{Git, Unread};
 use crate::input::{self, Fields};
 use crate::ops::sync;
+use crate::ops::written::written;
 use crate::place::places;
 use crate::refusal::Refusal;
-use crate::reply::{Reply, ai_json, warnings};
+use crate::reply::{Reply, ai_json};
 use crate::stamp::NewIds;
 
 /// 取り込み元の名前の、引数の呼び名
@@ -261,7 +262,7 @@ fn change(
         made = Some(own);
         Ok::<_, kbp_store::ChangeError>(outcome)
     })?;
-    let (Done::Applied(own) | Done::Replayed(own)) = done;
+    let (Done::Applied(own) | Done::Replayed(own)) = &done;
     // 送り直しでは、今の登録を示す。試すだけのときは、まだ保存していない
     let saved = store.collections()?;
     let item = own.items.iter().find_map(|item| {
@@ -275,10 +276,10 @@ fn change(
         Some(out)
     });
     let item = item.ok_or_else(|| Refusal::new("internal", "変えた取り込み元が分からない"))?;
-    Ok(Reply {
-        warnings: warnings(&own.warnings),
-        ..Reply::new(json!({"items": [item]}))
-    })
+    // 伏せられて、見直しの印が付いた知識と、尋ねる変更案を続ける
+    let mut reply = written(done, |_, _, _| false);
+    reply.data["items"][0] = item;
+    Ok(reply)
 }
 
 /// 場所はこのPCだけのもので、値と型からは、送れないものがあることが分かる。どちらも、人にだけ示す（KBP-11）

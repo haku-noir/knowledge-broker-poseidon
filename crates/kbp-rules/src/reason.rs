@@ -229,7 +229,10 @@ reasons! {
     /// 同じく、値を読む所がまだない
     WmhUnread,
     AczUnread,
-    GitUnread,
+    /// 登録していないか、外したリポジトリの文書
+    NotCollected,
+    /// コミットか、その中のファイルがない
+    NoDocument,
     OpMismatch,
     Resync,
     /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
@@ -676,10 +679,15 @@ impl Reason {
                 None,
                 "この版では、ACZの会話の公開範囲を読めないので、元にも根拠にも挙げられない",
             ),
-            Self::GitUnread => (
-                Unsupported,
+            Self::NotCollected => (
+                NotFound,
                 None,
-                "この版では、Gitの文書の公開範囲を読めないので、元にも根拠にも挙げられない",
+                "取り込み元に登録していないリポジトリの文書は、公開範囲が決まらないので、元にも根拠にも挙げられない",
+            ),
+            Self::NoDocument => (
+                NotFound,
+                None,
+                "そのコミットか、その中のファイルがない。フォルダ、リンク、サブモジュールは指せない",
             ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
@@ -841,13 +849,13 @@ impl Reason {
         self.facts().2
     }
 
-    /// 値の分からない元を断る理由。`whose` は、参照か、対象の種類の名前。ほかの製品とGitの値は、読む所がまだなく、
+    /// 値の分からない元を断る理由。`whose` は、参照か、対象の種類の名前。ほかの製品の値は、読む所がまだなく、
     /// 送り直しても通らないので、分けて断る
     pub fn unknown_source(whose: &str) -> Self {
         match whose.split(':').next() {
             Some("wmh") => Self::WmhUnread,
             Some("acz") => Self::AczUnread,
-            Some("git" | "document") => Self::GitUnread,
+            Some("git" | "document") => Self::NotCollected,
             _ => Self::SourceUnknown,
         }
     }

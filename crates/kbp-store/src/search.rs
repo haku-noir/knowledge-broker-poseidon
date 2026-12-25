@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use kbp_rules::change::{Field, State};
-use kbp_rules::collection::Collection;
 use kbp_rules::ids::Time;
 use kbp_rules::matching::Dictionary;
 use kbp_rules::material::Class;
@@ -14,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::broken;
 use crate::changes::unsigned;
-use crate::{Found as Read, StoreError, View, collection, even};
+use crate::{Found as Read, StoreError, View, even};
 
 /// 探すところ。どれも、文字をそろえた文
 pub struct Texts {
@@ -98,11 +97,6 @@ impl View<'_> {
                 .any(|own| words.contains(own))
         });
         near.next().map(|_| self.dictionary()).transpose()
-    }
-
-    /// 取り込み元の、今の登録
-    pub fn collections(&self) -> Result<Vec<Collection>, StoreError> {
-        collection::all(self.tx)
     }
 
     /// 知識の今の版。`all` なら、置き換え済みと廃止のものも

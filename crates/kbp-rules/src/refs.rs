@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 
+use crate::collection::Document;
 use crate::ids::Ulid;
 use crate::names::names;
 use crate::objects::{Kind, Obj, number};
@@ -177,6 +178,29 @@ impl Ref {
         Reason::unknown_source(&self.to_string())
     }
 
+    /// Gitの参照が指す文書。どの文書か読み取れなければ、コミットの全体とみなし、最も厳しい値になるようにする
+    pub fn document(&self) -> Option<Document> {
+        let whole = |repo| Document { repo, path: None };
+        match self {
+            Self::Object { .. } => None,
+            Self::Git { repo, path, .. } => {
+                let path = path.as_ref().and_then(|own| file_path(own));
+                Some(Document {
+                    path,
+                    ..whole(repo.clone())
+                })
+            }
+            Self::Unknown(text) => {
+                let text = String::from_utf8_lossy(&decoded(text)).to_ascii_lowercase();
+                let own = text
+                    .strip_prefix("git:")?
+                    .split(['@', ':', '#', '/'])
+                    .next()?;
+                Repo::parse(own).map(whole)
+            }
+        }
+    }
+
     /// 本文の元にするときの、値を引く対象。どれのことか、まだ分からないものは `None`。
     ///
     /// 指す中身が後から変わる形は断る。版のある種類には版が、会話にはTurnが、Gitにはコミットが要る
@@ -189,7 +213,13 @@ impl Ref {
                 version,
                 spot,
             } => (*kind, *id, *version, spot),
-            Self::Git { .. } => return Ok(None),
+            Self::Git { repo, path, .. } => {
+                let path = path
+                    .as_ref()
+                    .map(|own| file_path(own).ok_or(Reason::NoDocument));
+                let (repo, path) = (repo.clone(), path.transpose()?);
+                return Ok(Some(Basis::Document(Document { repo, path })));
+            }
             Self::Unknown(_) if self.is_old() => return Ok(None),
             Self::Unknown(_) => return bad,
         };
@@ -275,8 +305,10 @@ impl Ref {
     pub(crate) fn is_covered(&self, cited: &[&Self]) -> bool {
         let mut same = cited.iter().filter(|own| own.same_source(self));
         let turns = |own: &Self| {
-            let own = own.basis().ok().flatten()?;
-            (own.first().kind() == Kind::Turn).then_some((own.first().part()?, own.last()?))
+            let Basis::Objects { first, last } = own.basis().ok().flatten()? else {
+                return None;
+            };
+            (first.kind() == Kind::Turn).then_some((first.part()?, last?))
         };
         if !matches!(self, Self::Object { kind, .. } if *kind == Target::AczThread) {
             return same.next().is_some();
@@ -426,6 +458,14 @@ fn own_object(text: &str) -> Option<(Target, Ulid, Option<u64>)> {
         ended.then(|| number(version))?
     });
     Some((kind, Ulid::parse(&id.to_ascii_uppercase())?, version))
+}
+
+/// パーセント符号を解いた、リポジトリの根元からのパス。`..` や空の区切りのあるものは、どのコミットにもない
+fn file_path(own: &str) -> Option<String> {
+    let own = String::from_utf8(decoded(own)).ok()?;
+    let mut parts = own.split('/');
+    let fits = parts.all(|own| !matches!(own, "" | "." | "..") && !own.contains('\0'));
+    fits.then_some(own)
 }
 
 fn is_bare(text: &str) -> bool {

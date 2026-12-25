@@ -81,6 +81,8 @@ pub struct Given {
     pub doubtful: bool,
     /// 今のDBにだけ残る、記録に書けなかった不可
     pub unwritten: BTreeMap<Obj, Scope>,
+    /// 控えにあるGitの文書の、戻した後の登録から決まる値
+    pub documents: BTreeMap<Obj, Scope>,
     /// 控えと、残っている記録から分かる、最も大きい、使ってよい番号の上限
     pub limit: u64,
     /// 控えを作った日時と、今
@@ -159,7 +161,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
     }
     // 控えの後のことが、すべて分かるか
     let whole = given.later.is_some() && !given.partial;
-    let (mut values, mut alone, mut unknown) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let (mut values, mut unknown) = (BTreeMap::new(), Vec::new());
     for obj in backup.ledger.keys() {
         let (Some(held), Some(noted)) = (backup.ledger.value(obj), ledger.value(obj)) else {
             continue;
@@ -172,11 +174,6 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
             let now = current.and_then(|own| own.ledger.record_of(obj));
             now.map_or(Scope::OPEN, |now| now.theirs().clone())
         });
-        // 今のDBに当てた行は、後の控えより前のものかもしれない
-        let denied = ours.denied_since(now.filter(|_| !behind).unwrap_or(&Scope::OPEN));
-        if denied != Scope::OPEN {
-            alone.insert(*obj, denied);
-        }
         if (now.is_none() || given.doubtful) && !whole {
             unknown.push(*obj);
         }
@@ -214,6 +211,16 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         let theirs = values.values_mut().filter_map(|own| own.theirs.as_mut());
         theirs.for_each(|own| *own = Scope::OPEN);
     }
+    settle_documents(&backup.ledger, &given.documents, &mut values);
+    let mut alone = BTreeMap::new();
+    for (obj, own) in &values {
+        // 今のDBに当てた行は、後の控えより前のものかもしれない
+        let now = before(obj).filter(|_| !behind);
+        let denied = own.ours.denied_since(now.unwrap_or(&Scope::OPEN));
+        if denied != Scope::OPEN {
+            alone.insert(*obj, denied);
+        }
+    }
     let floor = match current {
         Some(current) if sure && !behind => current.number.max(backup.number),
         _ if sure => given.limit,
@@ -245,6 +252,32 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         unknown_texts,
         values,
     })
+}
+
+/// 文書の値を、戻した後の登録のとおりにし、新しく不可になる分だけを、元にしたすべてへ伝える
+fn settle_documents(
+    ledger: &Ledger<Obj>,
+    documents: &BTreeMap<Obj, Scope>,
+    values: &mut BTreeMap<Obj, Value>,
+) {
+    let mut spread = BTreeMap::new();
+    for (obj, to) in documents {
+        let theirs = values.get(obj).and_then(|own| own.theirs.as_ref());
+        let denied = to.denied_since(theirs.unwrap_or(&Scope::OPEN));
+        if denied != Scope::OPEN {
+            spread.insert(*obj, denied);
+        }
+    }
+    // 控えの値はもう合わせてあるので、控えの台帳に当てた値を合わせれば、伝わった分だけが加わる
+    let mut ledger = ledger.clone();
+    ledger.replay(&spread, &BTreeMap::new());
+    for (obj, own) in values {
+        if let Some(to) = documents.get(obj) {
+            (own.ours, own.theirs) = (to.clone(), Some(to.clone()));
+        } else if let Some(spread) = ledger.value(obj) {
+            own.ours = own.ours.combine(spread);
+        }
+    }
 }
 
 /// 戻してよい人かを、今のDBで、読めなければ控えで確かめ、控えの中でのその人を返す。

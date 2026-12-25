@@ -687,6 +687,7 @@ fn save(
         let next = last.as_ref().map(|own| now.next_proposal(own.id));
         let last = last.as_ref().zip(next.transpose()?);
         let seen = view.seen(own, !accept)?;
+        now.use_documents(own.cited().map(|own| own.1))?;
         tied = own.examined(true, &seen).told;
         let (caller, ids) = (&now.caller, &mut || ids.next());
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);

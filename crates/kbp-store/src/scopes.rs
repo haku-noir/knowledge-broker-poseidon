@@ -17,7 +17,7 @@ use crate::after::Tightened;
 use crate::change::{broken, id_or_none, internal, write};
 use crate::changes::position;
 use crate::value::{ai_text, read_ai, scope_text};
-use crate::{ChangeError, StoreError, Warning};
+use crate::{ChangeError, StoreError, Warning, documents};
 
 /// 相手の `changes` の世代。値を尋ねる前と、尋ねた後に見たもの
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,14 +149,20 @@ pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreE
 
 /// 元の中の、値の分かるものと、KBPが使う値。範囲の長さによらず、知っているTurnの数だけを読む
 pub(crate) fn known(conn: &Connection, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
-    let first = own.first();
-    if first.part() == own.last() {
+    let (first, last) = match own {
+        Basis::Objects { first, last } => (*first, *last),
+        Basis::Document(own) => match documents::find(conn, own)? {
+            Some(own) => (own, None),
+            None => return Ok(BTreeMap::new()),
+        },
+    };
+    if first.part() == last {
         let value = value(conn, first)?;
         return Ok(value.map(|own| (first, own)).into_iter().collect());
     }
     let whole = format!("{}/{}", first.kind().name(), first.id());
     let mut all = values_of(conn, &whole)?;
-    all.retain(|(obj, _)| (first.part()..=own.last()).contains(&obj.part()));
+    all.retain(|(obj, _)| (first.part()..=last).contains(&obj.part()));
     Ok(all.into_iter().collect())
 }
 
@@ -356,6 +362,19 @@ impl<'a> Values<'a> {
         Ok(())
     }
 
+    /// 初めて使う文書を、今の登録の値で覚える
+    pub(crate) fn begin(mut self, obj: Obj, value: Scope) -> Result<(), StoreError> {
+        let peer = Peer {
+            theirs: value.clone(),
+            generation: None,
+            reads: 1,
+            at: self.at,
+            restored: false,
+        };
+        let peer = Some(peer);
+        self.insert(obj, &Saved { value, peer })
+    }
+
     /// KBPのものを厳しくし、元にしたすべてへ伝える
     pub(crate) fn tighten(
         &mut self,
@@ -477,12 +496,13 @@ impl<'a> Values<'a> {
     /// きっかけとして残す。
     ///
     /// 相手の記録には、戻した印を付ける。次の読み直しは、相手が控えから戻ったときと同じ扱いになり、
-    /// 厳しくなる向きだけを取り込む
+    /// 厳しくなる向きだけを取り込む。登録から値を決め直した文書 `settled` には、付けない
     pub(crate) fn restore(
         &mut self,
         all: BTreeMap<Obj, Saved>,
         current: Option<&BTreeMap<Obj, Saved>>,
         to: &BTreeMap<Obj, Value>,
+        settled: &BTreeMap<Obj, Scope>,
     ) -> Result<(), StoreError> {
         let mut after = BTreeMap::new();
         for (obj, before) in &all {
@@ -495,7 +515,7 @@ impl<'a> Values<'a> {
                     generation: peer.generation,
                     reads: peer.reads + 1,
                     at: now.unwrap_or(peer).at,
-                    restored: true,
+                    restored: !settled.contains_key(obj),
                 });
             }
             if before.scopes() != own.scopes() {

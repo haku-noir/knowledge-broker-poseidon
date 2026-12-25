@@ -359,7 +359,7 @@ fn kbp_29_only_text_found_in_the_original_escapes_the_conversation() {
             let ai = Ai::new(Permit::Allow, []);
             let external = External::None;
             Ok::<_, kbp_rules::reason::Reject>(BTreeMap::from([(
-                own.first(),
+                own.first().unwrap(),
                 Scope { ai, external },
             )]))
         };

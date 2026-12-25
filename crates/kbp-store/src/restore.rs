@@ -39,7 +39,7 @@ use crate::store::{
     BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
     set_journal_mode, unavailable,
 };
-use crate::{Backup, ChangeError, Position, StoreError, Warning};
+use crate::{Backup, ChangeError, Position, StoreError, Warning, documents};
 
 /// 一度に書き戻すページの数。すべて書き終えるまで、読む側には前の内容が見える
 const PAGES: i32 = 64;
@@ -188,6 +188,8 @@ struct Weighed {
     by: By,
     plan: Plan,
     collections: Vec<Back>,
+    /// 控えにあるGitの文書の、戻した後の登録から決まる値
+    documents: BTreeMap<Obj, Scope>,
 }
 
 impl Weighed {
@@ -443,7 +445,8 @@ impl Store {
     ) -> Result<(u64, u64, BTreeSet<Ulid>), ChangeError> {
         let mut values = Values::new(tx, op.to_string(), millis(at)?);
         let current = own.current.as_ref().map(|own| &own.rows);
-        values.restore(own.held.rows.clone(), current, &own.plan.values)?;
+        let held = own.held.rows.clone();
+        values.restore(held, current, &own.plan.values, &own.documents)?;
         // 番号は、もう引き継いである。失われた分の番号とも、重ならない
         Revised::default().settle(tx, &op.to_string(), values.own())?;
         let (changed, _) = values.record()?;
@@ -605,16 +608,30 @@ impl Store {
         let unwritten = current.as_ref().map(|own| own.unwritten.clone());
         let mut noted = Later::default();
         for own in later.iter().chain(&unseen) {
-            noted.add(&own.tightened, &own.alone, []);
+            noted.add(&own.tightened, &own.alone, own.redacted.iter().copied());
         }
-        let all_noted = [noted.tightened, noted.alone].map(|own| own.into_iter());
+        let all_noted = [&noted.tightened, &noted.alone].map(|own| own.iter());
         let mut denied = Tightened::new();
         for (obj, own) in all_noted.into_iter().flatten() {
-            let sum = denied.entry(obj).or_insert(Scope::OPEN);
-            *sum = sum.combine(&own);
+            let sum = denied.entry(*obj).or_insert(Scope::OPEN);
+            *sum = sum.combine(own);
         }
         let now = current.as_ref().map(|own| &*own.collections);
         let collections = restored(&held.collections, now, &denied, unseen.is_some());
+        // 控えの後にパスを消した文書は、コミットの全体と同じ値にする
+        let erased = |id: &Ulid| {
+            let now = current.as_ref().and_then(|own| own.contents.texts.get(id));
+            noted.redacted.contains(id) || now.is_some_and(|own| own.erasures > 0)
+        };
+        let mut documents = BTreeMap::new();
+        for (obj, of, path) in documents::all(&conn).map_err(not_whole)? {
+            let new = collections.iter().find(|own| own.id == of);
+            let new = new.and_then(|own| own.new.as_ref());
+            let own = new.or(held.collections.iter().find(|own| own.id == of));
+            let settings = &own.ok_or_else(broken)?.settings;
+            let path = path.filter(|own| !erased(own));
+            documents.insert(obj, documents::value(&conn, settings, path)?);
+        }
         let limits = all.iter().map(|own| own.limit);
         let limits = limits.chain(current.as_ref().map(|own| own.known.limit));
         let given = Given {
@@ -625,6 +642,7 @@ impl Store {
             partial: held.known.gap == Some(1),
             unseen,
             doubtful,
+            documents: documents.clone(),
             unwritten: unwritten.unwrap_or_default(),
             limit: limits.fold(backup.limit.max(kept.limit), u64::max),
             made: backup.at,
@@ -633,6 +651,7 @@ impl Store {
         Ok(Weighed {
             plan: plan(&given)?,
             collections,
+            documents,
             conn,
             backup,
             held,

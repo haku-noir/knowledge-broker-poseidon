@@ -569,7 +569,7 @@ fn rows_are_not_replaced_through_other_unique_columns() {
     applied(adopt(&store, |_, _| Ok(relate(&mut fresh, k, None, &tie)?)));
     super::review::join(&store);
     applied(super::visible::hide(&store, k, fresh()));
-    applied(super::collection::register(&store, fresh(), "a"));
+    super::documents::begin(&store);
     let conn = raw(&root);
     crate::store::configure(&conn).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = 0").unwrap();
@@ -646,6 +646,20 @@ fn rows_are_not_replaced_through_other_unique_columns() {
             format!(
                 "INSERT OR REPLACE INTO collections(id, repo, op_id)
              SELECT {new}, repo, op_id FROM collections"
+            ),
+        ),
+        (
+            "documents(path)",
+            format!(
+                "INSERT OR REPLACE INTO documents(id, collection, path, op_id)
+             SELECT {new}, collection, path, op_id FROM documents WHERE path IS NOT NULL LIMIT 1"
+            ),
+        ),
+        (
+            "documents(collection)",
+            format!(
+                "INSERT OR REPLACE INTO documents(id, collection, op_id)
+             SELECT {new}, collection, op_id FROM documents WHERE path IS NULL"
             ),
         ),
     ]

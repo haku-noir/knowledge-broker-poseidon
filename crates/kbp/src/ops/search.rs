@@ -258,7 +258,7 @@ impl Looking<'_> {
         let listed = listed.map(Documents::listed).transpose()?;
         let listed = listed.unwrap_or_default();
 
-        let mut all = view.collections()?;
+        let mut all = view.collections()?.to_vec();
         all.retain(|own| self.asked.chosen(own));
         let warnings = match broken {
             Some(error) => {

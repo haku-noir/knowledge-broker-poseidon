@@ -25,6 +25,7 @@ mod after;
 mod backup;
 mod change;
 mod collection;
+mod documents;
 mod entry;
 mod examples;
 mod export;
@@ -197,6 +198,7 @@ fn child_process() {
         }
         "index" => index::child(&patient(root)),
         "link" => change::child(&patient(root), "link"),
+        "close" => println!("result={}", documents::close(&patient(root)).is_ok()),
         "collection" => drop(collection::register(
             &patient(root),
             change::id(change::OP),

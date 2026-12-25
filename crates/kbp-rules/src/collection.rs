@@ -77,6 +77,14 @@ pub struct Collection<T = String> {
     pub settings: Settings<T>,
 }
 
+/// 取り込み元の文書。版と箇所は含まない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub repo: Repo,
+    /// 根元からのパス。コミットの全体なら `None`
+    pub path: Option<String>,
+}
+
 /// 初めに用意する型
 pub fn first_rules() -> Vec<Rule> {
     let all = [
@@ -228,6 +236,12 @@ impl Settings {
     pub fn scope_of(&self, path: &str) -> Scope {
         let own = self.rule(path).map(|own| own.wanted.on(&self.scope));
         own.unwrap_or_else(|| self.scope.clone())
+    }
+
+    /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする
+    pub fn scope_at(&self, path: Option<&str>) -> Scope {
+        let whole = || Scope::combine_all(&Scope::OPEN, &self.scopes().collect::<Vec<_>>());
+        path.map_or_else(whole, |own| self.scope_of(own))
     }
 
     /// 索引に入れるなら、その分類

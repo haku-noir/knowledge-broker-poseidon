@@ -12,6 +12,7 @@ mod change;
 mod changes;
 mod collection;
 mod config;
+mod documents;
 mod entry;
 mod error;
 mod examples;

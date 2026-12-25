@@ -220,7 +220,7 @@ fn a_revision_is_tied_to_the_version_it_came_from() {
         panic!("{changes:?}");
     };
     let basis = new[&obj].basis.iter();
-    let basis: Vec<String> = basis.map(|own| own.first().to_string()).collect();
+    let basis: Vec<String> = basis.map(|own| own.first().unwrap().to_string()).collect();
     let ulid = "01QAP30VM0NM418HTA2QJPQM4A";
     let expected = [
         format!("wmh:doc/{ulid}"),
@@ -233,10 +233,11 @@ fn a_revision_is_tied_to_the_version_it_came_from() {
         _ => None,
     });
     assert_eq!(refs, Some(1));
-    for loose in ["wmh:doc/01QAP30VM0NM418HTA2QJPQM4A", COMMIT] {
+    let outside = format!("{COMMIT}:docs/%2E./a.md");
+    for loose in ["wmh:doc/01QAP30VM0NM418HTA2QJPQM4A", &outside] {
         for own in [write(&[loose], &[]), write(&[], &[loose])] {
             let error = create(&mut ids(), &request(), &own, talk()).unwrap_err();
-            let known = [Reason::BadBasis, Reason::GitUnread];
+            let known = [Reason::BadBasis, Reason::NoDocument];
             assert!(known.contains(&error.reason), "{loose}");
         }
     }
@@ -310,10 +311,7 @@ fn evidence_relations_and_states_are_checked() {
         depth: Depth::Summary,
         ..new(COMMIT)
     };
-    assert_eq!(
-        refused(add(&[other.clone(), unknown])),
-        (Reason::GitUnread, second)
-    );
+    assert!(add(&[other.clone(), unknown]).is_ok());
     let long = NewEvidence {
         excerpt: excerpt("長".repeat(601)),
         ..other.clone()

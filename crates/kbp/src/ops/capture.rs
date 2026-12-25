@@ -43,9 +43,13 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
     let done = store.change(&request, &input, |now| {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let file = ValueFile::read(&now.caller.named.reader);
+        if let Some(own) = now.view().refused_basis(&own.basis)? {
+            return Err(own.into());
+        }
+        now.use_documents(&own.basis)?;
         let mut next = || ids.next();
         entry::capture(&mut next, &request, &own, file.conversation, |own| {
-            now.known(own).map_err(kbp_store::ChangeError::from)
+            now.known(own).map_err(ChangeError::from)
         })
     })?;
     let before = |_: &Ai, _: &Ai, name: &Provider| own.own.ai.of(name) == Permit::Deny;

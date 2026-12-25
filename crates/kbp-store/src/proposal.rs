@@ -19,11 +19,12 @@ use kbp_rules::proposal::{
     Action, Added, Current, Edit, Examined, Looked, Proposal, Seen, Target, Version,
 };
 use kbp_rules::quote::{Original, Words};
-use kbp_rules::reason::{Place, Reason};
+use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::review::{Act, Review};
 use kbp_rules::scope::{Loosening, Wanted};
 use kbp_rules::visibility::{Ai, Permit, Reader, Scope};
+use kbp_rules::written::Basis;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::change::{
@@ -32,7 +33,8 @@ use crate::change::{
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
 use crate::{
-    Found, Proposed, Shown, StoreError, View, entry, examples, knowledge, material, scopes,
+    Found, Proposed, Shown, StoreError, View, documents, entry, examples, knowledge, material,
+    scopes,
 };
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -735,7 +737,7 @@ impl View<'_> {
         let mut basis = Vec::new();
         for to in self.refs(obj, Role::Basis)? {
             let ai = |to: Shown| -> Result<_, StoreError> {
-                let value = knowledge::pointed(self.tx, &to.0)?;
+                let value = self.pointed(&to.0)?;
                 Ok((to, value.map_or(Ai::new(Permit::Deny, []), |own| own.ai)))
             };
             basis.push(to.map(ai).transpose()?);
@@ -880,7 +882,7 @@ impl View<'_> {
             Some(Kind::Entry) => None,
             _ => return Ok("unknown"),
         };
-        Ok(match knowledge::pointed(self.tx, to)? {
+        Ok(match self.pointed(to)? {
             None => "missing",
             Some(_) if newest == version => "same",
             Some(_) => "changed",
@@ -1142,6 +1144,20 @@ impl View<'_> {
         })
     }
 
+    /// 本文の元に挙げたGitの文書のうち、使えないものの初め。送れないだけなら、断らない
+    pub fn refused_basis(&self, basis: &[Ref]) -> Result<Option<Reject>, StoreError> {
+        for (own, at) in basis.iter().zip(1..).filter(|own| own.0.is_git()) {
+            if let (_, Some(reason)) = self.closed(own)? {
+                let place = Some(Place::Basis(at));
+                return Ok(Some(Reject {
+                    place,
+                    ..reason.into()
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn knows(&self, obj: Obj) -> Result<Option<Reason>, StoreError> {
         let to = Ref::parse(&obj.to_string()).ok_or_else(broken)?;
         self.unusable(&to)
@@ -1163,11 +1179,21 @@ impl View<'_> {
             Ok(None) => return Ok((false, Some(to.unknown_source()))),
             Ok(Some(own)) => own,
         };
+        if let Basis::Document(own) = &basis {
+            let all = self.collections()?;
+            let known = documents::scope(all, own);
+            let closed = known.is_some_and(|own| !self.readable(&own));
+            let active = all.iter().any(|one| one.active && one.repo == own.repo);
+            return Ok((closed, (!active).then_some(Reason::NotCollected)));
+        }
         let known = scopes::known(self.tx, &basis)?;
-        let reason = basis.unknown(&known).map(|own| match own.kind().is_own() {
-            true => Reason::RefMissing,
-            false => Reason::unknown_source(own.kind().name()),
-        });
+        let own = |own: Obj| own.kind().is_own();
+        let reason = basis
+            .unknown(&known)
+            .map(|one| match one.obj.is_some_and(own) {
+                true => Reason::RefMissing,
+                false => one.reason,
+            });
         Ok((!known.values().all(|own| self.readable(own)), reason))
     }
 }

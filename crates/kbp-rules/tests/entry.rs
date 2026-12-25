@@ -10,6 +10,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::refs::{Match, Ref, Target, Worded};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Rejected, Scope};
+use kbp_rules::written::Basis;
 use proptest::prelude::*;
 
 const ID: &str = "01QAP30VM0NM418HTA2QJPQM4A";
@@ -212,10 +213,12 @@ fn run(
         Ulid::from_bits(next)
     };
     capture(&mut ids, request, own, conversation, |basis| {
-        let (first, last) = (basis.first(), basis.last());
+        let Basis::Objects { first, last } = basis else {
+            return Ok(BTreeMap::new());
+        };
         let within = |own: &Obj| {
             (own.kind(), own.id()) == (first.kind(), first.id())
-                && (first.part()..=last).contains(&own.part())
+                && (first.part()..=*last).contains(&own.part())
         };
         Ok(values
             .iter()
@@ -285,7 +288,7 @@ fn a_capture_is_refused_by_size_and_by_loose_basis() {
                 _ if bad => Reason::BadBasis,
                 "wmh" => Reason::WmhUnread,
                 "acz" => Reason::AczUnread,
-                "git" => Reason::GitUnread,
+                "git" => Reason::NotCollected,
                 _ => Reason::SourceUnknown,
             };
             assert_eq!(reject.reason, expected, "{own}");

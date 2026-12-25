@@ -631,8 +631,9 @@ pub fn accept_new<E: From<Reject>>(
         }
     }
     let of = read.saved.obj;
-    let known = |own: &Basis| match new.get(&own.first()) {
-        Some(value) => Ok([(own.first(), value.value.clone())].into()),
+    let unsaved = |own: &Basis| new.get_key_value(&own.first()?);
+    let known = |own: &Basis| match unsaved(own) {
+        Some((obj, value)) => Ok([(*obj, value.value.clone())].into()),
         None => known(own),
     };
     let at = (of.id(), read.now.version, read.now.rev);

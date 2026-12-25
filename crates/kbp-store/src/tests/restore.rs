@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
+use super::documents::Used;
 use super::knowledge::{
     adopt, evidence, made as made_knowledge, prove, revised as revised_knowledge, revs, talk, to,
     write,
@@ -292,7 +293,9 @@ struct Truth {
     swapped: bool,
     /// DBを替えたときの、知識の更新番号。その後に変わっていない知識では、伏せられていても、まだ尋ねていないことがある
     replaced: BTreeMap<String, u64>,
-    counts: [usize; 22],
+    counts: [usize; 23],
+    /// 登録した取り込み元の、使った文書
+    documents: Used,
 }
 
 /// DBの本体と、そのときの内容
@@ -445,6 +448,7 @@ impl Truth {
             let texts: BTreeSet<_> = rows(&store, TEXTS).into_iter().collect();
             (values_of(&rows(&store, VALUES)), texts, dump(&store))
         });
+        let registered = readable.then(|| super::documents::registered(&store).settings);
         let mut behind = readable && self.stale;
         let shot = &self.shots[at];
         let which = match shot.own.path.starts_with(folder(root)) {
@@ -512,10 +516,35 @@ impl Truth {
 
         let after = values_of(&rows(&store, VALUES));
         assert!(after.keys().eq(shot.values.keys()), "{why}");
+        // 文書は、戻した後の登録のとおり。前に読んだ値を引き継げなければ、すべて可から始めたのと同じに伝わる
+        super::documents::check(&store, &self.documents, why);
+        let sure = known && !behind;
+        if sure && let Some(own) = &registered {
+            assert_eq!(super::documents::registered(&store).settings, *own, "{why}");
+        }
+        let anew = self.documents.keys().filter_map(|obj| {
+            let kept = before
+                .as_ref()
+                .filter(|own| sure && own.0.contains_key(obj));
+            let kept = kept.map_or(OPEN, |_| self.theirs[obj]);
+            let denied = denied(&kept, after.get(obj)?);
+            Some(Past {
+                root: *obj,
+                denied,
+                alone: false,
+                sure: true,
+                late: false,
+                gone: None,
+            })
+        });
+        let anew: Vec<Past> = anew.collect();
         let mut more = Vec::new();
         for (obj, value) in &after {
             let now = before.as_ref().and_then(|own| own.0.get(obj));
+            let document = self.documents.contains_key(obj);
             match now {
+                // 登録がそのまま残れば、値も同じ。そうでなければ、確かに起きた不可が、すべて効いている
+                _ if document && sure => assert!(now.is_none_or(|now| now == value), "{why}"),
                 Some(now) => {
                     // 今のDBが古ければ、その後に起きたことも当ててから比べる
                     let gone = |sure: bool| {
@@ -529,6 +558,9 @@ impl Truth {
                     };
                     min(&mut sure, &shot.values[obj]);
                     min(&mut all, &shot.values[obj]);
+                    for own in [&mut sure, &mut all] {
+                        *own = shot.follow(*obj, *own, anew.iter());
+                    }
                     let fits = (0..5).all(|at| (all[at]..=sure[at]).contains(&value[at]));
                     assert!(fits, "{why}: {obj} は、控えと今の厳しい方ではない");
                 }
@@ -536,6 +568,7 @@ impl Truth {
                     // 確かなものはすべて効き、起きていないことでは厳しくならない
                     let sure = shot.later(*obj, &self.past, false);
                     let all = shot.later(*obj, &self.past, true);
+                    let [sure, all] = [sure, all].map(|own| shot.follow(*obj, own, anew.iter()));
                     let fits = (0..5).all(|at| (all[at]..=sure[at]).contains(&value[at]));
                     assert!(fits, "{why}: {obj} {value:?} {all:?} {sure:?}");
                     self.counts[0] += 1;
@@ -560,12 +593,18 @@ impl Truth {
         };
         let theirs = after.keys().filter(|obj| !obj.kind().is_own());
         self.theirs = theirs
-            .map(|obj| kept(obj, self.theirs.get(obj).unwrap_or(&OPEN)))
+            .map(|obj| match self.documents.contains_key(obj) {
+                true => (*obj, after[obj]),
+                false => kept(obj, self.theirs.get(obj).unwrap_or(&OPEN)),
+            })
             .collect();
         let sql = "SELECT key || ' ' || their_external || ' ' || their_ai FROM scopes
                    WHERE side = 'peer'";
         assert_eq!(values_of(&rows(&store, sql)), self.theirs, "{why}");
-        self.restored = self.theirs.keys().copied().collect();
+        let peers = self.theirs.keys().copied();
+        self.restored = peers
+            .filter(|own| !self.documents.contains_key(own))
+            .collect();
         // 今のDBを引き継げば、番号は飛ばない。飛ぶのは、今のDBで分からない対象だけ
         let floor: u64 = rows(&store, "SELECT floor || '' FROM meta")[0]
             .parse()
@@ -1795,7 +1834,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 22, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 23, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -2014,6 +2053,11 @@ fn plan(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
             Some(_) => {}
         }
         match propose(store, &made, None) {
+            Err(ChangeError::Refused(own)) if own.reason == Reason::QuoteUnlike => {
+                // 全体を消した原本には、抜粋の文もない
+                let erased = "SELECT id FROM texts WHERE body = '［消去］'";
+                assert!(!rows(store, erased).is_empty());
+            }
             Err(ChangeError::Refused(own)) => assert_eq!(own.reason, Reason::EvidenceRepeated),
             done => drop(applied(done)),
         }
@@ -2232,12 +2276,12 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 書けない記録、途中で落ちた、緩めた、今のDBが古い写しに替わった、
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
-/// 見直しの印を付けたか消した、戻した後にまだ尋ねていない知識があった、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 22] {
+/// 見直しの印を付けたか消した、戻した後にまだ尋ねていない知識があった、取り込み元の登録を変えた、のそれぞれの回数を返す
+fn history(dir: &TempDir, round: u32) -> [usize; 23] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
-    let (store, mut dice) = (patient(root), dice(100 + round));
+    let (store, mut dice) = (patient(root), dice(104 + round));
     super::review::join(&store);
     let roll = &mut dice;
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
@@ -2258,12 +2302,23 @@ fn history(dir: &TempDir, round: u32) -> [usize; 22] {
         doubtful: false,
         swapped: false,
         replaced: BTreeMap::new(),
-        counts: [0; 22],
+        counts: [0; 23],
+        documents: super::documents::begin(&store),
     };
+    let first = |own: &Obj| (*own, levels(&now(&store, *own).unwrap()));
+    truth.theirs = truth.documents.keys().map(first).collect();
     let mut writable = true;
     for step in 0..50 {
         let why = format!("{round}-{step}");
         let mut held = Some(super::reader(root));
+        let loosened = || {
+            rows(
+                &store,
+                "SELECT key FROM scope_changes WHERE cause = 'loosen'",
+            )
+            .len()
+        };
+        let before = loosened();
         let values = values_of(&rows(&store, VALUES));
         // 作った順に並べる。KBPが作るIDの順は、流すたびに変わる
         let keys = rows(&store, "SELECT key FROM scopes ORDER BY rowid");
@@ -2313,6 +2368,20 @@ fn history(dir: &TempDir, round: u32) -> [usize; 22] {
                 let next = truth.next(&store, some.into());
                 let made = with_text(next, scope(roll), &basis, fresh(), "甲の話、乙の話");
                 applied(change(&store, fresh(), made));
+            }
+            // 登録を変え、使った文書の値も変える
+            3 | 4 if step > 1 => {
+                super::documents::change_at_random(&store, roll);
+                let to = super::documents::registered(&store).settings;
+                for (obj, path) in &truth.documents {
+                    // 控えから戻すと、使った文書がなくなることがある
+                    if values.contains_key(obj) {
+                        let value = levels(&super::documents::plain(&to, path.as_deref()));
+                        let last = truth.theirs.insert(*obj, value).unwrap();
+                        happen(*obj, denied(&last, &value), true);
+                    }
+                }
+                truth.counts[22] += 1;
             }
             3..6 => {
                 let peer = peers[if step < 2 { step } else { roll(2) as usize }];
@@ -2563,8 +2632,13 @@ fn history(dir: &TempDir, round: u32) -> [usize; 22] {
         if held.is_none() {
             truth.replaced = revs();
         }
+        if loosened() > before {
+            // 緩んだ知識を対象にした、変更案の番号も上がる
+            truth.revs = None;
+        }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        super::documents::check(&store, &truth.documents, &why);
         // 戻した後は、変わった知識から順に、また尋ねる
         for (id, problem) in super::visible::unsettled(&raw(root)) {
             let key = format!("kbp:knowledge/{id}");

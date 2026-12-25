@@ -815,6 +815,19 @@ impl World {
         all.build()
     }
 
+    fn rests_on(&self, own: Obj, source: Obj) -> bool {
+        let (mut seen, mut waiting) = (BTreeSet::new(), vec![own]);
+        while let Some(own) = waiting.pop() {
+            if own == source {
+                return true;
+            }
+            if seen.insert(own) {
+                waiting.extend(self.items.get(&own).into_iter().flat_map(|own| &own.1));
+            }
+        }
+        false
+    }
+
     /// 書いたものの値を、一緒に書いた元を素朴にたどって求める
     fn written(&self, group: &BTreeMap<Obj, (New, BTreeSet<Obj>)>, from: Obj) -> Scope {
         let (mut seen, mut waiting) = (BTreeSet::new(), vec![from]);
@@ -883,19 +896,21 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
     let store = patient(root);
     let reader = reader(root);
     let mut world = World::default();
-    let mut counts = [0; 3];
+    let mut counts = [0; 4];
     let thread = Ulid::from_bits(5);
     let mut peers = [Kind::WmhReport, Kind::WmhDoc, Kind::Message, Kind::Document]
         .map(|kind| obj(kind, 5))
         .to_vec();
     peers.extend((1..=4).map(|at| Obj::new(Kind::Turn, thread, Some(at)).unwrap()));
-    for step in 0..100 {
+    let used = super::documents::begin(&store);
+    let documents: Vec<Obj> = used.keys().copied().collect();
+    for step in 0..110 {
         let at = Time(100 + step);
         let from: Position = store.position().unwrap();
         let before = super::after::Snapshot::take(&reader, root);
         let own: Vec<Obj> = world.items.keys().copied().collect();
         let mut changed = BTreeSet::new();
-        match roll(12) {
+        match roll(14) {
             // 初めに、相手の記録をすべて読む
             _ if world.records.is_empty() => {
                 let read = peers
@@ -906,6 +921,10 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                     .iter()
                     .map(|own| (own.obj, (own.value.clone(), own.value.clone())));
                 world.records = values.collect();
+                for obj in &documents {
+                    let value = now(&store, *obj).unwrap();
+                    world.records.insert(*obj, (value.clone(), value));
+                }
                 world.generations = peers.iter().map(|obj| (*obj, 1)).collect();
                 store.reread(fresh(), at, &read).unwrap();
             }
@@ -925,9 +944,10 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                 for obj in group.iter().copied().chain(text) {
                     let mut sources = BTreeSet::new();
                     for _ in 0..roll(4) {
-                        let some = match roll(4) {
+                        let some = match roll(5) {
                             0 => &group,
                             1 => &peers,
+                            2 => &documents,
                             _ if own.is_empty() => &peers,
                             _ => &own,
                         };
@@ -967,6 +987,27 @@ fn follow(root: &Path, roll: &mut impl FnMut(u32) -> u32) {
                     .items
                     .extend(made.map(|((obj, own), value)| (obj, (value, own.1))));
                 counts[0] += 1;
+            }
+            // 登録を変える。伝わる先は、元を素朴にたどって求める
+            12 | 13 => {
+                super::documents::change_at_random(&store, roll);
+                super::documents::check(&store, &used, &step.to_string());
+                let to = super::documents::registered(&store).settings;
+                for (obj, path) in &used {
+                    let value = super::documents::plain(&to, path.as_deref());
+                    let was = world.records.insert(*obj, (value.clone(), value.clone()));
+                    let more = value.denied_since(&was.unwrap().0);
+                    for own in &own {
+                        if !world.rests_on(*own, *obj) {
+                            continue;
+                        }
+                        let now = &mut world.items.get_mut(own).unwrap().0;
+                        let next = now.combine(&more);
+                        changed.extend((*now != next).then_some(*own));
+                        *now = next;
+                    }
+                }
+                counts[3] += usize::from(!changed.is_empty());
             }
             4 if !own.is_empty() => {
                 let obj = own[roll(own.len() as u32) as usize];
