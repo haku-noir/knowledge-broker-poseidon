@@ -5,16 +5,18 @@ use std::collections::BTreeSet;
 use kbp_rules::actors::{Actors, By};
 use kbp_rules::entry::title;
 use kbp_rules::knowledge::Relation;
+use kbp_rules::material::Class;
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
-use kbp_rules::visibility::{Ai, Scope};
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::documents::look;
 use crate::input;
+use crate::old::{self, Old, Table};
 use crate::ops::plan::{self, Hiding, Whole};
 use crate::ops::proposal::with_similar;
 use crate::ops::search::short;
@@ -33,6 +35,8 @@ enum Answer {
     Open(Box<Open>),
     /// `status` と `note`
     Closed(&'static str, Option<String>),
+    /// 二つ以上に当たる旧い参照。当たった今の参照と値
+    Apart(Vec<(String, Ai)>),
 }
 
 /// 開けたもの
@@ -81,6 +85,51 @@ fn opened(own: &Ref, obj: Obj) -> Ref {
     own
 }
 
+/// 旧い参照の答え。今の参照を開いたものに、移ったことを足す
+fn moved(
+    view: &View,
+    given: &str,
+    own: &Old,
+    whole: Option<&Actors>,
+    papers: &Papers,
+) -> Result<Answer, StoreError> {
+    let closed = |status, note: &str| Ok(Answer::Closed(status, Some(note.into())));
+    let found = match own {
+        Old::Found(own) => own,
+        Old::Missing(note) => return closed("not_found", note),
+        Old::Unread => return closed("unavailable", old::UNREAD),
+        Old::Withheld => return Ok(Answer::Closed("withheld", None)),
+        Old::Ambiguous(all) => return Ok(Answer::Apart(all.clone())),
+    };
+    let report = match &found.report {
+        Some(to) if !view.hides(to)? => match papers.of(to) {
+            Some(Ok(paper)) if paper.class.is_some() => Some((to, paper)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (mut open, to) = match report {
+        Some((to, found)) => {
+            let value = view.pointed(to)?;
+            let value = value.as_ref().unwrap_or(&found.value);
+            (paper(given, to, found, value, whole), to)
+        }
+        None => {
+            let mut open = source(given, &found.to, &found.found, whole.is_some());
+            open.item["updated_at"] = rfc3339(found.at).into();
+            (open, &found.to)
+        }
+    };
+    for name in ["version", "current_version"] {
+        open.item[name] = Value::Null;
+    }
+    open.item["state"] = "archived".into();
+    open.item["changed"] = false.into();
+    open.item["replaced_by"] = to.to_string().into();
+    open.told = given.into();
+    Ok(Answer::Open(Box::new(open)))
+}
+
 /// `whole` があれば、全体を付ける
 fn answer(
     view: &View,
@@ -89,6 +138,7 @@ fn answer(
     whole: Option<&Actors>,
     file: &ValueFile,
     papers: &Papers,
+    table: Option<&Table>,
 ) -> Result<Answer, StoreError> {
     let closed = |status, note: &str| {
         let note = (!note.is_empty()).then(|| note.into());
@@ -120,10 +170,16 @@ fn answer(
             id,
             version,
             ..
-        } => answered(
-            view.source(*id, *version)?
-                .map(|found| source(given, &opened(own, found.obj), &found, whole.is_some())),
-        ),
+        } => answered(view.source(*id, *version)?.map(|found| {
+            let mut open = source(given, &opened(own, found.obj), &found, whole.is_some());
+            // 写しの日時は、最後の記録のもの
+            if found.own.class == Class::Archive
+                && let Some(copied) = table.and_then(|own| own.copied(*id))
+            {
+                open.item["updated_at"] = rfc3339(copied.last_at).into();
+            }
+            open
+        })),
         Ref::Object {
             kind: Target::KbpKnowledge,
             id,
@@ -171,10 +227,6 @@ fn answer(
             Some(Err(Closed::Unread(why))) => closed("unavailable", why),
             Some(Err(Closed::Missing)) | None => closed("not_found", ""),
         },
-        own if own.is_old() => closed(
-            "unavailable",
-            "旧い参照の対応表を、この版では扱えないので、確かめられない",
-        ),
         _ => closed("not_found", ""),
     }
 }
@@ -201,21 +253,68 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     let looked = look(call, &store, &reader, &cited.concat(), true)?;
     let asked = refs.iter().filter(|own| own.is_git());
     let asked: Vec<_> = asked.map(|own| (own.clone(), true)).collect();
+    // 旧い参照と、写しの日時を引くのに要るときだけ読む
+    let copies = |own: &Ref| {
+        let source = matches!(
+            own,
+            Ref::Object {
+                kind: Target::KbpSource,
+                ..
+            }
+        );
+        source || own.is_old()
+    };
+    let table = match refs.iter().any(copies) {
+        true => Some(Table::load(&store, &reader)?),
+        false => None,
+    };
+    let former = refs.iter().map(|own| {
+        let table = table.as_ref().filter(|_| own.is_old());
+        table.map(|table| table.find(own)).transpose()
+    });
+    let former: Vec<Option<Old>> = former.collect::<Result<_, _>>()?;
+    let mut asked = asked;
+    let reports = former.iter().filter_map(|own| match own {
+        Some(Old::Found(own)) => own.report.clone(),
+        _ => None,
+    });
+    asked.extend(reports.map(|own| (own, true)));
     // 今も読めるかを示すので、索引だけでは答えない
     let papers = reading::read(call, &store, &reader, &asked, true)?;
     let mut answers = store.view_with(&reader, &looked, |view| {
-        let all = given.iter().zip(&refs);
-        let all = all.map(|(given, own)| answer(view, given, own, whole, &file, &papers));
+        let all = given.iter().zip(&refs).zip(&former);
+        let all = all.map(|((given, own), old)| match old {
+            Some(old) => moved(view, given, old, whole, &papers),
+            None => answer(view, given, own, whole, &file, &papers, table.as_ref()),
+        });
         all.collect::<Result<Vec<_>, _>>()
     })?;
     let mut warnings = Vec::new();
-    let shown = answers.iter().filter_map(|own| match own {
-        Answer::Open(own) => Some(own.all_told()),
-        Answer::Closed(..) => None,
+    for (given, own) in given.iter().zip(&former) {
+        if let Some(Old::Found(own)) = own
+            && let Some(message) = &own.passed
+        {
+            warnings.push(json!({"code": "not_in_archive", "message": message, "ref": given}));
+        }
+    }
+    let shown = answers.iter().flat_map(|own| {
+        let (open, apart) = match own {
+            Answer::Open(own) => (Some(own.all_told()), None),
+            Answer::Apart(all) => (None, Some(all)),
+            Answer::Closed(..) => (None, None),
+        };
+        let apart = apart.into_iter().flatten();
+        let apart = apart.map(|(name, ai)| (&**name, ai));
+        open.into_iter().flatten().chain(apart)
     });
-    if !file.tell(shown.flatten(), &mut warnings) {
+    if !file.tell(shown, &mut warnings) {
         for own in &mut answers {
-            if matches!(own, Answer::Open(own) if own.all_told().any(|own| limited(own.1))) {
+            let closes = match own {
+                Answer::Open(own) => own.all_told().any(|own| limited(own.1)),
+                Answer::Apart(all) => all.iter().any(|own| limited(&own.1)),
+                Answer::Closed(..) => false,
+            };
+            if closes {
                 *own = Answer::Closed("unavailable", None);
             }
         }
@@ -248,6 +347,14 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
         .zip(answers)
         .map(|(given, answer)| match answer {
             Answer::Open(own) => own.item,
+            Answer::Apart(all) => {
+                // 索引を作る相手には、項目の値より厳しい参照を入れない
+                let all = all.iter();
+                let all = all.filter(|own| reader != Reader::Index || !limited(&own.1));
+                let names: Vec<&str> = all.map(|own| &*own.0).collect();
+                let note = format!("二つ以上に当たるので、選べない：{}", names.join("、"));
+                json!({"ref": given, "status": "unavailable", "note": note})
+            }
             Answer::Closed(status, None) => json!({"ref": given, "status": status}),
             Answer::Closed(status, note) => {
                 json!({"ref": given, "status": status, "note": note})

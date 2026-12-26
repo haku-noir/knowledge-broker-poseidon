@@ -6,8 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::world::{self, ADMIN, AGENT};
+use common::example::{example, replaced, same_with_file};
+use common::repos::{commit, configure, file, git};
+use common::world::{self, ADMIN, AGENT, OTHER, draft, knows, plan, prove, write};
 use common::{Caller, OWNER, Place};
+use kbp_rules::knowledge::Proof;
+use kbp_rules::visibility::{Ai, Permit, Provider};
 use serde_json::{Value, json};
 
 /// 読むのも人
@@ -644,4 +648,398 @@ fn kbp_11_copies_that_cannot_be_sent_leave_no_trace_in_search() {
     let apart = &found["data"]["restricted"];
     assert_eq!(apart[0]["ref"], *limited, "{found}");
     assert_eq!(found["more"]["withheld"], Value::Null, "{found}");
+}
+
+/// 人が `files` を入れて、写しの参照を順に返す
+fn put(place: &Place, files: &[(&str, &str)], ai: &str) -> Vec<String> {
+    let first = files[0].0.replace(['/', '.'], "-");
+    let given = folder(place, &first, files);
+    let done = add(&place.with(&[]), &given, ai, &["--as", ADMIN]);
+    assert_eq!(done["ok"], true, "{done}");
+    let all = done["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| own["ref"].as_str().unwrap().into()).collect()
+}
+
+/// 架空の会話の記録。`at` は、9時の何分か
+fn said(seq: u64, from: &str, at: u64, body: &str) -> String {
+    format!("<!-- ad seq={seq} from={from} at=2030-04-01T09:{at:02}:00.000Z -->\n{body}\n\n")
+}
+
+/// 約束の例の会話。節は、6～11行と12～17行。例の行番号（41～47行）は、実際の形では作れない
+fn example_talk() -> String {
+    let records = [
+        said(100, "user", 0, "前のアプリで、日付の読み方を相談した会話"),
+        said(101, "assistant", 1, "はい。"),
+        said(11762, "user", 7, "日付は、ファイルの更新日でよいですか。"),
+        said(
+            11765,
+            "assistant",
+            8,
+            "写しを作ると変わるので、写真の中の記録を先に見ます。",
+        ),
+    ];
+    let head = "---\narchive: ad-thread\nold: \"ad:thread/0a1b2c3d4e5f\"\ntitle: 日付の読み取りの相談\n---\n";
+    format!("{head}{}", records.concat())
+}
+
+const EXAMPLE_TALK: &str = "ad-thread/0a1b2c3d4e5f.md";
+
+/// 例の中の写しの参照を、`talk` のものにする
+fn real(name: &str, talk: &str) -> Value {
+    let ids = [
+        (
+            "kbp:source/01QAP3FGC06M7H1FGQYFKAETK5",
+            talk.split('@').next().unwrap(),
+        ),
+        ("#line=41-47", "#line=12-17"),
+    ];
+    replaced(&example(name), &ids)
+}
+
+fn as_admin(own: &Caller, op: &str, args: &[&str]) -> Value {
+    own.ok(op, &[args, &["--as", ADMIN]].concat(), None)
+}
+
+/// 約束の例の、旧い会話の参照を開く
+#[test]
+fn old_references_open_as_the_examples() {
+    let place = Place::new();
+    world::connected(&place);
+    let talk = put(&place, &[(EXAMPLE_TALK, &example_talk())], "allow").remove(0);
+    let person = place.with(&[("KBP_FOR", "human")]);
+    as_admin(&person, "sync", &[]);
+    let own = place.with(&[]);
+    same_with_file(&own, &real("open.old-ref", &talk));
+    same_with_file(&own, &real("open.old-ref-no-talk", &talk));
+}
+
+/// 約束の例の `resolve.old-refs`。実行のIDは、読める報告があれば報告に、なければ写しの記録になる
+#[test]
+fn old_references_resolve_as_the_example() {
+    const REPO: &str = "7c6b5a49382716055f4e3d2c1b0a99887766554a";
+    const THERE: &str = "9999bbbb0000cccc1111dddd2222eeee3333ffff";
+    const REPORT: &str = "docs/ai-context/x-0123456789abcdef/RESULT.md";
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    configure(&place, "");
+    let body = "# 日付の読み取りを試す\n\n写真20枚で、更新日から日付を決めた\n";
+    commit(&place, "甲", "main", "", &[file(REPORT, body)]);
+    let head = git(&place, &["-C", "甲", "rev-parse", "main"]);
+    let person = place.with(&[("KBP_FOR", "human")]);
+    let repo = json!({"name": "写真整理アプリ", "place": place.path("甲"), "repo_id": REPO,
+                      "ai": {"all": "allow"}, "rules": [{"pattern": "**", "class": "report"}]});
+    let made = person.ok("collection add", &["--as", ADMIN], Some(&repo.to_string()));
+    assert_eq!(made["ok"], true, "{made}");
+    let goal = format!(
+        "---\narchive: wp-goal\nold: \"wp:goal/photo/g-0123456789abcdef01234567\"\ntitle: 撮った日で写真を探せる\n\
+         project: photo\nstate: closed\n---\n\
+         <!-- wp id=x-0123456789abcdef kind=run state=succeeded at=2030-04-01T09:01:00.000Z \
+         report=git:{REPO}@{head}:{REPORT} -->\n写真20枚で、日付を読めた。\n\n"
+    );
+    let files = [
+        (EXAMPLE_TALK, &*example_talk()),
+        ("wp-goal/g-0123456789abcdef01234567.md", &*goal),
+    ];
+    let talk = put(&place, &files, "allow").remove(0);
+    as_admin(&person, "sync", &[]);
+
+    let want = format!("{talk}#line=12-17");
+    let ids = [
+        ("kbp:source/01QAP3FGC06M7H1FGQYFKAETK5@1#line=41-47", &*want),
+        (THERE, &*head),
+    ];
+    same_with_file(
+        &place.with(&[]),
+        &replaced(&example("resolve.old-refs"), &ids),
+    );
+    let found = as_admin(&person, "open", &["x-0123456789abcdef", "--level", "1"]);
+    let data = &found["data"];
+    assert_eq!(
+        data["heading"]["ref"],
+        *format!("git:{REPO}@{head}:{REPORT}"),
+        "{found}"
+    );
+    assert_eq!(data["old_ref"], "x-0123456789abcdef", "{found}");
+}
+
+/// 旧い参照の答え：参照ごとの、状態と今の参照
+fn answered(found: &Value) -> Vec<(&str, &str)> {
+    let all = found["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| {
+        let to = own["replaced_by"].as_str().or(own["note"].as_str());
+        (own["status"].as_str().unwrap(), to.unwrap_or_default())
+    })
+    .collect()
+}
+
+/// 旧い参照は、写し全体か、記録を含む節に当たる。二つ以上に当たれば選ばず、写しにないものと区別する
+#[test]
+fn old_references_hit_copies_and_records() {
+    let place = Place::new();
+    place.init();
+    let own = place.with(&HUMAN);
+    let done = added(&own, &sample(), "allow");
+    let [talk, goal] = [0, 1].map(|n| done["items"][n]["ref"].as_str().unwrap());
+    let run = "x-0123456789abcdef";
+
+    // 読むまでは、引けない
+    let found = asked(&own, "resolve", &[run]);
+    assert_eq!(answered(&found)[0].0, "unavailable", "{found}");
+    let me = me();
+    let args = [run, "--level", "1", "--as", &me];
+    own.refused("open", &args, None, "unavailable");
+    asked(&own, "sync", &[]);
+
+    let decision = "d-0123456789abcdef01234569";
+    let found = asked(
+        &own,
+        "resolve",
+        &[
+            "wp:goal/photo/g-0123456789abcdef01234567",
+            "g-0123456789abcdef01234567",
+            decision,
+            run,
+            "ad:thread/0a1b2c3d4e5f",
+            "ad:thread/ffff00001111",
+            "kh:note/1",
+        ],
+    );
+    let (line, last) = (format!("{goal}#line=18-22"), format!("{goal}#line=26-28"));
+    // 報告の登録がないので、実行は写しの記録になる
+    let want = [
+        ("ok", goal),
+        ("ok", goal),
+        ("ok", &line),
+        ("ok", &last),
+        ("ok", talk),
+        ("not_found", "この会話は、写しに入れていない"),
+        ("not_found", "写しにない"),
+    ];
+    assert_eq!(answered(&found), want, "{found}");
+
+    // 同じ記録を持つ写しがもう一つあると、選べない
+    let other = format!(
+        "---\narchive: wp-goal\nold: \"wp:goal/other/g-aaaa\"\ntitle: 別の目標\nproject: other\n\
+         state: closed\n---\n<!-- wp id={decision} kind=decision state=current \
+         at=2030-04-01T09:02:00.000Z -->\n同じ決定\n\n"
+    );
+    let given = folder(&place, "other", &[("wp-goal/g-aaaa.md", &other)]);
+    let other = added(&own, &given, "allow");
+    let other = other["items"][0]["ref"].as_str().unwrap();
+    asked(&own, "sync", &[]);
+    let found = asked(&own, "resolve", &[decision]);
+    let (status, note) = answered(&found)[0];
+    assert_eq!(status, "unavailable", "{found}");
+    assert!(note.contains(goal) && note.contains(other), "{note}");
+    let args = [decision, "--level", "1", "--as", &me];
+    let refused = own.refused("open", &args, None, "invalid_input");
+    assert_eq!(refused["refs"].as_array().unwrap().len(), 2, "{refused}");
+}
+
+/// KBP-11。送れない写しに当たる旧い参照は、断るが、短いIDでは、あることを示さない
+#[test]
+fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
+    let place = Place::new();
+    world::connected(&place);
+    let entry = |id: &str| {
+        format!(
+            "---\narchive: wp-goal\nold: \"wp:goal/photo/g-{id}\"\ntitle: 目標\nproject: photo\n\
+             state: closed\n---\n<!-- wp id=d-{id} kind=decision state=current \
+             at=2030-04-01T09:00:00.000Z -->\n決定\n\n\
+             <!-- wp id=d-5a3e0000 kind=decision state=current at=2030-04-01T09:00:00.000Z -->\n決定\n\n"
+        )
+    };
+    let open = put(
+        &place,
+        &[("wp-goal/g-aaaaaaaa.md", &entry("aaaaaaaa"))],
+        "allow",
+    )
+    .remove(0);
+    put(
+        &place,
+        &[("wp-goal/g-bbbbbbbb.md", &entry("bbbbbbbb"))],
+        "allow,codex=deny",
+    );
+    let body = talk("ad:thread/cccc", "相談", "本文");
+    put(&place, &[("ad-thread/cccc.md", &body)], "allow,codex=deny");
+    let values = place.path("ai.jsonl");
+    let empty = json!({"ai": {"all": "allow", "except": {}}});
+    fs::write(&values, format!("{empty}\n")).unwrap();
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:codex")]);
+    let agent = agent.set("KBP_AI", &format!("@{values}"));
+    agent.ok("sync", &[], None);
+
+    let refs = ["ad:thread/cccc", "g-bbbbbbbb", "d-bbbbbbbb", "d-5a3e0000"];
+    let found = agent.ok("resolve", &refs, None);
+    let want = format!("{open}#line=11-13");
+    let want = [
+        ("withheld", ""),
+        ("not_found", "写しにない"),
+        ("not_found", "写しにない"),
+        ("ok", &*want),
+    ];
+    assert_eq!(answered(&found), want, "{found}");
+    assert!(!found.to_string().contains("bbbbbbbb.md"), "{found}");
+    let refused = agent.refused("open", &[refs[0], "--level", "1"], None, "withheld");
+    assert_eq!(refused["refs"], json!([refs[0]]), "{refused}");
+    agent.refused("open", &[refs[1], "--level", "1"], None, "not_found");
+}
+
+fn part(found: &Value, n: usize) -> (&str, &str) {
+    let own = &found["data"]["parts"][n];
+    (
+        own["name"].as_str().unwrap(),
+        own["ref"].as_str().unwrap_or_default(),
+    )
+}
+
+/// 写しを段1～5で開く。行を指せば、かかる記録を丸ごと返し、返した範囲を参照に書く
+#[test]
+fn copies_open_level_by_level() {
+    let place = Place::new();
+    place.init();
+    let own = place.with(&HUMAN);
+    let done = added(&own, &sample(), "allow");
+    let talk = done["items"][0]["ref"].as_str().unwrap();
+    let at = |lines: &str| format!("{talk}#line={lines}");
+    let open = |to: &str, level: &str| asked(&own, "open", &[to, "--level", level]);
+    let me = me();
+    let refused = |to: &str, code: &str| {
+        let args = [to, "--level", "3", "--as", &me];
+        let error = own.refused("open", &args, None, code);
+        error["message"].as_str().unwrap().to_string()
+    };
+
+    let found = open(talk, "1");
+    assert_eq!(found["data"]["parts"], json!([]), "{found}");
+    assert_eq!(found["data"]["next"][0]["level"], 2, "{found}");
+    let found = open(talk, "2");
+    let toc = &found["data"]["parts"];
+    let toc = toc
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|own| own["name"] == "toc");
+    let toc = toc.unwrap()["items"].as_array().unwrap();
+    let listed: Vec<_> = toc.iter().map(|own| own["ref"].as_str().unwrap()).collect();
+    assert_eq!(listed, [at("8-31"), at("32-41")], "{found}");
+    assert_eq!(toc[0]["heading"], "日付は、ファイルの更新日でよいですか。");
+
+    assert!(refused(talk, "invalid_input").contains("節が二つ以上"));
+    let found = open(&at("9-9"), "3");
+    assert_eq!(part(&found, 0), ("section", &*at("8-10")), "{found}");
+    assert_eq!(found["data"]["next"][0]["label"], "会話の目次", "{found}");
+    assert!(refused(&at("99-99"), "not_found").contains("41行"));
+    refused(&at("1-3"), "not_found");
+    refused(&format!("{talk}#sec=x"), "invalid_input");
+
+    let found = open(&at("8-31"), "5");
+    assert_eq!(part(&found, 0), ("section", &*at("8-31")), "{found}");
+    assert_eq!(part(&found, 1), ("after", &*at("32-41")), "{found}");
+    let found = open(talk, "5");
+    assert_eq!(part(&found, 0), ("whole", talk), "{found}");
+    let want = fs::read_to_string(here("../../archive/sample").join(TALK)).unwrap();
+    assert_eq!(found["data"]["parts"][0]["text"], *want);
+}
+
+/// 長い写しは、続きから読める。段4の件数は、指した箇所で変わらない
+#[test]
+fn long_copies_are_paged_and_citing_knowledge_is_counted_over_the_whole() {
+    let place = Place::new();
+    world::connected(&place);
+    let lines = "架空の一行\n".repeat(1500);
+    let long = talk("ad:thread/aaaa", "長い相談", &lines);
+    let copy = put(&place, &[("ad-thread/aaaa.md", &long)], "allow").remove(0);
+    let person = place.with(&[("KBP_FOR", "human")]);
+    let whole = as_admin(&person, "open", &[&copy, "--level", "5"]);
+    let text = |own: &Value| {
+        own["data"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let next = whole["more"]["next"].as_str().unwrap();
+    let rest = as_admin(&person, "open", &[&copy, "--level", "5", "--after", next]);
+    assert_eq!(rest["more"]["next"], Value::Null, "{rest}");
+    assert_eq!(text(&whole) + &text(&rest), long);
+
+    let codex = Ai::new(
+        Permit::Allow,
+        [(Provider::new("codex").unwrap(), Permit::Deny)],
+    );
+    for (mark, ai) in [("甲", Ai::new(Permit::Allow, [])), ("乙", codex)] {
+        let k = knows(&place, None, &write(&draft(mark), ai, &[]));
+        prove(&place, &k, &[(&copy, Proof::Case, "", None)]);
+    }
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:codex")]);
+    let values = place.path("ai.jsonl");
+    let empty = json!({"ai": {"all": "allow", "except": {}}});
+    fs::write(&values, format!("{empty}\n")).unwrap();
+    let agent = agent.set("KBP_AI", &format!("@{values}"));
+    for to in [copy.clone(), format!("{copy}#line=6-8")] {
+        let found = agent.ok("open", &[&to, "--level", "4"], None);
+        assert_eq!(
+            found["data"]["parts"][0]["items"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(found["more"]["withheld"], 1, "{found}");
+        assert!(!found.to_string().contains("乙"), "{found}");
+    }
+}
+
+/// 旧い参照は、根拠、`basis`、`[Quote]` に使えず、今の参照を示す。引用と抜粋は、写しの記録の本文と照らす
+#[test]
+fn grounds_take_current_references_and_quotes_match_the_copy() {
+    let place = Place::new();
+    world::connected(&place);
+    let talk = put(&place, &[(EXAMPLE_TALK, &example_talk())], "allow").remove(0);
+    let person = place.with(&[("KBP_FOR", "human")]);
+    as_admin(&person, "sync", &[]);
+    let values = place.path("ai.jsonl");
+    let empty = json!({"ai": {"all": "allow", "except": {}}});
+    fs::write(&values, format!("{empty}\n")).unwrap();
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:claude")]);
+    let agent = agent.set("KBP_AI", &format!("@{values}"));
+    let old = "ad:thread/0a1b2c3d4e5f#seq=11762..11765";
+    let now = format!("{talk}#line=12-17");
+
+    let input = json!({"body": "本文", "basis": [old]}).to_string();
+    let refused = agent.refused("capture", &[], Some(&input), "invalid_input");
+    assert_eq!(refused["refs"], json!([now]), "{refused}");
+    assert_eq!(refused["next"], json!(["resolve"]), "{refused}");
+
+    let line = "日付は、ファイルの更新日でよいですか。";
+    let checked = |to: &str, text: &str| {
+        let more = json!({
+            "body": format!("一\n[Quote] 「{text}」（{to}）"),
+            "evidence": [{"ref": to, "role": "事例", "depth": "原文と照合", "excerpt": text}],
+        });
+        let input = plan("new", "例", more).to_string();
+        agent.ok("proposal check", &[], Some(&input))
+    };
+    fn failed(reply: &Value) -> Vec<(&str, String)> {
+        let all = reply["data"]["checks"].as_array().unwrap().iter();
+        let all = all.filter(|own| own["ok"] == false);
+        let all = all.map(|own| (own["code"].as_str().unwrap(), own["message"].to_string()));
+        all.collect::<Vec<_>>()
+    }
+    let got = checked(old, line);
+    let all = failed(&got);
+    let told = all.iter().find(|own| own.0 == "refs").unwrap();
+    assert!(told.1.contains(&now), "{got}");
+
+    let got = checked(&now, line);
+    assert_eq!(failed(&got), [], "{got}");
+    assert_eq!(got["data"]["not_checked_at"], json!({}), "{got}");
+    // 呼び名は、記録の本文ではない
+    let got = checked(&now, &format!("［利用者］{line}"));
+    let codes: Vec<_> = failed(&got)
+        .into_iter()
+        .map(|own| own.0.to_string())
+        .collect();
+    assert_eq!(codes, ["quote", "quote"], "{got}");
+    // 指した行にない文は、当たらない
+    let got = checked(&format!("{talk}#line=6-8"), line);
+    assert_eq!(failed(&got).len(), 2, "{got}");
 }

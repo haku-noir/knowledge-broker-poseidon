@@ -4,7 +4,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use kbp_rules::archive::{Listed, Sections, check, check_manifest, read, safe_path, sections};
+use kbp_rules::archive::{
+    Listed, Section, Sections, bodies_by_line, check, check_manifest, opening, read, records_at,
+    safe_path, sections,
+};
 use serde_json::{Value, json};
 
 /// 決まった順の乱数
@@ -235,14 +238,18 @@ fn sampled(name: &str) -> Sections {
     sections(&text, &unquoted).unwrap()
 }
 
+fn keys(own: &Section) -> String {
+    let all: Vec<&str> = own.marks.iter().map(|own| &*own.key).collect();
+    all.join(" ")
+}
+
 /// 会話は、利用者の発言か回答から次の前まで、作業の記録は、記録ごと。行は、ファイルの行
 #[test]
 fn sections_follow_the_users_words_and_the_records() {
     let talk = sampled("ad-thread/0a1b2c3d4e5f.md");
     let shape = |own: &Sections| {
         let all = own.all.iter();
-        all.map(|own| (own.lines, own.marks.join(" ")))
-            .collect::<Vec<_>>()
+        all.map(|own| (own.lines, keys(own))).collect::<Vec<_>>()
     };
     let want = [
         ((8, 31), "11762 11765 11771 11780".into()),
@@ -300,10 +307,7 @@ fn large_sections_are_split_between_records_and_then_between_lines() {
     ]
     .concat();
     let all = sections(&text, &unquoted).unwrap().all;
-    let got: Vec<_> = all
-        .iter()
-        .map(|own| (own.marks.join(" "), own.text.len()))
-        .collect();
+    let got: Vec<_> = all.iter().map(|own| (keys(own), own.text.len())).collect();
     // 呼び名は12バイト（`［担当］`）か15バイト（`［利用者］`）
     let want = [
         ("1 2", 2 * 6013),
@@ -325,4 +329,29 @@ fn large_sections_are_split_between_records_and_then_between_lines() {
     assert_eq!(all.last().unwrap().lines.1 as usize, text.lines().count());
     let joined: String = all[2..5].iter().map(|own| &*own.text).collect();
     assert_eq!(joined, format!("［利用者］{lines}\n"));
+}
+
+/// 開くときは、行にかかる記録を丸ごと。引用は、行の番号を保った本文と照らす
+#[test]
+fn records_are_taken_whole_and_bodies_keep_their_line_numbers() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../archive/sample");
+    let text = std::fs::read_to_string(path.join("ad-thread/0a1b2c3d4e5f.md")).unwrap();
+    // 印の行だけを指しても、その記録を返す
+    let (lines, shown) = records_at(&text, &unquoted, (8, 8)).unwrap();
+    assert_eq!(lines, (8, 10));
+    assert_eq!(shown, "［利用者］日付は、ファイルの更新日でよいですか。\n");
+    let (lines, shown) = records_at(&text, &unquoted, (9, 11)).unwrap();
+    assert!(lines.0 == 8 && lines.1 > 11 && shown.contains("［担当］## 結論\n"));
+    assert_eq!(records_at(&text, &unquoted, (1, 7)), None);
+
+    let bodies = bodies_by_line(&text, &unquoted).unwrap();
+    let all: Vec<_> = bodies.lines().collect();
+    assert_eq!(all.len(), text.lines().count());
+    assert_eq!(all[..8], [""; 8]);
+    assert_eq!(all[8], "日付は、ファイルの更新日でよいですか。");
+    assert_eq!(all[19], "<!-- ad seq=1 from=user at=x -->");
+
+    assert_eq!(opening("\n  日付は。更新日は？\n"), "日付は。");
+    assert_eq!(opening(""), "（本文なし）");
+    assert_eq!(opening(&"長".repeat(121)).chars().count(), 120);
 }

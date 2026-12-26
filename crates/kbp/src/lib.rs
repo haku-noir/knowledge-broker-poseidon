@@ -9,6 +9,7 @@ mod diff;
 mod documents;
 pub mod git;
 mod input;
+mod old;
 mod ops;
 mod peer;
 mod place;

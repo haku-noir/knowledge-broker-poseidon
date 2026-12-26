@@ -61,7 +61,7 @@ pub use examples::{Exampled, Tested};
 pub use export::{Exported, Sum};
 pub use inbox::{Awaited, Unreviewed};
 pub use index::{
-    Copied, Documents, File, Index, Indexed, Listed as ListedDocument, Renewed, indexing,
+    Copied, Documents, File, Index, Indexed, Listed as ListedDocument, OldRef, Renewed, indexing,
 };
 pub use mark::Noted;
 pub use matching::{even, nfc, word};

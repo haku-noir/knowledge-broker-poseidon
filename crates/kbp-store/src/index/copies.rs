@@ -5,10 +5,23 @@ use std::collections::BTreeMap;
 use kbp_rules::archive::Sections;
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::search::{Kinds, Part, Query};
+use rusqlite::params;
 
 use super::{Documents, Index, left, named, told};
 use crate::change::millis;
 use crate::{StoreError, evened};
+
+/// 写しの記録の印。旧い参照を引くのに使う
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldRef {
+    /// 写しの資料のID
+    pub source: Ulid,
+    /// 番号（`ad` の `seq`）か、ID（`wp` の `id`）
+    pub key: String,
+    /// 記録の印の行から、後の空行まで
+    pub lines: (u64, u64),
+    pub report: Option<String>,
+}
 
 /// 索引に入っている写し
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,10 +46,42 @@ fn all(conn: &rusqlite::Connection) -> rusqlite::Result<BTreeMap<Ulid, Copied>> 
     all.collect()
 }
 
+fn marks(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    given: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<OldRef>> {
+    let mut found = conn.prepare_cached(sql)?;
+    let all = found.query_map(given, |row| {
+        Ok(OldRef {
+            source: named(row.get::<_, String>(0)?, Ulid::parse)?,
+            key: row.get(1)?,
+            lines: (row.get(2)?, row.get(3)?),
+            report: row.get(4)?,
+        })
+    })?;
+    all.collect()
+}
+
 impl Documents {
     /// 資料のIDごとの、索引に入っている写し
     pub fn copies(&self) -> Result<BTreeMap<Ulid, Copied>, StoreError> {
         left(told(all(&self.0)))
+    }
+
+    /// 印が `key` の記録
+    pub fn old_refs(&self, key: &str) -> Result<Vec<OldRef>, StoreError> {
+        let sql = "SELECT c.source, o.key, o.first, o.last, o.report
+                   FROM old_refs AS o JOIN copies AS c ON c.id = o.copy WHERE o.key = ?1";
+        left(told(marks(&self.0, sql, params![key])))
+    }
+
+    /// 写し一つの、記録の印のすべて。行の順
+    pub fn marks(&self, own: &Copied) -> Result<Vec<OldRef>, StoreError> {
+        let sql = "SELECT c.source, o.key, o.first, o.last, o.report
+                   FROM old_refs AS o JOIN copies AS c ON c.id = o.copy
+                   WHERE o.copy = ?1 ORDER BY o.first";
+        left(told(marks(&self.0, sql, params![own.row])))
     }
 
     /// `known` に、写しの本文にある語を足す。読むのは、この写しの節だけ
@@ -120,11 +165,12 @@ impl Index {
                 .execute((copy, n, section.lines.0, section.lines.1, &section.text))?;
                 tx.prepare_cached("INSERT INTO copy_evened(section, body) VALUES (?1, ?2)")?
                     .execute((tx.last_insert_rowid(), evened(&section.bodies)))?;
-                for key in &section.marks {
+                for mark in &section.marks {
                     tx.prepare_cached(
-                        "INSERT INTO old_refs(copy, key, n) VALUES (?1, ?2, ?3)",
+                        "INSERT INTO old_refs(copy, key, first, last, report)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?
-                    .execute((copy, key, n))?;
+                    .execute((copy, &mark.key, mark.lines.0, mark.lines.1, &mark.report))?;
                 }
             }
             Ok(())

@@ -58,6 +58,8 @@ pub struct Now<'a> {
     pub(crate) tx: &'a Transaction<'a>,
     pub(crate) op: Ulid,
     pub(crate) at: Time,
+    /// 写しのファイルがある所（`ocean/`）
+    pub(crate) folder: &'a Path,
 }
 
 impl Now<'_> {
@@ -154,7 +156,10 @@ impl Now<'_> {
 
     /// 操作する人が読む相手として、同じ取引の中を読む
     pub fn view(&self) -> View<'_> {
-        View::new(self.tx, &self.caller.named.reader)
+        View {
+            folder: Some(self.folder),
+            ..View::new(self.tx, &self.caller.named.reader)
+        }
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
@@ -285,6 +290,7 @@ impl Store {
                 tx,
                 op: request.op,
                 at: request.at,
+                folder: &self.folder,
             };
             let decided = decide(&now).map_err(|own| view.told(own.into(), input))?;
             outcome.changes.extend(decided.changes);

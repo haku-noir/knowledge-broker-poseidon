@@ -26,7 +26,7 @@ use crate::store::{
 };
 use crate::{StoreError, even, evened};
 
-pub use copies::Copied;
+pub use copies::{Copied, OldRef};
 
 const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
@@ -71,7 +71,8 @@ CREATE TABLE copy_evened(
     section INTEGER PRIMARY KEY REFERENCES copy_sections ON DELETE CASCADE, body TEXT NOT NULL
 ) STRICT;
 CREATE TABLE old_refs(
-    copy INTEGER NOT NULL REFERENCES copies ON DELETE CASCADE, key TEXT NOT NULL, n INTEGER NOT NULL,
+    copy INTEGER NOT NULL REFERENCES copies ON DELETE CASCADE, key TEXT NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, report TEXT,
     PRIMARY KEY (copy, key)
 ) STRICT, WITHOUT ROWID;
 ";

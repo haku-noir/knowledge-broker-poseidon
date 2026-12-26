@@ -244,8 +244,20 @@ pub fn read_copies(place: &Path, secret_checked: bool) -> Result<Vec<Checked>, V
     }
 }
 
+/// 台帳の写しのファイルを読む。`folder` は `ocean/`、`name` は台帳のファイルの名前（`archive/<一覧のパス>`）。
+/// ないか、照合値が違えば `None`
+pub(crate) fn copy_text(folder: &Path, name: &str, sha256: &str) -> Option<String> {
+    let file = name.strip_prefix("archive/")?;
+    if !archive::safe_path(file) {
+        return None;
+    }
+    let raw = read_plain(&folder.join(name)).ok()?;
+    let same = hex(Sha256::digest(&raw)) == sha256;
+    same.then(|| String::from_utf8(raw).ok()).flatten()
+}
+
 /// 台帳にある写しの全部
-fn held(conn: &Connection) -> Result<Vec<Held>, StoreError> {
+pub(crate) fn held(conn: &Connection) -> Result<Vec<Held>, StoreError> {
     let sql = "SELECT v.id, old.body, name.body, f.sha256, f.bytes, v.records
                FROM source_versions AS v
                JOIN source_files AS f ON f.id = v.id AND f.version = v.version
@@ -442,6 +454,11 @@ impl Store {
             })
         });
         done.map_err(|own| failed.unwrap_or(CopyError::Change(own)))
+    }
+
+    /// 台帳の写しのファイルの中身。ないか、照合値が違えば `None`
+    pub fn copy_text(&self, name: &str, sha256: &str) -> Option<String> {
+        copy_text(&self.folder, name, sha256)
     }
 
     /// 台帳にある写しの全部

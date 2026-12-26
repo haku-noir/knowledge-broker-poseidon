@@ -582,7 +582,12 @@ pub fn short(title: &str) -> String {
 }
 
 /// 文書と資料に共通の、見出し
-fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summary: &str) -> Value {
+pub fn head(
+    (name, value, at): (&str, &Scope, Time),
+    class: &str,
+    title: &str,
+    summary: &str,
+) -> Value {
     json!({
         "ref": name, "class": class, "title": short(title),
         "summary": (!summary.is_empty()).then_some(summary), "state": "available",

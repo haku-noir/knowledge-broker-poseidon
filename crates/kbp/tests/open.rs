@@ -1,7 +1,7 @@
 //! 知識と資料を、段階ごとに開く（`open`）。取り込み元の文書は `open_documents.rs` で確かめる。節の選び方と続きの切り方の一つずつは、`kbp-rules` の試験で確かめる。
 //!
-//! 流さない例：`frozen` は凍結したリポジトリ、`level5-wmh`、`wmh-copy` はWMHの写し、`old-ref`、`old-ref-no-talk` は
-//! 旧い参照の対応表が、まだないため。
+//! 流さない例：`frozen` は凍結したリポジトリ、`level5-wmh`、`wmh-copy` はWMHの写し。`old-ref`、`old-ref-no-talk` は、
+//! `archive.rs` で確かめる。
 
 mod common;
 
@@ -638,7 +638,7 @@ fn what_cannot_be_opened_is_refused() {
         ("git:1111aaaa@2222bbbb:目印.md", "not_found", json!([])),
         ("git:1111aaaa@2222bbbb", "invalid_input", json!([])),
         ("git:目印@2222bbbb:a.md", "invalid_input", json!([])),
-        ("w-0123456789abcdef", "unsupported", json!([])),
+        ("w-0123456789abcdef", "not_found", json!([])),
         ("new:kind/目印", "invalid_input", json!([])),
         (&format!("{k}#"), "invalid_input", json!([])),
         (NOTHING, "not_found", json!([])),

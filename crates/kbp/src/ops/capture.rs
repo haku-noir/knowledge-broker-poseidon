@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::call::Call;
 use crate::documents::{self, look};
 use crate::input::{self, Fields};
+use crate::old;
 use crate::ops::page;
 use crate::ops::read::MOST;
 use crate::ops::written::written;
@@ -40,6 +41,7 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
     fields.finish()?;
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
+    old::refuse(&store, &request.given.named()?.reader, own.basis.iter())?;
     let looked = look(
         call,
         &store,
