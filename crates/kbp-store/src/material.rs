@@ -1,7 +1,7 @@
 //! 資料の台帳の、読み込みと保存。どの版が今のもので、どの版が失われたかも、ここで決める。
 
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::material::{Class, Current, File, Material};
+use kbp_rules::material::{Archived, Class, Current, File, Material};
 use kbp_rules::objects::{Kind, Obj};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -31,6 +31,9 @@ pub(crate) fn current(conn: &Connection, own: Ulid) -> Result<Option<Current>, S
         version,
         value: value.ok_or_else(broken)?,
         next: next_number(conn, Counter::Version(Kind::Source, own))?,
+        archive: conn
+            .prepare_cached("SELECT old IS NOT NULL FROM source_versions WHERE id = ?1")?
+            .query_row([own.to_string()], |row| row.get(0))?,
     }))
 }
 
@@ -58,8 +61,8 @@ pub(crate) fn save(
     write(
         tx,
         "INSERT INTO source_versions(id, version, class, title, summary, place, caution, terms,
-                                     version_check, self_made, op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                     version_check, self_made, op_id, old, records)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             id,
             version,
@@ -71,7 +74,9 @@ pub(crate) fn save(
             own.terms.as_ref().map(text),
             own.version_check.as_ref().map(text),
             own.own,
-            op
+            op,
+            own.archive.as_ref().map(|own| text(&own.old)),
+            own.archive.as_ref().map(|own| own.records as i64)
         ],
     )
 }
@@ -88,7 +93,8 @@ pub(crate) fn written_at(conn: &Connection, obj: Obj) -> Result<Time, StoreError
 /// 版の中身。行がなければ `None`
 pub(crate) fn load(conn: &Connection, obj: Obj) -> Result<Option<Material>, StoreError> {
     let key = (obj.id().to_string(), obj.part());
-    let sql = "SELECT class, title, summary, place, caution, terms, version_check, self_made
+    let sql = "SELECT class, title, summary, place, caution, terms, version_check, self_made,
+                      old, records
                FROM source_versions WHERE id = ?1 AND version = ?2";
     let read = |row: &Row| -> Result<Material<Ulid>, StoreError> {
         let class = Class::from_name(&row.get::<_, String>(0)?).ok_or_else(broken)?;
@@ -103,6 +109,13 @@ pub(crate) fn load(conn: &Connection, obj: Obj) -> Result<Option<Material>, Stor
             own: row.get(7)?,
             toc: Vec::new(),
             files: Vec::new(),
+            archive: match id_or_none(row, 8)? {
+                Some(old) => Some(Archived {
+                    old,
+                    records: unsigned(row, 9)?,
+                }),
+                None => None,
+            },
         })
     };
     let mut found = conn.prepare_cached(sql)?;

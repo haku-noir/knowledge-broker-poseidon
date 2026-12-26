@@ -56,6 +56,8 @@ reasons! {
     BadBasis,
     /// 資料の項目が空か、長すぎるか、1行ではない
     BadMaterial,
+    ArchiveFixed,
+    CopiesRefused,
     /// 資料の目次かファイルが多すぎる
     TooManyParts,
     /// 場所に、利用者のフォルダの絶対パスがある
@@ -339,6 +341,12 @@ impl Reason {
                 "項目が空か、長さか書き方が合わない。題は120字、要点は240字、注意は4KB、ほかは2,000字まで。注意のほかは1行で書く",
             ),
             Self::TooManyParts => (InvalidInput, None, "目次とファイルは、500件ずつまで"),
+            Self::ArchiveFixed => (
+                InvalidInput,
+                None,
+                "写し（archive）は archive add で入れる。source add と source version では、作れず、直せない",
+            ),
+            Self::CopiesRefused => (InvalidInput, None, "写しを入れられない。何も入れていない"),
             Self::HomePath => (
                 InvalidInput,
                 None,

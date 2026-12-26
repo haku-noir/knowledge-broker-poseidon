@@ -130,12 +130,12 @@ impl View<'_> {
         Ok(all)
     }
 
-    /// 台帳の資料の今の版
+    /// 台帳の資料の今の版。写しは「今の文書」ではないので、入れない（KBP-25）
     pub fn source_texts(&self, class: Option<Class>) -> Result<Vec<Texts>, StoreError> {
         let sql = "SELECT 'kbp:source/' || id || '@' || max(version), at, class
                    FROM source_versions JOIN operations USING (op_id) GROUP BY id";
         self.texts(Kind::Source, sql, |own| {
-            class.is_none_or(|class| own == class.name())
+            own != Class::Archive.name() && class.is_none_or(|class| own == class.name())
         })
     }
 

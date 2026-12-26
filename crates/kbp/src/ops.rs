@@ -1,5 +1,6 @@
 //! 扱える操作の一覧。操作を足すときは、[`OPERATIONS`] に1件を足す。
 
+mod archive;
 mod backup;
 mod capture;
 mod collection;
@@ -173,6 +174,20 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Read(source::list),
         texts: &["class", "limit", "after"],
         flags: &["show_restricted"],
+        ..PLAIN
+    },
+    Operation {
+        name: "archive add",
+        about: "廃止した製品の記録の写しを、フォルダごと台帳に入れる。公開範囲（--ai）は必ず要り、フォルダの全部に同じ値を付ける。一覧と合わないか、鍵の形の文字列があれば、何も入れない。入っている写しは飛ばし、なくなったファイルは置き直す。人だけができる",
+        run: Run::Change(archive::add),
+        alone: true,
+        texts: &["place", "ai"],
+        ..PLAIN
+    },
+    Operation {
+        name: "archive verify",
+        about: "台帳の写しのファイルが、ocean/archive と ocean/backups/archive に、そのままあるかを確かめる",
+        run: Run::Read(archive::verify),
         ..PLAIN
     },
     Operation {

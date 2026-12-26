@@ -69,20 +69,23 @@ def change(path, a, b):
         fh.write(t.replace(a, b, 1))
 
 
+# 入れた後か、作る道具が壊したもの。KBPの試験も使う
+AD, WP = "ad-thread/0a1b2c3d4e5f.md", "wp-goal/g-0123456789abcdef01234567.md"
+BROKEN = [("一文字の書き換え", lambda d: change(d + "/" + AD, "更新日でよい", "更新日で良い")), ("発言の欠け", lambda d: change(d + "/" + AD, "<!-- ad seq=11781 from=answer at=%s -->\n2\n\n" % (T % 7), "")),
+          ("ファイルの欠け", lambda d: os.remove(d + "/" + WP)), ("一覧にないファイル", lambda d: open(d + "/ad-thread/extra.md", "w").close()),
+          ("番号の順の入れ替わり", lambda d: change(d + "/" + AD, "seq=11790", "seq=11700")), ("知らない話し手", lambda d: change(d + "/" + AD, "from=peer", "from=other")),
+          ("CRの改行", lambda d: change(d + "/" + WP, "撮影日を読み取る", "撮影日を\r\n読み取る")), ("秘密らしい文字列", lambda d: change(d + "/" + WP, "写真20枚で", "ghp_" + "a" * 36))]
+
+
 if __name__ == "__main__":
     out = os.path.join(HERE, "sample")
     shutil.rmtree(out, ignore_errors=True)
     build(out)
     print("見本:", check(out, out + "-origin.jsonl"))
-    ad, wp = "ad-thread/0a1b2c3d4e5f.md", "wp-goal/g-0123456789abcdef01234567.md"
-    broken = [("一文字の書き換え", lambda d: change(d + "/" + ad, "更新日でよい", "更新日で良い")), ("発言の欠け", lambda d: change(d + "/" + ad, "<!-- ad seq=11781 from=answer at=%s -->\n2\n\n" % (T % 7), "")),
-              ("ファイルの欠け", lambda d: os.remove(d + "/" + wp)), ("一覧にないファイル", lambda d: open(d + "/ad-thread/extra.md", "w").close()),
-              ("番号の順の入れ替わり", lambda d: change(d + "/" + ad, "seq=11790", "seq=11700")), ("知らない話し手", lambda d: change(d + "/" + ad, "from=peer", "from=other")),
-              ("CRの改行", lambda d: change(d + "/" + wp, "撮影日を読み取る", "撮影日を\r\n読み取る")), ("秘密らしい文字列", lambda d: change(d + "/" + wp, "写真20枚で", "ghp_" + "a" * 36))]
     missed = 0
     for remade in (False, True):
         print("一覧も作り直した場合（作る道具の誤り）" if remade else "入れた後に壊れた場合")
-        for about, act in broken:
+        for about, act in BROKEN:
             with tempfile.TemporaryDirectory() as tmp:
                 d = os.path.join(tmp, "a")
                 build(d)

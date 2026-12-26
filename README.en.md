@@ -4,7 +4,7 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, register Git repositories as collections of documents and index them, create and change knowledge by accepting proposals, show the knowledge that applies to a task, search knowledge, sources and documents by words, open what it finds step by step, and make, check and restore backups. It cannot take in past records, or search the reports and documents of WMH, yet.**
+**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, register Git repositories as collections of documents and index them, create and change knowledge by accepting proposals, show the knowledge that applies to a task, search knowledge, sources and documents by words, open what it finds step by step, and make, check and restore backups. It can put copies of the records of retired products into the ledger and check their files, but it cannot search or open what is in them, or search the reports and documents of WMH, yet.**
 
 ```sh
 kbp version
@@ -17,6 +17,8 @@ kbp entry drop <entry>... --reason "<why>" --as "name:<your name>"
 kbp source add --as "name:<your name>" --class tool --title "<name>" --summary "<purpose>" --place "<where it is>"
 kbp source version <source@current version> --as "name:<your name>" --input <file>
 kbp source list --class tool
+kbp archive add --as "name:<your name>" --place <absolute path of the folder of copies> --ai allow,codex=deny
+kbp archive verify
 kbp proposal template --target <knowledge@version>
 kbp proposal check --file <proposal file>
 kbp proposal add --as "name:<your name>" --file <proposal file>
@@ -59,10 +61,12 @@ kbp open <reference> --level 3
 
 `source add` puts a tool, skill, paper, video, audio, image or file into the ledger. It never reads the file itself; write your home folder as `<home>`. `source version` takes all the fields again and makes a new version; older versions stay readable. Without `--ai`, a new version keeps the value of the one before, and only a person (`--for human`) can make it looser.
 
+`archive add` puts a folder of copies of the records of retired products ([format](docs/archive-format.md), in Japanese) into the ledger. Only a person can do this, and `--ai` is required. If any file disagrees with the list or the format, or holds what looks like a secret, nothing is added. The same files are placed in `main/ocean/archive/` and `main/ocean/backups/archive/` under the data root. Copies appear only in `source list --class archive`. `archive verify` compares the placed files with the ledger and returns what is missing or changed, with how to put it back. Database backups do not hold these files, so run it after a restore.
+
 `collection add` registers a branch of a Git repository as a collection of documents. Only a person can do it, and `--ai` is required. `rules` in `--input` give a class and, if needed, a visibility for each path pattern (for example `{"pattern": "docs/design/**", "class": "design", "ai": {"all": "deny"}}`); without them, a built-in list is used. Clones and worktrees count as the same repository. Files in a registered repository can be used as `--basis` and as evidence, written `git:<repository ID>@<commit>:<path>`. Their visibility comes from the registration; making it stricter reaches everything based on them. While the repository cannot be read, a proposal can be saved but not accepted.
 `sync` reads the Markdown files in the latest commit of each registered branch and updates the index. It reads only what changed, and tells how many documents were added, changed and removed, and why any were left out. Give collection names to read only those. If a collection cannot be read, its documents stay as they were. `--rebuild` reads everything again.
 
-`search <words>` looks through knowledge, current documents (indexed documents and the ledger of sources) and past records, in separate groups. It returns what contains every word; if nothing does, it divides the sentence into words and returns what contains some of them. Narrow it with `--in`, `--class` or `--collection`. Collections last checked more than ten minutes ago are read again first, for up to three seconds. Nothing can be put into past records yet.
+`search <words>` looks through knowledge, current documents (indexed documents and the ledger of sources) and past records, in separate groups. It returns what contains every word; if nothing does, it divides the sentence into words and returns what contains some of them. Narrow it with `--in`, `--class` or `--collection`. Collections last checked more than ten minutes ago are read again first, for up to three seconds. Past records cannot be searched yet.
 
 `open <reference>` opens knowledge, entries of the ledger and indexed documents step by step. `--level` 1 is the heading, 2 the summary and the table of contents (the default), 3 a section, 4 the evidence and 5 the original. `next` lists what can be opened after that, with its level and size, ready to pass on. Choose a section with a reference from the table of contents (`#sec=<heading>` or `#line=<first>-<last>`). A reply holds up to 16 KB of text; read on with `--after`, or pass `--all`. For a source or a document, level 4 lists the knowledge that cites it. The original of a source is outside KBP, so only the place is shown. Documents in older commits can be opened too; if the present one differs, `current` in the heading gives its reference.
 

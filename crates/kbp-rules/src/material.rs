@@ -24,6 +24,8 @@ names! {
         Audio = "audio",
         Image = "image",
         File = "file",
+        /// 廃止した製品の記録の写し。`archive add` だけが作る
+        Archive = "archive",
     }
 }
 
@@ -49,6 +51,16 @@ pub struct Material<T = String> {
     /// 見出しと場所
     pub toc: Vec<[T; 2]>,
     pub files: Vec<File<T>>,
+    /// 写しだけが持つもの
+    pub archive: Option<Archived<T>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Archived<T = String> {
+    /// 旧い参照
+    pub old: T,
+    /// 記録の数
+    pub records: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +99,15 @@ impl<T> Material<T> {
                 bytes: own.bytes,
             })
         });
+        let files = files.collect::<Result<_, E>>()?;
+        let archive = self.archive.map(|own| {
+            let old = to(Place::Item(Field::Reference), own.old)?;
+            Ok(Archived {
+                old,
+                records: own.records,
+            })
+        });
+        let archive = archive.transpose()?;
         Ok(Material {
             class: self.class,
             title,
@@ -97,7 +118,8 @@ impl<T> Material<T> {
             version_check,
             own: self.own,
             toc,
-            files: files.collect::<Result<_, E>>()?,
+            files,
+            archive,
         })
     }
 }
@@ -124,6 +146,9 @@ impl Given {
     /// 中身を確かめ、空の項目を「ない」にそろえる
     fn checked(&self, request: &Request) -> Result<Material, Reject> {
         let mut own = self.material.clone();
+        if own.class == Class::Archive || own.archive.is_some() {
+            return Err(Reason::ArchiveFixed.into());
+        }
         if own.toc.len().max(own.files.len()) > MOST {
             return Err(Reason::TooManyParts.into());
         }
@@ -236,6 +261,8 @@ pub struct Current {
     pub value: Scope,
     /// 次に付ける番号
     pub next: u64,
+    /// 写しか。写しは直せない
+    pub archive: bool,
 }
 
 impl Given {
@@ -282,6 +309,9 @@ pub fn revise(
             .collect(),
         ..reason.into()
     };
+    if now.archive {
+        return Err(refuse(Reason::ArchiveFixed));
+    }
     if version != now.version {
         return Err(refuse(Reason::MaterialChanged));
     }
@@ -295,7 +325,7 @@ pub fn revise(
     Ok(write(ids, (id, now.next), own, value, conversation, false))
 }
 
-fn write(
+pub(crate) fn write(
     ids: &mut dyn FnMut() -> Ulid,
     (id, version): (Ulid, u64),
     own: Material,

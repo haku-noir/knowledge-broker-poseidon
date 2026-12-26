@@ -747,7 +747,8 @@ CREATE TABLE source_versions(
   id        TEXT NOT NULL CHECK (length(id) = 26),
   version   INTEGER NOT NULL CHECK (version >= 1),
   class     TEXT NOT NULL
-            CHECK (class IN ('tool', 'skill', 'paper', 'video', 'audio', 'image', 'file')),
+            CHECK (class IN ('tool', 'skill', 'paper', 'video', 'audio', 'image', 'file',
+                             'archive')),
   title     TEXT NOT NULL,
   summary   TEXT NOT NULL,
   place     TEXT NOT NULL,
@@ -756,9 +757,16 @@ CREATE TABLE source_versions(
   version_check TEXT,
   self_made INTEGER NOT NULL CHECK (self_made IN (0, 1)),
   op_id     TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- 写しだけが持つ、旧い参照と記録の数。写しの版は1だけ
+  old       TEXT,
+  records   INTEGER CHECK (records >= 0),
   own       TEXT AS ('kbp:source/' || id || '@' || version)
             REFERENCES scopes DEFERRABLE INITIALLY DEFERRED,
+  CHECK ((class = 'archive') = (old IS NOT NULL)),
+  CHECK ((old IS NULL) = (records IS NULL)),
+  CHECK (class <> 'archive' OR version = 1),
   PRIMARY KEY (id, version),
+  FOREIGN KEY (old, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (title, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (summary, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (place, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED,

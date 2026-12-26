@@ -125,6 +125,7 @@ fn given(fields: &mut Fields) -> Result<Given, Refusal> {
         own: fields.read("own", Value::as_bool)?.unwrap_or(false),
         toc: fields.read("toc", toc)?.unwrap_or_default(),
         files: fields.read("files", files)?.unwrap_or_default(),
+        archive: None,
     };
     Ok(Given {
         material,

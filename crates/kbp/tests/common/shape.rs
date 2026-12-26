@@ -55,7 +55,7 @@ pub fn check(op: &str, reply: &Value, exit: i32) {
         "actor add" | "actor link" | "source add" | "source version" | "proposal add"
         | "proposal revise" | "proposal withdraw" | "evidence add" | "example add"
         | "entry drop" | "mark add" | "mark clear" | "collection add" | "collection edit"
-        | "collection remove" => Some("data_changed"),
+        | "collection remove" | "archive add" => Some("data_changed"),
         _ => known.map(|own| own["data"].as_str().unwrap()),
     };
     if let (true, Some(data)) = (ok, data) {
