@@ -750,7 +750,8 @@ fn redirect(
         }
         Old::Ambiguous(mut all) => {
             let told = all.iter().map(|(name, ai)| (&**name, ai));
-            if !file.tell(told, &mut Vec::new()) {
+            // 索引を作る相手には、値を付けずに返す参照を、どの相手にも送れるものだけにする
+            if !file.tell(told, &mut Vec::new()) || *reader == Reader::Index {
                 all.retain(|own| !limited(&own.1));
             }
             return Err(Refusal {

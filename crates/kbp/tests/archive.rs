@@ -8,7 +8,7 @@ use std::process::Command;
 
 use common::example::{example, replaced, same_with_file};
 use common::repos::{commit, configure, file, git};
-use common::world::{self, ADMIN, AGENT, OTHER, draft, knows, plan, prove, write};
+use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, draft, knows, plan, prove, write};
 use common::{Caller, OWNER, Place};
 use kbp_rules::knowledge::Proof;
 use kbp_rules::visibility::{Ai, Permit, Provider};
@@ -884,6 +884,20 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
     let refused = agent.refused("open", &[refs[0], "--level", "1"], None, "withheld");
     assert_eq!(refused["refs"], json!([refs[0]]), "{refused}");
     agent.refused("open", &[refs[1], "--level", "1"], None, "not_found");
+
+    // 索引を作る相手には、二つ以上に当たっても、制限のある写しの参照を並べない
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    let found = index.ok("resolve", &["d-5a3e0000"], None);
+    let (status, note) = answered(&found)[0];
+    assert_eq!(status, "unavailable", "{found}");
+    assert!(note.ends_with(&*open), "{found}");
+    let refused = index.refused(
+        "open",
+        &["d-5a3e0000", "--level", "1"],
+        None,
+        "invalid_input",
+    );
+    assert_eq!(refused["refs"], json!([open]), "{refused}");
 }
 
 fn part(found: &Value, n: usize) -> (&str, &str) {
