@@ -318,6 +318,26 @@ fn links_match_the_examples() {
     }
 }
 
+/// 根拠の行の `external` も、`ai` と同じに、指す先の値と合わせた厳しい方にする
+#[test]
+fn a_proof_row_takes_the_stricter_external() {
+    let place = place();
+    let [k, to] = ["使う", "公開の元"].map(|own| {
+        let own = knows(&place, None, &write(&draft(own), open(), &[]));
+        world::loosen(&place, &own);
+        own
+    });
+    let row = |to: &str| {
+        prove(&place, &k, &[(to, Proof::Support, "", None)]);
+        let got = agent(&place, "ai:claude").ok("links", &[to], None);
+        let own = &got["data"]["results"][0]["items"][0];
+        assert_eq!(own["ref"], *k);
+        own["external"].clone()
+    };
+    // 知識は public で、覚えた報告の値は none
+    assert_eq!([row(&to), row(R2)], ["public", "none"]);
+}
+
 /// 根拠と本文の元は、変更案の今の版だけ、発端は全部の版から返す。状態は、どの行でも今のもの。対象も本文の元になる
 #[test]
 fn links_return_every_origin_of_a_proposal() {
