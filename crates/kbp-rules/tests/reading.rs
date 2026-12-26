@@ -102,6 +102,30 @@ fn neighbors_do_not_overlap_the_choice() {
     assert_eq!(near("sec=親", 1000), (vec![], vec![]));
 }
 
+/// BOMを除くのは、文書の初めだけ。設定の部分のすぐ後の行にあれば、索引から開いても、書かれたまま返す
+#[test]
+fn only_the_first_mark_of_the_text_is_dropped() {
+    let front = "---\ntitle: 甲\n---\n";
+    for (text, spot, want) in [
+        (format!("{front}\u{feff}\n文\n"), "line=4", "\u{feff}\n"),
+        (
+            format!("\u{feff}{front}\u{feff}文\n"),
+            "line=4",
+            "\u{feff}文\n",
+        ),
+        ("\u{feff}\u{feff}\n文\n".into(), "line=1", "\u{feff}\n"),
+        ("\u{feff}文\n".into(), "line=1", "文\n"),
+    ] {
+        let (body, indexed) = (
+            Body::new(NAME, &*text),
+            Body::from_parts(NAME, Part::all(&text)),
+        );
+        for own in [body, indexed] {
+            assert_eq!(own.pick(&at(spot)).unwrap().text, want, "{text:?}");
+        }
+    }
+}
+
 fn texts() -> impl Strategy<Value = String> {
     let row = prop_oneof![
         4 => "#{1,3} [甲乙a %#]{0,3}",
@@ -128,9 +152,7 @@ proptest! {
             prop_assert_eq!(body.pick(&to), indexed.pick(&to));
         }
         if !indexed.lacks(&to, true) {
-            let whole = body.whole().text;
-            let whole = whole.strip_prefix('\u{feff}').unwrap_or(&whole);
-            prop_assert_eq!(whole, indexed.whole().text);
+            prop_assert_eq!(body.whole().text, indexed.whole().text);
         }
     }
 
