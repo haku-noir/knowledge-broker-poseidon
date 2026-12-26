@@ -508,7 +508,7 @@ pub fn links(call: &Call) -> Result<Reply, Refusal> {
                    "state": own.state.name(), "to": own.to.to_string(), "match": own.how.name(),
                    "other_version": own.other_version, "impact": own.impact.map(|own| own.name()),
                    "excerpt_bytes": own.excerpt,
-                   "ai": ai_json(&own.value.ai)})
+                   "ai": ai_json(&own.value.ai), "external": own.value.external.name()})
         });
         let mut apart: Vec<_> = apart.iter().map(|own| (own.obj, &own.value.ai)).collect();
         apart.sort();
