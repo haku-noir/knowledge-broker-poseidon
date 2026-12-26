@@ -88,6 +88,8 @@ pub struct Settings {
     pub lock_wait: Duration,
     /// WMHとACZの変化を待つ上限
     pub peer_wait: Duration,
+    /// 一つの操作で、挙げられたGitの文書を読む時間の上限
+    pub git_wait: Duration,
     /// `search` が先に読み直す間隔
     pub reread_interval: Duration,
     /// その読み直しを待つ上限
@@ -104,6 +106,7 @@ impl Default for Settings {
             git: None,
             lock_wait: Duration::from_secs(5),
             peer_wait: Duration::from_secs(2),
+            git_wait: Duration::from_secs(10),
             reread_interval: Duration::from_secs(600),
             reread_wait: Duration::from_secs(3),
             backup_keep_days: 30,
@@ -150,7 +153,8 @@ impl fmt::Display for ConfigError {
             Self::UnknownKey(file) => write!(
                 f,
                 "{file} に知らない設定がある。書けるのは、wmh、acz、git、lock_wait_seconds、\
-                 peer_wait_seconds、reread_interval_seconds、reread_wait_seconds、backup_keep_days"
+                 peer_wait_seconds、git_wait_seconds、reread_interval_seconds、reread_wait_seconds、\
+                 backup_keep_days"
             ),
             Self::MissingRoot => write!(
                 f,
@@ -212,6 +216,7 @@ pub fn settings(config_dir: &Path) -> Result<Settings, ConfigError> {
         git: take(t, "git", program)?,
         lock_wait: take(t, "lock_wait_seconds", wait)?.unwrap_or(initial.lock_wait),
         peer_wait: take(t, "peer_wait_seconds", wait)?.unwrap_or(initial.peer_wait),
+        git_wait: take(t, "git_wait_seconds", wait)?.unwrap_or(initial.git_wait),
         reread_interval: take(t, "reread_interval_seconds", |v| seconds(v, MAX_INTERVAL))?
             .unwrap_or(initial.reread_interval),
         reread_wait: take(t, "reread_wait_seconds", wait)?.unwrap_or(initial.reread_wait),

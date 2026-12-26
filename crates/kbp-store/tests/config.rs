@@ -198,6 +198,7 @@ fn settings_have_defaults_and_can_be_changed() {
         git: None,
         lock_wait: seconds(5.0),
         peer_wait: seconds(2.0),
+        git_wait: seconds(10.0),
         reread_interval: seconds(600.0),
         reread_wait: seconds(3.0),
         backup_keep_days: 30,
@@ -210,6 +211,7 @@ fn settings_have_defaults_and_can_be_changed() {
     for (interval, wait, days) in [(0, 0.0, 30), (86400, 3600.0, 3650), (7, 0.5, 31)] {
         let text = format!(
             "wmh = {}\nacz = {}\ngit = {}\nlock_wait_seconds = {wait}\npeer_wait_seconds = {wait}\n\
+             git_wait_seconds = {wait}\n\
              reread_interval_seconds = {interval}\nreread_wait_seconds = {wait}\n\
              backup_keep_days = {days}\n",
             literal(program("w")),
@@ -223,6 +225,7 @@ fn settings_have_defaults_and_can_be_changed() {
             git: Some(program("g")),
             lock_wait: seconds(wait),
             peer_wait: seconds(wait),
+            git_wait: seconds(wait),
             reread_interval: Duration::from_secs(interval),
             reread_wait: seconds(wait),
             backup_keep_days: days,
@@ -246,6 +249,7 @@ fn wrong_settings_are_refused() {
     for (key, values, over) in [
         ("lock_wait_seconds", long, "3601"),
         ("peer_wait_seconds", long, "3600.5"),
+        ("git_wait_seconds", long, "3601"),
         ("reread_interval_seconds", long, "86401"),
         ("reread_wait_seconds", long, "3601"),
         ("backup_keep_days", ["29", "'30'", "30.0", "-30"], "3651"),

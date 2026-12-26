@@ -96,6 +96,22 @@ fn item(got: &Value) -> &Value {
     &got["data"]["items"][0]
 }
 
+/// `git` を待つ上限は、設定で決まる
+#[test]
+fn the_time_to_read_documents_is_a_setting() {
+    let place = place();
+    let head = next(&place, &[file("docs/a.md", DATES)]);
+    register(&place, "甲", "a");
+    let to = format!("git:a@{head}:docs/a.md");
+    let own = agent(&place, "ai:claude");
+    assert_eq!(item(&own.ok("resolve", &[&to], None))["status"], "ok");
+    configure(&place, "git_wait_seconds = 0\n");
+    let got = own.ok("resolve", &[&to], None);
+    assert_eq!(item(&got)["status"], "unavailable");
+    let note = item(&got)["note"].as_str().unwrap();
+    assert!(note.contains("時間の上限"), "{note}");
+}
+
 #[test]
 fn documents_match_the_examples() {
     const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";

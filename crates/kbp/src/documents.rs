@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kbp_rules::collection::Collection;
 use kbp_rules::in_git::{InGit, Sought};
@@ -18,8 +18,6 @@ use crate::git::{Git, Named, Oid, Unread};
 use crate::place::places;
 use crate::refusal::Refusal;
 
-/// 一つの操作で、挙げられた文書を読む時間の上限
-const WAIT: Duration = Duration::from_secs(10);
 /// 確かめる参照の数の上限。これより多ければ、変更は件数で断られる
 const MOST: usize = 500;
 
@@ -42,7 +40,7 @@ pub fn look(
         return Ok(looked);
     }
     let settings = settings(&places(call.args.value("data"))?.config_dir)?;
-    let until = Instant::now() + WAIT;
+    let until = Instant::now() + settings.git_wait;
     for of in store.collections()?.iter().filter(|own| own.active) {
         let sent = |own: &&Ref| {
             own.document().is_some_and(|own| {
