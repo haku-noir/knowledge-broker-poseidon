@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::change::{broken, id};
 use crate::changes::unsigned;
 use crate::config::sync_folder;
-use crate::{ChangeError, Done, Store, StoreError, scopes};
+use crate::{ChangeError, Done, Index, Store, StoreError, scopes};
 
 /// 置く2か所。データの領域のフォルダから見た名前
 pub const ORIGINAL: &str = "ocean/archive";
@@ -37,6 +37,14 @@ impl From<io::Error> for CopyError {
     fn from(error: io::Error) -> Self {
         Self::Change(error.into())
     }
+}
+
+/// ファイルがないか、照合値が違うので、索引に入れられなかった写し
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damaged {
+    pub obj: Obj,
+    pub ai: Ai,
+    pub file: String,
 }
 
 /// 台帳と合わないファイル
@@ -434,6 +442,50 @@ impl Store {
             })
         });
         done.map_err(|own| failed.unwrap_or(CopyError::Change(own)))
+    }
+
+    /// 台帳にある写しの全部
+    pub fn held_copies(&self) -> Result<Vec<Held>, StoreError> {
+        self.read_until(self.deadline(), |tx| held(tx))
+    }
+
+    /// 索引を台帳の写しに合わせる。読むのは、足りないものだけで、`again` なら全部。読めなかったものを返し、前に
+    /// 入れた分は残す
+    pub fn index_copies(
+        &self,
+        index: &mut Index,
+        all: &[Held],
+        again: bool,
+    ) -> Result<Vec<Damaged>, StoreError> {
+        let have = index.copies()?;
+        let known: BTreeSet<Ulid> = all.iter().map(|own| own.id).collect();
+        let gone: Vec<Ulid> = have
+            .keys()
+            .filter(|own| !known.contains(own))
+            .copied()
+            .collect();
+        index.drop_copies(&gone)?;
+        let [original, _] = self.copy_roots();
+        let unquote = |own: &str| serde_json::from_str::<String>(own).ok();
+        let mut damaged = Vec::new();
+        for own in all {
+            let sha256 = &own.listed.sha256;
+            if !again && have.get(&own.id).is_some_and(|have| have.sha256 == *sha256) {
+                continue;
+            }
+            let raw = read_plain(&original.path.join(&own.listed.file)).ok();
+            let raw = raw.filter(|raw| hex(Sha256::digest(raw)) == *sha256);
+            let text = raw.and_then(|raw| String::from_utf8(raw).ok());
+            match text.and_then(|text| archive::sections(&text, &unquote)) {
+                Some(sections) => index.put_copy(own.id, sha256, &sections)?,
+                None => damaged.push(Damaged {
+                    obj: Obj::new(Kind::Source, own.id, Some(1)).ok_or_else(broken)?,
+                    ai: own.ai.clone(),
+                    file: own.listed.file.clone(),
+                }),
+            }
+        }
+        Ok(damaged)
     }
 
     /// 台帳にある写しを、2か所のファイルと比べる。送れない写しは、読まない（かかる時間から分からないように）

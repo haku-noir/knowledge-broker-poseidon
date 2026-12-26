@@ -494,3 +494,154 @@ fn a_long_line_of_near_keys_is_checked_in_time() {
     added(&own, &given, "allow");
     assert_eq!(verified(&own), clean(1));
 }
+
+/// `search` の「過去の記録」の欄
+fn past(found: &Value) -> Vec<Value> {
+    found["data"]["past"]["items"].as_array().unwrap().clone()
+}
+
+fn warned(done: &Value) -> Vec<&str> {
+    let all = done["warnings"].as_array().unwrap().iter();
+    all.map(|own| own["code"].as_str().unwrap()).collect()
+}
+
+/// KBP-25。写しは、`sync` で索引に入り、「過去の記録」の欄にだけ出る。題に当たるものが先で、話し手の呼び名には当たらない
+#[test]
+fn kbp_25_copies_are_found_only_as_past_records() {
+    let place = Place::new();
+    place.init();
+    let own = place.with(&HUMAN);
+    let done = added(&own, &sample(), "allow");
+    let talk = done["items"][0]["ref"].as_str().unwrap();
+
+    let found = asked(&own, "search", &["日付"]);
+    assert_eq!(past(&found), [] as [Value; 0], "{found}");
+    assert_eq!(warned(&found), ["index_stale"]);
+    let read = asked(&own, "sync", &[]);
+    assert_eq!(warned(&read), [] as [&str; 0], "{read}");
+
+    let found = asked(&own, "search", &["日付"]);
+    assert_eq!(warned(&found), [] as [&str; 0], "{found}");
+    for column in ["knowledge", "documents"] {
+        assert_eq!(found["data"][column]["items"], json!([]), "{found}");
+    }
+    let all = past(&found);
+    assert_eq!(all.len(), 2, "{found}");
+    let first = &all[0];
+    let want = json!({
+        "ref": talk, "class": "archive", "title": "日付の読み取りの相談",
+        "summary": "日付は、ファイルの更新日でよいですか。", "state": "available",
+        "collection": null, "updated_at": "2030-04-01T09:09:00.000Z", "frozen": false,
+        "branch": null, "other_versions": 0, "ai": first["ai"], "external": "none",
+        "hit": {"ref": format!("{talk}#line=8-31"), "heading": null,
+                "excerpt": first["hit"]["excerpt"], "bytes": first["hit"]["bytes"]},
+    });
+    assert_eq!(first, &want);
+    let excerpt = first["hit"]["excerpt"].as_str().unwrap();
+    assert!(excerpt.starts_with("［利用者］日付は"), "{excerpt}");
+    assert!(
+        all[1]["hit"]["ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("#line=8-12")
+    );
+
+    let chosen = |args: &[&str]| past(&asked(&own, "search", args)).len();
+    assert_eq!(chosen(&["日付", "--class", "archive"]), 2);
+    assert_eq!(chosen(&["日付", "--in", "past"]), 2);
+    assert_eq!(chosen(&["日付", "--in", "knowledge,documents"]), 0);
+    assert_eq!(chosen(&["日付", "--class", "report"]), 0);
+    assert_eq!(chosen(&["利用者"]), 0);
+    // 続きの位置は、欄の中で数える
+    let one = asked(&own, "search", &["日付", "--in", "past", "--limit", "1"]);
+    let next = one["data"]["past"]["next"].as_str().unwrap();
+    let args = ["日付", "--in", "past", "--limit", "1", "--after", next];
+    assert_eq!(past(&asked(&own, "search", &args)), all[1..]);
+}
+
+/// KBP-18。読めない写しは知らせて、前に入れた分を残す。索引を消して作り直せば、同じ結果になる
+#[test]
+fn kbp_18_a_copy_that_cannot_be_read_is_told_and_the_rest_stays() {
+    let place = Place::new();
+    place.init();
+    let own = place.with(&HUMAN);
+    added(&own, &sample(), "allow");
+    asked(&own, "sync", &[]);
+    let found = || past(&asked(&own, "search", &["日付"]));
+    let first = found();
+    let [original, second] = places(&place);
+    fs::write(original.join(TALK), "違う中身\n").unwrap();
+    // 読んであるものは、読み直さない
+    let done = asked(&own, "sync", &[]);
+    assert_eq!(warned(&done), [] as [&str; 0], "{done}");
+    let done = asked(&own, "sync", &["--rebuild"]);
+    assert_eq!(warned(&done), ["archive_damaged"], "{done}");
+    let told = &done["warnings"][0];
+    assert_eq!(told["ref"], first[0]["ref"]);
+    assert!(told["message"].as_str().unwrap().contains(TALK), "{told}");
+    assert_eq!(found(), first);
+
+    let ocean = place.db().parent().unwrap().to_path_buf();
+    let index = ["", "-wal", "-shm"].map(|end| ocean.join(format!("index.sqlite3{end}")));
+    for own in index.iter().filter(|own| own.exists()) {
+        fs::remove_file(own).unwrap();
+    }
+    let done = asked(&own, "sync", &[]);
+    assert_eq!(warned(&done), ["archive_damaged"], "{done}");
+    assert_eq!(found().len(), 1);
+
+    fs::remove_file(original.join(TALK)).unwrap();
+    added(&own, text(&second), "allow");
+    asked(&own, "sync", &[]);
+    assert_eq!(found(), first);
+}
+
+/// KBP-11。送れない写しは、読めていないことも、読めないことも、探した結果でも示さない
+#[test]
+fn kbp_11_copies_that_cannot_be_sent_leave_no_trace_in_search() {
+    let place = Place::new();
+    world::connected(&place);
+    let person = place.with(&[]);
+    let put = |id: &str, ai: &str| {
+        let body = talk(&format!("ad:thread/{id}"), "相談", "合言葉の話");
+        let name = format!("ad-thread/{id}.md");
+        let given = folder(&place, id, &[(&name, &body)]);
+        let done = add(&person, &given, ai, &["--as", ADMIN]);
+        assert_eq!(done["ok"], true, "{done}");
+        done["data"]["items"][0]["ref"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let open = put("aaaa", "allow");
+    let values = place.path("ai.jsonl");
+    let empty = json!({"ai": {"all": "allow", "except": {}}});
+    fs::write(&values, format!("{empty}\n")).unwrap();
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:codex")]);
+    let agent = agent.set("KBP_AI", &format!("@{values}"));
+    agent.ok("sync", &[], None);
+    let search = || {
+        let mut found = agent.ok("search", &["合言葉"], None);
+        found["data"]["indexed_at"].take();
+        found
+    };
+    let alone = search();
+    assert_eq!(past(&alone)[0]["ref"], *open);
+
+    let hidden = put("bbbb", "allow,codex=deny");
+    assert_eq!(search(), alone);
+    fs::remove_file(places(&place)[0].join("ad-thread/bbbb.md")).unwrap();
+    let done = agent.ok("sync", &[], None);
+    assert_eq!(warned(&done), [] as [&str; 0], "{done}");
+    assert!(!done.to_string().contains(&hidden), "{done}");
+    assert_eq!(search(), alone);
+
+    // 送れるが会話を厳しくするものは、参照だけを返す
+    let limited = put("cccc", "allow,agy=deny");
+    agent.ok("sync", &[], None);
+    let found = search();
+    assert_eq!(past(&found).len(), 1, "{found}");
+    let apart = &found["data"]["restricted"];
+    assert_eq!(apart[0]["ref"], *limited, "{found}");
+    assert_eq!(found["more"]["withheld"], Value::Null, "{found}");
+}

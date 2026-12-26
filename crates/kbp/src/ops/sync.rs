@@ -1,4 +1,4 @@
-//! 取り込み元の読み直し（`docs/detail.md` の7章「読み直し」）。
+//! 取り込み元と写しの読み直し（`docs/detail.md` の7章「読み直し」「読む」）。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -8,9 +8,9 @@ use kbp_rules::collection::{Collection, Difference, Files, Skipped};
 use kbp_rules::ids::Ulid;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs;
-use kbp_rules::visibility::Ai;
+use kbp_rules::visibility::{Ai, Reader};
 use kbp_store::{
-    File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, nfc, settings,
+    Damaged, File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, nfc, settings,
 };
 use serde_json::{Map, Value, json};
 
@@ -97,19 +97,24 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
     let chosen: Vec<_> = all.iter().filter(chosen).collect();
 
     let mut warnings = Vec::new();
-    let (done, states) = match index {
+    let (done, states, damaged) = match index {
         None => {
             let busy = chosen.iter().map(|_| Done::Busy).collect();
-            (busy, store.indexed()?)
+            (busy, store.indexed()?, Vec::new())
         }
         Some(mut index) => {
             let rebuild = call.args.has("rebuild");
-            let how = (rebuild, None);
-            let done = match every(&mut index, &settings, &ids, &chosen, how) {
+            // 原本が壊れているのを、索引の壊れと取り違えないように、先に読む
+            let copies = store.held_copies()?;
+            let read = |index: &mut Index| {
+                let done = every(index, &settings, &ids, &chosen, (rebuild, None))?;
+                Ok((done, store.index_copies(index, &copies, rebuild)?))
+            };
+            let (done, damaged) = match read(&mut index) {
                 // 読む途中で、壊れていると分かった
                 Err(StoreError::Damaged(_)) => {
                     index = index.remake()?;
-                    every(&mut index, &settings, &ids, &chosen, how)?
+                    read(&mut index)?
                 }
                 own => own?,
             };
@@ -118,9 +123,10 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
                 warnings
                     .push(json!({"code": "index_remade", "message": message, "next": ["sync"]}));
             }
-            (done, index.states()?)
+            (done, index.states()?, damaged)
         }
     };
+    tell_damaged(damaged, &reader, &mut warnings);
     let shown = chosen.iter().zip(&done).filter(|own| known(own.0));
     let shown: Vec<_> = shown
         .map(|(own, done)| (*own, done, states.get(&own.id)))
@@ -148,6 +154,34 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         warnings,
         ..Reply::new(json!({"items": items}))
     })
+}
+
+/// 読めなかった写しを知らせる。送れないものは、あることも示さない
+fn tell_damaged(mut all: Vec<Damaged>, reader: &Reader, warnings: &mut Vec<Value>) {
+    all.retain(|own| own.ai.readable_by(reader));
+    all.truncate(NAMES);
+    if all.is_empty() {
+        return;
+    }
+    let names: Vec<_> = all.iter().map(|own| own.obj.to_string()).collect();
+    let told = names.iter().zip(&all).map(|(name, own)| (&**name, &own.ai));
+    let written = ValueFile::read(reader).tell(told, warnings);
+    let why = "ファイルがないか、照合値が違うので、索引に入れていない。archive verify で確かめる";
+    let one = |message, name: Option<&str>| {
+        let mut to = json!({"code": "archive_damaged", "message": message,
+                            "next": ["archive verify"]});
+        if let Some(name) = name {
+            to["ref"] = name.into();
+        }
+        to
+    };
+    let shown = names.iter().zip(&all);
+    let shown = shown.filter(|own| written || !limited(&own.1.ai));
+    warnings.extend(shown.map(|(name, own)| one(format!("写し {}：{why}", own.file), Some(name))));
+    // 名前を書けなくても、読めないものがあることは知らせる
+    if !written && all.iter().any(|own| limited(&own.ai)) {
+        warnings.push(one(format!("ほかの写し：{why}"), None));
+    }
 }
 
 /// `search` の前に、最後に確かめてから時間のたったものを、合わせて `reread_wait` まで読み直す。読み直せなかったものを

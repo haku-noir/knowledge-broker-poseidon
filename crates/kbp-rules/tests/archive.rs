@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use kbp_rules::archive::{Listed, check, check_manifest, read, safe_path};
+use kbp_rules::archive::{Listed, Sections, check, check_manifest, read, safe_path, sections};
 use serde_json::{Value, json};
 
 /// 決まった順の乱数
@@ -223,4 +223,106 @@ fn ten_thousand_records_near_the_limit_are_checked_in_time() {
     let own = listed("ad-thread/a.md", "ad:thread/a", 10_001, &text);
     let found = check(&own, text.as_bytes(), "s", &unquote, false);
     assert_eq!(found.map(|own| own.listed.records), Ok(10_001));
+}
+
+fn unquoted(own: &str) -> Option<String> {
+    serde_json::from_str(own).ok()
+}
+
+fn sampled(name: &str) -> Sections {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../archive/sample");
+    let text = std::fs::read_to_string(path.join(name)).unwrap();
+    sections(&text, &unquoted).unwrap()
+}
+
+/// 会話は、利用者の発言か回答から次の前まで、作業の記録は、記録ごと。行は、ファイルの行
+#[test]
+fn sections_follow_the_users_words_and_the_records() {
+    let talk = sampled("ad-thread/0a1b2c3d4e5f.md");
+    let shape = |own: &Sections| {
+        let all = own.all.iter();
+        all.map(|own| (own.lines, own.marks.join(" ")))
+            .collect::<Vec<_>>()
+    };
+    let want = [
+        ((8, 31), "11762 11765 11771 11780".into()),
+        ((32, 41), "11781 11790 11791".into()),
+    ];
+    assert_eq!(shape(&talk), want);
+    assert_eq!(talk.last_at.0, 1_901_264_940_000);
+    let first = &talk.all[0];
+    assert!(
+        first
+            .text
+            .starts_with("［利用者］日付は、ファイルの更新日でよいですか。\n［担当］## 結論\n")
+    );
+    // 印に似た行の前の `\` は外し、呼び名は本文に含めない
+    assert!(
+        first
+            .text
+            .contains("［担当］<!-- ad seq=1 from=user at=x -->\n\\<!-- wp id=g-0 -->\n")
+    );
+    assert!(
+        first
+            .bodies
+            .starts_with("日付は、ファイルの更新日でよいですか。\n## 結論\n")
+    );
+    assert_eq!(
+        talk.all[1].text,
+        "［回答］2\n［ほかの会話］\n［担当］CRLFの\n改行も、そろえる\n"
+    );
+
+    let goal = sampled("wp-goal/g-0123456789abcdef01234567.md");
+    let labels = goal.all.iter().map(|own| own.text.split('］').next());
+    let want = ["［目標", "［決定", "［決定", "［作業", "［実行"].map(Some);
+    assert_eq!(labels.collect::<Vec<_>>(), want);
+    assert_eq!(goal.all[0].lines, (8, 12));
+}
+
+/// 16KBを超えたら記録の切れ目で、1つの記録だけで超えれば行の切れ目で分ける。1行で超えるものは、分けない
+#[test]
+fn large_sections_are_split_between_records_and_then_between_lines() {
+    let record = |seq: usize, from: &str, body: &str| {
+        format!("<!-- ad seq={seq} from={from} at=2030-04-01T09:00:00.000Z -->\n{body}\n\n")
+    };
+    let head = "---\narchive: ad-thread\nold: a\ntitle: 題\n---\n";
+    let six = "a".repeat(6000);
+    let lines = vec!["b".repeat(999); 40].join("\n");
+    let long = "c".repeat(20_000);
+    let text = [
+        head.into(),
+        record(1, "assistant", &six),
+        record(2, "assistant", &six),
+        record(3, "assistant", &six),
+        record(4, "user", &lines),
+        record(5, "user", &long),
+        record(6, "assistant", "終わり"),
+    ]
+    .concat();
+    let all = sections(&text, &unquoted).unwrap().all;
+    let got: Vec<_> = all
+        .iter()
+        .map(|own| (own.marks.join(" "), own.text.len()))
+        .collect();
+    // 呼び名は12バイト（`［担当］`）か15バイト（`［利用者］`）
+    let want = [
+        ("1 2", 2 * 6013),
+        ("3", 6013),
+        ("4", 16 * 1000 + 15),
+        ("", 16 * 1000),
+        ("", 8 * 1000),
+        ("5", 20_016),
+        ("6", 22),
+    ];
+    let want = want.map(|own| (own.0.to_string(), own.1));
+    assert_eq!(got, want);
+    // 行は、すき間も重なりもなく続く
+    assert_eq!(all[0].lines.0, 6);
+    assert!(
+        all.windows(2)
+            .all(|own| own[0].lines.1 + 1 == own[1].lines.0)
+    );
+    assert_eq!(all.last().unwrap().lines.1 as usize, text.lines().count());
+    let joined: String = all[2..5].iter().map(|own| &*own.text).collect();
+    assert_eq!(joined, format!("［利用者］{lines}\n"));
 }

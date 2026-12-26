@@ -13,6 +13,10 @@ use crate::objects::{Kind, Obj};
 use crate::secrets;
 use crate::visibility::{Ai, Conversation, Scope};
 
+mod sections;
+
+pub use sections::{Section, Sections, sections};
+
 /// 一覧のファイルの名前
 pub const MANIFEST: &str = "manifest.jsonl";
 /// 一覧と、1ファイルの、大きさの上限
@@ -21,16 +25,24 @@ pub const MOST_BYTES: u64 = 16 * 1024 * 1024;
 pub const MOST_FAULTS: usize = 20;
 /// 写しのフォルダ（先頭の囲みの `archive` と同じ）と、その印の元
 pub const FOLDERS: [(&str, &str); 2] = [("ad-thread", "ad"), ("wp-goal", "wp")];
-const AD_FROM: [&str; 7] = [
-    "user",
-    "assistant",
-    "coordinator",
-    "peer",
-    "child",
-    "question",
-    "answer",
+/// `ad` の話し手と、節を示す文に付ける呼び名
+const AD_FROM: [(&str, &str); 7] = [
+    ("user", "利用者"),
+    ("assistant", "担当"),
+    ("coordinator", "まとめ役"),
+    ("peer", "ほかの会話"),
+    ("child", "子の担当"),
+    ("question", "問い"),
+    ("answer", "回答"),
 ];
-const WP_KIND: [&str; 5] = ["goal", "decision", "work", "run", "question"];
+/// `wp` の種類と、呼び名
+const WP_KIND: [(&str, &str); 5] = [
+    ("goal", "目標"),
+    ("decision", "決定"),
+    ("work", "作業"),
+    ("run", "実行"),
+    ("question", "問い"),
+];
 /// JSONの文字列（`"…"`）を読む
 pub type Unquote<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -363,10 +375,11 @@ pub fn check(
             continue;
         }
         let ad = own.product == "ad";
-        let known = match ad {
-            true => AD_FROM.contains(&field("from")),
-            false => WP_KIND.contains(&field("kind")),
+        let (names, given): (&[(&str, &str)], _) = match ad {
+            true => (&AD_FROM, field("from")),
+            false => (&WP_KIND, field("kind")),
         };
+        let known = names.iter().any(|own| own.0 == given);
         if !known {
             wrong("知らない話し手か種類");
         }

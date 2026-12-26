@@ -139,6 +139,22 @@ impl View<'_> {
         })
     }
 
+    /// 台帳の写しのうち、読む相手に渡せるものの題と要点と、ファイルの照合値
+    pub fn copy_texts(&self) -> Result<Vec<(Texts, String)>, StoreError> {
+        let sql = "SELECT 'kbp:source/' || id || '@' || version, at, class
+                   FROM source_versions JOIN operations USING (op_id) WHERE class = 'archive'";
+        let all = self.texts(Kind::Source, sql, |_| true)?;
+        let sql = "SELECT f.sha256 FROM source_versions AS v
+                   JOIN source_files AS f ON f.id = v.id AND f.version = v.version
+                   WHERE v.id = ?1 AND v.class = 'archive'";
+        let mut found = self.tx.prepare_cached(sql)?;
+        let all = all.into_iter().map(|own| {
+            let sha256 = found.query_row([own.obj.id().to_string()], |row| row.get(0))?;
+            Ok((own, sha256))
+        });
+        all.collect()
+    }
+
     /// `sql` の対象のうち、3列目が `asked` のもの。件数が多いので、文は、まとめて読む
     fn texts(
         &self,
