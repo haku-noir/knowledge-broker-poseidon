@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::call::Call;
 use crate::git::{Entry, Git, Unread};
 use crate::ops::collection::{NAMED, WAIT};
+use crate::ops::page::valued;
 use crate::place::places;
 use crate::refusal::Refusal;
 use crate::reply::Reply;
@@ -143,7 +144,11 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         }
     }
     let items = shown.iter().zip(open);
-    let items: Vec<_> = items.map(|(own, names)| self::shown(*own, names)).collect();
+    let items = items.map(|(own, names)| {
+        let value = own.0.settings.known();
+        valued(self::shown(*own, names), &reader, &value)
+    });
+    let items: Vec<_> = items.collect();
     Ok(Reply {
         warnings,
         ..Reply::new(json!({"items": items}))

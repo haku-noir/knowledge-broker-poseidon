@@ -5,7 +5,7 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::Proof;
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::Ai;
+use kbp_rules::visibility::{Ai, Scope};
 
 use crate::change::{broken, cited, id, words};
 use crate::{Found, Proved, Shown, StoreError, View, knowledge};
@@ -47,7 +47,8 @@ impl View<'_> {
         Ok((all, withheld))
     }
 
-    /// `own` を根拠にしている知識。同じ版に結んだものを先に、足した順に。送れないものは、件数だけを返す
+    /// `own` を根拠にしている知識。同じ版に結んだものを先に、足した順に。送れないものは、件数だけを返す。`index` では、開いたものの
+    /// 中で読む（[`View::within`]）
     pub fn citing(&self, own: &Ref) -> Result<(Vec<Citing>, usize), StoreError> {
         let sql =
             "SELECT knowledge, role, ref FROM evidence JOIN knowledge AS k ON k.id = knowledge
@@ -61,10 +62,11 @@ impl View<'_> {
             let obj = knowledge::object(of, newest)?;
             let to = cited(self.tx, &row.get::<_, String>(2)?)?.map(|own| own.body);
             let pointed = self.evidence(&to)?.zip(self.send(to)?);
-            let shown = self.pass(obj, |value| {
+            let load = |value: Scope| {
                 let title = knowledge::load(self.tx, obj)?.title;
                 Ok((value.ai, words(self.tx, title)?))
-            })?;
+            };
+            let shown = self.within(&Scope::OPEN, || self.pass(obj, load))?;
             let (Some((value, to)), Found::Shown((ai, title))) = (pointed, shown) else {
                 withheld += 1;
                 continue;

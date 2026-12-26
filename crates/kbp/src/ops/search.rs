@@ -385,7 +385,7 @@ impl Looking<'_> {
         let all = view.dictionary_of(words)?;
         let mut told = BTreeSet::new();
         let words = words.iter().map(|word| {
-            let Some(all) = all else {
+            let Some(all) = &all else {
                 return vec![word.clone()];
             };
             let own = tied(all, word, self.now, self.usable);

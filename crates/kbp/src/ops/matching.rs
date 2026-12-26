@@ -3,7 +3,7 @@
 use kbp_rules::knowledge::Work;
 use kbp_rules::matching::{Asked, KINDS, Picked};
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::{Ai, Reader};
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{Found, Known, StoreError, View, even, word};
 use serde_json::{Value, json};
 
@@ -61,6 +61,8 @@ fn asked(mut own: Fields) -> Result<Asked, Refusal> {
 /// 返すものと、会話の値のファイルに書く参照と値
 struct Answer {
     picked: Picked,
+    /// 対象の語を拾えなかったか
+    lacks: bool,
     items: Vec<Value>,
     limited: usize,
     told: Vec<(String, Ai)>,
@@ -68,7 +70,7 @@ struct Answer {
 
 fn look(view: &View, asked: &Asked, limit: usize, now: &Ai) -> Result<Answer, StoreError> {
     let all = view.dictionary()?;
-    let (picked, mut found) = all.matched(asked);
+    let (mut picked, mut found) = all.matched(asked);
     let limited = found.len().saturating_sub(limit);
     found.truncate(limit);
     let mut told: Vec<_> = found.iter().map(|own| (own.own.obj, &own.own.ai)).collect();
@@ -111,8 +113,15 @@ fn look(view: &View, asked: &Asked, limit: usize, now: &Ai) -> Result<Answer, St
         item["bytes"] = bytes.into();
         items.push(item);
     }
+    let lacks = picked.topics.is_empty();
+    // 拾った語には値がないので、`index` では、どの相手にも送れる知識の語か、渡された語だけを示す
+    let open = view.within(&Scope::OPEN, || view.dictionary())?;
+    let mut open = open.matched(asked).0;
+    picked.topics.retain(|own, _| open.topics.contains_key(own));
+    picked.topics.append(&mut open.topics);
     Ok(Answer {
         picked,
+        lacks,
         items,
         limited,
         told,
@@ -158,7 +167,7 @@ pub fn find(call: &Call) -> Result<Reply, Refusal> {
         json!({"code": "conversation_stricter", "message": message, "ref": name})
     }));
     let topics: Vec<_> = own.picked.topics.keys().collect();
-    if topics.is_empty() {
+    if own.lacks {
         let message = "対象の語を拾えなかった。search で探すか、topics で指定してください";
         warnings.push(json!({"code": "no_words", "message": message}));
     }

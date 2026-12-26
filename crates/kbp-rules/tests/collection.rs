@@ -155,7 +155,9 @@ fn the_first_matching_rule_decides() {
     // 全体か型の一つでも送れなければ、送れないものがあるとみなす
     let open = |name| own.is_open_to(&Reader::parse(name).unwrap());
     let all = ["ai:codex", "ai:gemini", "ai:claude", "ai", "index", "human"].map(open);
-    assert_eq!(all, [false, false, true, false, true, true]);
+    // `index` では、取り込み元の値で後から絞るので、送れる相手のどれかに送れない所があれば、送れないものがあるとする
+    assert_eq!(all, [false, false, true, false, false, true]);
+    assert_eq!(own.known().ai, Ai::OPEN);
     // 一つでも送れれば、取り込み元があることを示す
     let known = |name| own.is_known_to(&Reader::parse(name).unwrap());
     assert_eq!(

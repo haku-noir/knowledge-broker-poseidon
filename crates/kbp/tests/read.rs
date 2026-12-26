@@ -536,7 +536,7 @@ fn kbp_11_nothing_of_a_withheld_entry_is_ever_shown() {
         let closed = entries
             .iter()
             .any(|own| args.contains(&&*own.0) && !may(&own.2));
-        let refused = op == "template" && !may(own) || op == "links" && closed && reader != "index";
+        let refused = op == "template" && !may(own) || op == "links" && closed;
         assert_eq!(out.code, i32::from(refused), "{}", out.stderr);
         let told = out.stdout + &out.stderr;
         let open = op == "show" && plans.iter().any(|own| may(&own.2));

@@ -328,7 +328,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         for own in &found.examples {
             let text = own
                 .as_ref()
-                .map(|own| (own.own.text.clone(), own.ai.clone()));
+                .map(|own| (own.own.text.clone(), own.value.ai.clone()));
             let text = hiding.text("examples".into(), &Some(text));
             if let (Some(own), false) = (own, text.is_null()) {
                 let id = own.own.id.to_string();

@@ -34,8 +34,8 @@ use crate::change::{
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
 use crate::{
-    Found, Proposed, Shown, StoreError, View, cause, documents, entry, examples, knowledge,
-    material, scopes,
+    Found, Proposed, Shown, Similar, StoreError, View, cause, documents, entry, examples,
+    knowledge, material, scopes,
 };
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -621,6 +621,8 @@ pub struct Plan {
     pub behind: bool,
     /// 検査の結果。終わった変更案では検査しない
     pub examined: Option<Examined>,
+    /// 似た知識。採用でできた知識そのものが似たものになるので、終わった変更案では探さない
+    pub near: Vec<Similar>,
     /// すべての版への判断を、した順に
     pub decisions: Vec<Decided>,
 }
@@ -711,8 +713,8 @@ impl View<'_> {
             return Ok(Vec::new());
         }
         let whole = View::new(self.tx, &Reader::Human);
-        let view = if shown { self } else { &whole };
-        let known = view.dictionary()?.known.iter().filter(|own| {
+        let all = if shown { self } else { &whole }.dictionary()?;
+        let known = all.known.iter().filter(|own| {
             let mut all = own.topics.iter();
             own.impact == Impact::High && all.any(|own| topics.contains(&own.even))
         });
@@ -723,7 +725,7 @@ impl View<'_> {
         sent.collect()
     }
 
-    /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試す
+    /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試し、似た知識も探す
     pub fn plan(
         &self,
         id: Ulid,
@@ -756,6 +758,10 @@ impl View<'_> {
         let behind = seen.as_ref().is_some_and(|seen| own.is_behind(seen));
         let examined = seen.map(|seen| own.examined(true, &seen));
 
+        let near = match examined.is_some() && tries {
+            true => self.similar(&own, &[])?,
+            false => None,
+        };
         let mut basis = Vec::new();
         for to in self.refs(obj, Role::Basis)? {
             let ai = |to: Shown| -> Result<_, StoreError> {
@@ -855,6 +861,7 @@ impl View<'_> {
             masked: masked && adopted.is_none(),
             behind,
             examined,
+            near: near.unwrap_or_default(),
             decisions,
         })
     }
@@ -885,7 +892,9 @@ impl View<'_> {
         let Some(id) = own else {
             return Ok(None);
         };
-        let found = self.pass(Obj::text(id), |value| Ok((words(self.tx, id)?, value.ai)))?;
+        let read = |value: Scope| Ok((words(self.tx, id)?, value.ai));
+        // `index` で、件の外なら、どの相手にも送れるときだけ返す
+        let found = self.within(&Scope::OPEN, || self.pass(Obj::text(id), read))?;
         Ok(Some(match found {
             Found::Shown(own) => Some(own),
             _ => None,

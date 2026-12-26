@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::world::{self, ADMIN, AGENT};
+use common::world::{self, ADMIN, AGENT, AUTOMATION};
 use common::{Caller, OWNER, Place};
 use serde_json::{Value, json};
 
@@ -356,6 +356,15 @@ fn kbp_11_an_agent_learns_only_of_copies_it_may_read() {
     let blind = agent.clone().set("KBP_AI", "@ない/ai.jsonl");
     let found = blind.ok("archive verify", &[], None);
     assert_eq!(found["data"]["items"], json!([]), "{found}");
+
+    // `index` では、受け取った側が絞れるように、`external` も付ける
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    let found = index.ok("archive verify", &[], None);
+    let all = found["data"]["items"].as_array().unwrap();
+    assert!(
+        all.len() == 2 && all.iter().all(|own| own["external"] == "none"),
+        "{found}"
+    );
 
     // 入れるのは人だけ。断るときは、示された場所を読まない
     let args = ["--place", &place.path("ない"), "--ai", "allow"];

@@ -266,7 +266,7 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
     };
     let warnings = tell(&reader, &told(Some(&examined)))?;
     reply.warnings.extend(warnings);
-    let near = store.view(&reader, |view| similar(view, &own, &[]))?;
+    let near = store.view(&reader, |view| view.similar(&own, &[]))?;
     with_similar(call, &mut reply, &reader, near);
     Ok(reply)
 }
@@ -352,21 +352,6 @@ fn tell(reader: &Reader, told: &[(String, Ai)]) -> Result<Vec<Value>, Refusal> {
     }
 }
 
-/// 似た知識。知識の中身を書かない種類では `None`。`made` は、対象のほかに除く知識
-pub fn similar(
-    view: &View,
-    own: &Proposal,
-    made: &[Ulid],
-) -> Result<Option<Vec<Similar>>, StoreError> {
-    if !matches!(own.action, Action::New | Action::Revise) {
-        return Ok(None);
-    }
-    let text = format!("{}\n{}", own.draft.title, own.draft.summary);
-    let but = own.target.iter().map(|own| own.id());
-    let but: Vec<Ulid> = but.chain(made.iter().copied()).collect();
-    view.similar(&own.draft.topics, &text, &but).map(Some)
-}
-
 /// 返事に、似た知識を添える。会話の今の値を厳しくするものは、題を出さずに分ける
 pub fn with_similar(call: &Call, reply: &mut Reply, reader: &Reader, all: Option<Vec<Similar>>) {
     let Some(all) = all else {
@@ -375,7 +360,11 @@ pub fn with_similar(call: &Call, reply: &mut Reply, reader: &Reader, all: Option
     let items = all.iter().map(|own| {
         let item = json!({"ref": own.obj.to_string(), "title": own.title,
                           "ai": ai_json(&own.value.ai)});
-        (own.obj, &own.value.ai, item)
+        (
+            own.obj,
+            &own.value.ai,
+            page::valued(item, reader, &own.value),
+        )
     });
     let whole = call.args.has("show_restricted");
     let own = page::split(&ValueFile::read(reader), items.collect(), whole);
@@ -403,6 +392,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
         .collect();
     own.insert("action".into(), action.name().into());
     let (mut warnings, mut hidden) = (Vec::new(), Hidden::default());
+    let mut item = json!({});
     if let Some(target) = target {
         let (store, _, reader) = call.opened()?;
         let read = |view: &View| {
@@ -422,6 +412,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
             return Err(Refusal::new("unavailable", message));
         }
         own.insert("target".into(), name.into());
+        item = page::valued(item, &reader, &found.value);
         if action == Action::Scope {
             own.insert("ai".into(), input::ai_words(ai).into());
             own.insert("external".into(), found.value.external.name().into());
@@ -433,12 +424,12 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
         }
     }
     let text = proposal_file::write(&own);
-    let mut data = json!({"text": text});
-    hidden.put(&mut data);
+    item["text"] = text.clone().into();
+    hidden.put(&mut item);
     Ok(Reply {
         warnings,
         text: Some(text.trim_end().into()),
-        ..Reply::new(data)
+        ..Reply::new(item)
     })
 }
 
@@ -478,7 +469,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
                 "ai": ai_json(&own.value.ai),
             });
             hidden.put(&mut item);
-            (own.obj, &own.value.ai, item)
+            (own.obj, &own.value, item)
         },
     )
 }
@@ -583,16 +574,16 @@ pub fn test(call: &Call) -> Result<Reply, Refusal> {
     }
     // 文の値は、足した変更案の版の値。知識より厳しければ、変更案の参照で知らせる
     let rows = found.1.iter().map(|own| {
-        let ai = own.ai.combine(&own.own.ai);
-        let of = if ai == own.ai { own.obj } else { own.own.of };
-        (own, of, ai)
+        let value = own.value.combine(&own.own.value);
+        let same = value.ai == own.value.ai;
+        (own, if same { own.obj } else { own.own.of }, value)
     });
     let rows: Vec<_> = rows.collect();
-    let items = rows.iter().map(|(own, of, ai)| {
+    let items = rows.iter().map(|(own, of, value)| {
         let example = &own.own.own;
         let item = json!({"ref": own.obj.to_string(), "title": own.title, "id": example.id.to_string(),
-                          "kind": example.side.name(), "text": example.text, "ok": own.ok, "ai": ai_json(ai)});
-        (*of, ai, item)
+                          "kind": example.side.name(), "text": example.text, "ok": own.ok, "ai": ai_json(&value.ai)});
+        (*of, &value.ai, page::valued(item, &reader, value))
     });
     let whole = call.args.has("show_restricted");
     let own = page::split(&ValueFile::read(&reader), items.collect(), whole);
@@ -689,7 +680,7 @@ fn save(
     let (mut near, mut tied) = (None, Vec::new());
     let done = store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
         let view = now.view().with(&in_git);
-        near = Some((similar(&view, own, &[])?, now.caller.named.reader.clone()));
+        near = Some((view.similar(own, &[])?, now.caller.named.reader.clone()));
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
         let talk = ValueFile::read(&now.caller.named.reader).conversation;
         let last = revised.map(|own| looked(now, own)).transpose()?;
@@ -746,7 +737,7 @@ fn save(
         None => {
             let reader = call.reader(&store.actors()?)?;
             (
-                store.view(&reader, |view| similar(view, own, &made))?,
+                store.view(&reader, |view| view.similar(own, &made))?,
                 reader,
             )
         }

@@ -134,7 +134,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
                 "ref": obj.to_string(), "title": entry::title(&own.body), "state": own.state.name(),
                 "rev": own.rev, "created_at": rfc3339(own.at), "ai": ai_json(&own.value.ai),
             });
-            (*obj, &own.value.ai, item)
+            (*obj, &own.value, item)
         },
     )
 }

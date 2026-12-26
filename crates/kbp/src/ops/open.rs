@@ -218,16 +218,17 @@ impl Asked {
             };
             let own = own.map_err(|own| self.closed(own))?;
             let value = view.pointed(&self.to)?;
-            return self.document(view, own, value.as_ref().unwrap_or(&own.value));
+            let value = value.as_ref().unwrap_or(&own.value);
+            return view.within(value, || self.document(view, own, value));
         };
         match kind {
             Target::KbpKnowledge => {
                 let own = self.shown(view.knowledge(*id, *version)?)?;
-                self.knowledge(view, &own, papers)
+                view.within(&own.value, || self.knowledge(view, &own, papers))
             }
             _ => {
                 let own = self.shown(view.source(*id, *version)?)?;
-                self.source(view, &own)
+                view.within(&own.value, || self.source(view, &own))
             }
         }
     }
