@@ -250,11 +250,22 @@ impl Store {
         Ok(read.collect())
     }
 
-    /// 控えが壊れていないかを確かめる。鍵は取らない
+    /// 控えが壊れていないかを確かめる。鍵は取らない。見つからず、使用中などで開けない控えがあれば、ないとは答えない
     pub fn verify(&self, id: Ulid) -> Result<(Backup, Vec<Problem>), ChangeError> {
-        let found = self.backups()?.into_iter().find(|own| own.id == id);
-        let found = found.ok_or(Reason::BackupNotFound)?;
-        Ok(self.read_backup(&found.path, problems)?)
+        if !exists(&self.folder)? {
+            return Err(StoreError::Missing.into());
+        }
+        let mut unread = None;
+        for own in self.backup_reads().map_err(StoreError::from)? {
+            match own {
+                Ok(own) if own.id == id => return Ok(self.read_backup(&own.path, problems)?),
+                Err(error @ (StoreError::Busy | StoreError::Unavailable(_))) => {
+                    unread = Some(error)
+                }
+                _ => {}
+            }
+        }
+        Err(unread.map_or_else(|| Reason::BackupNotFound.into(), ChangeError::from))
     }
 
     #[cfg(test)]
@@ -407,16 +418,27 @@ impl Store {
             ..
         } = *own;
         let names = Names::outside(folder, &own.name);
-        let made = self.read_backup(&names.path, problems).ok();
+        // ないか壊れているものだけを、そろっていないとする。使用中や権限で読めないだけなら、そのまま返す。
+        // 人が、良い写しを消さないように
+        let made = match self.read_backup(&names.path, problems) {
+            Err(StoreError::Damaged(_)) => None,
+            made => Some(made?),
+        };
         let made = made.filter(|(own, found)| {
-            let record = Read::open(&names.record, own.note.as_ref(), true);
-            let record = record.ok().flatten();
             done && found.is_empty()
                 && (own.op, own.at, own.position.generation) == (op, Time(at), generation)
-                && record.is_some_and(|record| record.head.copied_at == Some(at))
         });
-        match made {
+        let made = match made {
             Some((backup, _)) => {
+                let record = Read::open(&names.record, backup.note.as_ref(), true)
+                    .map_err(StoreError::from)?;
+                let whole = record.is_some_and(|record| record.head.copied_at == Some(at));
+                whole.then_some(backup)
+            }
+            None => None,
+        };
+        match made {
+            Some(backup) => {
                 let warnings = Vec::new();
                 Ok(BackedUp { backup, warnings })
             }

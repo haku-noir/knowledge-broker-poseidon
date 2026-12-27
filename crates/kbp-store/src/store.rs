@@ -558,7 +558,11 @@ impl Store {
         read: impl FnOnce(&Transaction) -> Result<T, E>,
     ) -> Result<T, E> {
         self.check_files()?;
-        let mut conn = connect(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY, deadline)?;
+        let mut conn = connect(
+            &self.db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            reading(deadline),
+        )?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(StoreError::from)?;
         let tx = conn.transaction().map_err(StoreError::from)?;
@@ -821,6 +825,12 @@ pub(crate) fn check_form(conn: &Connection, space: &Space) -> Result<(), StoreEr
         }
         _ => Err(damaged("DBの世代か形の版が正しくない")),
     }
+}
+
+/// 読むだけの接続がSQLiteの鍵を待つ期限。待ちの設定が短くても、書く側が接続を閉じる間などに当たって `busy` に
+/// ならないように、下限を置く
+pub(crate) fn reading(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + Duration::from_secs(1))
 }
 
 /// SQLiteの待ちも、`deadline` までにする

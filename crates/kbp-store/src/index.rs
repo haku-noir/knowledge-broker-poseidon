@@ -24,7 +24,7 @@ use crate::change::millis;
 use crate::lock::Lock;
 use crate::redact::hides_index;
 use crate::store::{
-    Store, configure, connect, read_header, remove_database, set_journal_mode, settled,
+    Store, configure, connect, read_header, reading, remove_database, set_journal_mode, settled,
 };
 use crate::{StoreError, even, evened};
 
@@ -302,7 +302,11 @@ impl Store {
             return Err(StoreError::Index("消去の片付けが残っている".into()));
         }
         let path = self.folder.join(DB);
-        let conn = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline());
+        let conn = open(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            reading(self.deadline()),
+        );
         let begun = |own: Connection| {
             told(own.execute_batch("BEGIN"))?;
             Ok(Documents(own))

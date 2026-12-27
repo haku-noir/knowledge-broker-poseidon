@@ -31,3 +31,8 @@ harness = false
 [[test]]
 name = "turns"
 harness = false
+
+# 一巡の試験。WMHとACZの代役にもなる
+[[test]]
+name = "round"
+harness = false

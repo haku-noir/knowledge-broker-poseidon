@@ -10,7 +10,7 @@ mod common;
 
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, plan, propose, prove, version};
-use common::{Caller, Place};
+use common::{Caller, Place, at_once};
 use kbp_rules::knowledge::{Impact, Proof, Relation, cancel_evidence, relate};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::Conversation;
@@ -971,4 +971,105 @@ fn kbp_11_a_refusal_names_only_what_was_given_or_can_be_sent() {
     let args = [&[&*s], &PERSON[..]].concat();
     let error = person.refused("source version", &args, Some(&tool("別")), "conflict");
     assert_eq!(error["refs"], json!([next(&s)]));
+}
+
+/// 片方だけが通り、もう片方が断られたことを確かめ、通った方の番号と、断った記号を返す
+fn only_one(done: &[Value; 2]) -> (usize, &str) {
+    let at = usize::from(done[0]["ok"] != true);
+    let code = done[1 - at]["error"]["code"].as_str();
+    assert_eq!(done[at]["ok"], true, "{done:?}");
+    (at, code.expect("両方が通った"))
+}
+
+/// 本人が、同時に採用する
+fn accept_at_once(person: &Caller, one: &str, two: &str) -> [Value; 2] {
+    let run = |own: &str| {
+        let args = [&[own, "--expect", "1"], &PERSON[..]].concat();
+        person.call("proposal accept", &args, None)
+    };
+    at_once(|| run(one), || run(two))
+}
+
+/// KBP-3。同じ知識を置き換える二つの新しい知識を同時に採用すると、一方だけが通り、通った方の中身が入る
+#[test]
+fn kbp_3_two_replacements_adopted_at_once_do_not_both_succeed() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    for round in 1..=2 {
+        let k = known(&place, &format!("元{round}"));
+        let marks = [format!("甲{round}"), format!("乙{round}")];
+        let replace = |mark: &String| propose(&author, "new", mark, json!({"replaces": [k]}));
+        let [one, two] = [&marks[0], &marks[1]].map(replace);
+        let done = accept_at_once(&person, &one, &two);
+        // 置き換える相手が、もう置き換え済みになっている
+        let (won, code) = only_one(&done);
+        assert_eq!(code, "blocked", "{done:?}");
+        let new = items(&done[won]).into_iter().find(|own| {
+            own.0.starts_with("kbp:knowledge/") && own.0.split('@').next() != k.split('@').next()
+        });
+        let shown = show(&person, &new.unwrap().0).to_string();
+        assert!(shown.contains(&marks[won]), "{shown}");
+    }
+}
+
+/// KBP-3。版を上げない二つの変更案を同時に採用すると、両方が通り、どちらの中身も残る
+#[test]
+fn kbp_3_two_links_adopted_at_once_are_both_kept() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    let doc = format!("{DOC}@1");
+    for round in 1..=2 {
+        let k = known(&place, &format!("目印{round}"));
+        let [one, two] = [REPORT, &doc].map(|to| {
+            let proof = json!([{"ref": to, "role": "事例", "depth": "未照合"}]);
+            propose(&author, "link", "", json!({"target": k, "evidence": proof}))
+        });
+        let done = accept_at_once(&person, &one, &two);
+        assert!(done.iter().all(|own| own["ok"] == true), "{done:?}");
+        let counts = &show(&person, &k)["detail"]["evidence_counts"];
+        assert_eq!(counts, &json!({"case": 2}));
+    }
+}
+
+/// KBP-3。案の直しと採用が同時に来ると、一方だけが通る。直しが先なら、古い版の採用は断られる
+#[test]
+fn kbp_3_a_revision_and_an_adoption_at_once_do_not_both_succeed() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    for round in 1..=2 {
+        let k = known(&place, &format!("目印{round}"));
+        let more = |body: &str| json!({"target": k, "body": body});
+        let own = propose(&author, "revise", "目印", more("甲の、長く書き直した本文"));
+        let again = plan("revise", "目印", more("乙の、長く書き直した本文")).to_string();
+        let accept = || {
+            let args = [&[&*own, "--expect", "1"], &PERSON[..]].concat();
+            person.call("proposal accept", &args, None)
+        };
+        let revise = || author.call("proposal revise", &[&own], Some(&again));
+        // 採用が先なら、案はもう終わっている。直しが先なら、版が違う
+        let done = at_once(accept, revise);
+        let (won, code) = only_one(&done);
+        assert_eq!(code, ["blocked", "conflict"][won], "{done:?}");
+    }
+}
+
+/// KBP-16。互いに逆向きの前提を足す二つの変更案を同時に採用すると、一方だけが通る
+#[test]
+fn kbp_16_opposite_premises_adopted_at_once_do_not_make_a_loop() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    for round in 1..=2 {
+        let [a, b] = ["甲", "乙"].map(|mark| known(&place, &format!("{mark}{round}")));
+        let [one, two] = [(&a, &b), (&b, &a)].map(|(from, to)| {
+            let relations = json!([{"kind": "前提", "ref": to}]);
+            let more = json!({"target": from, "relations": relations});
+            propose(&author, "link", "", more)
+        });
+        let done = accept_at_once(&person, &one, &two);
+        assert_eq!(only_one(&done).1, "conflict", "{done:?}");
+    }
 }

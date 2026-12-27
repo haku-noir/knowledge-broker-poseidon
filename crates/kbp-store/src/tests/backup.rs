@@ -8,12 +8,12 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::visibility::Reader;
 
-use super::after::read;
+use super::after::{read, shut};
 use super::change::{AUTOMATION, OP, applied, dump, first_link, fresh, id, owner, request};
 use super::scopes::{change_at, deny, new, note, obj, rows, tighten};
 use super::*;
 use crate::after::Read;
-use crate::{BackedUp, Backup, ChangeError, Position, Problem, Reply, Warning};
+use crate::{BackedUp, Backup, ChangeError, Position, Problem, Reply, StoreError, Warning};
 
 type Made = Result<BackedUp, ChangeError>;
 
@@ -618,4 +618,49 @@ fn cleaning_leaves_what_kbp_did_not_make() {
     assert_eq!(days(), [day(0)]);
     use_on(&store, 1);
     assert_eq!(days(), [day(0), day(1)]);
+}
+
+/// 使用中の控えや、権限で読めない控えと記録を、そろっていないとも、ないとも答えない
+#[test]
+fn a_copy_that_cannot_be_read_for_a_while_is_not_called_incomplete() {
+    let dir = TempDir::new("copy-shut");
+    let root = made(&dir, "root");
+    use_on(&patient(&root), 0);
+    let store = store(&root, Duration::ZERO);
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    let op = fresh();
+    let copy = || back_up(&store, 0, op, owner(), Some(&out));
+    let own = copy().unwrap();
+    let path = own.backup.path.clone();
+    let local = back_up(&store, 0, fresh(), owner(), None).unwrap().backup;
+    let unread = |got: &Result<(), ChangeError>| {
+        matches!(got, Err(ChangeError::Store(StoreError::Unavailable(_))))
+    };
+    let verify = |id| store.verify(id).map(drop);
+    for file in [path.clone(), path.with_extension("after.jsonl")] {
+        let held = shut(&file);
+        let again = copy().map(drop);
+        assert!(unread(&again), "{file:?} {again:?}");
+        drop(held);
+    }
+    let held = shut(&local.path);
+    let found = verify(local.id);
+    assert!(unread(&found), "{found:?}");
+    drop(held);
+    let busy = Err(ChangeError::Store(StoreError::Busy));
+    let exclusive = |file: &Path| {
+        let held = Connection::open(file).unwrap();
+        held.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held
+    };
+    let held = exclusive(&path);
+    assert_eq!(copy().map(drop), busy);
+    drop(held);
+    let held = exclusive(&local.path);
+    assert_eq!(verify(local.id), busy);
+    drop(held);
+    assert_eq!(copy(), Ok(own));
+    assert_eq!(verify(local.id), Ok(()));
+    assert_eq!(verify(fresh()), Err(Reason::BackupNotFound.into()));
 }

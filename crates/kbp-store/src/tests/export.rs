@@ -12,11 +12,12 @@ use kbp_rules::reason::Reason;
 use rusqlite::types::Value as Cell;
 use serde_json::Value;
 
+use super::after::shut;
 use super::change::{OP, applied, fresh, id, owner, request};
 use super::material::{given, made as made_one, put};
 use super::scopes::{change, deny, new, obj, reread, tighten};
 use super::*;
-use crate::{ChangeError, Exported};
+use crate::{ChangeError, Exported, StoreError};
 
 pub fn write_to(store: &Store, op: Ulid, to: &Path) -> Result<Exported, ChangeError> {
     let own = Request {
@@ -300,4 +301,21 @@ fn kbp_37_an_export_never_replaces_a_file() {
         refused(Reason::ExportNeedsPerson)
     );
     assert!(!other.exists());
+}
+
+/// 書き出したファイルを権限で読めないだけなら、そろっていないとは答えない
+#[test]
+fn an_export_that_cannot_be_read_for_a_while_is_not_called_incomplete() {
+    let dir = TempDir::new("export-shut");
+    let root = filled(&dir, "root");
+    let store = patient(&root);
+    let to = dir.join("外.jsonl");
+    let op = fresh();
+    let own = write_to(&store, op, &to).unwrap();
+    let held = shut(&to);
+    let again = write_to(&store, op, &to);
+    let unread = matches!(again, Err(ChangeError::Store(StoreError::Unavailable(_))));
+    assert!(unread, "{again:?}");
+    drop(held);
+    assert_eq!(write_to(&store, op, &to).map(|own| own.file), Ok(own.file));
 }

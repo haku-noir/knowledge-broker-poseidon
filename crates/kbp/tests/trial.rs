@@ -7,7 +7,7 @@ use std::fs;
 
 use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, plan, propose};
-use common::{Caller, Place};
+use common::{Caller, Place, at_once};
 use kbp_rules::knowledge::{Draft, Impact, Support};
 use kbp_rules::visibility::Ai;
 use regex::Regex;
@@ -466,4 +466,32 @@ fn kbp_11_a_secret_in_an_example_is_not_repeated() {
             assert!(!error.to_string().contains(&key), "{error}");
         }
     }
+}
+
+/// KBP-14。一つずつなら照合例が通り、二つとも入ると外れる採用を同時に行うと、一方は断られる
+#[test]
+fn kbp_14_two_adoptions_at_once_do_not_break_an_example_together() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    for at in 0..8 {
+        known(
+            &place,
+            &format!("上{at}"),
+            Impact::High,
+            Support::Hypothesis,
+        );
+    }
+    let k = known(&place, "十", Impact::Normal, Support::Hypothesis);
+    taught(&place, &k, &["--show", "撮影日を直す"]);
+    let [one, two] = ["甲", "乙"].map(|mark| add(&own, &[], &changed("new", mark, json!({}))));
+    let person = place.with(&[]);
+    let run = |plan: &str| {
+        let args = [&[plan, "--expect", "1"], &PERSON[..]].concat();
+        person.call("proposal accept", &args, None)
+    };
+    let done = at_once(|| run(&one), || run(&two));
+    let won = done.iter().filter(|own| own["ok"] == true).count();
+    assert_eq!(won, 1, "{done:?}");
+    let lost = &done[usize::from(done[0]["ok"] == true)]["error"];
+    assert_eq!(lost["rule"], "KBP-14", "{lost}");
 }

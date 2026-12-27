@@ -675,6 +675,49 @@ fn dump_or_none(store: &Store) -> Option<()> {
 
 /// 子のプロセスで行うこと
 pub fn child(store: &Store, root: &Path, task: &str) {
+    if task == "others" {
+        // ほかの製品の値の読み直しと、取り込み元の登録の変更で、交互に厳しくする
+        let mut names = Vec::new();
+        for at in (1u32..).take_while(|_| !root.join("止める").exists()) {
+            names.push(format!("p{at}"));
+            let denied = deny(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            // 一つ目の記録は積み上げる。回ごとの記録は、後の回で埋め直さないので、落ちれば分かる
+            let name = format!("p{at}");
+            let each = (at <= EACH).then(|| (each_record(at), deny(&[&name])));
+            for (peer, to) in [(obj(Kind::WmhReport, 1), denied.clone())]
+                .into_iter()
+                .chain(each)
+            {
+                loop {
+                    // 戻す操作が間に入ると、尋ね直しを求められる
+                    let read = [reading_in(peer, note(store, peer), to.clone(), [1, 1])];
+                    let done = store.reread(fresh(), Time(u64::from(at)), &read);
+                    if done.unwrap().again.is_empty() {
+                        break;
+                    }
+                }
+            }
+            applied(super::documents::set(store, fresh(), &registration(denied)));
+            fs::write(root.join("済み"), at.to_string()).unwrap();
+        }
+        println!("finished");
+        return;
+    }
+    if task == "numbers" {
+        // 版を作り続け、版と、返った更新番号を残す
+        let text = fs::read_to_string(root.join("対象")).unwrap();
+        let known = Obj::parse(&text).unwrap();
+        let mut made = String::new();
+        while !root.join("止める").exists() {
+            let own = write("甲の話、乙の話", deny(&[]), &[]);
+            let item = revised_knowledge(store, known, &own).items.remove(0);
+            let (version, rev) = (item.obj.part().unwrap(), item.rev.unwrap());
+            made.push_str(&format!("{version} {rev}\n"));
+            fs::write(root.join("番号"), &made).unwrap();
+        }
+        println!("finished");
+        return;
+    }
     if task != "write" {
         let done = store.restore(&asked(id(OP)), fresh(), Which::Id(id(task)), false);
         println!("result={}", done.is_ok());
@@ -695,6 +738,78 @@ pub fn child(store: &Store, root: &Path, task: &str) {
         fs::write(root.join("済み"), at.to_string()).unwrap();
     }
     println!("finished");
+}
+
+/// 取り込み元の全体の、AIの値だけを変える
+fn registration(to: Scope) -> kbp_rules::collection::Edit {
+    kbp_rules::collection::Edit {
+        scope: kbp_rules::scope::Wanted {
+            ai: Some(to.ai),
+            external: None,
+        },
+        ..Default::default()
+    }
+}
+
+/// 回ごとに一度だけ厳しくする記録の数
+const EACH: u32 = 8;
+
+fn each_record(at: u32) -> Obj {
+    obj(Kind::WmhReport, 100 + u128::from(at))
+}
+
+/// KBP-34。ほかの製品の値の読み直しと取り込み元の登録の変更が続く間に戻しても、どちらで厳しくした分も残る
+#[test]
+fn kbp_34_a_restore_beside_rereading_and_registering_loosens_nothing() {
+    use super::documents::{begin, check, known, registered};
+    let dir = TempDir::new("others-overlap");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let used = begin(&store);
+    let peer = obj(Kind::WmhReport, 1);
+    let peers: Vec<_> = [peer]
+        .into_iter()
+        .chain((1..=EACH).map(each_record))
+        .collect();
+    for own in &peers {
+        super::scopes::reread(&store, 1, *own, deny(&[]));
+    }
+    let from_peer = [(knowledge(1, 1), new(deny(&[]), &peers))];
+    applied(change(
+        &store,
+        fresh(),
+        vec![Change::Create(from_peer.into())],
+    ));
+    let from_document = known(&store, "docs/a.md");
+    let own = back_up(&store, None);
+    let mut child = Process::start(&root, None, Some(("restore", "others")));
+    let done = || {
+        let text = fs::read_to_string(root.join("済み")).unwrap_or_default();
+        text.parse::<u32>().unwrap_or(0)
+    };
+    for _ in 0..2 {
+        let before = done();
+        let started = Instant::now();
+        while done() < before + 1 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restore(&store, fresh(), Which::Id(own.id), false).unwrap();
+    }
+    fs::write(root.join("止める"), "").unwrap();
+    child.wait_for("finished");
+    let names: Vec<_> = (1..=done()).map(|at| format!("p{at}")).collect();
+    let all = deny(&names.iter().map(String::as_str).collect::<Vec<_>>()).ai;
+    for own in [peer, knowledge(1, 1), from_document] {
+        let kept = now(&store, own).unwrap().ai;
+        assert_eq!(kept, all, "{own}");
+    }
+    assert_eq!(registered(&store).settings.scope.ai, all);
+    for at in 1..=done().min(EACH) {
+        let kept = now(&store, each_record(at)).unwrap().ai;
+        assert_eq!(kept, deny(&[&format!("p{at}")]).ai, "{at}");
+    }
+    check(&store, &used, "戻した後");
 }
 
 const SECRET: &str = "架空の秘密";
@@ -2181,7 +2296,23 @@ fn kbp_34_text_erased_by_a_restore_stays_erased() {
 #[test]
 fn kbp_39_what_a_restore_applies_again_is_told_once() {
     let dir = TempDir::new("told-again");
-    let root = made(&dir, "root");
+    told_again(&dir, None);
+}
+
+/// KBP-39。戻す操作を途中で止めて送り直しても、当て直した変化は、一度ずつ返る。DBに書き戻している途中と、
+/// 書き戻した後
+#[test]
+fn kbp_39_a_restore_stopped_while_writing_tells_once() {
+    told_again(&TempDir::new("told-writing"), Some("restore:writing"));
+}
+
+#[test]
+fn kbp_39_a_restore_stopped_before_its_reply_tells_once() {
+    told_again(&TempDir::new("told-written"), Some("restore:written"));
+}
+
+fn told_again(dir: &TempDir, stop: Option<&str>) {
+    let root = made(dir, &stop.unwrap_or("whole").replace(':', "-"));
     let (store, own) = (patient(&root), knowledge(1, 1));
     let known = made_knowledge(&store, &write("甲の話、乙の話", deny(&[]), &[]));
     let texts = rows(&store, "SELECT body FROM knowledge_versions");
@@ -2195,7 +2326,16 @@ fn kbp_39_what_a_restore_applies_again_is_told_once() {
     let mut denied = deny(&[]);
     denied.ai = kbp_rules::visibility::Ai::new(Permit::Deny, []);
     applied(change(&store, fresh(), tighten([(own, denied)])));
-    again(&store, &whole);
+    match stop {
+        None => drop(again(&store, &whole)),
+        Some(point) => {
+            let task = whole.id.to_string();
+            let mut child = Process::start(&root, Some(point), Some(("restore", &task)));
+            child.wait_for(REACHED);
+            child.kill();
+            restore(&store, id(OP), Which::Id(whole.id), false).unwrap();
+        }
+    }
     let now = store.position().unwrap();
     assert_ne!(now.generation, from.generation);
     let from = crate::Position {
@@ -3246,4 +3386,194 @@ fn history(
         own.finish(&store, &mut other, &format!("{round}"));
     }
     truth.counts
+}
+
+/// KBP-4。DBのない場所へ戻す途中で止めても、DBはないままか、戻し終えている。送り直せば、一度だけ戻る
+#[test]
+fn kbp_4_a_restore_to_a_missing_database_stopped_before_it_is_made() {
+    stopped_without_a_database("restore:noted");
+}
+
+#[test]
+fn kbp_4_a_restore_to_a_missing_database_stopped_after_it_is_made() {
+    stopped_without_a_database("restore:placed");
+}
+
+fn stopped_without_a_database(point: &'static str) {
+    let dir = TempDir::new(&format!("missing-{}", point.replace(':', "-")));
+    let root = made(&dir, "root");
+    let [_, newer] = prepared(&root, 2_000);
+    let store = patient(&root);
+    for own in [db(&root), wal(&root), folder(&root).join("kbp.sqlite3-shm")] {
+        let _ = fs::remove_file(own);
+    }
+    let task = newer.id.to_string();
+    let mut child = Process::start(&root, Some(point), Some(("restore", &task)));
+    child.wait_for(REACHED);
+    child.kill();
+    let done = point == "restore:placed";
+    let position = store.position();
+    assert_eq!(position.is_ok(), done);
+    let own = restore(&store, id(OP), Which::Id(newer.id), false).unwrap();
+    // 戻し終えていれば、二度は戻さない。作りかけは、送り直しで残らない
+    assert!(!done || position == Ok(own.position));
+    let left = contents(&root).into_iter().map(|own| own.0);
+    assert!(!left.into_iter().any(|own| own.contains("new-")));
+    let again = restore(&store, id(OP), Which::Id(newer.id), false).unwrap();
+    assert_eq!(again.position, own.position);
+    assert_eq!(bodies(&store), ["［消去］"]);
+    assert_eq!(now(&store, knowledge(1, 2)), Some(deny(&["claude"])));
+}
+
+/// KBP-5。同じ操作IDの戻す操作を、二つのプロセスが同時に行っても、戻すのは一度だけ
+#[test]
+fn kbp_5_the_same_restore_sent_twice_at_once_restores_once() {
+    let dir = TempDir::new("restore-twice");
+    let (store, root) = small(&dir, "root");
+    let own = back_up(&store, None);
+    applied(change(&store, fresh(), version_two()));
+    let before = store.backups().unwrap().len();
+    let task = own.id.to_string();
+    let start = || Process::start(&root, None, Some(("restore", &task)));
+    let mut both = [start(), start()];
+    for child in &mut both {
+        child.wait_for("result=true");
+    }
+    // 戻す前の控えは、一つだけ増える
+    assert_eq!(store.backups().unwrap().len(), before + 1);
+}
+
+/// KBP-33。戻すプロセスを強制終了して送り直した後も、失われた版は `lost` で、その番号は次の版に使わない
+#[test]
+fn kbp_33_a_stopped_restore_keeps_the_lost_number() {
+    let dir = TempDir::new("lost-stopped");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let text = |of: &str| write(of, deny(&[]), &[]);
+    let known = made_knowledge(&store, &text("甲の話"));
+    let own = back_up(&store, None);
+    let lost = revised_knowledge(&store, known, &text("乙の話")).items[0].obj;
+    let task = own.id.to_string();
+    let mut child = Process::start(&root, Some("restore:writing"), Some(("restore", &task)));
+    child.wait_for(REACHED);
+    child.kill();
+    restore(&store, id(OP), Which::Id(own.id), false).unwrap();
+    let seen = store.view(&Reader::Human, |view| {
+        view.knowledge(known.id(), lost.part())
+    });
+    assert!(matches!(seen, Ok(crate::Found::Lost(1))));
+    let next = revised_knowledge(&store, known, &text("丙の話")).items[0].obj;
+    assert!(next.part() > lost.part(), "{next} {lost}");
+}
+
+/// KBP-33。版を作り続けるプロセスと、戻す操作が重なっても、版と更新番号は二度使わない
+#[test]
+fn kbp_33_numbers_are_not_reused_beside_a_restore() {
+    let dir = TempDir::new("numbers-overlap");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let known = made_knowledge(&store, &write("甲の話、乙の話", deny(&[]), &[]));
+    fs::write(root.join("対象"), known.to_string()).unwrap();
+    let own = back_up(&store, None);
+    let mut child = Process::start(&root, None, Some(("restore", "numbers")));
+    let made = || {
+        let text = fs::read_to_string(root.join("番号")).unwrap_or_default();
+        let line = |own: &str| {
+            let (version, rev) = own.split_once(' ')?;
+            Some((version.parse::<u64>().ok()?, rev.parse::<u64>().ok()?))
+        };
+        text.lines().filter_map(line).collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        let before = made().len();
+        let started = Instant::now();
+        while made().len() < before + 2 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restore(&store, fresh(), Which::Id(own.id), false).unwrap();
+    }
+    fs::write(root.join("止める"), "").unwrap();
+    child.wait_for("finished");
+    let made = made();
+    let grew = |own: &[(u64, u64)]| own[0].0 < own[1].0 && own[0].1 < own[1].1;
+    assert!(made.windows(2).all(grew), "{made:?}");
+}
+
+/// KBP-34。DBが読めなくても、使用中の控えがあれば、何も変えずに `busy` で断る
+#[test]
+fn kbp_34_an_unreadable_database_waits_for_a_busy_backup() {
+    let dir = TempDir::new("busy-unreadable");
+    let (store, root) = small(&dir, "root");
+    let own = back_up(&store, None);
+    applied(change(&store, fresh(), version_two()));
+    let other = back_up(&store, None).path;
+    ruin(&root, 0);
+    let quick = super::store(&root, Duration::from_millis(100));
+    let before = contents(&root);
+    let held = hold(&other);
+    let refused = restore(&quick, fresh(), Which::Id(own.id), true);
+    assert!(
+        matches!(refused, Err(ChangeError::Store(StoreError::Busy))),
+        "{refused:?}"
+    );
+    drop(held);
+    assert!(contents(&root) == before);
+}
+
+/// KBP-34。記録の行を書いた所で止まった変更の不可は、間に控えを作っても、その控えから戻すと当たる
+#[test]
+fn kbp_34_a_backup_after_a_stopped_change_keeps_its_denial() {
+    let dir = TempDir::new("stopped-then-backup");
+    let (store, _) = small(&dir, "root");
+    assert!(crash_at("note:synced", || {
+        let codex = tighten([(knowledge(1, 1), deny(&["codex"]))]);
+        applied(change(&store, fresh(), codex));
+    }));
+    let own = back_up(&store, None);
+    restore(&store, fresh(), Which::Id(own.id), false).unwrap();
+    assert_eq!(now(&store, knowledge(1, 1)), Some(deny(&["codex"])));
+}
+
+/// KBP-33、34。PCの時計が戻った後も、前の控えは残り、先に進んだ控えは、日時が前でも、番号で見分ける
+#[test]
+fn kbp_34_a_clock_that_went_back_loses_no_backup() {
+    let dir = TempDir::new("clock-back");
+    let (store, root) = small(&dir, "root");
+    let (own, old) = (back_up(&store, None), body(&root));
+    applied(change(&store, fresh(), version_two()));
+    let request = request(Operation::BackupCreate, Some(owner()));
+    let past = Request {
+        at: Time(1),
+        ..request
+    };
+    let newer = store.back_up(&past, None).unwrap().backup;
+    let all = store.backups().unwrap();
+    let at = |id| all.iter().position(|one| one.id == id).unwrap();
+    assert!(at(newer.id) < at(own.id));
+    put(&root, &old);
+    fs::remove_file(file(&root)).unwrap();
+    needs_consent(&store, Which::Id(own.id), "clock");
+}
+
+/// KBP-39。別のプロセスが書いている間に続けて読んでも、どの変化も一度ずつ返る
+#[test]
+fn kbp_39_changes_are_read_once_while_another_process_writes() {
+    let dir = TempDir::new("changes-beside");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let both = [1, 2].map(|at| (knowledge(at, 1), new(deny(&[]), &[])));
+    applied(change(&store, fresh(), vec![Change::Create(both.into())]));
+    let mut followers = Followers::new(&store);
+    let mut child = Process::start(&root, None, Some(("restore", "write")));
+    let started = Instant::now();
+    let (mut turn, mut beside) = (0, 0);
+    while !root.join("済み").exists() || beside < 40 {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        turn += 1;
+        beside += followers.read_beside(&store, 1 + turn % 3, "書いている間");
+    }
+    fs::write(root.join("止める"), "").unwrap();
+    child.wait_for("finished");
+    followers.finish(&store, &mut |_| 0, "終わり");
 }
