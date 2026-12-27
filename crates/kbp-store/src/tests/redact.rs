@@ -874,3 +874,76 @@ fn kbp_34_an_incomplete_record_still_erases() {
         );
     }
 }
+
+/// 返事に挙げた対象がここにないか、値だけで中身がなくても、示せないだけで、消去は止まらない
+#[test]
+fn kbp_21_what_cannot_be_shown_is_still_erased() {
+    use kbp_rules::change::{Change, Item, NewText, Outcome, Source};
+    use kbp_rules::objects::Kind;
+    let dir = TempDir::new("redact-unshown");
+    let (store, root) = started(&dir, "root", "関係のない話");
+    let bare = super::scopes::obj(Kind::Knowledge, 7);
+    let make = |source: Option<&str>, outcome: Outcome| {
+        let mut own = request(Operation::Capture, Some(owner()));
+        let word = |body| kbp_rules::refs::Worded { id: fresh(), body };
+        own.source =
+            source.map(|own| -> Source { kbp_rules::refs::Ref::parse(own).unwrap().map(word) });
+        let done = store.change(&own, &serde_json::json!({}), |_| Ok::<_, Reason>(outcome));
+        super::change::applied(done);
+    };
+    let item = Item {
+        obj: Obj::entry(fresh()),
+        state: None,
+        rev: None,
+        made: false,
+        ai: None,
+        restored_from: None,
+    };
+    let new = super::scopes::new(super::scopes::deny(&[]), &[]);
+    let (reason, body) = (fresh(), SECRET.to_owned());
+    let text = NewText {
+        id: reason,
+        obj: Obj::text(reason),
+        field: kbp_rules::change::Field::Reason,
+        body,
+    };
+    let changes = vec![
+        Change::Create([(bare, new.clone()), (Obj::text(reason), new)].into()),
+        Change::Text(text),
+    ];
+    make(
+        None,
+        Outcome {
+            changes,
+            ..Outcome::default()
+        },
+    );
+    let to = [(bare, super::scopes::deny(&["codex"]))].into();
+    let tighten = Change::Tighten {
+        to,
+        reason: Some(reason),
+    };
+    make(
+        None,
+        Outcome {
+            changes: vec![tighten],
+            ..Outcome::default()
+        },
+    );
+    let source = format!("x:{SECRET}");
+    make(
+        Some(&source),
+        Outcome {
+            items: vec![item],
+            ..Outcome::default()
+        },
+    );
+    let own = redact(&store, SECRET);
+    let shown: Vec<_> = own
+        .found
+        .iter()
+        .map(|own| (own.near.clone(), own.name.as_deref()))
+        .collect();
+    assert_eq!(shown, [(vec![], Some("x:［消去］")), (vec![bare], None)]);
+    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+}

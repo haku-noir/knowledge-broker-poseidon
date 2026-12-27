@@ -3,7 +3,7 @@
 //!
 //! 変化で挙がったものは、先に索引の待ちの表に足してから読む。読めなかったものは、待ちの表に残り、返さない。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use kbp_rules::actors::Actors;
@@ -222,6 +222,7 @@ impl Asker<'_> {
                 to: from,
                 asked: Vec::new(),
                 erased: Vec::new(),
+                quoted: BTreeMap::new(),
                 begun: Vec::new(),
             };
             let (mut files, mut gone) = (Vec::new(), Vec::new());

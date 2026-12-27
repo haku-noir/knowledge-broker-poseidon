@@ -46,7 +46,8 @@ tests! {
     a_corrected_or_returned_report_marks_what_cites_it,
     kbp_11_marks_from_unsendable_records_do_not_show,
     a_lost_or_missing_record_is_only_a_basis,
-    erased_text_is_returned_to_nobody,
+    erased_text_is_gone_from_every_file,
+    an_excerpt_that_cannot_be_checked_is_erased,
     quotes_and_excerpts_are_compared_with_the_record,
     after_a_restore_there_only_stricter_values_are_taken,
     many_records_are_read_over_several_calls,
@@ -808,69 +809,192 @@ fn a_lost_or_missing_record_is_only_a_basis() {
     add(&own, &[], &plan("revise", "直した", more));
 }
 
-/// 本文を消したと読んだら、前に写した抜粋を、人にも返さない。後で消した後の原本から写したものは返す
-fn erased_text_is_returned_to_nobody() {
+/// 消された版の、原本にもうない抜粋は、終わった変更案と、統合で写したものも含めて消える。だれに返す文にも、次の変更の後は、どのファイルにも
+/// 残らない。補足と `[Quote]` は残り、印で気づける。原本に残っている抜粋、ほかの版の抜粋、消した後の原本から写した抜粋は消えない
+fn erased_text_is_gone_from_every_file() {
     let (place, wmh) = place("20");
     let own = agent(&place, "ai:claude");
     let [one, two] = [1, 2].map(|own| format!("{DOC}@{own}"));
-    wmh.write(|own| own["records"][DOC]["newest"] = 2.into());
-    let more = json!({"evidence": proof(&one, Some("甲の文。"))});
-    let k = known(&place, "消す", more.clone());
-    let other = known(
-        &place,
-        "残す",
-        json!({"evidence": proof(&two, Some("乙の文。"))}),
-    );
-    let p = propose(&own, "new", "案", more);
-    // 統合で写した抜粋にも、印を引き継ぐ
+    wmh.write(|own| {
+        let body = "# 甲\n甲の文。\n丙の文。\n# 乙\n乙の文。\n";
+        own["records"][DOC] = record("current", Some(2), body);
+    });
+    let with = |to: &str, text: &str| json!({"evidence": proof(to, Some(text))});
+    let mut noted = with(&one, "甲の文。");
+    noted["evidence"][0]["note"] = "残る補足".into();
+    let k = known(&place, "消す", noted.clone());
+    let stays = known(&place, "残す", with(&one, "乙の文。"));
+    let other = known(&place, "ほかの版", with(&two, "丙の文。"));
+    let p = propose(&own, "new", "案", noted);
+    let quote = json!({"basis": [one], "body": format!("[Quote] 「甲の」（{one}）")});
+    let quoted = known(&place, "引用", quote);
     wmh.write(|own| {
         own["records"][DOC]["detail"]["body"] = "# 甲\n［消去］\n# 乙\n乙の文。\n".into();
-        own["log"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!([one, "redacted"]));
+        let log = own["log"].as_array_mut().unwrap();
+        log.push(json!([one, "redacted"]));
     });
+    wmh.asked();
     assert_eq!(marks(&own, &k), json!(["source_changed"]));
-    assert_eq!(marks(&own, &other), json!([]));
+    // 照らす分を先に読み、相手が戻っていないかを確かめてから、残りを尋ねる
+    let asked = wmh.asked();
+    assert_eq!(
+        asked[..4],
+        ["changes", "show", "changes", "resolve"],
+        "{asked:?}"
+    );
+    for (of, expected) in [
+        (&stays, json!(["source_changed"])),
+        (&quoted, json!(["source_changed"])),
+        (&other, json!([])),
+    ] {
+        assert_eq!(marks(&own, of), expected);
+    }
     let merged = known(&place, "まとめた", json!({"replaces": [k]}));
     let person = place.with(&[]);
     for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
-        for of in [&k, &merged] {
+        for of in [&k, &merged, &p] {
+            for (op, level) in [
+                ("show", &[][..]),
+                ("open", &["--level", "4"]),
+                ("proposal show", &[]),
+            ] {
+                if (op == "proposal show") != (of == &p) {
+                    continue;
+                }
+                let got = caller
+                    .ok(op, &[&[&**of][..], level, more].concat(), None)
+                    .to_string();
+                assert!(!got.contains("甲の文"), "{op} {got}");
+                assert!(
+                    op == "show" || got.contains("［消去］") && got.contains("残る補足"),
+                    "{got}"
+                );
+            }
+        }
+        let got = caller.ok("show", &[&[&*quoted][..], more].concat(), None);
+        assert!(got.to_string().contains("「甲の」"), "{got}");
+        for (of, text) in [(&stays, "乙の文"), (&other, "丙の文")] {
             let args = [&[&**of, "--level", "4"][..], more].concat();
             let got = caller.ok("open", &args, None).to_string();
-            assert!(!got.contains("甲の文") && got.contains("excerpt"), "{got}");
+            assert!(got.contains(text), "{got}");
         }
-        let got = caller.ok("proposal show", &[&[&*p][..], more].concat(), None);
-        assert!(!got.to_string().contains("甲の文"), "{got}");
-        let links = caller.ok("links", &[&[&*one][..], more].concat(), None);
-        let links = links["data"]["results"][0]["items"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let sized = links
-            .iter()
-            .filter(|own| own["excerpt_bytes"].as_u64() > Some(0));
-        let sized: Vec<_> = sized.map(|own| own["ref"].as_str().unwrap()).collect();
-        // 残す知識と、それを作った変更案だけ
-        assert!(sized.contains(&&*other), "{sized:?}");
-        let gone = [&k, &merged, &p];
-        assert!(
-            !sized
-                .iter()
-                .any(|own| gone.iter().any(|gone| *own == **gone)),
-            "{sized:?}"
-        );
-        let got = caller.ok(
-            "open",
-            &[&[&*other, "--level", "4"][..], more].concat(),
-            None,
-        );
-        assert!(got.to_string().contains("乙の文"), "{got}");
     }
+    let got = accept_error(&person, &p);
+    assert_eq!(
+        (&got["code"], &got["next"]),
+        (&json!("conflict"), &json!(["proposal revise"]))
+    );
     let new = json!({"evidence": proof(&format!("{one}#sec=乙"), None)});
     let new = known(&place, "写し直す", new);
     let got = own.ok("open", &[&new, "--level", "4"], None);
     assert!(got.to_string().contains("乙の文"), "{got}");
+    assert_eq!(left(&place, "甲の文"), Vec::<PathBuf>::new());
+    assert!(!left(&place, "丙の文").is_empty(), "道具が見つけられるか");
+}
+
+fn accept_error(own: &Caller, plan: &str) -> Value {
+    let rev = own.ok("proposal show", &[&[plan][..], &PERSON].concat(), None);
+    let rev = rev["data"]["rev"].to_string();
+    let args = [&[plan, "--expect", &rev][..], &PERSON].concat();
+    own.refused("proposal accept", &args, None, "conflict")
+}
+
+/// 領域のファイルのうち、`text` がバイトの並びとして残っているもの
+fn left(place: &Place, text: &str) -> Vec<PathBuf> {
+    let (mut found, mut waiting) = (Vec::new(), vec![place.root_of("LOCALAPPDATA")]);
+    while let Some(folder) = waiting.pop() {
+        for own in fs::read_dir(folder).unwrap() {
+            let path = own.unwrap().path();
+            match path.is_dir() {
+                true => waiting.push(path),
+                false if String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(text) => {
+                    found.push(path)
+                }
+                false => {}
+            }
+        }
+    }
+    found
+}
+
+/// 送れない、失われた、ない、一部が伏せられた、読めない原本の抜粋は、確かめられないので、全体を消す。変化そのものを読めなければ、何も
+/// 消さず、位置も進めない。読んだ後に相手が控えから戻っていれば、消さずに始め直す
+fn an_excerpt_that_cannot_be_checked_is_erased() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let docs: Vec<String> = (1..=6)
+        .map(|no| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR1KV{no}"))
+        .collect();
+    let texts: Vec<String> = (1..=6).map(|no| format!("{no}つ目の文。")).collect();
+    wmh.write(|own| {
+        for (doc, text) in docs.iter().zip(&texts) {
+            own["records"][doc] = record("current", Some(1), &format!("始め\n{text}\n"));
+        }
+    });
+    let proofs = docs
+        .iter()
+        .zip(&texts)
+        .map(|(doc, text)| proof(&format!("{doc}@1"), Some(text))[0].clone());
+    let k = known(
+        &place,
+        "六つ",
+        json!({"evidence": proofs.collect::<Vec<_>>()}),
+    );
+    let there = || {
+        let bodies = rows(&place, "SELECT body FROM texts WHERE field = 'excerpt'");
+        texts
+            .iter()
+            .map(|own| bodies.contains(own))
+            .collect::<Vec<_>>()
+    };
+    wmh.mode("changes", "crash");
+    docs.iter()
+        .for_each(|own| wmh.log(&format!("{own}@1"), "redacted"));
+    let before = rows(&place, POSITION);
+    let got = own.ok("show", &[&k], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    assert_eq!((there(), rows(&place, POSITION)), (vec![true; 6], before));
+
+    wmh.mode("changes", "");
+    let other = copied(&place, &wmh);
+    let world = wmh.read();
+    wmh.write(|own| {
+        let all = &mut own["records"];
+        all[&docs[1]]["ai"] = nobody();
+        all[&docs[2]]["lost"] = json!([1]);
+        all[&docs[3]] = Value::Null;
+        all[&docs[4]]["hidden"] = json!(["body"]);
+        all[&docs[4]]["detail"]["body"] = Value::Null;
+        all[&docs[5]]["detail"]["body"] = "始め\n［消去］\n".into();
+    });
+    own.ok("show", &[&k], None);
+    assert_eq!(there(), [true, false, false, false, false, false]);
+
+    // もう一つの領域では、原本を読む間に、相手が控えから戻る
+    fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+    fs::write(wmh.folder.join("pause"), "show 1").unwrap();
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| agent(&other, "ai:claude").ok("show", &[&k], None));
+        until(|| wmh.folder.join("paused").exists());
+        wmh.write(|own| own["generation"] = SECOND.into());
+        fs::write(wmh.folder.join("go"), "").unwrap();
+        slow.join().unwrap();
+    });
+    let sql = "SELECT body FROM texts WHERE body = '［消去］'";
+    assert_eq!(rows(&other, sql), [""; 0]);
+    assert!(rows(&other, POSITION)[0].starts_with(SECOND));
+
+    // 変化だけを読めて、原本を読めない
+    wmh.log(&format!("{}@1", docs[0]), "redacted");
+    wmh.mode("show", "crash");
+    let got = agent(&other, "ai:claude").ok("show", &[&k], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    assert_eq!(rows(&other, sql).len(), 1);
+    assert!(
+        rows(&other, POSITION)[0].ends_with(":8"),
+        "{:?}",
+        rows(&other, POSITION)
+    );
 }
 
 /// 引用と抜粋を、原本の示した箇所と照らす。抜粋を省けば、箇所から写す。原本を読めなければ、そのことを示す

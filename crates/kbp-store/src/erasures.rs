@@ -22,11 +22,13 @@ pub struct Place {
     pub obj: Obj,
     /// 別の値を持つ文章（抜粋、補足、理由）なら、それを持つ対象の、今の版
     pub of: Vec<Obj>,
+    /// 変化には書かない文章（公開範囲を変えた理由、発端の中の文字）を、一覧で示すための対象の、今の版
+    pub near: Vec<Obj>,
     pub field: Field,
     pub count: u64,
     /// 写しなら、当たった行
     pub line: Option<u64>,
-    /// 担当か取り込み元なら、当たった部分を伏せた、今の名前。返すときに読み、残さない
+    /// 担当か取り込み元の今の名前か、示す対象のない発端の、当たった部分を伏せたもの。返すときに読み、残さない
     pub name: Option<String>,
 }
 
@@ -37,13 +39,21 @@ impl Place {
         if let Some(line) = self.line {
             own["line"] = line.into();
         }
+        if !self.near.is_empty() {
+            let near = self.near.iter().map(Obj::to_string);
+            own["near"] = near.collect::<Vec<_>>().into();
+        }
         own
     }
 
     fn read(own: &Value) -> Option<Self> {
         Some(Self {
             obj: Obj::parse(own["obj"].as_str()?)?,
-            of: of(own)?,
+            of: objs(&own["of"])?,
+            near: match own.get("near") {
+                Some(own) => objs(own)?,
+                None => Vec::new(),
+            },
             field: Field::from_name(own["field"].as_str()?)?,
             count: own["count"].as_u64()?,
             line: own["line"].as_u64(),
@@ -60,8 +70,8 @@ pub(crate) fn mark_json(own: &Mark) -> Value {
     json!({"obj": own.0.to_string(), "of": of})
 }
 
-fn of(own: &Value) -> Option<Vec<Obj>> {
-    let all = own["of"].as_array()?.iter();
+fn objs(own: &Value) -> Option<Vec<Obj>> {
+    let all = own.as_array()?.iter();
     all.map(|own| Obj::parse(own.as_str()?)).collect()
 }
 
@@ -121,7 +131,7 @@ impl Erasure {
             false => &own["told"],
         };
         let all = all.as_array().into_iter().flatten();
-        let read = |own: &Value| Some((Obj::parse(own["obj"].as_str()?)?, of(own)?));
+        let read = |own: &Value| Some((Obj::parse(own["obj"].as_str()?)?, objs(&own["of"])?));
         all.map(|own| read(own).ok_or_else(broken)).collect()
     }
 

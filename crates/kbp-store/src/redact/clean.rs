@@ -31,7 +31,15 @@ const INDEX: &str = "index.sqlite3";
 pub(super) const ERASING: &str = "SELECT text, erasures, body FROM erasing";
 
 pub(super) fn begin(tx: &Transaction) -> Result<(), StoreError> {
-    let sql = "INSERT OR IGNORE INTO unpacked(what) VALUES ('db'), ('index')";
+    pack(tx)?;
+    let sql = "INSERT OR IGNORE INTO unpacked(what) VALUES ('index')";
+    tx.execute(sql, [])?;
+    Ok(())
+}
+
+/// 索引に入らない文章だけを消したとき。索引は、そのまま使える
+pub(super) fn pack(tx: &Transaction) -> Result<(), StoreError> {
+    let sql = "INSERT OR IGNORE INTO unpacked(what) VALUES ('db')";
     tx.execute(sql, [])?;
     Ok(())
 }
@@ -76,16 +84,18 @@ impl Store {
         wait: Duration,
     ) -> Result<(), StoreError> {
         if is_left(conn)? {
-            let _ = self.clean_up(conn, wait);
+            let index = hides_index(conn)?;
+            let _ = self.clean_up(conn, wait, index);
         }
         Ok(())
     }
 
-    /// 控え、索引、DBの空き領域、WALに残ったものを消し、まだ残っている場所を返す。見るのは表だけ
+    /// 控え、索引、DBの空き領域、WALに残ったものを消し、まだ残っている場所を返す。見るのは表だけ。索引は、`index` のときだけ
     pub(super) fn clean_up(
         &self,
         conn: &mut Connection,
         wait: Duration,
+        index: bool,
     ) -> Result<Vec<String>, StoreError> {
         let mut left = Vec::new();
         let (tasks, copied) = (tasks(conn, ERASING)?, copies::tasks(conn)?);
@@ -117,12 +127,14 @@ impl Store {
                 conn.execute_batch("DELETE FROM erasing; DELETE FROM copying")?;
             }
         }
-        match self.remove_index() {
-            Ok(()) => {
-                let sql = "DELETE FROM unpacked WHERE what = 'index'";
-                conn.execute(sql, [])?;
+        if index {
+            match self.remove_index() {
+                Ok(()) => {
+                    let sql = "DELETE FROM unpacked WHERE what = 'index'";
+                    conn.execute(sql, [])?;
+                }
+                Err(_) => left.push(INDEX.into()),
             }
-            Err(_) => left.push(INDEX.into()),
         }
         #[cfg(test)]
         crate::stop::at("redact:index");

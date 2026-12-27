@@ -29,7 +29,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::after::{After, Entry, Tightened};
+use crate::after::{After, Entry, Redacted, Tightened};
 use crate::asked::Who;
 use crate::change::{Key, Work, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
@@ -202,6 +202,23 @@ pub struct Store {
     pub(crate) wait: Duration,
     pub(crate) keep_days: u32,
     pub(crate) local: fn(Time) -> Local,
+}
+
+/// 確定の前に、控えの後の記録へ書くこと
+#[derive(Default)]
+pub(crate) struct Noted {
+    pub(crate) tightened: Tightened,
+    pub(crate) redacted: Redacted,
+}
+
+impl From<Tightened> for Noted {
+    fn from(tightened: Tightened) -> Self {
+        let redacted = Redacted::new();
+        Self {
+            tightened,
+            redacted,
+        }
+    }
 }
 
 impl Store {
@@ -378,7 +395,7 @@ impl Store {
         let ((changed, again), warnings) = self.locked(op, at, false, |tx| {
             let mut work = Work::new(tx, op, at)?;
             let again = work.values.reread(read)?;
-            let (changed, tightened) = work.reread()?;
+            let (changed, tightened) = work.reread(&[])?;
             Ok(((changed, again), tightened))
         })?;
         Ok(Reread {
@@ -416,15 +433,15 @@ impl Store {
 
     /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
     ///
-    /// 先に、記録を使えるようにし、その日の最初の変更なら控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
+    /// 先に、記録を使えるようにし、その日の最初の変更なら控えを作る。`work` が厳しくした分と、消した文章と、使ってよい番号の上限は、
     /// 確定の前に、控えの後の記録へ書く。`tidies` なら、前の消去の片付けが残っていれば、続きを行う。読む操作が行う
     /// 読み直しでは、待つ時間が短いので行わない
-    pub(crate) fn locked<T>(
+    pub(crate) fn locked<T, N: Into<Noted>>(
         &self,
         op: Ulid,
         at: Time,
         tidies: bool,
-        work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
+        work: impl FnOnce(&Transaction) -> Result<(T, N), ChangeError>,
     ) -> Result<(T, Vec<Warning>), ChangeError> {
         let (_lock, mut conn) = self.hold(false)?;
         if tidies {
@@ -438,13 +455,14 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(test)]
         crate::stop::at("change:begun");
-        let (done, tightened) = work(&tx)?;
+        let (done, noted) = work(&tx)?;
+        let noted: Noted = noted.into();
         #[cfg(test)]
         crate::stop::at("change:applied");
         let own = Entry {
             op,
-            tightened,
-            redacted: BTreeMap::new(),
+            tightened: noted.tightened,
+            redacted: noted.redacted,
             copies: BTreeSet::new(),
         };
         after.settle(&tx, Some(own))?;

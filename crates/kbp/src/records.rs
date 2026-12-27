@@ -308,15 +308,29 @@ impl Asker<'_> {
             return Ok(Caught::At(to, false));
         }
 
-        let wanted = asking.iter().flat_map(|own| own.all());
-        let (told, mut failed) = self.ask_all(wanted.map(|own| (own, false)));
-        let mut sure = true;
-        if !told.is_empty() {
-            match self.changes(Some(to), 1) {
-                Ok(_) => {}
-                Err(Unread::Resync) => return Err(self.restart(Some(from))?),
-                Err(why) => (sure, failed) = (false, Some(why)),
+        // 消された版を指す抜粋の原本を、ほかより先に読む。時間が切れて、残っている抜粋まで消すのを減らすため
+        let erased: Vec<Used> = erased.into_iter().collect();
+        let quoted = self.store.quoted(&erased)?;
+        let first: BTreeSet<Used> = quoted.iter().flat_map(|own| Used::all(&own.to)).collect();
+        let (mut told, mut failed) = self.ask_all(first.iter().map(|own| (*own, true)));
+        let mut sure = first.is_empty() || self.is_sure(from, to, &mut failed)?;
+        let answers = told.iter().map(|own| (*own.0, Answer::Told(own.1.clone())));
+        let answers = answers.collect();
+        let read = Records {
+            answers,
+            ..Records::default()
+        };
+        let quoted = quoted.iter().map(|own| (own.text, own.stays(&read)));
+        let quoted = quoted.collect();
+        if failed.is_none() {
+            let rest = asking.iter().flat_map(|own| own.all());
+            let rest = rest.filter(|own| !told.contains_key(own));
+            let (more, why) = self.ask_all(rest.map(|own| (own, false)).collect::<Vec<_>>());
+            failed = why;
+            if !more.is_empty() {
+                sure = self.is_sure(from, to, &mut failed)?;
             }
+            told.extend(more);
         }
         let asked = asking.into_iter().map(|own| {
             let all = own.all();
@@ -334,7 +348,8 @@ impl Asker<'_> {
             from,
             to,
             asked: asked.collect(),
-            erased: erased.into_iter().collect(),
+            erased,
+            quoted,
             begun: Vec::new(),
         };
         *urgent |= own.is_urgent();
@@ -356,6 +371,23 @@ impl Asker<'_> {
         *urgent = false;
         let left = own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
         Ok(failed.map_or(Caught::At(at, left), Caught::Failed))
+    }
+
+    /// 尋ねている間に、相手が控えから戻っていないか。戻っていれば、始め直す。確かめられなければ偽にし、訳を `failed` に入れる
+    fn is_sure(
+        &self,
+        from: Position,
+        to: Position,
+        failed: &mut Option<Unread>,
+    ) -> Result<bool, Halt> {
+        match self.changes(Some(to), 1) {
+            Ok(_) => Ok(true),
+            Err(Unread::Resync) => Err(self.restart(Some(from))?),
+            Err(why) => {
+                *failed = Some(why);
+                Ok(false)
+            }
+        }
     }
 
     /// 今の位置から始め直し、もう一巡する

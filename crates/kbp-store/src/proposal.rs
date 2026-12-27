@@ -23,7 +23,7 @@ use kbp_rules::proposal::{
 };
 use kbp_rules::quote::{Original, Text, Words};
 use kbp_rules::reason::{Place, Reason, Reject};
-use kbp_rules::record::{Answer, Still, Used};
+use kbp_rules::record::Used;
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::review::{Act, Review};
 use kbp_rules::scope::{Loosening, Wanted};
@@ -575,6 +575,7 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     let ties = !saved.own.relations.is_empty() || saved.own.replaced_by.is_some();
     let loops = ties && saved.own.loops(&knowledge::edges(view.tx)?);
     Ok(Adoption {
+        erased: is_erased(view.tx, &saved)?,
         loops_unseen: loops && !saved.own.loops(&seen.edges),
         now,
         seen,
@@ -583,6 +584,28 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
         used,
         saved,
     })
+}
+
+/// 知識に入る文章に、消去したものがあるか。「［消去］」と書いただけのものは数えない。題は、書かれていなければ対象のものを写しただけで、
+/// 知識には入らない
+fn is_erased(conn: &Connection, own: &Version) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM texts WHERE id = ?1 AND erasures > 0";
+    let mut found = conn.prepare_cached(sql)?;
+    let titled = matches!(own.own.action, Action::New | Action::Revise);
+    let texts = own.texts.iter().filter(|own| match own.0 {
+        Field::About | Field::Reason => false,
+        Field::Title => titled,
+        _ => true,
+    });
+    let proofs = own.evidence.iter();
+    let proofs = proofs.flat_map(|own| [own.excerpt, own.note]).flatten();
+    let cancelled = own.cancel.iter().map(|own| own.1);
+    for id in texts.map(|own| own.2).chain(proofs).chain(cancelled) {
+        if found.exists([id.to_string()])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 挙げられた、Gitの参照と、ほかの製品の記録。記録には、原本の文も要るかを付ける
@@ -894,14 +917,11 @@ impl View<'_> {
         Ok(narrower.then_some((before, after)))
     }
 
-    /// 元の記録で本文が消された抜粋は、だれにも送れないものとする
+    /// 別の値を持つ文章
     pub(crate) fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
         let Some(id) = own else {
             return Ok(None);
         };
-        if records::erased(self.tx, id)? {
-            return Ok(Some(None));
-        }
         let read = |value: Scope| Ok((words(self.tx, id)?, value.ai));
         // `index` で、件の外なら、どの相手にも送れるときだけ返す
         let found = self.within(&Scope::OPEN, || self.pass(Obj::text(id), read))?;
@@ -1306,23 +1326,11 @@ impl View<'_> {
                 },
             });
         }
-        let records = self.looked.records.of(to);
-        if !records.is_empty() {
+        if !self.looked.records.of(to).is_empty() {
             if self.pointed(to)?.is_some_and(|own| !self.readable(&own)) {
                 return Ok(Original::Withheld);
             }
-            let missing = |(used, answer): &(Used, &Answer)| {
-                let told = answer.told();
-                told.is_some_and(|own| own.condition.still(used.version) == Still::Missing)
-            };
-            if records.iter().any(missing) {
-                return Ok(Original::Lost);
-            }
-            // 会話の範囲では、すべてのTurnの発言を並べる。文は一つずつ照らすので、二つにまたがるものは合わない
-            let words = records.iter().map(|own| own.1.told()?.words.clone());
-            let words = words.collect::<Option<Vec<Words>>>();
-            let sum = words.and_then(|own| own.into_iter().reduce(Words::and));
-            return Ok(sum.map_or(Original::Unread, Original::Open));
+            return Ok(self.looked.records.original(to));
         }
         let Ref::Object {
             kind, id, version, ..
