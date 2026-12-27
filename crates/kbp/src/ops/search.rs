@@ -7,12 +7,12 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::material::{self, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::refs::{LONGEST, encoded};
+use kbp_rules::refs::{LONGEST, Ref, encoded};
 use kbp_rules::search::{Found, LETTERS, Part, Query, WORDS as MOST, hit, pieces, split, tied};
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
-    Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View, even,
-    evened, mark, nfc, settings,
+    Copied, Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View,
+    even, evened, mark, nfc, settings,
 };
 use serde_json::{Value, json};
 
@@ -37,7 +37,7 @@ const TITLE: usize = 120;
 enum Wanted {
     Document(Class),
     Source(material::Class),
-    /// 廃止した製品の記録の写し。まだ探せない
+    /// 廃止した製品の記録の写し
     Archive,
 }
 
@@ -116,6 +116,13 @@ impl Asked {
         self.columns[1] && matches!(self.class, None | Some(Wanted::Document(_)))
     }
 
+    /// 廃止した製品の記録の写しを探すか
+    fn past(&self) -> bool {
+        self.columns[2]
+            && self.collection.is_none()
+            && matches!(self.class, None | Some(Wanted::Archive))
+    }
+
     /// 送れる文書のあり得ない取り込み元は、名指しされても、ないものとする（KBP-11）
     fn chosen(&self, own: &Collection, reader: &Reader) -> bool {
         let name = &own.settings.name;
@@ -136,6 +143,7 @@ struct Document<'a> {
 enum Target<'a> {
     Object(Obj),
     Document(&'a Document<'a>),
+    Copy(&'a Copied),
 }
 
 /// 当たったもの一つ
@@ -265,13 +273,18 @@ impl Looking<'_> {
 
         let mut all = view.collections()?.to_vec();
         all.retain(|own| self.asked.chosen(own, self.reader));
-        let warnings = match broken {
+        let mut warnings = match broken {
             Some(error) => {
-                let message = format!("{error}。取り込み元の文書は探せていない");
+                let message = format!("{error}。取り込み元の文書と過去の記録は探せていない");
                 vec![json!({"code": "index_unavailable", "message": message, "next": ["sync"]})]
             }
             None => self.told(&all, &states),
         };
+        let (copies, unread) = self.copies(view, index.as_ref())?;
+        if unread && broken.is_none() {
+            let message = "過去の記録に、まだ読んでいないものがある。sync で読める";
+            warnings.push(json!({"code": "index_stale", "message": message, "next": ["sync"]}));
+        }
         let read = all.iter().filter_map(|own| states.get(&own.id)?.read_at);
         let indexed_at = read.min().unwrap_or_else(now);
 
@@ -286,11 +299,12 @@ impl Looking<'_> {
         let mut words = self.asked.words.clone();
         let evened: Vec<String> = words.iter().map(|own| even(own)).collect();
         let (mut query, mut told) = self.query(view, &evened, false)?;
-        let mut rows = self.rows(&query, &texts, index.as_ref(), &documents)?;
+        let held = (texts.as_slice(), copies.as_slice());
+        let mut rows = self.rows(&query, held, index.as_ref(), &documents)?;
         let parts = pieces(&evened);
         if rows.iter().all(Vec::is_empty) && !parts.is_empty() && parts != evened {
             let (other, more) = self.query(view, &parts, true)?;
-            let found = self.rows(&other, &texts, index.as_ref(), &documents)?;
+            let found = self.rows(&other, held, index.as_ref(), &documents)?;
             if found.iter().any(|own| !own.is_empty()) {
                 (query, told, rows, words) = (other, more, found, parts);
             }
@@ -317,6 +331,33 @@ impl Looking<'_> {
             told,
             warnings,
         }))
+    }
+
+    /// 読む相手に渡せる写しのうち、索引に入っているもの。入っていないものがあるかも返す
+    fn copies(
+        &self,
+        view: &View,
+        index: Option<&Documents>,
+    ) -> Result<(Vec<(Texts, Copied)>, bool), StoreError> {
+        if !self.asked.past() {
+            return Ok((Vec::new(), false));
+        }
+        let held = view.copy_texts()?;
+        let indexed = index.map(Documents::copies).transpose()?;
+        let mut indexed = indexed.unwrap_or_default();
+        let (mut found, mut unread) = (Vec::new(), false);
+        for (own, sha256) in held {
+            let read = indexed.remove(&own.obj.id());
+            match read.filter(|read| read.sha256 == sha256) {
+                Some(read) => found.push((own, read)),
+                // 知らせには値がないので、そこに出せるものだけを数える
+                None => {
+                    let to = Ref::parse(&own.obj.to_string());
+                    unread |= to.map_or(Ok(false), |to| view.shows_bare(&to))?;
+                }
+            }
+        }
+        Ok((found, unread))
     }
 
     /// 読めないもの、読み直せなかったもの、まだ読めていないものを知らせる
@@ -401,7 +442,7 @@ impl Looking<'_> {
     fn rows<'a>(
         &self,
         query: &Query,
-        texts: &[Texts],
+        (texts, copies): (&[Texts], &'a [(Texts, Copied)]),
         index: Option<&Documents>,
         documents: &'a [Document<'a>],
     ) -> Result<[Vec<Row<'a>>; 3], StoreError> {
@@ -428,6 +469,21 @@ impl Looking<'_> {
                     value: own.of.settings.scope_of(&own.own.path, nfc),
                     at: own.commit.1,
                     target: Target::Document(own),
+                    found,
+                });
+            }
+        }
+        for (own, copied) in copies {
+            let mut found = own.found(query);
+            if let Some(index) = index {
+                found.all = index.within_copy(copied, query, found.all)?;
+            }
+            if query.fits(found.all) {
+                all[2].push(Row {
+                    name: own.obj.to_string(),
+                    value: own.value.clone(),
+                    at: copied.last_at,
+                    target: Target::Copy(copied),
                     found,
                 });
             }
@@ -491,6 +547,20 @@ impl Looking<'_> {
                     (item, Vec::new(), found.own.summary)
                 }
             }
+            Target::Copy(copied) => {
+                let id = Obj::parse(&own.name).ok_or_else(lost)?.id();
+                let Read::Shown(found) = view.source(id, None)? else {
+                    return Err(lost());
+                };
+                let parts = index.ok_or_else(lost)?.copy_parts(copied)?;
+                let (title, summary) = (&found.own.title, found.own.summary);
+                let of = (&*own.name, &own.value, own.at);
+                (
+                    head(of, found.own.class.name(), title, &summary),
+                    parts,
+                    summary,
+                )
+            }
             Target::Document(found) => {
                 let parts = index.ok_or_else(lost)?.parts(found.own)?;
                 (document(own, found), parts, found.own.summary.clone())
@@ -517,7 +587,12 @@ pub fn short(title: &str) -> String {
 }
 
 /// 文書と資料に共通の、見出し
-fn head((name, value, at): (&str, &Scope, Time), class: &str, title: &str, summary: &str) -> Value {
+pub fn head(
+    (name, value, at): (&str, &Scope, Time),
+    class: &str,
+    title: &str,
+    summary: &str,
+) -> Value {
     json!({
         "ref": name, "class": class, "title": short(title),
         "summary": (!summary.is_empty()).then_some(summary), "state": "available",

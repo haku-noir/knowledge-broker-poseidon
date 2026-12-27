@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use crate::call::{Call, claim, read_input};
 use crate::documents::look;
 use crate::input::{self, Fields};
+use crate::old;
 use crate::ops::page::{self, Hidden};
 use crate::ops::source::homes;
 use crate::ops::written::written;
@@ -256,6 +257,10 @@ fn home_path(own: &Proposal) -> Option<Value> {
 pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let (_, own) = given(call)?;
     let (store, _, reader) = call.opened()?;
+    // 旧い参照は、相手に尋ねる前に見る
+    let cited = own.cited().map(|own| own.1.clone());
+    let cited: Vec<_> = cited.chain(own.quoted()).collect();
+    let current = old::current_of(&store, &reader, cited.iter())?;
     let looked = Looked {
         git: look(call, &store, &reader, &own.git_refs(), true)?,
         records: call.records(&store, &own.records())?,
@@ -263,9 +268,20 @@ pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let own = own.with_commits(&looked.git);
     let seen = store.view_with(&reader, &looked, |view| view.seen(&own, true))?;
     let examined = own.examined(call.args.has("secret_checked"), &seen);
+    let mut data = checks(Some(&examined));
+    if let (Some(current), Some(all)) = (current, data["checks"].as_array_mut()) {
+        let message = match current.is_empty() {
+            true => old::UNUSABLE.into(),
+            false => format!("{}（今の参照：{}）", old::UNUSABLE, current.join("、")),
+        };
+        all.insert(
+            0,
+            json!({"code": "refs", "ok": false, "message": message, "missing": []}),
+        );
+    }
     let mut reply = Reply {
         warnings: home_path(&own).into_iter().collect(),
-        ..Reply::new(checks(Some(&examined)))
+        ..Reply::new(data)
     };
     let warnings = tell(&reader, &told(Some(&examined)))?;
     reply.warnings.extend(warnings);
@@ -677,6 +693,9 @@ fn save(
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
     let reader = request.given.named()?.reader;
+    let cited = own.cited().map(|own| own.1.clone());
+    let cited: Vec<_> = cited.chain(own.quoted()).collect();
+    old::refuse(&store, &reader, cited.iter())?;
     let git = look(call, &store, &reader, &own.git_refs(), true)?;
     let own = &own.clone().with_commits(&git);
     let mut outside = Looked {

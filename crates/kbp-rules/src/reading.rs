@@ -98,6 +98,11 @@ pub(crate) fn cut(parts: &[Part], at: usize, alone: bool, longest: usize) -> Cut
     }
 }
 
+/// 参照の `#` の後が行の指定なら、初めと終わりの行
+pub fn line_range(spot: &str) -> Option<(u64, u64)> {
+    lines(spot).ok()
+}
+
 /// 参照の `#` の後の、行の指定
 fn lines(given: &str) -> Result<(u64, u64), Miss> {
     let own = String::from_utf8(decoded(given)).map_err(|_| Miss::Form)?;

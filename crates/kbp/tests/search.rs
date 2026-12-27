@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::thread::sleep;
 use std::time::Duration;
 
+use common::copies::{EXAMPLE_TALK, as_copied, example_talk, put as put_copies};
 use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
 use common::repos::{Change, commit, configure, file, index, new, with};
 use common::world::{self, ADMIN, AGENT, OTHER};
@@ -281,20 +282,25 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         &[file("docs/design/DATES.md", body)],
     );
     register(place, "写真整理アプリ", json!({"repo_id": REPO}));
+    // 廃止した製品の記録の写し。参照は、[`ours`] が取り出して合わせる
+    let talk = put_copies(place, &[(EXAMPLE_TALK, &example_talk())], "allow").remove(0);
+    made.push((COPY, talk));
+    person(place, "sync", &[], Value::Null);
     made
 }
 
+/// `made` の中の、写しの参照の印。例の文にない文字にする
+const COPY: &str = "<copy>";
+
 const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";
-/// 例の、廃止した製品の記録の写し
-const ARCHIVED: &str = "01QAP3FGC06M7H1FGQYFKAETK5";
 const COMMIT: &str = "3333cccc4444dddd5555eeee6666ffff7777aaaa";
 
-/// 例から、WMHの文書と、過去の記録を除き、作ったIDとコミットに替えたもの
+/// 例から、WMHの文書と、凍結したリポジトリの文書を除き、作ったIDとコミットに替えたもの。写しは [`as_copied`] で合わせる
 fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
     let mut own = example(name);
     let kept = |own: &Value| {
         let text = own["ref"].as_str().unwrap_or_default();
-        !text.starts_with("wmh:") && !text.contains("OLD_DATES") && !text.contains(ARCHIVED)
+        !text.starts_with("wmh:") && !text.contains("OLD_DATES")
     };
     for at in [
         "/stdout/data/documents/items",
@@ -307,6 +313,8 @@ fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
             all.retain(kept);
         }
     }
+    let copy = made.iter().find(|own| own.0 == COPY).unwrap();
+    own = as_copied(&own, &copy.1);
     let text = own.to_string();
     let mut pairs: Vec<(&str, &str)> = made.iter().map(|(id, to)| (*id, &**to)).collect();
     pairs.push((COMMIT, commit));

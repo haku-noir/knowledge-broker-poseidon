@@ -2,6 +2,8 @@
 //!
 //! 書くのは、索引の鍵を取った一つのプロセスだけ。読むときは、鍵を取らない。
 
+mod copies;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,11 +26,13 @@ use crate::store::{
 };
 use crate::{StoreError, even, evened};
 
+pub use copies::{Copied, OldRef};
+
 const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
 const APPLICATION_ID: i32 = 0x4b42_5069;
 /// 索引の表の形の版。変わったら、消して作り直す
-const INDEX_VERSION: i32 = 1;
+const INDEX_VERSION: i32 = 2;
 
 /// `evened` は、探すために、文字をそろえた本文。`sections` の行に入れると、端から読む量が増えて遅くなる
 const TABLES: &str = "
@@ -53,6 +57,24 @@ CREATE TABLE evened(
     section INTEGER PRIMARY KEY REFERENCES sections ON DELETE CASCADE, body TEXT NOT NULL
 ) STRICT;
 CREATE TABLE skipped(collection TEXT NOT NULL, path TEXT NOT NULL, why TEXT NOT NULL) STRICT;
+CREATE TABLE copies(
+    id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL,
+    last_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE copy_sections(
+    id INTEGER PRIMARY KEY,
+    copy INTEGER NOT NULL REFERENCES copies ON DELETE CASCADE, n INTEGER NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, body TEXT NOT NULL,
+    UNIQUE (copy, n)
+) STRICT;
+CREATE TABLE copy_evened(
+    section INTEGER PRIMARY KEY REFERENCES copy_sections ON DELETE CASCADE, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE old_refs(
+    copy INTEGER NOT NULL REFERENCES copies ON DELETE CASCADE, key TEXT NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, report TEXT,
+    PRIMARY KEY (copy, key)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// 取り込み元一つの、索引の状態

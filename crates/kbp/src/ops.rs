@@ -293,7 +293,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "open",
-        about: "知識、台帳の資料、取り込み元の文書を、段ごとに開く。1 見出し、2 要点と目次、3 節、4 根拠、5 原本。省くと2。節は、目次の参照（#sec= か #line=）をそのまま渡す",
+        about: "知識、台帳の資料、取り込み元の文書を、段ごとに開く。1 見出し、2 要点と目次、3 節、4 根拠、5 原本。省くと2。節は、目次の参照（#sec= か #line=）をそのまま渡す。廃止した製品の参照（wp:、ad:、w-… など）も受ける",
         run: Run::Read(open::open),
         texts: &["level", "after"],
         flags: &["all", "show_restricted"],
@@ -380,7 +380,7 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "resolve",
-        about: "参照の、題と今の状態を返す",
+        about: "参照の、題と今の状態を返す。廃止した製品の参照は、今の参照を replaced_by に返す",
         run: Run::Read(read::resolve),
         target: Some(read::REFS),
         many: true,

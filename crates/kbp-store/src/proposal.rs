@@ -4,6 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::actors::By;
+use kbp_rules::archive;
 use kbp_rules::change::{Field, State};
 use kbp_rules::decision::{
     Adoption, Around, Decision, Needed, Why, needed, value_after, value_before,
@@ -15,11 +16,12 @@ use kbp_rules::knowledge::{
     Support, Work,
 };
 use kbp_rules::matching::{Axis, Side};
+use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{
     Action, Added, Current, Edge, Edit, Examined, Looked, Proposal, Seen, Target, Version,
 };
-use kbp_rules::quote::{Original, Words};
+use kbp_rules::quote::{Original, Text, Words};
 use kbp_rules::reason::{Place, Reason, Reject};
 use kbp_rules::record::{Answer, Still, Used};
 use kbp_rules::refs::{Ref, Role};
@@ -1352,6 +1354,12 @@ impl View<'_> {
                 Kind::Source => {
                     let mut others = Vec::new();
                     let own = material::load(self.tx, obj)?.ok_or_else(broken)?;
+                    if own.class == Class::Archive {
+                        return Ok(self.copy_body(*id, &own).map(|body| Words {
+                            body,
+                            ..Words::default()
+                        }));
+                    }
                     own.try_map(|_, own| {
                         others.push(own);
                         Ok::<_, StoreError>(())
@@ -1395,6 +1403,18 @@ impl View<'_> {
             }
         }
         Ok(Ok(unread))
+    }
+
+    /// 写しの記録の本文。行の番号はファイルのまま。ファイルがないか、照合値が違えば `None`
+    fn copy_body(&self, id: Ulid, own: &Material<String>) -> Option<Text> {
+        let mut read = self.copied.borrow_mut();
+        let body = read.entry(id).or_insert_with(|| {
+            let file = own.files.first()?;
+            let text = crate::archive::copy_text(self.folder?, &file.name, &file.sha256)?;
+            let unquote = |own: &str| serde_json::from_str::<String>(own).ok();
+            archive::bodies_by_line(&text, &unquote).map(Text::from)
+        });
+        body.clone()
     }
 
     fn knows(&self, obj: Obj) -> Result<Option<Reason>, StoreError> {

@@ -8,9 +8,11 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
 
 use kbp_rules::actors::By;
+use kbp_rules::archive::Held;
 use kbp_rules::cause::Cause;
 use kbp_rules::change::{State, Stricter};
 use kbp_rules::collection::Collection;
@@ -21,6 +23,7 @@ use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal, likeness};
+use kbp_rules::quote::Text;
 use kbp_rules::refs::{Match, Ref, Role, Target};
 use kbp_rules::visibility::{Reader, Scope};
 use kbp_rules::written::Basis;
@@ -194,7 +197,11 @@ pub struct View<'a> {
     /// 索引を読む所。変更の途中では読まない
     pub(crate) store: Option<&'a Store>,
     /// 読んだ、取り込み元の登録
-    collections: OnceCell<Vec<Collection>>,
+    pub(crate) collections: OnceCell<Vec<Collection>>,
+    /// 写しのファイルがある所（`ocean/`）
+    pub(crate) folder: Option<&'a Path>,
+    /// 引用と抜粋を照らすのに読んだ、写しの本文。資料ごとに一度だけ読む
+    pub(crate) copied: RefCell<BTreeMap<Ulid, Option<Text>>>,
 }
 
 impl<'a> View<'a> {
@@ -207,6 +214,8 @@ impl<'a> View<'a> {
             looked: Looked::default(),
             store: None,
             collections: OnceCell::new(),
+            folder: None,
+            copied: RefCell::default(),
         }
     }
 
@@ -239,6 +248,7 @@ impl Store {
             let store = Some(self);
             read(&View {
                 store,
+                folder: Some(&self.folder),
                 ..View::new(tx, reader).with(looked)
             })
         })
@@ -316,6 +326,11 @@ impl View<'_> {
             Some(item) => own.covers(item),
             None => own.ai.readable_by(self.reader),
         }
+    }
+
+    /// 台帳にある写しの全部。読む相手に送れないものも入るので、返す前に値で分ける
+    pub fn copies(&self) -> Result<Vec<Held>, StoreError> {
+        crate::archive::held(self.tx)
     }
 
     /// 取り込み元の登録のすべて。外したものも入れる
@@ -720,6 +735,11 @@ impl View<'_> {
                 false => Some(self.given(own)?),
             })
         })
+    }
+
+    /// 値のない所（断る文とその `refs`、`note`、知らせ）に `own` を出せるか。`index` では、どの相手にも送れるときだけ
+    pub fn shows_bare(&self, own: &Ref) -> Result<bool, StoreError> {
+        self.within(&Scope::OPEN, || Ok(!self.hides(own)?))
     }
 
     /// 指す先に、読む相手に送れないと分かっているものがあるか。人では、いつも偽

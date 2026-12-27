@@ -1,8 +1,7 @@
 //! 投入を開く操作と、逆引き、会話の値のファイル、`--dry-run`。資料は `source.rs`、知識は `knowledge.rs` で確かめる。
 //!
-//! 取り込み元と、旧い参照の対応表は、まだない。それらの要る例は流さない。
-//! - `resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`、`links.commit`：取り込み元
-//! - `resolve.old-refs`：旧い参照の対応表
+//! 取り込み元の要る例（`resolve.commit`、`resolve.commit-codex`、`resolve.unavailable`、`links.commit`）は流さない。
+//! 旧い参照の例は `archive.rs` で確かめる。
 //!
 //! 知識と変更案の要る例は `knowledge.rs` で流す。`resolve.ok` は、投入と、ほかの製品の分だけを残して流す。
 
@@ -99,8 +98,8 @@ fn each_reference_gets_its_own_answer() {
         ("wmh:new/1", "foreign"),
         ("git:1111aaaa@2222bbbb:a.md", "not_found"),
         ("git:名前@2222bbbb", "not_found"),
-        ("wp:goal/g-1", "unavailable"),
-        ("x-0123456789abcdef", "unavailable"),
+        ("wp:goal/g-1", "not_found"),
+        ("x-0123456789abcdef", "not_found"),
         ("kbp:source/01QAP30VM0NM418HTA2QJPQM4A@1", "not_found"),
         ("new:kind/1", "not_found"),
         ("kbp:entry/x", "not_found"),
@@ -119,8 +118,11 @@ fn each_reference_gets_its_own_answer() {
             .collect();
         assert_eq!(items, expected);
         for item in got["data"]["items"].as_array().unwrap() {
-            let noted = item["status"] == "unavailable"
-                || item["ref"].as_str().unwrap().starts_with("git:");
+            // Gitの参照と、写しにない旧い参照には、訳がある
+            let given = item["ref"].as_str().unwrap();
+            let noted = ["git:", "wp:", "x-"]
+                .iter()
+                .any(|own| given.starts_with(own));
             assert_eq!(noted, item["note"].is_string());
             assert_eq!(
                 item["status"] == "ok" && op == "show",

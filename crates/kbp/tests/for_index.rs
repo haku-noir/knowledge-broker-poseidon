@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use common::copies::put;
 use common::repos::{commit, configure, file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, adopt, plan};
 use common::{Caller, Place};
@@ -61,6 +62,50 @@ struct World {
     /// 対象の語と、同義語
     topics: Vec<String>,
     synonym: String,
+    copies: Copies,
+}
+
+/// 廃止した製品の記録の写し。`goals` は、同じIDの記録を持つ2つ
+struct Copies {
+    talk: String,
+    goals: [String; 2],
+    /// ファイルにだけある本文の目印と、その写し
+    marks: Vec<(String, String)>,
+}
+
+/// 同じIDの記録を持つ写しが二つあるので、二つ以上に当たる旧い参照
+const SHARED: &str = "d-5a3e0000";
+/// 会話の写しの、旧い参照
+const OLD_TALK: &str = "ad:thread/cafe0000";
+
+fn copies(place: &Place) -> Copies {
+    let mut marks = Vec::new();
+    // 要点にならない2つ目の記録は、ファイルにだけある
+    let mut put_one = |name: &str, head: String, first: &str, second: &str| {
+        let later = text(COMMON);
+        let body = format!("{head}{first}{}\n\n{second}{later}\n\n", text(COMMON));
+        let to = put(place, &[(name, &body)], "allow").remove(0);
+        marks.push((later[..7].to_owned(), to.clone()));
+        to
+    };
+    let said = |seq| format!("<!-- ad seq={seq} from=user at=2030-04-01T09:00:00.000Z -->\n");
+    let head = format!(
+        "---\narchive: ad-thread\nold: \"{OLD_TALK}\"\ntitle: {}\n---\n",
+        text(COMMON)
+    );
+    let talk = put_one("ad-thread/cafe0000.md", head, &said(1), &said(2));
+    let goals = ["aaaaaaaa", "bbbbbbbb"].map(|id| {
+        let head = format!(
+            "---\narchive: wp-goal\nold: \"wp:goal/photo/g-{id}\"\ntitle: {}\n\
+             project: photo\nstate: closed\n---\n",
+            text(COMMON)
+        );
+        let at = "state=current at=2030-04-01T09:00:00.000Z -->\n";
+        let first = format!("<!-- wp id={SHARED} kind=decision {at}");
+        let second = format!("<!-- wp id=d-{id} kind=decision {at}");
+        put_one(&format!("wp-goal/g-{id}.md"), head, &first, &second)
+    });
+    Copies { talk, goals, marks }
 }
 
 struct Random(u64);
@@ -179,6 +224,19 @@ fn world() -> World {
                       "caution": text("の注意"), "terms": text("の条件")});
     let source = first(&claude.ok("source add", &[], Some(&tool.to_string())));
     let topics: Vec<String> = (0..3).map(|_| text("の対象")).collect();
+    let copies = copies(&place);
+    person.ok("sync", &PERSON, None);
+    let cites = known(&place, &topics[0], &[&copies.talk]);
+    world::prove(
+        &place,
+        &cites,
+        &[(
+            &copies.talk,
+            Proof::Case,
+            &text("の抜粋"),
+            Some(&text("の補足")),
+        )],
+    );
     let [a, b, c, d] = [0, 0, 1, 2].map(|at| known(&place, &topics[at], &[&source, docs[at]]));
     let old = known(&place, &topics[1], &[&a, REPORT]);
     world::supersede(&place, &b, &old);
@@ -241,7 +299,10 @@ fn world() -> World {
         entry.clone(),
         said,
         source.clone(),
+        cites,
+        copies.talk.clone(),
     ];
+    refs.extend(copies.goals.iter().cloned());
     let mut put = |action: &str, own: Value| {
         let own = match action {
             "new" | "revise" => content(action, &topics[2], own),
@@ -332,6 +393,7 @@ fn world() -> World {
         files,
         topics,
         synonym,
+        copies,
     }
 }
 
@@ -387,6 +449,9 @@ impl World {
         for [obj, body] in read("SELECT obj, body FROM texts WHERE body GLOB '*印*'") {
             marks(&body)
                 .for_each(|own| _ = texts.entry(own.to_owned()).or_default().insert(obj.clone()));
+        }
+        for (mark, of) in &self.copies.marks {
+            _ = texts.entry(mark.clone()).or_default().insert(of.clone());
         }
         tx.commit().unwrap();
         Truth {
@@ -469,6 +534,16 @@ impl Truth<'_> {
                         told.faults.insert(format!("{why} {field}: {text}"));
                     }
                     told.refs.insert((bound.clone(), text.clone()));
+                }
+                // `note` に並べた参照
+                let named = text
+                    .match_indices("kbp:source/")
+                    .filter(|_| field == "note");
+                for (at, head) in named {
+                    let to = &text[at..at + head.len() + 28];
+                    if !fits(&self.pointed(to, field).unwrap(), bound) {
+                        told.faults.insert(format!("{why} {field}: {to}"));
+                    }
                 }
                 for mark in marks(text) {
                     // 取り込み元の文書の文は、参照と一緒に見ている
@@ -577,6 +652,7 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
         all.retain(|own| kinds.iter().any(|kind| own.starts_with(kind)));
         all
     };
+    let mut places = Vec::new();
     let job = |op, args: Vec<_>, part| Job {
         op,
         args,
@@ -637,6 +713,36 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
             own["data"].take()
         }));
     }
+    // 写しと、旧い参照
+    jobs.push(job("source list", vec!["--class", "archive"], whole));
+    jobs.push(job("archive verify", vec![], whole));
+    let goals = own.copies.goals.iter().map(|own| &**own);
+    let old = vec![SHARED, OLD_TALK, "d-aaaaaaaa", "wp:goal/photo/g-bbbbbbbb"];
+    jobs.push(job("resolve", old, whole));
+    for (to, spot) in [(&*own.copies.talk, "6-8")]
+        .into_iter()
+        .chain(goals.map(|own| (own, "8-10")))
+        .filter(|own| sent.contains(&own.0))
+    {
+        let level = ["1", "2", "3", "5"][random.roll(4)];
+        let to = match level {
+            "3" => format!("{to}#line={spot}"),
+            _ => to.into(),
+        };
+        places.push((to, level));
+    }
+    if sent.contains(&&*own.copies.talk) {
+        places.push((format!("{OLD_TALK}#seq=1..1"), "3"));
+        // 根拠にしている知識は、この写しにある
+        places.push((own.copies.talk.clone(), "4"));
+    }
+    for (to, level) in &places {
+        jobs.push(job(
+            "open",
+            vec![to.as_str(), "--level", level, "--all"],
+            whole,
+        ));
+    }
     let text = format!("{} {}", own.topics[1], own.topics[2]);
     let input = json!({"text": text, "topics": [own.synonym]});
     jobs.push(Job {
@@ -658,6 +764,12 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
             truth.tied(&done, &mut told);
         }
         truth.walk(&(job.part)(own, done), "", None, job.op, &mut told);
+    }
+    // 二つ以上に当たれば断り、一つだけなら開く。どちらの返事も確かめる
+    let ambiguous = agent(&own.place, AUTOMATION, "index");
+    let done = ambiguous.call("open", &[SHARED, "--level", "1"], None);
+    for part in [&done["data"], &done["error"]["refs"]] {
+        truth.walk(part, "", None, "open", &mut told);
     }
     // 件の値で送れる相手は、どれも、その参照を直に開ける
     let mut all: Vec<&str> = told.refs.iter().map(|own| &*own.1).collect();

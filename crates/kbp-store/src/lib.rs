@@ -49,7 +49,7 @@ mod stop;
 mod tests;
 
 pub use after::Note;
-pub use archive::{CopyError, Differ, ORIGINAL, SECOND, Verified, read_copies};
+pub use archive::{CopyError, Damaged, Differ, ORIGINAL, SECOND, Verified, read_copies};
 pub use backup::{BackedUp, Backup, Problem};
 pub use change::{ChangeError, Done, Reply, Warning};
 pub use changes::{Changes, Position, Recorded, Told, Tolds};
@@ -61,7 +61,9 @@ pub use error::StoreError;
 pub use examples::{Exampled, Tested};
 pub use export::{Exported, Sum};
 pub use inbox::{Awaited, Unreviewed};
-pub use index::{Documents, File, Index, Indexed, Listed as ListedDocument, Renewed, indexing};
+pub use index::{
+    Copied, Documents, File, Index, Indexed, Listed as ListedDocument, OldRef, Renewed, indexing,
+};
 pub use mark::Noted;
 pub use matching::{even, nfc, word};
 pub use proposal::{Apart, Cancelled, Decided, Outside, Plan, Proved, Reviewed};
