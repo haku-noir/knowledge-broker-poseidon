@@ -20,7 +20,7 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::redact::{Words, check_reason, whole};
-use kbp_rules::restore::Gone;
+use kbp_rules::restore::{Gone, Later};
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
@@ -30,10 +30,11 @@ use crate::after::{self, After, Line};
 use crate::asked::Who;
 use crate::change::{Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write};
 use crate::erasures::{Erasure, Mark, Place, known, places, tell};
+use crate::error::is_damage;
 use crate::revs::holders;
 use crate::store::{Store, hashed_id};
 use crate::visible::current;
-use crate::{ChangeError, StoreError, Warning, documents};
+use crate::{Backup, ChangeError, StoreError, Warning, documents};
 
 use look::Looked;
 
@@ -143,7 +144,7 @@ impl Store {
         self.read_until(self.deadline(), |tx| {
             person(tx, request)?;
             let lines = after::lines(&self.backups)?;
-            let looked = self.look(tx, what, &lines)?;
+            let looked = self.look(tx, what, &lines, request.op)?;
             let actors = read_actors(tx)?;
             own_name(
                 &actors,
@@ -194,7 +195,7 @@ impl Store {
             What::Target(own, Some((from, to))) => Some(format!("{own}#line={from}-{to}")),
         }, "reason": reason});
         let key = Key::new(request, &caller.named, Some(caller.by), &input);
-        let looked = match self.look(&tx, what, &lines) {
+        let looked = match self.look(&tx, what, &lines, request.op) {
             // 済んだ後に、対象ごと失われていることがある
             Err(ChangeError::Refused(own)) if own.reason == Reason::NothingToRedact => None,
             looked => Some(looked?),
@@ -727,22 +728,54 @@ fn reached(conn: &Connection, begun: &Begun) -> Result<Vec<Option<bool>>, StoreE
     all.chain(copies).collect()
 }
 
-/// 控えから戻した写しに、直した後も続ける片付けを入れる。`lines` は、使い続けている記録の行
+/// 控えの場所の控え `all` にある、文章ごとの、消した回数の最も大きいもの。控えは消した後に直すので、記録も失ったときに、
+/// 消したことがここから分かる。壊れて開けないものは飛ばす
+pub(crate) fn erased_in(store: &Store, all: &[Backup]) -> Result<after::Redacted, StoreError> {
+    let mut sum = Later::default();
+    for own in all {
+        let conn = match store.open_backup(&own.path) {
+            Err(error) if is_damage(&error) => continue,
+            own => own?.0,
+        };
+        let sql = "SELECT id, erasures, NULL FROM texts WHERE erasures > 0";
+        for own in clean::tasks(&conn, sql)? {
+            let erasures = own.erasures.try_into().map_err(|_| broken())?;
+            let own = [(
+                own.text,
+                Gone {
+                    erasures,
+                    of: Vec::new(),
+                },
+            )];
+            sum.add(&BTreeMap::new(), &BTreeMap::new(), &own.into());
+        }
+    }
+    Ok(sum.redacted)
+}
+
+/// 控えから戻した写しに、直した後も続ける片付けを入れる。`lines` は、使い続けている記録の行。`gone` は、記録と控えにある、
+/// 消した文章
 pub(crate) fn after_restore(
     store: &Store,
     tx: &Transaction,
     live: Option<&Connection>,
     lines: &[Line],
+    gone: &after::Redacted,
 ) -> Result<(), StoreError> {
     let sql = "SELECT id, erasures, body FROM texts WHERE erasures > 0";
     let mut all = clean::tasks(tx, sql)?;
     if let Some(live) = live {
         all.extend(clean::tasks(live, clean::ERASING)?);
     }
-    // 戻した内容にない文章は、消した後の本文が分からないので、全体を消す
-    let known = "SELECT 1 FROM texts WHERE id = ?1";
-    for (id, own) in lines.iter().flat_map(|own| &own.redacted) {
-        if live.is_none() && !tx.prepare_cached(known)?.exists([id.to_string()])? {
+    // 戻した内容にない文章は、消した後の本文が分からないので、全体を消す。今のDBが古い写しに替わっていれば、戻す前に残した
+    // 控えにも、まだある
+    let known = "SELECT 1 FROM texts WHERE id = ?1 AND erasures >= ?2";
+    for (id, own) in gone {
+        let has = |conn: &Connection, least| {
+            let mut found = conn.prepare_cached(known)?;
+            Ok::<_, StoreError>(found.exists((id.to_string(), least))?)
+        };
+        if live.map(|live| has(live, own.erasures)).transpose()? != Some(true) && !has(tx, 0)? {
             all.push(Task {
                 text: *id,
                 erasures: own.erasures.into(),

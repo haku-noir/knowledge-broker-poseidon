@@ -425,6 +425,19 @@ impl Truth {
                 .find(|own| own.0 == id && body.contains(&own.1));
             assert_eq!(back, None, "{why}: 消した文章が戻った");
         }
+        // 片付けが済んでいれば、控えの中にもない
+        let waits = "SELECT text FROM erasing UNION ALL SELECT what FROM unpacked";
+        if self.swapped || self.erased.is_empty() || !rows(store, waits).is_empty() {
+            return;
+        }
+        for own in store.backups().unwrap() {
+            let conn = Connection::open(&own.path).unwrap();
+            let all = rows_of(&conn, "SELECT id || ' ' || body FROM texts");
+            for (id, part) in &self.erased {
+                let has = |text: &String| text.starts_with(id) && text.contains(part);
+                assert!(!all.iter().any(has), "{why}: 消した文章が控えに残った");
+            }
+        }
     }
 
     /// 番号は、どの対象でも、使ったことのあるものより大きい
@@ -3255,6 +3268,14 @@ fn history(
                     truth.back_up(root, None);
                 }
                 if let Some(old) = old {
+                    // 替わる前に消したものは、戻した後も、どの控えにも残らない
+                    for part in ["の本文", "の補足", "の抜粋"] {
+                        let sql = format!("SELECT id FROM texts WHERE instr(body, '{part}') > 0");
+                        let texts = rows(&store, &sql).into_iter();
+                        if other(3) == 0 && super::redact::part(&store, part, false) {
+                            truth.erased.extend(texts.map(|own| (own, part.into())));
+                        }
+                    }
                     held = None;
                     put(root, &old.bytes);
                     for (at, own) in truth.past.iter_mut().enumerate() {

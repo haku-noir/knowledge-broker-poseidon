@@ -408,3 +408,33 @@ fn kbp_21_a_copy_in_use_is_told_as_remaining() {
     entry::put(&store, fresh(), "次の話").unwrap();
     sound(&store, &root, "続き");
 }
+
+/// 本体が、写しを直す前のものに替わったまま、同じ写しの別の文字列を消すか、写しを入れる前の控えに戻しても、前に消した文字列は
+/// 戻らず、記録を失っても、戻す前に残した控えの台帳は、ファイルと合う
+#[test]
+fn kbp_34_copies_on_an_older_database_stay_erased() {
+    let dir = TempDir::new("copies-older");
+    for redacts in [true, false] {
+        let (store, root, shots) = prepared(&dir, &format!("root-{redacts}"));
+        let old = super::restore::body(&root);
+        redact(&store, SECRET);
+        super::restore::put(&root, &old);
+        let from = if redacts {
+            redact(&store, "関係のない話");
+            assert_eq!(left_in(&root, "関係のない話"), Vec::<String>::new());
+            sound(&store, &root, "別の消去の後");
+            shots[2].id
+        } else {
+            let done = again(&store, &shots[0]);
+            sound(&store, &root, "戻した後");
+            let all = store.backups().unwrap().into_iter();
+            all.filter(|own| Some(&own.path) == done.previous.as_ref())
+                .map(|own| own.id)
+                .next()
+                .unwrap()
+        };
+        fs::remove_file(super::after::file(&root)).unwrap();
+        restore(&store, fresh(), Which::Id(from), true).unwrap();
+        sound(&store, &root, "記録を失って戻した後");
+    }
+}

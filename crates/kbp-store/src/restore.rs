@@ -201,6 +201,8 @@ struct Weighed {
     held: Side,
     current: Option<Side>,
     kept: Kept,
+    /// 記録の読める行と、控えの場所の控えにある、消した文章
+    gone: after::Redacted,
     by: By,
     plan: Plan,
     collections: Vec<Back>,
@@ -448,7 +450,7 @@ impl Store {
         if erases {
             redact::finished(&tx, op)?;
         }
-        redact::after_restore(self, &tx, live.as_ref(), own.kept.lines())?;
+        redact::after_restore(self, &tx, live.as_ref(), own.kept.lines(), &own.gone)?;
         tx.commit()?;
         if !problems(&conn, &own.backup)?.is_empty() {
             return Err(unavailable("控えを直した写しが壊れている").into());
@@ -490,8 +492,7 @@ impl Store {
         values.restore(held, current, &own.plan.values, &own.documents)?;
 
         let (mut fixed, mut erased) = (Vec::new(), after::Redacted::new());
-        let noted = own.kept.redacted();
-        let noted = |id| noted.get(id).map_or(0, |own: &Gone| own.erasures.into());
+        let noted = |id| own.gone.get(id).map_or(0, |own: &Gone| own.erasures.into());
         for (own, fix) in &own.plan.texts {
             let id = own.to_string();
             let read = |conn: &Connection| {
@@ -647,6 +648,8 @@ impl Store {
         let partial = rest.is_some() || held.known.gap == Some(1);
         let later = later.or(rest);
         // 同じ世代の中では、何も減らない。控えにあるものが今のDBになければ、今のDBの方が古い
+        let erased = redact::erased_in(self, all)?;
+        let times = |all: &after::Redacted, id: &Ulid| all.get(id).map_or(0, |own| own.erasures);
         let seen = current.as_ref().map(|own| {
             let (now, then) = (&own.contents, &held.contents);
             let older = own.generation == held.generation
@@ -657,12 +660,19 @@ impl Store {
                     && then.texts.keys().all(|id| now.texts.contains_key(id)));
             // 始め直した記録には、前の行がない。手元に残る控えからも、古いことに気づける
             let outrun = all.iter().any(|new| new.progress.outruns(&own.progress));
+            // 控えは、消した後に直してある。今のDBの方が少なければ、消す前の写しに替わっている
+            let mut texts = own.contents.texts.iter();
+            let outrun = outrun || texts.any(|(id, own)| times(&erased, id) > own.erasures);
             let note = own.known.note.as_ref();
             let noted = note.map(|note| kept.unseen(note, own.known.gap, &own.done, outrun));
             let (noted, doubtful) = noted.unwrap_or((outrun.then(Later::default), outrun));
             (noted.or_else(|| older.then(Later::default)), doubtful)
         });
-        let (unseen, doubtful) = seen.unwrap_or_default();
+        let (mut unseen, doubtful) = seen.unwrap_or_default();
+        let none = Tightened::new();
+        if let Some(own) = &mut unseen {
+            own.add(&none, &none, &erased);
+        }
         let unwritten = current.as_ref().map(|own| own.unwritten.tightened.clone());
         let mut noted = Later::default();
         for own in later.iter().chain(&unseen) {
@@ -675,8 +685,9 @@ impl Store {
             *sum = sum.combine(own);
         }
         // 消した文字のある登録から決めると、足す行で戻り、値も緩む。今のDBが古ければ、今のDBの登録も同じ
-        let gone = kept.redacted();
-        let times = |all: &after::Redacted, id: &Ulid| all.get(id).map_or(0, |own| own.erasures);
+        let mut gone = kept.sum();
+        gone.add(&none, &none, &erased);
+        let gone = gone.redacted;
         let late = |id: &Ulid| unseen.as_ref().map_or(0, |own| times(&own.redacted, id));
         let texts = current.as_ref().map(|own| &own.contents.texts);
         let fixed = |id: &Ulid| {
@@ -710,7 +721,7 @@ impl Store {
             backup: held.contents.clone(),
             current: current.as_ref().map(|own| own.contents.clone()),
             later,
-            redacted: kept.redacted(),
+            redacted: gone.clone(),
             // 記録を始め直す前の行は、もう分からない
             partial,
             unseen,
@@ -730,6 +741,7 @@ impl Store {
             held,
             current,
             kept,
+            gone,
             by,
         })
     }

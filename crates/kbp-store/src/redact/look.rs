@@ -76,14 +76,34 @@ pub(super) struct Looked {
 struct Latest {
     row: Row,
     live: bool,
+    /// 今のDBより多く消した控えがあれば、最も多いもの。今のDBは、古い写しに替わっている
+    newer: Option<Row>,
     /// 控えと記録も含めた、消した回数の最も大きいもの
     most: i64,
+    /// 記録にある、ほかの操作の回数の、最も大きいもの
+    noted: i64,
     /// 消すものが残っている控えの、最も大きい回数と、当たった数
     other: Option<(i64, u64)>,
     of: Vec<Obj>,
     near: Vec<Obj>,
     quoted: Vec<String>,
     fixable: bool,
+}
+
+impl Latest {
+    fn base(&self) -> &Row {
+        self.newer.as_ref().unwrap_or(&self.row)
+    }
+
+    /// 消した後の本文。`new` は、最も多く消した本文から消したものと、当たった数。前に消した所を戻さないため、今のDBの
+    /// 方が少なければ、控えの本文から作る。その回数の本文がどこにもなければ、どこを消したか分からないので、全体を消す
+    fn erased(&self, new: (String, u64)) -> String {
+        match new.1 {
+            _ if self.noted > self.base().erasures => whole(&self.base().body),
+            0 => self.base().body.clone(),
+            _ => new.0,
+        }
+    }
 }
 
 impl Looked {
@@ -170,6 +190,7 @@ impl Store {
         conn: &Connection,
         what: &What,
         lines: &[Line],
+        op: Ulid,
     ) -> Result<Looked, ChangeError> {
         let all = rows(conn)?;
         let chosen = match what {
@@ -190,6 +211,8 @@ impl Store {
             most: row.erasures,
             row,
             live,
+            newer: None,
+            noted: 0,
             other: None,
             of: Vec::new(),
             near: Vec::new(),
@@ -220,8 +243,11 @@ impl Store {
                 let (id, erasures, left) = (row.id, row.erasures, erase(&row).1);
                 let known = latest.entry(id).or_insert_with(|| new(row.clone(), false));
                 known.most = known.most.max(erasures);
-                if !known.live && known.row.erasures < erasures {
-                    known.row = row;
+                if known.base().erasures < erasures {
+                    match known.live {
+                        true => known.newer = Some(row),
+                        false => known.row = row,
+                    }
                 }
                 if left == 0 {
                     continue;
@@ -251,9 +277,15 @@ impl Store {
                 own.most = own.most.max(task.erasures);
             }
         }
-        for (id, noted) in lines.iter().flat_map(|own| &own.redacted) {
-            if let Some(own) = latest.get_mut(id) {
-                own.most = own.most.max(noted.erasures.into());
+        for line in lines {
+            for (id, noted) in &line.redacted {
+                if let Some(own) = latest.get_mut(id) {
+                    own.most = own.most.max(noted.erasures.into());
+                    // この操作の行は、確定の前に止まったもの。数えると、送り直しで全体が消える
+                    if line.op != Some(op) {
+                        own.noted = own.noted.max(noted.erasures.into());
+                    }
+                }
             }
         }
 
@@ -271,13 +303,14 @@ impl Store {
                 looked.elsewhere |= what.words().is_some_and(|words| words.is_in(&own.row.body));
                 continue;
             }
-            let (mut body, mut count) = erase(&own.row);
+            let mut count = erase(&own.row).1;
             // 回数の少ない控えは、今の形に直すだけでよい。同じか多ければ、回数を増やさないと直せない
             let other = own.other.filter(|(at, _)| *at >= own.row.erasures);
             if let (0, Some((_, left))) = (count, other) {
-                (body, count) = (own.row.body.clone(), left);
+                count = left;
             }
             let mut changed = count > 0;
+            let mut body = own.erased(erase(own.base()));
             if let Some(new) = looked.copies.derived.get(&id) {
                 (body, count) = (derived(new, &own.row.body), 0);
                 changed = body != own.row.body;

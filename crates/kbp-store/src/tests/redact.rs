@@ -1026,3 +1026,142 @@ fn kbp_21_what_cannot_be_shown_is_still_erased() {
     assert_eq!(shown, [(vec![], Some("x:［消去］")), (vec![bare], None)]);
     assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
 }
+
+/// 前に消した文字列と、替わった後に消す文字列
+const LATER: &str = "あとの合言葉-丙丁";
+
+/// 本体が、消す前の写しに替わった領域。返すのは、文章を書く前と、書いた後の控え
+fn swapped(dir: &TempDir, name: &str) -> (Store, PathBuf, [crate::Backup; 2]) {
+    let root = dir.join(name);
+    let store = patient(&root);
+    init(&store, GENERATION).unwrap();
+    let early = back_up(&store, None);
+    let text = format!("前、{SECRET}、中、{LATER}、後");
+    entry::put(&store, fresh(), &text).unwrap();
+    entry::put(&store, fresh(), "関係のない話").unwrap();
+    let held = back_up(&store, None);
+    let old = super::restore::body(&root);
+    redact(&store, SECRET);
+    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+    super::restore::put(&root, &old);
+    (store, root, [early, held])
+}
+
+/// 移したDBのほかに、前に消した文字列がない
+fn assert_gone(root: &Path, why: &str) {
+    let mut left = left_in(root, SECRET);
+    left.retain(|own| !own.starts_with("backups/broken-"));
+    assert_eq!(left, Vec::<String>::new(), "{why}");
+}
+
+/// 本体が古い写しに替わったまま `next` をし、DBか記録か両方を失って戻しても、前に消した文字列は、どの控えからも戻らない
+fn on_an_older_database(name: &str, next: fn(&Store)) {
+    let dir = TempDir::new(name);
+    std::thread::scope(|scope| {
+        for (n, (ruins, forgets)) in [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            for from in 0..3 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let why = format!("{name} {n} {from}");
+                    let (store, root, shots) = swapped(dir, &format!("{n}-{from}"));
+                    next(&store);
+                    if ruins {
+                        super::restore::ruin(&root, 1);
+                    }
+                    if forgets {
+                        fs::remove_file(super::after::file(&root)).unwrap();
+                    }
+                    let all = store.backups().unwrap();
+                    let first = shots.get(from).or(all.last()).unwrap().id;
+                    // 初めに戻した後は、残った控えのすべてから戻す
+                    let rest = all.iter().map(|own| own.id).filter(|own| *own != first);
+                    for own in [first].into_iter().chain(rest) {
+                        let which = crate::Which::Id(own);
+                        super::restore::restore(&store, fresh(), which, true).unwrap();
+                        assert_gone(&root, &why);
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn kbp_34_another_redaction_on_an_older_database_keeps_the_first() {
+    on_an_older_database("older-redact", |store| {
+        let own = redact(store, LATER);
+        assert_eq!((own.found.len(), own.found[0].count), (1, 1));
+        // 関係のない所は残る
+        let body = "前、［消去］、中、［消去］、後";
+        assert_eq!(bodies(store), [body, "関係のない話"]);
+        for own in store.backups().unwrap().iter().skip(1) {
+            let conn = Connection::open(&own.path).unwrap();
+            let sql = "SELECT body FROM texts WHERE field = 'body' ORDER BY id LIMIT 1";
+            let held: String = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(held, body);
+        }
+    });
+}
+
+#[test]
+fn kbp_34_a_backup_of_an_older_database_keeps_no_erased_text() {
+    on_an_older_database("older-backup", |store| _ = back_up(store, None));
+}
+
+#[test]
+fn kbp_34_a_change_on_an_older_database_keeps_no_erased_text() {
+    on_an_older_database("older-change", a_change);
+}
+
+/// 記録を先に失い、古い写しのまま始めた記録と、そのときの控えだけを見ても、直してある控えから、前に消したと分かる
+#[test]
+fn kbp_34_the_mended_backups_tell_what_was_erased() {
+    let dir = TempDir::new("older-forgotten");
+    for ruins in [false, true] {
+        let (store, root, _) = swapped(&dir, &ruins.to_string());
+        fs::remove_file(super::after::file(&root)).unwrap();
+        let made = back_up(&store, None);
+        if ruins {
+            super::restore::ruin(&root, 1);
+        }
+        let which = crate::Which::Id(made.id);
+        super::restore::restore(&store, fresh(), which, true).unwrap();
+        assert_gone(&root, &ruins.to_string());
+    }
+}
+
+/// 当たらない文章に残った、前に消した文字列は、その消去では消えないが、次に戻すときに消える
+#[test]
+fn kbp_34_a_redaction_elsewhere_leaves_it_to_the_restore() {
+    let dir = TempDir::new("older-elsewhere");
+    let (store, root, shots) = swapped(&dir, "root");
+    redact(&store, "関係のない話");
+    assert!(bodies(&store)[0].contains(SECRET));
+    super::restore::again(&store, &shots[1]);
+    assert_gone(&root, "戻した後");
+    assert_eq!(
+        bodies(&store),
+        [&*format!("前、［消去］、中、{LATER}、後"), "［消去］"]
+    );
+}
+
+/// 消した後の本文がどの控えにもなければ、全体を消す。確定の前に止まった、同じ操作の行は数えない
+#[test]
+fn kbp_21_a_text_only_the_record_knows_is_erased_whole() {
+    let dir = TempDir::new("older-noted");
+    let (store, root) = started(&dir, "root", &format!("前、{SECRET}、中、{LATER}、後"));
+    let old = super::restore::body(&root);
+    for own in store.backups().unwrap() {
+        fs::remove_file(own.path).unwrap();
+    }
+    redact(&store, SECRET);
+    super::restore::put(&root, &old);
+    let send = || redact_as(&store, id(OP), LATER).unwrap();
+    assert!(crash_at("note:synced", || drop(send())));
+    assert!(send().erased);
+    assert_eq!(bodies(&store), ["［消去］"]);
+    assert_gone(&root, "消した後");
+}
