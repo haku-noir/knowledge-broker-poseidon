@@ -447,3 +447,27 @@ fn what_stays_the_same_is_not_an_operation() {
         Some(at(8))
     );
 }
+
+/// KBP-4。値も印も変わらない読み取りの保存と、読み取りの始め直しは、確定の前に止まれば、何も変わらない
+#[test]
+fn kbp_4_a_reading_stopped_before_it_is_kept_changes_nothing() {
+    let dir = TempDir::new("follow-light");
+    let store = patient(&made(&dir, "root"));
+    cites(&store, doc(1), at(3)).unwrap();
+    let before = dump(&store);
+    let own = read(&store, at(3), at(8), &[(doc(1), Some((deny(&[]), 1)))]);
+    assert!(crash_at("light:applied", || {
+        follow(&store, &own);
+    }));
+    assert!(dump(&store) == before);
+    assert!(follow(&store, &own));
+    let after = dump(&store);
+    assert!(after != before);
+    let restart = || store.restart(PRODUCT, Some(at(8)), at(1)).unwrap();
+    assert!(crash_at("light:applied", || {
+        restart();
+    }));
+    assert!(dump(&store) == after);
+    assert!(restart());
+    assert!(dump(&store) != after);
+}

@@ -16,7 +16,7 @@ use super::scopes::{
 };
 use super::*;
 use crate::after::{Line, Read, add_line};
-use crate::{ChangeError, Reply, Warning};
+use crate::{ChangeError, Reply, Warning, Which};
 
 const RESTARTED: [Warning; 1] = [Warning::NoteRestarted];
 const FAILED: [Warning; 1] = [Warning::NoteFailed];
@@ -872,4 +872,78 @@ fn kbp_33_no_number_is_used_beside_a_foreign_record() {
     assert_eq!(applied(more()).warnings, RESTARTED);
     assert_eq!(read(&root).last.limit, 4000);
     assert_eq!(noted(&root, 0), [(version(1), deny(&["codex"]))]);
+}
+
+/// 記録を読めないようにする。返したものを捨てるまで続く
+#[cfg(windows)]
+fn shut(root: &Path) -> impl Drop {
+    use std::os::windows::fs::OpenOptionsExt;
+    struct Held(#[allow(dead_code)] fs::File);
+    impl Drop for Held {
+        fn drop(&mut self) {}
+    }
+    let mut only = fs::File::options();
+    // 読むことだけを断る。書くことと置き換えることは、できるままにする
+    Held(only.read(true).share_mode(6).open(file(root)).unwrap())
+}
+
+#[cfg(unix)]
+fn shut(root: &Path) -> impl Drop {
+    use std::os::unix::fs::PermissionsExt;
+    struct Held(PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    fs::set_permissions(file(root), fs::Permissions::from_mode(0o000)).unwrap();
+    Held(file(root))
+}
+
+/// KBP-34。記録を一時的に読めない間の変更は、知らせて続け、記録を始め直さない。読めるようになれば、続きに足す
+#[test]
+fn kbp_34_a_record_that_cannot_be_read_for_a_while_is_kept() {
+    let dir = TempDir::new("shut-change");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    done(&store, vec![make(version(1))]);
+    let (before, id) = (fs::read(file(&root)).unwrap(), read(&root).head.id);
+    let held = shut(&root);
+    let own = done(&store, tighten([(version(1), deny(&["codex"]))]));
+    assert_eq!(own.warnings, FAILED);
+    drop(held);
+    assert!(fs::read(file(&root)).unwrap() == before);
+    assert!(done(&store, vec![]).warnings.is_empty());
+    assert_eq!(read(&root).head.id, id);
+    assert_eq!(noted(&root, 0), [(version(1), deny(&["codex"]))]);
+}
+
+/// KBP-34。記録を読めなければ、控えから戻す操作は、承知があっても断り、何も変えない。今のDBが読めなくても同じ
+#[test]
+fn kbp_34_a_restore_does_not_go_on_without_reading_the_record() {
+    let dir = TempDir::new("shut-restore");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    done(&store, vec![make(version(1))]);
+    let own = super::restore::back_up(&store, None);
+    done(&store, tighten([(version(1), deny(&["codex"]))]));
+    for broken in [false, true] {
+        if broken {
+            super::restore::ruin(&root, 0);
+        }
+        let before = fs::read(file(&root)).unwrap();
+        let held = shut(&root);
+        let which = Which::Id(own.id);
+        let refused = super::restore::restore(&store, fresh(), which, true);
+        assert!(
+            matches!(
+                refused,
+                Err(ChangeError::Store(_) | ChangeError::Refused(_))
+            ),
+            "{broken}: {refused:?}"
+        );
+        assert_eq!(store.position().is_ok(), !broken);
+        drop(held);
+        assert!(fs::read(file(&root)).unwrap() == before, "{broken}");
+    }
 }
