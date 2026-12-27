@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kbp_rules::collection::{Class, Collection};
+use kbp_rules::collection::{Class, Collection, WMH};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::material::{self, Material};
 use kbp_rules::objects::{Kind, Obj};
@@ -12,7 +12,7 @@ use kbp_rules::search::{Found, LETTERS, Part, Query, WORDS as MOST, hit, pieces,
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
     Copied, Documents, Found as Read, Indexed, ListedDocument, Store, StoreError, Texts, View,
-    even, evened, mark, nfc, settings,
+    WmhHeld, WmhRecord, even, evened, mark, nfc, settings,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,7 @@ use crate::call::Call;
 use crate::ops::matching::heading;
 use crate::ops::{page, sync};
 use crate::place::places;
+use crate::records::{Refreshed, unfinished};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, ai_json};
 use crate::stamp::{now, rfc3339};
@@ -116,6 +117,15 @@ impl Asked {
         self.columns[1] && matches!(self.class, None | Some(Wanted::Document(_)))
     }
 
+    /// WMHの報告と文書を探すか
+    fn records(&self) -> bool {
+        let class = matches!(
+            self.class,
+            None | Some(Wanted::Document(Class::Report | Class::Document))
+        );
+        self.columns[1] && class && self.collection.as_ref().is_none_or(|own| own == WMH)
+    }
+
     /// 廃止した製品の記録の写しを探すか
     fn past(&self) -> bool {
         self.columns[2]
@@ -144,6 +154,7 @@ enum Target<'a> {
     Object(Obj),
     Document(&'a Document<'a>),
     Copy(&'a Copied),
+    Record(&'a WmhRecord),
 }
 
 /// 当たったもの一つ
@@ -157,6 +168,13 @@ struct Row<'a> {
 
 /// 返すものの、参照、値、項目
 type Item = (String, Ai, Value);
+
+/// 並べるもの：原本の文章、写し、索引のWMHの記録
+type Sources<'t, 'a> = (
+    &'t [Texts],
+    &'a [(Texts, Copied)],
+    &'t [(&'a WmhRecord, Scope)],
+);
 
 #[derive(Default)]
 struct Column {
@@ -177,15 +195,20 @@ struct Answer {
 
 pub fn find(call: &Call) -> Result<Reply, Refusal> {
     let asked = Asked::read(call)?;
-    let (store, _, reader) = call.opened()?;
+    let (store, actors, reader) = call.opened()?;
     let settings = settings(&places(call.args.value("data"))?.config_dir)?;
     let chosen = |own: &Collection| asked.chosen(own, &reader);
-    if asked.collection.is_some() && !store.collections()?.iter().any(chosen) {
+    let of_wmh = actors.automation.is_some() && asked.collection.as_deref() == Some(WMH);
+    if asked.collection.is_some() && !of_wmh && !store.collections()?.iter().any(chosen) {
         return Err(Reason::NoCollection.into());
     }
     let late = match asked.documents() {
         true => sync::freshen(&store, &settings, chosen)?,
         false => BTreeSet::new(),
+    };
+    let wmh = match asked.records() {
+        true => call.freshen_index(&store, &actors)?,
+        false => None,
     };
     let file = ValueFile::read(&reader);
     let whole = call.args.has("show_restricted");
@@ -197,6 +220,7 @@ pub fn find(call: &Call) -> Result<Reply, Refusal> {
             store: &store,
             reader: &reader,
             late: &late,
+            wmh: wmh.as_ref(),
             now: &talk,
             usable,
         };
@@ -248,6 +272,8 @@ struct Looking<'a> {
     reader: &'a Reader,
     /// 先に読み直せなかった取り込み元
     late: &'a BTreeSet<Ulid>,
+    /// WMHの記録を読み直した結果。探さないか、WMHにつないでいなければ `None`
+    wmh: Option<&'a Refreshed>,
     /// 会話の今の値
     now: &'a Ai,
     /// 辞書の語と結び付きを、使ってよい値か
@@ -285,8 +311,25 @@ impl Looking<'_> {
             let message = "過去の記録に、まだ読んでいないものがある。sync で読める";
             warnings.push(json!({"code": "index_stale", "message": message, "next": ["sync"]}));
         }
+        // 一度も読んでいない領域には、索引がまだないこともある
+        let held = match self.wmh.filter(|_| broken.is_none()) {
+            Some(done) => {
+                let held = index.as_ref().map(Documents::wmh).transpose()?;
+                Some((held.unwrap_or_default(), done))
+            }
+            None => None,
+        };
+        let records = match &held {
+            Some((held, done)) => {
+                warnings.extend(unfinished(view, self.reader, held, done)?);
+                self.records(view, held, done)?
+            }
+            None => Vec::new(),
+        };
         let read = all.iter().filter_map(|own| states.get(&own.id)?.read_at);
-        let indexed_at = read.min().unwrap_or_else(now);
+        let wmh = held.as_ref().and_then(|own| own.0.state.as_ref());
+        let indexed_at = read.chain(wmh.map(|own| own.read_at)).min();
+        let indexed_at = indexed_at.unwrap_or_else(now);
 
         let documents = self.sendable(&listed, &all, &states);
         let mut texts = Vec::new();
@@ -299,7 +342,7 @@ impl Looking<'_> {
         let mut words = self.asked.words.clone();
         let evened: Vec<String> = words.iter().map(|own| even(own)).collect();
         let (mut query, mut told) = self.query(view, &evened, false)?;
-        let held = (texts.as_slice(), copies.as_slice());
+        let held = (texts.as_slice(), copies.as_slice(), records.as_slice());
         let mut rows = self.rows(&query, held, index.as_ref(), &documents)?;
         let parts = pieces(&evened);
         if rows.iter().all(Vec::is_empty) && !parts.is_empty() && parts != evened {
@@ -416,6 +459,26 @@ impl Looking<'_> {
         found.collect()
     }
 
+    /// 返せる記録のうち、読む相手に送れて、選んだ分類のもの
+    fn records<'a>(
+        &self,
+        view: &View,
+        held: &'a WmhHeld,
+        done: &'a Refreshed,
+    ) -> Result<Vec<(&'a WmhRecord, Scope)>, StoreError> {
+        let mut all = Vec::new();
+        for own in answerable(held, done) {
+            let wanted = self.asked.class;
+            if wanted.is_some_and(|wanted| wanted != Wanted::Document(class_of(own))) {
+                continue;
+            }
+            if let Read::Shown(value) = view.record(own.obj)? {
+                all.push((own, value));
+            }
+        }
+        Ok(all)
+    }
+
     /// `words` は、文字をそろえたもの
     fn query(
         &self,
@@ -442,7 +505,7 @@ impl Looking<'_> {
     fn rows<'a>(
         &self,
         query: &Query,
-        (texts, copies): (&[Texts], &'a [(Texts, Copied)]),
+        (texts, copies, records): Sources<'_, 'a>,
         index: Option<&Documents>,
         documents: &'a [Document<'a>],
     ) -> Result<[Vec<Row<'a>>; 3], StoreError> {
@@ -469,6 +532,21 @@ impl Looking<'_> {
                     value: own.of.settings.scope_of(&own.own.path, nfc),
                     at: own.commit.1,
                     target: Target::Document(own),
+                    found,
+                });
+            }
+        }
+        for (own, value) in records {
+            let Some(index) = index else {
+                break;
+            };
+            let found = index.wmh_found(own, query)?;
+            if query.fits(found.all) {
+                all[1].push(Row {
+                    name: record_name(own),
+                    value: value.clone(),
+                    at: own.updated_at,
+                    target: Target::Record(own),
                     found,
                 });
             }
@@ -561,6 +639,11 @@ impl Looking<'_> {
                     summary,
                 )
             }
+            Target::Record(found) => {
+                let parts = index.ok_or_else(lost)?.wmh_parts(found)?;
+                let item = recorded((&own.name, &own.value, own.at), found);
+                (item, parts, found.summary.clone())
+            }
             Target::Document(found) => {
                 let parts = index.ok_or_else(lost)?.parts(found.own)?;
                 (document(own, found), parts, found.own.summary.clone())
@@ -576,6 +659,36 @@ impl Looking<'_> {
         };
         Ok((own.name.clone(), own.value.ai.clone(), item))
     }
+}
+
+/// 索引のWMHの記録のうち、返してよいもの。読み直し終えていないものは除く
+pub fn answerable<'a>(
+    held: &'a WmhHeld,
+    done: &'a Refreshed,
+) -> impl Iterator<Item = &'a WmhRecord> {
+    let open = held.state.as_ref().is_some_and(|own| !own.reload) && !done.all_hidden;
+    let all = held.records.iter().filter(move |_| open);
+    all.filter(|own| !held.due.contains_key(&own.obj) && !done.hidden.contains(&own.obj))
+}
+
+/// 版のある文書は、今の版を付けて指す
+pub fn record_name(own: &WmhRecord) -> String {
+    match own.version {
+        Some(version) => format!("{}@{version}", own.obj),
+        None => own.obj.to_string(),
+    }
+}
+
+pub fn class_of(own: &WmhRecord) -> Class {
+    match own.obj.kind() {
+        Kind::WmhReport => Class::Report,
+        _ => Class::Document,
+    }
+}
+
+/// WMHの記録の見出し。`of` は、参照、値、WMHで直した日時
+pub fn recorded(of: (&str, &Scope, Time), found: &WmhRecord) -> Value {
+    in_collection(of, (WMH, class_of(found)), &found.title, &found.summary)
 }
 
 /// 上限より長い題は、切ったことが分かるようにする

@@ -320,6 +320,11 @@ impl View<'_> {
         ChangeError::Refused(own)
     }
 
+    /// 索引に入れた記録の値。覚えていないか、読む相手に送れないかも分ける
+    pub fn record(&self, own: Obj) -> Result<Found<Scope>, StoreError> {
+        self.pass(own, Ok)
+    }
+
     /// 読む相手に送れるか。`index` で、件の中なら、`external` も見る
     pub(crate) fn readable(&self, own: &Scope) -> bool {
         match &*self.item.borrow() {

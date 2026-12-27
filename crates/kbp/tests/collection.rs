@@ -292,6 +292,8 @@ fn what_cannot_be_registered_is_refused() {
         (json!({"place": "relative"}), "invalid_input"),
         (json!({"name": "改\n行"}), "invalid_input"),
         (json!({"name": "字".repeat(81)}), "invalid_input"),
+        // WMHの報告と文書の欄の名前
+        (json!({"name": "wmh"}), "invalid_input"),
         (json!({"rules": []}), "invalid_input"),
         (json!({"rules": vec![rule("a")["rules"][0].clone(); 51]}), "invalid_input"),
         (json!({"rules": [{"pattern": "a", "class": "tool"}]}), "invalid_input"),

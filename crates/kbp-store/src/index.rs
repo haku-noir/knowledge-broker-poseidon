@@ -3,6 +3,7 @@
 //! 書くのは、索引の鍵を取った一つのプロセスだけ。読むときは、鍵を取らない。
 
 mod copies;
+mod wmh;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -28,12 +29,13 @@ use crate::store::{
 use crate::{StoreError, even, evened};
 
 pub use copies::{Copied, OldRef};
+pub use wmh::{WmhApplied, WmhFile, WmhHeld, WmhRecord, WmhState};
 
 const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
 const APPLICATION_ID: i32 = 0x4b42_5069;
 /// 索引の表の形の版。変わったら、消して作り直す
-const INDEX_VERSION: i32 = 2;
+const INDEX_VERSION: i32 = 3;
 
 /// `evened` は、探すために、文字をそろえた本文。`sections` の行に入れると、端から読む量が増えて遅くなる
 const TABLES: &str = "
@@ -76,6 +78,26 @@ CREATE TABLE old_refs(
     first INTEGER NOT NULL, last INTEGER NOT NULL, report TEXT,
     PRIMARY KEY (copy, key)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE wmh_state(
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    generation TEXT NOT NULL, seq INTEGER NOT NULL, reload INTEGER NOT NULL,
+    read_at INTEGER NOT NULL, checked_at INTEGER NOT NULL, unread TEXT
+) STRICT;
+CREATE TABLE wmh_records(
+    id INTEGER PRIMARY KEY, obj TEXT NOT NULL UNIQUE, version INTEGER,
+    title TEXT NOT NULL, summary TEXT NOT NULL, updated_at INTEGER NOT NULL, task TEXT,
+    digest TEXT NOT NULL
+) STRICT;
+CREATE TABLE wmh_sections(
+    id INTEGER PRIMARY KEY,
+    record INTEGER NOT NULL REFERENCES wmh_records ON DELETE CASCADE, n INTEGER NOT NULL,
+    depth INTEGER, heading TEXT, first INTEGER NOT NULL, last INTEGER NOT NULL, body TEXT NOT NULL,
+    UNIQUE (record, n)
+) STRICT;
+CREATE TABLE wmh_evened(
+    section INTEGER PRIMARY KEY REFERENCES wmh_sections ON DELETE CASCADE, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE wmh_due(obj TEXT PRIMARY KEY, listed INTEGER NOT NULL) STRICT, WITHOUT ROWID;
 ";
 
 /// 取り込み元一つの、索引の状態

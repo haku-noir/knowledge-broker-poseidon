@@ -29,6 +29,9 @@ use serde_json::{Value, json};
 const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
 /// codex に送れない報告
 const SECRET: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVG";
+/// 索引にだけ入れる文書。後のものは codex に送れない
+const SEEN: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
+const DARK: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT2";
 const TALK: &str = "acz:thread/01QAP8QZ00YYPN7BZNJT28ZW04";
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
 /// でたらめな列の長さ
@@ -150,7 +153,23 @@ impl World {
             };
             now.use_records(&refs, &looked).map(|()| vec![])
         });
+        world::read_from_peer(&one, SEEN, None);
+        world::read_from_peer(&one, DARK, Some("codex"));
         copy_folder(&one.dir, &two.dir);
+        // WMHの記録の索引。後の領域にだけ、送れないものも入れる。送れないものは新しく、探す語が多い
+        let at = "2030-04-01T09:00:00.000Z";
+        let later = "2030-04-01T10:00:00.000Z";
+        let seen = "# 本文\n撮影日の本文\n";
+        let dark = "# 本文\n撮影日の本文。撮影日と本文\n";
+        let versioned = [SEEN, DARK].map(|own| format!("{own}@1"));
+        let all = [
+            [REPORT, at, "報告", "要点", seen],
+            [&versioned[0], at, "文書", "要点", seen],
+            [SECRET, later, "撮影日の本文", "本文", dark],
+            [&versioned[1], later, "撮影日の本文", "本文", dark],
+        ];
+        world::indexed(&one, &all[..2]);
+        world::indexed(&two, &all);
         let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let from = from.unwrap().as_millis() as u64;
         [one, two].map(|place| Self {
@@ -249,6 +268,7 @@ impl World {
             to: place(n),
             asked: asked.collect(),
             erased: if change == 4 { vec![used] } else { vec![] },
+            begun: vec![],
         };
         let at = self.from + n * 1000;
         let op = Ulid::from_bits(u128::from(at) << 80 | u128::from(n) << 30);
@@ -446,6 +466,7 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
             (vec!["entry", "list", "--state", "dropped"], None),
             (vec!["proposal", "list", "--limit", "50"], None),
             (vec!["source", "list"], None),
+            (vec!["search", "本文", "--limit", "1"], None),
         ],
     };
     let kinds = ["visibility,redacted,state", "state", "visibility"][turn % 3];

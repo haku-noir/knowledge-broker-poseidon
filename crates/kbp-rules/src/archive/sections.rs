@@ -181,8 +181,8 @@ fn add(all: &mut Vec<Section>, own: &Record) {
     });
 }
 
-/// 印の時刻（`2030-04-01T09:00:00.000Z` の形）
-fn time(own: &str) -> Option<Time> {
+/// 時刻（`2030-04-01T09:00:00.000Z` の形）
+pub fn time(own: &str) -> Option<Time> {
     let number = |from: usize, to: usize| own.get(from..to)?.parse::<i64>().ok();
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute) = (number(11, 13)?, number(14, 16)?);
