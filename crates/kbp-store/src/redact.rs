@@ -7,10 +7,9 @@
 mod clean;
 mod look;
 
-pub(crate) use clean::hides_index;
+pub(crate) use clean::{hides_index, is_left};
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
@@ -437,6 +436,13 @@ fn say(conn: &mut Connection, after: &mut After) -> Result<(), StoreError> {
     Ok(tx.commit()?)
 }
 
+/// 控え `conn` を作った後に、控えのファイルの中で消した文章と、別の値を持つ文章なら、その持ち主
+pub(crate) fn erased_since(conn: &Connection) -> Result<Vec<(Ulid, Vec<Obj>)>, StoreError> {
+    let all = clean::tasks(conn, clean::ERASING)?.into_iter();
+    all.map(|own| Ok((own.text, owners(conn, own.text)?)))
+        .collect()
+}
+
 /// `op` が消し始めたと記録にある文章と、何回目の消去になるか
 fn begun(lines: &[Line], op: Ulid) -> BTreeMap<Ulid, i64> {
     let own = lines.iter().filter(|own| own.op == Some(op));
@@ -455,6 +461,35 @@ fn reached(
         Ok(own.optional()?)
     });
     all.collect()
+}
+
+/// 控えから戻した写しに、直した後も続ける片付けを入れる。`lines` は、使い続けている記録の行
+pub(crate) fn after_restore(
+    tx: &Transaction,
+    live: Option<&Connection>,
+    lines: &[Line],
+) -> Result<(), StoreError> {
+    let sql = "SELECT id, erasures, body FROM texts WHERE erasures > 0";
+    let mut all = clean::tasks(tx, sql)?;
+    if let Some(live) = live {
+        all.extend(clean::tasks(live, clean::ERASING)?);
+    }
+    // 戻した内容にない文章は、消した後の本文が分からないので、全体を消す
+    let known = "SELECT 1 FROM texts WHERE id = ?1";
+    for (id, own) in lines.iter().flat_map(|own| &own.redacted) {
+        if live.is_none() && !tx.prepare_cached(known)?.exists([id.to_string()])? {
+            all.push(Task {
+                text: *id,
+                erasures: own.erasures.into(),
+                body: None,
+            });
+        }
+    }
+    if all.is_empty() {
+        return Ok(());
+    }
+    add_tasks(tx, &all)?;
+    clean::begin(tx)
 }
 
 impl Redacted {
@@ -492,9 +527,4 @@ impl Redacted {
 /// 発端の、今の書き方。文字の所が、もうなければ `None`
 fn source(conn: &Connection, column: &str) -> Option<String> {
     Some(cited(conn, column).ok()?.map(|own| own.body).to_string())
-}
-
-/// 待つ上限を付け直す
-fn wait_for(conn: &Connection, wait: Duration) -> Result<(), StoreError> {
-    Ok(conn.busy_timeout(wait)?)
 }

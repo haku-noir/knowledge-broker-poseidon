@@ -74,11 +74,6 @@ impl Later {
             }
         }
     }
-
-    /// 文章を、記録では何回消したか
-    pub fn erasures(&self, id: &Ulid) -> u32 {
-        self.redacted.get(id).map_or(0, |own| own.erasures)
-    }
 }
 
 /// 判断に要ること
@@ -89,6 +84,8 @@ pub struct Given {
     pub current: Option<Contents>,
     /// 控えが指す行が、使い続けている記録になければ `None`
     pub later: Option<Later>,
+    /// 記録の読める行にある、消した文章。記録がそろっていなくても当てる。戻るより、消しすぎる方を選ぶ
+    pub redacted: BTreeMap<Ulid, Gone>,
     /// 控えが、古いと分かった後のDBから作られ、`later` の前にも、当てていない行があるかもしれないか
     pub partial: bool,
     /// 今のDBが古い写しに替わっていれば、今のDBが指す行より後の行の全部。確定の前に落ちた行でも、
@@ -203,8 +200,10 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         if (now.is_none() || given.doubtful) && !whole {
             unknown_texts.push(*id);
         }
-        let noted = |own: &Option<Later>| own.as_ref().map_or(0, |own| own.erasures(id));
-        let unseen = noted(&given.unseen);
+        let erasures = |all: &BTreeMap<Ulid, Gone>| all.get(id).map_or(0, |own| own.erasures);
+        let unseen = given.unseen.as_ref();
+        let unseen = unseen.map_or(0, |own| erasures(&own.redacted));
+        let noted = erasures(&given.redacted);
         let fix = match now {
             Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
             Some(now) if now == held => None,
@@ -214,7 +213,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
             // 別々に消した。どちらで消した所も残さない
             Some(_) => Some(Fix::Erase),
             // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
-            None if noted(&given.later) > held.erasures => Some(Fix::Erase),
+            None if noted > held.erasures => Some(Fix::Erase),
             None => None,
         };
         if let Some(fix) = fix {

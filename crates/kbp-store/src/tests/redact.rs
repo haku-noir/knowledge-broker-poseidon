@@ -360,6 +360,21 @@ fn kbp_21_stopped_late_the_same_redaction_finishes() {
     stopped_then("late-redact-again", &STOPS[6..], the_same_redaction);
 }
 
+/// DBが読めなくなった後、`own` の控えから戻す
+fn ruined(root: &Path, store: &Store, own: &crate::Backup) {
+    super::restore::ruin(root, 1);
+    super::restore::again(store, own);
+}
+
+fn written(store: &Store) -> Option<Reason> {
+    entry::put(store, fresh(), &format!("後から、{SECRET}")).unwrap();
+    match redact_as(store, id(OP), SECRET) {
+        Err(ChangeError::Refused(own)) => Some(own.reason),
+        Ok(_) => None,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// 済んだ消去の送り直しは、最初の返事を返す。後から同じ文字列を書いていれば、断って、何も消さない
 #[test]
 fn kbp_5_a_finished_redaction_is_not_done_again() {
@@ -393,6 +408,60 @@ fn kbp_5_a_finished_redaction_is_not_done_again() {
     }
 }
 
+/// 済んだ行だけが残れば（DBが読めなくなった）、最初の返事を返し、後から書いた文章を消さない
+#[test]
+fn kbp_5_the_record_answers_when_the_database_was_lost() {
+    let dir = TempDir::new("redact-noted");
+    let (store, root) = started(&dir, "root", SECRET);
+    let old = back_up(&store, None);
+    let first = redact_as(&store, id(OP), SECRET).unwrap();
+    ruined(&root, &store, &old);
+    let again = redact_as(&store, id(OP), SECRET).unwrap();
+    assert_eq!(
+        (again.found, again.erased, again.lost),
+        (first.found, true, false)
+    );
+    assert_eq!(written(&store), Some(Reason::WrittenAgain));
+    assert!(bodies(&store)[1].contains(SECRET));
+}
+
+/// 確定した直後に止まり、DBも読めなくなれば、結果は失われている。空の項目を「なかった」と読ませず、後から書いた
+/// 文章を消さない。何度送り直しても、もう一度戻しても、同じに答える
+#[test]
+fn kbp_5_a_lost_result_is_told() {
+    let dir = TempDir::new("redact-lost");
+    for later in [false, true] {
+        let (store, root) = started(&dir, &format!("{later}"), &format!("前、{SECRET}"));
+        let old = back_up(&store, None);
+        let mut child = Process::start(&root, Some("redact:committed"), Some(("redact", "")));
+        child.wait_for(REACHED);
+        child.kill();
+        ruined(&root, &store, &old);
+        let left = left_in(&root, SECRET);
+        assert!(
+            left.iter().all(|own| own.starts_with("backups/broken-")),
+            "{left:?}"
+        );
+        if later {
+            assert_eq!(written(&store), Some(Reason::WrittenAgain));
+            assert!(bodies(&store)[1].contains(SECRET));
+            continue;
+        }
+        for round in 0..3 {
+            let own = redact_as(&store, id(OP), SECRET).unwrap();
+            assert_eq!(
+                (own.lost, own.erased, own.found.len()),
+                (true, true, 0),
+                "{round}"
+            );
+            if round == 1 {
+                ruined(&root, &store, &old);
+            }
+        }
+        assert_eq!(written(&store), Some(Reason::WrittenAgain));
+    }
+}
+
 /// 確定する前に止まったら、消し始めた文章に残っていれば消す。違う文字列なら0件、ほかの所だけにあれば断る
 #[test]
 fn kbp_5_an_unfinished_redaction_is_judged_by_what_it_began() {
@@ -417,6 +486,24 @@ fn kbp_5_an_unfinished_redaction_is_judged_by_what_it_began() {
         }
         assert_eq!(bodies(&store)[1], "後の秘密の話");
     }
+}
+
+/// 控えの中だけにある文章も、一覧に出して消す。使用中の控えがあれば、何も変えずに断る
+#[test]
+fn kbp_21_text_only_in_a_backup_is_erased() {
+    let dir = TempDir::new("redact-backup");
+    let (store, root) = started(&dir, "root", "最初の話");
+    let empty = back_up(&store, None);
+    entry::put(&store, fresh(), SECRET).unwrap();
+    back_up(&store, None);
+    super::restore::again(&store, &empty);
+    assert_eq!(bodies(&store).len(), 1);
+    let own = redact(&store, SECRET);
+    // 戻す前の内容の控えも含む
+    assert_eq!((own.found.len(), own.backups), (1, 2));
+    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+    let told = "SELECT obj FROM events WHERE kind = 'redacted'";
+    assert_eq!(rows(&store, told), [own.found[0].obj.to_string()]);
 }
 
 /// 直せない控え、移したDB、人が置いたファイルは、消せたことにせず、場所を示す。WALを空にできなければ、済んだとしない
@@ -488,6 +575,152 @@ fn what_cannot_be_redacted_yet_is_refused() {
     assert_eq!(super::change::dump(&store), before);
 }
 
+/// `part` を消す。`stops` なら、確定した直後に落ちる。扱えない所に当たるなどで、断られれば偽
+pub fn part(store: &Store, part: &str, stops: bool) -> bool {
+    let words = words(part).unwrap();
+    let ask = |count| {
+        let what = Redacting::Words {
+            words: &words,
+            count,
+        };
+        store.redact(&asked(fresh()), &what, None)
+    };
+    let Err(ChangeError::Unconfirmed(count)) = ask(None) else {
+        return false;
+    };
+    if !stops || !crash_at("redact:committed", || drop(ask(Some(count)))) {
+        let own = ask(Some(count)).unwrap();
+        assert!(own.erased, "{own:?}");
+    }
+    true
+}
+
+fn a_restore(store: &Store) {
+    let last = store.backups().unwrap().pop().unwrap();
+    super::restore::again(store, &last);
+}
+
+#[test]
+fn kbp_21_stopped_early_a_restore_finishes() {
+    stopped_then("early-redact-then-restore", &STOPS[..6], a_restore);
+}
+
+#[test]
+fn kbp_21_stopped_late_a_restore_finishes() {
+    stopped_then("late-redact-then-restore", &STOPS[6..], a_restore);
+}
+
+/// どの所で止まり、DBも読めなくなっても、控えから戻せば終わる。確定の前に止まった分も、記録にあれば消える
+fn stopped_and_ruined(name: &str, points: &[&'static str]) {
+    let dir = TempDir::new(name);
+    let base = prepared(&dir);
+    std::thread::scope(|scope| {
+        for &point in points {
+            let root = dir.join(point.replace(':', "-"));
+            copy_to(&base, &root);
+            scope.spawn(move || {
+                let mut child = Process::start(&root, Some(point), Some(("redact", "")));
+                child.wait_for(REACHED);
+                child.kill();
+                let store = patient(&root);
+                let last = store.backups().unwrap().pop().unwrap();
+                ruined(&root, &store, &last);
+                let left = left_in(&root, SECRET);
+                let moved = left.iter().all(|own| own.starts_with("backups/broken-"));
+                assert!(moved, "{point}: {left:?}");
+                let own = redact_as(&store, id(OP), SECRET).unwrap();
+                assert!(own.erased && own.remaining.is_empty(), "{point}");
+                // 済んだ行がなければ、結果は失われている
+                let unsaid = [
+                    "note:written",
+                    "note:synced",
+                    "redact:noted",
+                    "redact:committed",
+                ];
+                assert_eq!(own.lost, unsaid.contains(&point), "{point}");
+                let told = "SELECT obj FROM events WHERE kind = 'redacted'";
+                assert_eq!(rows(&store, told).len(), 1, "{point}");
+                // 直し終えた控えなら、秘密でない所も残る
+                let body = bodies(&store).remove(0);
+                let whole = ["前、［消去］、後", "［消去］"].contains(&&*body);
+                assert!(whole, "{point}: {body}");
+            });
+        }
+    });
+}
+
+#[test]
+fn kbp_34_stopped_early_and_ruined_a_restore_finishes() {
+    stopped_and_ruined("redact-ruined-early", &STOPS[..6]);
+}
+
+#[test]
+fn kbp_34_stopped_late_and_ruined_a_restore_finishes() {
+    stopped_and_ruined("redact-ruined-late", &STOPS[6..]);
+}
+
+/// 作る前、消す前、消した後の、どの控えから何度戻しても、消した文字列は戻らず、秘密でない所は残る。`redacted` は、
+/// 元の操作で一度だけ出る
+fn from_any_backup(name: &str, broken: bool) {
+    let dir = TempDir::new(name);
+    let root = dir.join("root");
+    let store = patient(&root);
+    init(&store, GENERATION).unwrap();
+    let outside = dir.join("外");
+    fs::create_dir(&outside).unwrap();
+    let mut all = vec![back_up(&store, None)];
+    entry::put(&store, fresh(), &format!("前、{SECRET}、後")).unwrap();
+    all.push(back_up(&store, None));
+    let copy = back_up(&store, Some(&outside));
+    let first = redact_as(&store, id(OP), SECRET).unwrap();
+    all.push(back_up(&store, None));
+    entry::put(&store, fresh(), "後の話").unwrap();
+    all.push(back_up(&store, None));
+    for (n, at) in [0, 3, 1, 2, 0, 1].into_iter().enumerate() {
+        match broken {
+            true => ruined(&root, &store, &all[at]),
+            false => _ = super::restore::again(&store, &all[at]),
+        }
+        let body = bodies(&store);
+        assert_eq!(body.len(), [0, 1, 1, 2][at], "{at}");
+        assert!(
+            body.first().is_none_or(|own| own == "前、［消去］、後"),
+            "{at}: {body:?}"
+        );
+        let told = "SELECT op_id || ' ' || obj FROM events WHERE kind = 'redacted'";
+        assert_eq!(
+            rows(&store, told),
+            [format!("{OP} {}", first.found[0].obj)],
+            "{at}"
+        );
+        assert_eq!(left_in(&root, SECRET), Vec::<String>::new(), "{at}");
+        if n < 4 {
+            continue;
+        }
+        let own = redact_as(&store, id(OP), SECRET).unwrap();
+        assert_eq!(
+            (&own.found, own.erased, own.lost),
+            (&first.found, true, false),
+            "{at}"
+        );
+    }
+    // ほかの場所の控えは直っていないが、戻すときに当て直す
+    let which = crate::Which::File(&copy.path);
+    super::restore::restore(&store, fresh(), which, false).unwrap();
+    assert!(!bodies(&store)[0].contains(SECRET));
+    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+}
+
+#[test]
+fn kbp_34_no_backup_brings_erased_text_back() {
+    from_any_backup("redact-again", false);
+}
+
+#[test]
+fn kbp_34_no_backup_brings_erased_text_back_after_a_loss() {
+    from_any_backup("redact-again-ruined", true);
+}
+
 /// 採用した変更案と、できた知識を作る。どの文章にも「目印」が入り、根拠には「新しいの抜粋」がある
 fn adopted(dir: &TempDir) -> (Store, PathBuf, Obj, Obj) {
     let root = made(dir, "root");
@@ -552,6 +785,13 @@ fn kbp_39_an_erased_excerpt_is_told_of_its_holders() {
     assert_ne!(rows(&store, revs), before);
     let told = "SELECT obj FROM events WHERE kind = 'redacted' ORDER BY obj";
     assert_eq!(rows(&store, told), [own.found[0].obj.to_string()]);
+    // 初めの控えには、抜粋も、持ち主もない。次の控えには、変更案と抜粋だけがある
+    let all = store.backups().unwrap();
+    let holders = [made, plan].map(|own| own.to_string()).to_vec();
+    for (at, expected) in [(0, holders), (1, vec![own.found[0].obj.to_string()])] {
+        super::restore::again(&store, &all[at]);
+        assert_eq!(rows(&store, told), expected, "{at}");
+    }
 }
 
 /// 索引は、消すまで、だれも読まない。読み直しは、消して作り直すことから始める。ほかの `kbp` が読み直していれば、残って
@@ -580,4 +820,46 @@ fn kbp_21_a_left_index_is_not_read() {
     drop(renewing);
     let own = redact_as(&store, id(OP), SECRET).unwrap();
     assert_eq!((own.remaining.len(), left_in(&root, SECRET).len()), (0, 0));
+}
+
+/// 記録の途中が欠けて、承知で戻すときも、読める行にある消去は当てる。記録がすべてなくなっても、直してある控えからは、
+/// 消したことを知らせ、更新番号を上げる
+#[test]
+fn kbp_34_an_incomplete_record_still_erases() {
+    let dir = TempDir::new("redact-incomplete");
+    for lost in [false, true] {
+        let (store, root) = started(&dir, &format!("{lost}"), &format!("前、{SECRET}"));
+        let local = back_up(&store, None);
+        let outside = dir.join(format!("外-{lost}"));
+        fs::create_dir(&outside).unwrap();
+        let copy = back_up(&store, Some(&outside));
+        entry::put(&store, fresh(), "間の話").unwrap();
+        redact(&store, SECRET);
+        let from = match lost {
+            true => {
+                fs::remove_file(super::after::file(&root)).unwrap();
+                crate::Which::Id(local.id)
+            }
+            false => {
+                // 消し始めた行より前の、初めの行が欠けている
+                let file = super::after::file(&root);
+                let text = fs::read_to_string(&file).unwrap();
+                let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+                lines.remove(1);
+                fs::write(file, lines.concat()).unwrap();
+                crate::Which::File(&copy.path)
+            }
+        };
+        super::restore::ruin(&root, 1);
+        super::restore::restore(&store, fresh(), from, true).unwrap();
+        let expected = ["［消去］", "前、［消去］"][usize::from(lost)];
+        assert_eq!(bodies(&store), [expected]);
+        let told = "SELECT obj FROM events WHERE kind = 'redacted'";
+        assert_eq!(rows(&store, told).len(), 1, "{lost}");
+        assert_ne!(
+            rows(&store, "SELECT CAST(rev AS TEXT) FROM entries"),
+            ["1"],
+            "{lost}"
+        );
+    }
 }

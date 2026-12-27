@@ -364,6 +364,8 @@ impl Kept {
         let Some(read) = Read::open(&path, None, true)? else {
             own.broken = Broken::read(&path)?;
             own.limit = own.broken.as_ref().map_or(0, Broken::limit);
+            let all = own.broken.iter().flat_map(|own| &own.lines);
+            own.all = all.map(|own| own.0.clone()).collect();
             return Ok(own);
         };
         (own.lines, own.limit) = (read.lines(), read.last.limit);
@@ -392,9 +394,18 @@ impl Kept {
         Ok(own)
     }
 
-    /// 読めた行のすべて。途中が壊れていれば空
+    /// 読めた行のすべて。使い続けている記録かは問わない
     pub(crate) fn lines(&self) -> &[Line] {
         &self.all
+    }
+
+    /// 読めた行にある、消した文章
+    pub(crate) fn redacted(&self) -> Redacted {
+        let mut sum = Later::default();
+        for own in &self.all {
+            sum.add(&own.tightened, &own.alone, &own.redacted);
+        }
+        sum.redacted
     }
 
     fn holds(&self, note: &Note) -> bool {

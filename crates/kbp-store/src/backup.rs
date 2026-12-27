@@ -536,6 +536,8 @@ impl Store {
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             row,
         )?;
+        // 控えの中では、控えを作った後に消した文章だけを指す
+        conn.execute_batch("DELETE FROM erasing; DELETE FROM unpacked")?;
         // 一つのファイルにし、読むだけで隣にファイルができないようにする
         set_journal_mode(&conn, "delete")?;
         conn.close().map_err(|(_, error)| error)?;

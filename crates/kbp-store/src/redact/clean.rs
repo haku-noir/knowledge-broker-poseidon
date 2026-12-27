@@ -11,7 +11,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::look::is_damage;
-use super::{Outside, OutsideKind, Task, erase, source, wait_for};
+use super::{Outside, OutsideKind, Task, add_tasks, erase, source};
 use crate::after::{Line, is_line, is_note};
 use crate::backup::{UNFINISHED, backup_files, problems};
 use crate::change::{gather, id};
@@ -110,14 +110,14 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("redact:index");
         // 書き換えた後のページの隙間に、前の写しが残ることがあるので、詰め直す
-        wait_for(conn, wait)?;
+        conn.busy_timeout(wait)?;
         let mut packed = conn.execute_batch("VACUUM").is_ok();
         #[cfg(test)]
         crate::stop::at("redact:packed");
         packed = truncate(conn) && packed;
         #[cfg(test)]
         crate::stop::at("redact:truncated");
-        wait_for(conn, self.wait)?;
+        conn.busy_timeout(self.wait)?;
         match packed {
             true => _ = conn.execute("DELETE FROM unpacked WHERE what = 'db'", [])?,
             false => left.push(WAL.into()),
@@ -171,6 +171,16 @@ impl Store {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (own, body) in &due {
                 erase(&tx, own.text, body, own.erasures)?;
+                // 控えを作った後に消したと、記録がなくても分かるようにする
+                let (text, erasures) = (own.text, own.erasures);
+                add_tasks(
+                    &tx,
+                    &[Task {
+                        text,
+                        erasures,
+                        body: None,
+                    }],
+                )?;
             }
             tx.commit()?;
             conn.execute_batch("VACUUM")?;
