@@ -186,6 +186,17 @@ impl Git {
     /// `folder` は、リポジトリの根元（worktreeと、作業フォルダのないものを含む）の絶対パス。親のフォルダの
     /// リポジトリは使わない。`wait` は、これから読むすべてを合わせた時間の上限
     pub fn open(settings: &Settings, folder: &Path, wait: Duration) -> Result<Self, Unread> {
+        Self::open_unless(settings, folder, wait, None)?.ok_or(Unread::Broken)
+    }
+
+    /// [`Self::open`] と同じ。ただし、根元で、枝 `unmoved.0` そのものがコミット `unmoved.1` を指し、それが手元にあると、
+    /// 一度の起動で分かれば `None`。どれかが分からなければ、根元かどうかを確かめて返す
+    pub fn open_unless(
+        settings: &Settings,
+        folder: &Path,
+        wait: Duration,
+        unmoved: Option<(&str, &str)>,
+    ) -> Result<Option<Self>, Unread> {
         let own = Self {
             program: match &settings.git {
                 Some(own) => own.clone(),
@@ -197,11 +208,28 @@ impl Git {
         if !folder.is_absolute() {
             return Err(Unread::NotRepository);
         }
+        if unmoved.is_some_and(|(branch, commit)| own.stays(branch, commit)) {
+            return Ok(None);
+        }
         match own.ask(&["rev-parse", "--show-prefix"], None, LARGEST) {
-            Ok(inside) if inside.trim_ascii().is_empty() => Ok(own),
+            Ok(inside) if inside.trim_ascii().is_empty() => Ok(Some(own)),
             Ok(_) | Err(Unread::Broken) => Err(Unread::NotRepository),
             Err(own) => Err(own),
         }
+    }
+
+    /// 枝は `--glob` で、ある枝の名前そのものと比べる。名前で尋ねるだけでは、大文字と小文字を区別しない所で違う枝に当たり、
+    /// タグや式としても読まれるため。`head[s]` は、前方一致にさせないため
+    fn stays(&self, branch: &str, commit: &str) -> bool {
+        let name = format!("refs/heads/{branch}");
+        let only = format!("--glob=refs/head[s]/{branch}");
+        let object = format!("{name}^{{commit}}");
+        let full = "--symbolic-full-name";
+        let args = ["rev-parse", "--show-prefix", &only, &object, full, &only];
+        // 根元からのパス（空）、枝の指す番号、そこから読めるコミット、枝の名前。全体が同じでなければ、分からないとする
+        let wanted = format!("\n{commit}\n{commit}\n{name}\n");
+        let told = self.ask(&args, None, LARGEST);
+        told.is_ok_and(|own| own == wanted.as_bytes())
     }
 
     pub fn tip(&self, branch: &str) -> Result<Tip, Unread> {

@@ -6,7 +6,8 @@
 mod common;
 
 use std::env::consts::EXE_SUFFIX;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::thread;
@@ -19,6 +20,10 @@ use serde_json::{Value, json};
 const NAMES: [&str; 10] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
 
 const TESTS: &[(&str, fn())] = &[
+    (
+        "an_unchanged_collection_is_asked_once",
+        an_unchanged_collection_is_asked_once,
+    ),
     (
         "a_slow_or_unreadable_collection_changes_no_other_result",
         a_slow_or_unreadable_collection_changes_no_other_result,
@@ -54,9 +59,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 代役の `git`。`slow` の1行は、取り込み元のフォルダの名前と、待たせる秒
+/// 代役の `git`。呼ばれるたびに `asked` に1行足す。`slow` の1行は、取り込み元のフォルダの名前と、待たせる秒
 fn stand_in(folder: &Path) -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let asked = File::options()
+        .create(true)
+        .append(true)
+        .open(folder.join("asked"));
+    asked.unwrap().write_all(b"git\n").unwrap();
     let of = args.iter().skip_while(|own| *own != "-C").nth(1).unwrap();
     let slow = fs::read_to_string(folder.join("slow")).unwrap_or_default();
     for (name, seconds) in slow.lines().filter_map(|own| own.split_once(' ')) {
@@ -109,6 +119,14 @@ fn results(place: &Place) -> Vec<String> {
 fn change(place: &Place, name: &str) {
     let body = format!("# {name}\n架空の文書\n後から足した{name}の行\n");
     commit(place, name, "main", "main", &[file("a.md", &body)]);
+}
+
+fn an_unchanged_collection_is_asked_once() {
+    let place = world(600);
+    let asked = || fs::read_to_string(place.dir.join("asked")).unwrap();
+    let before = asked().lines().count();
+    assert_eq!(results(&place), ["unchanged"; 10]);
+    assert_eq!(asked().lines().count() - before, 10);
 }
 
 fn a_slow_or_unreadable_collection_changes_no_other_result() {

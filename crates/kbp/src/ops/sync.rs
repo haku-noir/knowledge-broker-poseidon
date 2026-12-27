@@ -36,11 +36,8 @@ const NAMES: usize = 20;
 /// 変わったかの確かめを、同時に行う数
 const LOOKS: usize = 8;
 
-/// 取り込み元を開いて、枝の先頭を見た結果
-struct Look {
-    seen: Result<(Git, Tip), Unread>,
-    spent: Duration,
-}
+/// 開いて枝の先頭を見た結果（前に読んだコミットのままなら `None`）と、かかった時間
+type Look = (Result<Option<(Git, Tip)>, Unread>, Duration);
 
 /// 一つの取り込み元を読み直した結果
 enum Done {
@@ -348,16 +345,17 @@ fn every(
         let asked = !own.settings.is_erased() && !(own.frozen && read);
         looks.push(asked.then(|| {
             let (to, from) = channel();
-            jobs.push((*own, to));
+            jobs.push(((*own, unmoved(own, states.get(&own.id), rebuild)), to));
             from
         }));
     }
     let jobs = Mutex::new(jobs.into_iter());
     let next = || jobs.lock().ok()?.next();
     let work = || {
-        while let Some((own, to)) = next() {
+        while let Some(((own, commit), to)) = next() {
             // 受ける側がいないのは、途中で失敗したときだけ
-            drop(to.send(look(settings, own, until)));
+            let wait = until.map_or(WAIT, |own| own.saturating_duration_since(Instant::now()));
+            drop(to.send(look(settings, own, commit, wait)));
         }
     };
     thread::scope(|scope| {
@@ -366,12 +364,8 @@ fn every(
         }
         let mut all = Vec::new();
         for (own, look) in chosen.iter().zip(looks) {
-            let look = look.map(|from| {
-                from.recv().unwrap_or(Look {
-                    seen: Err(Unread::Broken),
-                    spent: Duration::ZERO,
-                })
-            });
+            let lost = (Err(Unread::Broken), Duration::ZERO);
+            let look = look.map(|from| from.recv().unwrap_or(lost));
             let done = one(index, own, states.get(&own.id), (rebuild, until), look);
             all.push(match done {
                 Ok(done) => done,
@@ -400,25 +394,28 @@ fn every(
     })
 }
 
-/// 開いて、枝の先頭を見る。`until` がなければ、上限は取り込み元ごと
-fn look(settings: &Settings, own: &Collection, until: Option<Instant>) -> Look {
-    let start = Instant::now();
-    let wait = until.map_or(WAIT, |own| own.saturating_duration_since(start));
-    let git = Git::open(settings, Path::new(&own.settings.place), wait);
-    let seen = git.and_then(|git| {
-        let tip = git.tip(&own.settings.branch)?;
-        Ok((git, tip))
-    });
-    Look {
-        seen,
-        spent: start.elapsed(),
-    }
+/// 開いて、枝の先頭を見る。`commit` のままなら、一度の起動で済む
+fn look(settings: &Settings, own: &Collection, commit: Option<&str>, wait: Duration) -> Look {
+    let (start, branch) = (Instant::now(), &*own.settings.branch);
+    let unmoved = commit.map(|commit| (branch, commit));
+    let git = Git::open_unless(settings, Path::new(&own.settings.place), wait, unmoved);
+    let tip = |git: Git| git.tip(branch).map(|tip| (git, tip));
+    let seen = git.and_then(|git| git.map(tip).transpose());
+    (seen, start.elapsed())
 }
 
 /// 今の規則で読んだ索引の状態。`rebuild` か、規則が変わっていれば、ない
 fn ruled<'a>(own: &Collection, before: Option<&'a Indexed>, rebuild: bool) -> Option<&'a Indexed> {
     let indexing = indexing(own);
     before.filter(|own| !rebuild && own.indexing.as_ref() == Some(&indexing))
+}
+
+/// 枝の先頭がこのコミットのままなら、読まなくてよい。凍結したものと、手元になかったもの（後から届くことがある）がある
+/// ときは、ない
+fn unmoved<'a>(own: &Collection, before: Option<&'a Indexed>, rebuild: bool) -> Option<&'a str> {
+    let state = ruled(own, before, rebuild).filter(|_| !own.frozen)?;
+    let lacking = state.skipped.iter().any(|own| own.1 == Skipped::Missing);
+    Some(state.commit.as_ref().filter(|_| !lacking)?.0.as_str())
 }
 
 /// 枝の最新のコミットを一度だけ見て、そのコミットだけを読む。読む間に枝が進んでも、混ざらない。凍結したものは、
@@ -436,19 +433,13 @@ fn one(
     let indexing = indexing(own);
     let last = before.and_then(|own| Some(own.commit.as_ref()?.0.clone()));
     let ruled = ruled(own, before, rebuild);
-    // 見ていないのは、一度読めた凍結したもの
-    let Some(Look { seen, spent }) = look else {
+    let (seen, spent) = look.unwrap_or((Ok(None), Duration::ZERO));
+    // 見るものがないのは、一度読めた凍結したものと、前のままと分かったもの
+    let Some((mut git, tip)) = seen? else {
         index.checked(own.id, now(), None, None)?;
         return Ok(Done::Unchanged);
     };
-    let (mut git, tip) = seen?;
-    let same = ruled.is_some_and(|own| {
-        let commit = own.commit.as_ref().map(|own| own.0.as_str());
-        // 手元になかったものは、後から届くことがある
-        let lacking = own.skipped.iter().any(|own| own.1 == Skipped::Missing);
-        commit == Some(tip.commit.as_str()) && !lacking
-    });
-    if same && !own.frozen {
+    if unmoved(own, before, rebuild) == Some(tip.commit.as_str()) {
         index.checked(own.id, now(), None, None)?;
         return Ok(Done::Unchanged);
     }
