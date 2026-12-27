@@ -642,6 +642,11 @@ impl Store {
         let kept = Kept::find(self, note, all)?;
         let later = backup.note.as_ref();
         let later = later.and_then(|note| kept.later(note, held.known.gap, &held.done));
+        // 今のDBも読めなければ、使える記録でなくても、読める行を当てる。それで確かめられたことにはしない
+        let rest = later.is_none() && current.is_none();
+        let rest = rest.then(|| kept.rest(backup.note.as_ref(), held.known.gap));
+        let partial = rest.is_some() || held.known.gap == Some(1);
+        let later = later.or(rest);
         // 同じ世代の中では、何も減らない。控えにあるものが今のDBになければ、今のDBの方が古い
         let seen = current.as_ref().map(|own| {
             let (now, then) = (&own.contents, &held.contents);
@@ -708,7 +713,7 @@ impl Store {
             later,
             redacted: kept.redacted(),
             // 記録を始め直す前の行は、もう分からない
-            partial: held.known.gap == Some(1),
+            partial,
             unseen,
             doubtful,
             documents: documents.clone(),
