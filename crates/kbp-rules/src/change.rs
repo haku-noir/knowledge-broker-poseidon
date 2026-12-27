@@ -49,6 +49,7 @@ names! {
         BackupCreate = "backup create",
         BackupRestore = "backup restore",
         Export = "export",
+        Redact = "redact",
         CollectionAdd = "collection add",
         CollectionEdit = "collection edit",
         CollectionRemove = "collection remove",

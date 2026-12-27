@@ -236,6 +236,13 @@ impl From<ChangeError> for Refusal {
     fn from(error: ChangeError) -> Self {
         match error {
             ChangeError::Refused(reject) => reject.into(),
+            ChangeError::Unconfirmed(count) => {
+                let mut own = Self::from(Reason::CountNeeded);
+                own.message +=
+                    &format!("。今は{count}件に当たる。--dry-run で見て、--count で渡す");
+                own.next = vec!["redact --dry-run".into()];
+                own
+            }
             ChangeError::CopyIncomplete(left) => {
                 let mut own = Self::from(Reason::CopyIncomplete);
                 // KBPが付けた名前だけを示し、渡されたフォルダは出さない

@@ -15,7 +15,7 @@ use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::proposal::{Action, Edit};
 use kbp_rules::reason::Reason;
-use kbp_rules::restore::Later;
+use kbp_rules::restore::{Gone, Later};
 use kbp_rules::review::Act;
 use kbp_rules::setup::{NewActor, add};
 use kbp_rules::visibility::{Permit, Provider, Reader, Scope};
@@ -27,8 +27,8 @@ use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
 use super::changes::Followers;
 use super::documents::Used;
 use super::knowledge::{
-    adopt, evidence, made as made_knowledge, prove, revised as revised_knowledge, revs, talk, to,
-    write,
+    adopt, evidence, made as made_knowledge, prove, revised as revised_knowledge, revs,
+    revs_in_backup, talk, to, write,
 };
 use super::material::{given, made as made_one, put as put_source, status as opened};
 use super::proposal::{added, decide, draft_of, propose, turn_down, withdraw};
@@ -65,7 +65,12 @@ thread_local! {
     static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn restore(store: &Store, op: Ulid, which: Which, accept: bool) -> Result<Restored, ChangeError> {
+pub fn restore(
+    store: &Store,
+    op: Ulid,
+    which: Which,
+    accept: bool,
+) -> Result<Restored, ChangeError> {
     store.restore(&asked(op), fresh(), which, accept)
 }
 
@@ -92,7 +97,8 @@ fn key(own: Obj) -> String {
     format!("{}/{}@", own.kind().name(), own.id())
 }
 
-/// 消す操作は、まだない。記録に書いてから、文章の一部を消して確定する。その部分がなければ偽
+/// 控えを直す前に止まった消去。記録に書いてから、文章の一部を消して確定するだけで、控えは直さない。その部分が
+/// なければ偽
 fn redact(store: &Store, text: Ulid, part: &str) -> bool {
     let (_lock, mut conn) = store.hold(false).unwrap();
     let mut after = After::ready(&mut conn, store, fresh(), Time(NOW), false).unwrap();
@@ -102,7 +108,13 @@ fn redact(store: &Store, text: Ulid, part: &str) -> bool {
                WHERE id = ?1 AND instr(body, ?2) > 0";
     let found = tx.execute(sql, [&text.to_string(), part]).unwrap() == 1;
     if found {
-        let redacted = [text].into();
+        let sql = "SELECT erasures FROM texts WHERE id = ?1";
+        let erasures = tx.query_row(sql, [text.to_string()], |row| row.get(0));
+        let gone = Gone {
+            erasures: erasures.unwrap(),
+            of: Vec::new(),
+        };
+        let redacted = [(text, gone)].into();
         let own = Later {
             redacted,
             ..Later::default()
@@ -128,7 +140,7 @@ fn with_text(own: Obj, value: Scope, basis: &[Obj], text: Ulid, body: &str) -> V
 }
 
 /// DBを読めなくする。先頭を壊す、半分に切る、表の中身を壊す、消してWALだけを残す
-fn ruin(root: &Path, how: u32) {
+pub fn ruin(root: &Path, how: u32) {
     let mut bytes = fs::read(db(root)).unwrap();
     let half = bytes.len() / 2;
     match how {
@@ -231,7 +243,7 @@ impl Shot {
             links,
             texts,
             numbers,
-            revs: revs(&conn),
+            revs: revs_in_backup(&conn),
         }
     }
 
@@ -294,7 +306,7 @@ struct Truth {
     swapped: bool,
     /// DBを替えたときの、知識の更新番号。その後に変わっていない知識では、伏せられていても、まだ尋ねていないことがある
     replaced: BTreeMap<String, u64>,
-    counts: [usize; 23],
+    counts: [usize; 24],
     /// 登録した取り込み元の、使った文書
     documents: Used,
 }
@@ -1879,7 +1891,7 @@ fn kbp_34_random_histories_survive_any_restore() {
     });
     // いつもの種では、どの場面も、十分に起きている
     let sums =
-        std::array::from_fn::<_, 23, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
+        std::array::from_fn::<_, 24, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
 }
 
@@ -2372,7 +2384,7 @@ fn history(
     round: u32,
     steps: usize,
     mut follow: Option<&mut Option<Followers>>,
-) -> [usize; 23] {
+) -> [usize; 24] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
@@ -2402,7 +2414,7 @@ fn history(
         doubtful: false,
         swapped: false,
         replaced: BTreeMap::new(),
-        counts: [0; 23],
+        counts: [0; 24],
         documents: super::documents::begin(&store),
     };
     let first = |own: &Obj| (*own, levels(&now(&store, *own).unwrap()));
@@ -2565,15 +2577,17 @@ fn history(
                 truth.counts[7] += 1;
             }
             10 if writable => {
-                let texts = rows(&store, TEXTS);
-                if !texts.is_empty() {
-                    let text = texts[roll(texts.len() as u32) as usize].clone();
-                    let part = ["甲", "乙"][roll(2) as usize];
-                    if redact(&store, id(&text), part) {
-                        truth.erased.insert((text, part.into()));
-                        // 試験の消す操作は、DBに操作を残さない
-                        truth.stale |= truth.gapped;
-                    }
+                let part = ["の本文", "の補足", "の抜粋"][roll(3) as usize];
+                let sql = format!("SELECT id FROM texts WHERE instr(body, '{part}') > 0");
+                let texts = rows(&store, &sql);
+                // 時々、確定した直後に止まる
+                let stops = roll(3) == 0;
+                // 語が跡の文字になると、同じ語どうしに見える（2の段で直す）
+                let words = format!("{sql} AND field IN ('topic', 'cue', 'synonym', 'cut')");
+                if rows(&store, &words).is_empty() && super::redact::part(&store, part, stops) {
+                    let texts = texts.into_iter().map(|own| (own, part.into()));
+                    truth.erased.extend(texts);
+                    truth.counts[23] += 1;
                 }
             }
             11 | 12 if writable => {

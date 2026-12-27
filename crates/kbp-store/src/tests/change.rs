@@ -35,7 +35,7 @@ pub fn is(kind: ActorKind) -> Answer {
 
 type Changed = Result<Done, ChangeError>;
 
-const OWNER: &str = "架空の持ち主";
+pub const OWNER: &str = "架空の持ち主";
 const AGENT_OP: &str = "01QAP8QZ007SQ6DTPW9R5A2B28";
 /// 送り直す操作のID
 pub const OP: &str = "01QAP8QZ00NT9TMWC8GWBJWW7E";

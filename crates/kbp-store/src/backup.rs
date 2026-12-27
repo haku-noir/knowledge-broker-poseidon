@@ -5,6 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kbp_rules::actors::{Actors, By, Caller, Name, Origin};
 use kbp_rules::backup::{Local, Made, Maker, expired, maker};
@@ -239,6 +240,9 @@ impl Store {
     pub fn back_up(&self, request: &Request, to: Option<&Path>) -> Result<BackedUp, ChangeError> {
         let named = request.given.named()?;
         let (_lock, mut conn) = self.hold(request.dry_run)?;
+        if !request.dry_run {
+            self.keep_going(&mut conn, Duration::ZERO)?;
+        }
         let mut actors = read_actors(&conn)?;
         let caller = actors.caller(named, request.checked)?;
         let maker = maker(&caller, to.is_some())?;
@@ -532,6 +536,8 @@ impl Store {
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             row,
         )?;
+        // 控えの中では、控えを作った後に消した文章だけを指す
+        conn.execute_batch("DELETE FROM erasing; DELETE FROM unpacked")?;
         // 一つのファイルにし、読むだけで隣にファイルができないようにする
         set_journal_mode(&conn, "delete")?;
         conn.close().map_err(|(_, error)| error)?;
@@ -655,7 +661,7 @@ pub(crate) fn date(local: Local) -> String {
 }
 
 /// 名前が控えの形のファイル。`start` で始まるものだけ。フォルダがなければ空
-fn backup_files(folder: &Path, start: &str) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn backup_files(folder: &Path, start: &str) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(folder) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,

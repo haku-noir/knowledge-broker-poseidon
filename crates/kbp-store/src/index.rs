@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::millis;
 use crate::lock::Lock;
+use crate::redact::hides_index;
 use crate::store::{
     Store, configure, connect, read_header, remove_database, set_journal_mode, settled,
 };
@@ -179,9 +180,15 @@ impl Store {
         crate::stop::at("index:locked");
         let path = self.folder.join(DB);
         let until = self.deadline();
+        let hidden = self.index_is_hidden()?;
+        if hidden {
+            // 印を先に外すと、消す前に止まったときに、消した文字列のある索引が使われる
+            settled(|| remove_database(&path)).map_err(unusable)?;
+            self.shown_index()?;
+        }
         let (conn, remade) = match open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, until) {
             Ok(Some(own)) => (own, false),
-            Ok(None) => (create(&path, until)?, false),
+            Ok(None) => (create(&path, until)?, hidden),
             Err(StoreError::Damaged(_)) => (create(&path, until)?, true),
             Err(other) => return Err(other),
         };
@@ -194,6 +201,28 @@ impl Store {
         }))
     }
 
+    /// 消した文字列が残っているかもしれないので、使えないか。原本を読めなければ、ほかの所が知らせる
+    fn index_is_hidden(&self) -> Result<bool, StoreError> {
+        let own = self.read_until(self.deadline(), |tx| hides_index(tx));
+        match own {
+            Err(StoreError::Busy) => Err(StoreError::Busy),
+            own => Ok(own.unwrap_or(false)),
+        }
+    }
+
+    /// 索引を消したので、片付けの印を外す
+    fn shown_index(&self) -> Result<(), StoreError> {
+        let (_lock, conn) = self.hold(false)?;
+        conn.execute("DELETE FROM unpacked WHERE what = 'index'", [])?;
+        Ok(())
+    }
+
+    /// 索引のファイルを消す。ほかの `kbp` が読み直しているか、開いていれば、消さずに `Busy`
+    pub(crate) fn remove_index(&self) -> Result<(), StoreError> {
+        let _lock = Lock::acquire(&self.folder.join("index.lock"), Instant::now())?;
+        remove_database(&self.folder.join(DB)).map_err(|_| StoreError::Busy)
+    }
+
     /// 取り込み元ごとの、索引の状態。鍵を取らず、何も変えない。索引がなければ空
     pub fn indexed(&self) -> Result<BTreeMap<Ulid, Indexed>, StoreError> {
         let own = self.documents()?.map(|own| own.states()).transpose()?;
@@ -202,6 +231,9 @@ impl Store {
 
     /// 索引を、読むために開く。鍵を取らず、何も変えない。索引がなければ `None`
     pub fn documents(&self) -> Result<Option<Documents>, StoreError> {
+        if self.index_is_hidden()? {
+            return Err(StoreError::Index("消去の片付けが残っている".into()));
+        }
         let path = self.folder.join(DB);
         let conn = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.deadline());
         let begun = |own: Connection| {

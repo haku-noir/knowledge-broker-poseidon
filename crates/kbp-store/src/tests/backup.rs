@@ -249,7 +249,8 @@ fn backups_are_listed_without_the_database() {
     let conn = Connection::open(&all[1].path).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF; UPDATE backup SET objects = 99;
-                        INSERT INTO unwritten VALUES ('01QAP8QZ00NT9TMWC8GWBJWW7E', '[]');",
+                        INSERT INTO unwritten(op_id, tightened)
+                          VALUES ('01QAP8QZ00NT9TMWC8GWBJWW7E', '[]');",
     )
     .unwrap();
     drop(conn);

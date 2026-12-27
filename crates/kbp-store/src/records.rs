@@ -560,7 +560,7 @@ impl Store {
     ) -> Result<Option<Vec<Warning>>, ChangeError> {
         let done = match own.is_change() {
             true => self
-                .locked(op, at, |tx| own.save(tx, op, at))
+                .locked(op, at, false, |tx| own.save(tx, op, at))
                 .map(|own| own.1),
             false => self.light(|tx| own.save(tx, op, at)).map(|_| Vec::new()),
         };

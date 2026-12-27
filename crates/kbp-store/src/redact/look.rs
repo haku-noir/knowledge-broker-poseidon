@@ -1,0 +1,375 @@
+//! 消す所を、今のDBと控えから探す。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use kbp_rules::change::Field;
+use kbp_rules::ids::Ulid;
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
+use kbp_rules::redact::{Words, whole};
+use rusqlite::Connection;
+use serde_json::Value;
+
+use super::clean::{ERASING, entries, tasks};
+use super::{Redacted, Task, What, owners};
+use crate::after::Line;
+use crate::backup::{backup_files, problems};
+use crate::change::{broken, gather, id};
+use crate::erasures::Place;
+use crate::{ChangeError, Store, StoreError};
+
+/// `texts` の1行
+#[derive(Clone)]
+struct Row {
+    id: Ulid,
+    obj: Obj,
+    field: Field,
+    body: String,
+    erasures: i64,
+    /// 書いた操作の発端と日時
+    source: Option<String>,
+    at: i64,
+}
+
+/// 消す文章の1件
+pub(super) struct Hit {
+    pub(super) id: Ulid,
+    pub(super) obj: Obj,
+    /// 別の値を持つ文章なら、それを持つ対象
+    pub(super) of: Vec<Obj>,
+    pub(super) field: Field,
+    pub(super) old: String,
+    /// 消した後の本文と、何回目の消去になるか
+    pub(super) body: String,
+    pub(super) erasures: i64,
+    pub(super) count: u64,
+    /// 今のDBにあるか。なければ、控えの中だけにある
+    pub(super) live: bool,
+    /// 直せる控えに残っているか
+    pub(super) fixable: bool,
+    source: Option<(String, i64)>,
+}
+
+/// 今の内容と控えを調べた結果
+#[derive(Default)]
+pub(super) struct Looked {
+    pub(super) hits: Vec<Hit>,
+    /// 今の回数より前のままの控えがある文章。後から置かれた控えなど
+    pub(super) stale: Vec<Task>,
+    /// 書き換える控えの数
+    backups: u64,
+    elsewhere: bool,
+}
+
+/// 調べる間の、文章の一番新しい形。今のDBにあればその内容、なければ、最も多く消した控えのもの
+struct Latest {
+    row: Row,
+    live: bool,
+    /// 控えと記録も含めた、消した回数の最も大きいもの
+    most: i64,
+    /// 消すものが残っている控えの、最も大きい回数と、当たった数
+    other: Option<(i64, u64)>,
+    of: Vec<Obj>,
+    fixable: bool,
+}
+
+impl Looked {
+    pub(super) fn result(&self) -> Redacted {
+        let mut found: BTreeMap<_, u64> = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        for own in &self.hits {
+            let key = (own.obj, own.of.clone(), own.field);
+            *found.entry(key).or_default() += own.count;
+            sources.extend(own.source.clone());
+        }
+        let found = found.into_iter().map(|((obj, of, field), count)| Place {
+            obj,
+            of,
+            field,
+            count,
+        });
+        Redacted {
+            found: found.collect(),
+            backups: self.backups,
+            elsewhere: self.elsewhere,
+            sources: sources.into_iter().collect(),
+            ..Redacted::default()
+        }
+    }
+}
+
+fn rows(conn: &Connection) -> Result<Vec<Row>, StoreError> {
+    let sql = "SELECT id, obj, field, body, erasures, source, at
+               FROM texts JOIN operations USING (op_id) ORDER BY id";
+    gather(conn, sql, [], |row| {
+        let (obj, field): (String, String) = (row.get(1)?, row.get(2)?);
+        Ok(Row {
+            id: id(row, 0)?,
+            obj: Obj::parse(&obj).ok_or_else(broken)?,
+            field: Field::from_name(&field).ok_or_else(broken)?,
+            body: row.get(3)?,
+            erasures: row.get(4)?,
+            source: row.get(5)?,
+            at: row.get(6)?,
+        })
+    })
+}
+
+/// 開けないのが、中の誤りのためか。使用中や、OSの断りなら偽
+pub(super) fn is_damage(error: &StoreError) -> bool {
+    !matches!(error, StoreError::Busy | StoreError::Unavailable(_))
+}
+
+impl Store {
+    /// 今のDBと、控えの中を探す。中を見られない控えがあれば断る。そこにだけある文章は、文字列を残さないので、
+    /// 後からは分からない
+    pub(super) fn look(
+        &self,
+        conn: &Connection,
+        what: &What,
+        lines: &[Line],
+    ) -> Result<Looked, ChangeError> {
+        let all = rows(conn)?;
+        let chosen = match what {
+            What::Words { .. } => BTreeSet::new(),
+            What::Target(own) => chosen(conn, *own, &all)?,
+        };
+        let erase = |row: &Row| match what {
+            What::Words { words, .. } if words.is_in(&row.body) => words.erase(&row.body),
+            What::Target(_) if chosen.contains(&row.id) => {
+                let body = whole(&row.body);
+                let changed = u64::from(body != row.body);
+                (body, changed)
+            }
+            _ => (String::new(), 0),
+        };
+        let mut latest = BTreeMap::new();
+        let new = |row: Row, live| Latest {
+            most: row.erasures,
+            row,
+            live,
+            other: None,
+            of: Vec::new(),
+            fixable: false,
+        };
+        for row in all {
+            latest.insert(row.id, new(row, true));
+        }
+        // 控えごとの、文章と、消した回数
+        let mut seen: Vec<BTreeMap<Ulid, i64>> = Vec::new();
+        for path in backup_files(&self.backups, "")? {
+            let read = self.open_backup(&path).and_then(|(conn, own)| {
+                let rows = rows(&conn)?;
+                Ok((conn, own, rows))
+            });
+            let (conn, own, all) = match read {
+                Ok(own) => own,
+                Err(error) if is_damage(&error) => continue,
+                Err(_) => return Err(StoreError::Busy.into()),
+            };
+            let mut whole = None;
+            seen.push(all.iter().map(|own| (own.id, own.erasures)).collect());
+            for row in all {
+                let (id, erasures, left) = (row.id, row.erasures, erase(&row).1);
+                let known = latest.entry(id).or_insert_with(|| new(row.clone(), false));
+                known.most = known.most.max(erasures);
+                if !known.live && known.row.erasures < erasures {
+                    known.row = row;
+                }
+                if left == 0 {
+                    continue;
+                }
+                known.other = known.other.max(Some((erasures, left)));
+                if !known.live {
+                    known.of = owners(&conn, id)?;
+                    let good = || Ok::<_, StoreError>(problems(&conn, &own)?.is_empty());
+                    let whole = match whole {
+                        Some(own) => own,
+                        None => *whole.insert(good()?),
+                    };
+                    known.fixable |= whole;
+                }
+            }
+        }
+        // まだ直していない控えだけにある文章は、直した後の形で見る
+        for task in tasks(conn, ERASING)? {
+            if let Some(own) = latest.get_mut(&task.text)
+                && !own.live
+                && own.row.erasures < task.erasures
+            {
+                own.row.body = task.body.unwrap_or_else(|| whole(&own.row.body));
+                own.row.erasures = task.erasures;
+                own.most = own.most.max(task.erasures);
+            }
+        }
+        for (id, noted) in lines.iter().flat_map(|own| &own.redacted) {
+            if let Some(own) = latest.get_mut(id) {
+                own.most = own.most.max(noted.erasures.into());
+            }
+        }
+
+        let mut looked = Looked {
+            elsewhere: match what.words() {
+                Some(words) => elsewhere(conn, words)?,
+                None => false,
+            },
+            ..Looked::default()
+        };
+        for (id, own) in latest {
+            let (mut body, mut count) = erase(&own.row);
+            // 回数の少ない控えは、今の形に直すだけでよい。同じか多ければ、回数を増やさないと直せない
+            let other = own.other.filter(|(at, _)| *at >= own.row.erasures);
+            if let (0, Some((_, left))) = (count, other) {
+                (body, count) = (own.row.body.clone(), left);
+            }
+            if count > 0 {
+                let of = match own.live {
+                    true => owners(conn, id)?,
+                    false => own.of,
+                };
+                looked.hits.push(Hit {
+                    id,
+                    obj: own.row.obj,
+                    of,
+                    field: own.row.field,
+                    old: own.row.body,
+                    body,
+                    erasures: own.most + 1,
+                    count,
+                    live: own.live,
+                    fixable: own.fixable,
+                    source: own.row.source.map(|source| (source, own.row.at)),
+                });
+                continue;
+            }
+            let behind =
+                |all: &BTreeMap<_, i64>| all.get(&id).is_some_and(|at| *at < own.row.erasures);
+            if seen.iter().any(behind) {
+                looked.stale.push(Task {
+                    text: id,
+                    erasures: own.row.erasures,
+                    body: Some(own.row.body),
+                });
+            }
+        }
+        let behind = |all: &&BTreeMap<Ulid, i64>| {
+            let less = |id: &Ulid, to: i64| all.get(id).is_some_and(|at| *at < to);
+            looked.hits.iter().any(|own| less(&own.id, own.erasures))
+                || looked.stale.iter().any(|own| less(&own.text, own.erasures))
+        };
+        looked.backups = seen.iter().filter(behind).count() as u64;
+        self.supported(conn, what, &looked)?;
+        Ok(looked)
+    }
+
+    /// まだ消せない所に当たれば、何も消さずに断る
+    fn supported(
+        &self,
+        conn: &Connection,
+        what: &What,
+        looked: &Looked,
+    ) -> Result<(), ChangeError> {
+        let copy = "SELECT 1 FROM source_versions WHERE id = ?1 AND class = 'archive'";
+        for own in &looked.hits {
+            let own = own.obj;
+            if matches!(own.kind(), Kind::Actor | Kind::Collection)
+                || (own.kind() == Kind::Source
+                    && conn.prepare_cached(copy)?.exists([own.id().to_string()])?)
+            {
+                return Err(Reason::CannotRedact.into());
+            }
+        }
+        let Some(words) = what.words() else {
+            return Ok(());
+        };
+        for folder in [&self.folder, &self.backups] {
+            for name in ["archive", "archive.part"] {
+                if holds(&folder.join(name), words)? {
+                    return Err(Reason::CannotRedact.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// フォルダの中のどれかのファイルにあるか
+fn holds(folder: &Path, words: &Words) -> Result<bool, StoreError> {
+    for own in entries(folder)? {
+        let found = match own.is_dir() {
+            true => holds(&own, words)?,
+            false => words.is_in_bytes(&fs::read(own)?),
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 対象で消すときの文章。採用した変更案と、できた知識の版は、同じ文を別々に持つので、同じ項目の同じ文を一緒に選ぶ
+fn chosen(conn: &Connection, own: Obj, all: &[Row]) -> Result<BTreeSet<Ulid>, ChangeError> {
+    use Field::{
+        AppliesWhen, Body, Caution, CheckedScope, EnvNote, Exception, NotWhen, Place, Summary,
+        TocHeading, TocPlace,
+    };
+    let fields: &[Field] = match own.kind() {
+        Kind::Entry => &[Body],
+        Kind::Source => &[Summary, Caution, Place, TocHeading, TocPlace],
+        Kind::Knowledge | Kind::Proposal => &[
+            Summary,
+            AppliesWhen,
+            NotWhen,
+            EnvNote,
+            Exception,
+            CheckedScope,
+            Body,
+        ],
+        _ => return Err(Reason::NothingToRedact.into()),
+    };
+    let has = |row: &&Row| fields.contains(&row.field);
+    let mut near = BTreeSet::from([own.id()]);
+    // 変更案から知識へ、知識から、そのすべての変更案へ
+    for sql in [
+        "SELECT knowledge FROM decisions WHERE proposal = ?1 AND knowledge IS NOT NULL
+         UNION SELECT target FROM proposals WHERE id = ?1 AND target IS NOT NULL",
+        "SELECT proposal FROM decisions WHERE knowledge = ?1
+         UNION SELECT id FROM proposals WHERE target = ?1",
+    ] {
+        for own in near.clone() {
+            near.extend(gather::<_, Vec<_>>(conn, sql, [own.to_string()], |row| {
+                id(row, 0)
+            })?);
+        }
+    }
+    let own = all.iter().filter(has).filter(|row| row.obj == own);
+    let own: BTreeSet<_> = own.map(|row| (row.field, &*row.body)).collect();
+    if own.is_empty() {
+        return Err(Reason::NothingToRedact.into());
+    }
+    let same = all.iter().filter(has).filter(|row| {
+        near.contains(&row.obj.id())
+            && !row.body.is_empty()
+            && own.contains(&(row.field, &*row.body))
+    });
+    Ok(same.map(|row| row.id).collect())
+}
+
+/// 文章でない所にある、人の決めた文字に、あるか
+fn elsewhere(conn: &Connection, words: &Words) -> Result<bool, StoreError> {
+    let sql =
+        "SELECT place FROM copies UNION SELECT name FROM copies UNION SELECT repo FROM collections
+               UNION SELECT DISTINCT ai FROM scopes WHERE ai GLOB '{*'
+               UNION SELECT DISTINCT their_ai FROM scopes WHERE their_ai GLOB '{*'";
+    let any = |own: String| {
+        let value: Value = serde_json::from_str(&own).unwrap_or_default();
+        match value["except"].as_object() {
+            Some(all) => all.keys().any(|own| words.is_in(own)),
+            None => !own.starts_with('{') && words.is_in(&own),
+        }
+    };
+    let all: Vec<bool> = gather(conn, sql, [], |row| Ok(any(row.get(0)?)))?;
+    Ok(all.contains(&true))
+}

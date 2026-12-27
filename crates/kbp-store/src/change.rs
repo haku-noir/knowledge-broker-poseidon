@@ -86,6 +86,8 @@ pub enum ChangeError {
     /// 前の写しがそろっていないので、断った（[`Reason::CopyIncomplete`]）。何にも触れていない。
     /// 人が確かめて消せるように、残した名前を返す
     CopyIncomplete(Vec<PathBuf>),
+    /// 消す文字列が短いか、渡された件数が違うので、消さなかった。今の件数を返す
+    Unconfirmed(u64),
     /// ほかの製品に尋ねてから保存するまでの間に、別の `kbp` が、その製品の変化を読んだ。尋ね直せば通る（`busy`）
     Again,
     Store(StoreError),
@@ -96,6 +98,7 @@ impl fmt::Display for ChangeError {
         match self {
             Self::Refused(own) => f.write_str(own.reason.message()),
             Self::CopyIncomplete(_) => f.write_str(Reason::CopyIncomplete.message()),
+            Self::Unconfirmed(_) => f.write_str(Reason::CountNeeded.message()),
             Self::Again => f.write_str("ほかの操作が、ほかの製品の変化を続けて読んでいる"),
             Self::Store(error) => error.fmt(f),
         }
@@ -768,6 +771,19 @@ pub(crate) fn read_actors(conn: &Connection) -> Result<Actors, StoreError> {
         actors.all.insert(own.id, own);
     }
     Ok(actors)
+}
+
+/// すべての行を読んで集める
+pub(crate) fn gather<T, C: FromIterator<T>>(
+    conn: &Connection,
+    sql: &str,
+    key: impl Params,
+    mut read: impl FnMut(&Row) -> Result<T, StoreError>,
+) -> Result<C, StoreError> {
+    let mut found = conn.prepare_cached(sql)?;
+    let mut rows = found.query(key)?;
+    let mut next = || rows.next()?.map(&mut read).transpose();
+    std::iter::from_fn(|| next().transpose()).collect()
 }
 
 pub(crate) fn id_or_none(row: &Row, at: usize) -> Result<Option<Ulid>, StoreError> {
