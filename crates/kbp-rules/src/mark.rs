@@ -152,7 +152,7 @@ pub(crate) fn left(
 ) -> Vec<Change> {
     let body = format!("{}。取り消した理由：{}", Left::told(all), why.body);
     let basis = [cause, *of, Obj::text(why.id)].into();
-    let (reason, text) = told(ids, body, Conversation::NoFile, basis);
+    let (reason, text) = told(ids, body, Conversation::Copied, basis);
     let mut changes = Vec::from(text);
     changes.push(Change::Mark {
         knowledge: of.id(),

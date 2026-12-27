@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
 use kbp_rules::restore::Value;
-use kbp_rules::visibility::{Ai, Event, External, Ledger, LedgerBuilder, Scope};
+use kbp_rules::visibility::{Ai, Conversation, Event, External, Ledger, LedgerBuilder, Scope};
 use kbp_rules::written::{Basis, New, Written, written};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
@@ -399,9 +399,21 @@ impl<'a> Values<'a> {
         self.causes.contains_key(&own)
     }
 
-    /// KBPのものを、値と元を付けて作る
-    pub(crate) fn create(&mut self, new: &BTreeMap<Obj, New>) -> Result<(), ChangeError> {
-        for (obj, own) in values(self.tx, new)? {
+    /// KBPのものを、値と元を付けて作る。書いたものには、発端 `origin` も結ぶ。発端から引き継ぐのは `ai` だけ。会話の `external`
+    /// は、いつも `none` のため
+    pub(crate) fn create(
+        &mut self,
+        new: &BTreeMap<Obj, New>,
+        origin: Option<&Basis>,
+    ) -> Result<(), ChangeError> {
+        for (obj, mut own) in values(self.tx, new)? {
+            let written = new.get(&obj).map(|own| &own.conversation);
+            let origin = origin.filter(|_| written != Some(&Conversation::Copied));
+            for turn in origin.iter().flat_map(|own| own.objects()) {
+                let known = self.expect(turn)?;
+                own.value.ai = own.value.ai.combine(&known.ai);
+                own.sources.insert(turn);
+            }
             // 値の行があれば、元は、もう足せない
             for source in own.sources {
                 let sql = "INSERT INTO basis(item, source, op_id) VALUES (?1, ?2, ?3)";
@@ -411,6 +423,30 @@ impl<'a> Values<'a> {
             self.insert(obj, &Saved::own(own.value))?;
         }
         Ok(())
+    }
+
+    /// 発端のTurnの、覚えている値。まだなければ、可から始まる、尋ね直していないものとして覚える
+    fn expect(&mut self, turn: Obj) -> Result<Scope, StoreError> {
+        if let Some(own) = value(self.tx, turn)? {
+            return Ok(own);
+        }
+        let value = Scope {
+            ai: Ai::OPEN,
+            external: External::None,
+        };
+        let peer = Some(Peer {
+            theirs: value.clone(),
+            // 尋ねるまで、相手の世代は分からない。尋ねたときに入る
+            generation: Ulid::parse(&self.op),
+            reads: 1,
+            at: 0,
+            restored: false,
+        });
+        let own = Saved { value, peer };
+        self.insert(turn, &own)?;
+        let sql = "UPDATE scopes SET due = 1 WHERE key = ?1";
+        write(self.tx, sql, [turn.to_string()])?;
+        Ok(own.value)
     }
 
     /// 初めて使う文書か記録を、決まった値で覚える。`generation` は、記録を尋ねる前に見た、相手の世代

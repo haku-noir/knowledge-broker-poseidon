@@ -58,7 +58,7 @@ fn run(call: &Call, clears: bool) -> Result<Reply, Refusal> {
     let request = call.request(Some(&store.actors()?))?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now| -> Result<_, ChangeError> {
-        let talk = ValueFile::read(&now.caller.named.reader).conversation;
+        let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
         let (now, ids) = (now.marked(id)?, &mut || ids.next());
         Ok(mark(ids, &request, now.as_ref(), seen, act, &reason, talk)?)
     })?;

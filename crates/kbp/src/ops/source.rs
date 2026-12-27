@@ -54,7 +54,7 @@ fn save(call: &Call, revised: Option<(Ulid, u64)>) -> Result<Reply, Refusal> {
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now: &Now| {
         // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-        let read = ValueFile::read(&now.caller.named.reader).conversation;
+        let read = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
         let mut next = || ids.next();
         let mut decided = Reason::NothingDecided;
         let outcome = match revised {

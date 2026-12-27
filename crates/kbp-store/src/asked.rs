@@ -11,6 +11,7 @@ use kbp_rules::knowledge::Impact;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::scope::{Asked, Settling, Why};
 use kbp_rules::visibility::{Ledger, Scope};
+use kbp_rules::written::Basis;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::change::{Work, broken, id, id_or_none, words};
@@ -19,13 +20,15 @@ use crate::value::read_scope;
 use crate::{StoreError, knowledge, proposal, scopes};
 
 /// だれの操作か。相手の値の読み直しと `init` では、人もエージェントもいない
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Who {
     /// 変更案の作成者。WMHを読む自動処理の担当か、操作した人。どちらもいなければ、知識の今の版の案を書いた人
     pub(crate) author: Option<By>,
     pub(crate) agent: bool,
     /// 人が本人として行ったか
     pub(crate) itself: bool,
+    /// エージェントが書いたものに結ぶ、発端の会話のTurn
+    pub(crate) origin: Option<Basis>,
 }
 
 /// 知識の行の、置き換え先、有効性、人が認めた範囲
@@ -68,7 +71,7 @@ pub(crate) fn settling(
     work: &Work,
     changes: &[Change],
     stricter: &[Stricter],
-    who: Who,
+    who: &Who,
 ) -> Result<Vec<Settling>, StoreError> {
     let (tx, values) = (work.tx, &work.values);
     let moved: BTreeSet<Obj> = values.own().into_iter().collect();

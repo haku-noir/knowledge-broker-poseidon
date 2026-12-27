@@ -281,7 +281,7 @@ fn withdraw(ids: &mut dyn FnMut() -> Ulid, own: &Settling, old: &Asked, outcome:
     let (reason, to) = (ids(), State::Withdrawn);
     let new = New {
         own: first(),
-        conversation: Conversation::NoFile,
+        conversation: Conversation::Copied,
         // 訳からは、今の版の有効性と影響が分かる（KBP-11）
         basis: [Basis::one(own.obj)].into(),
     };
@@ -456,7 +456,7 @@ fn ask(
     let basis = basis.chain(old.map(|own| own.obj));
     let new = New {
         own: first(),
-        conversation: Conversation::NoFile,
+        conversation: Conversation::Copied,
         basis: basis.map(Basis::one).collect(),
     };
     changes.push(Change::Create([(obj, new)].into()));

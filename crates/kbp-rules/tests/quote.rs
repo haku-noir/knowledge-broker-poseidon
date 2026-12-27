@@ -396,7 +396,7 @@ fn kbp_29_only_text_found_in_the_original_escapes_the_conversation() {
                 Change::Create(new) => new.get(&text.obj).map(|own| own.conversation.clone()),
                 _ => None,
             });
-            Some((text.body, talk == Some(Conversation::NoFile)))
+            Some((text.body, talk == Some(Conversation::Copied)))
         });
         let expected = expected.map(|own| own.map(|(body, copied)| (body.to_owned(), copied)));
         assert_eq!(found, expected, "{at}");

@@ -514,7 +514,7 @@ pub fn add(
             let of = (ids(), 1);
             // 人が決めた値を、そのまま持つ
             let made =
-                material::write(ids, of, material, value.clone(), Conversation::NoFile, true);
+                material::write(ids, of, material, value.clone(), Conversation::Copied, true);
             outcome.changes.extend(made.changes);
             outcome.items.extend(made.items);
             new.push(listed.clone());
