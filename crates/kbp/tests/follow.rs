@@ -52,6 +52,7 @@ tests! {
     after_a_restore_there_only_stricter_values_are_taken,
     kbp_11_what_was_erased_before_a_restore_is_gone_too,
     after_a_restore_there_nothing_unread_is_erased,
+    after_a_restore_a_reworded_summary_erases_nothing,
     kbp_10_after_a_restore_there_every_value_is_asked_at_once,
     many_records_are_read_over_several_calls,
     what_cannot_be_saved_is_refused_only_when_it_got_stricter,
@@ -250,8 +251,9 @@ fn item(world: &Value, name: &str, whole: bool) -> Value {
     let lost = lost.filter(|own| own.as_u64() == version).count() > 0;
     let title = own["title"].as_str().unwrap_or(TITLE);
     let version = version.or_else(|| own["newest"].as_u64().filter(|_| whole));
+    let summary = own["summary"].as_str().unwrap_or("要点");
     let mut item = json!({
-        "ref": name, "status": if lost { "lost" } else { "ok" }, "title": title, "summary": "要点",
+        "ref": name, "status": if lost { "lost" } else { "ok" }, "title": title, "summary": summary,
         "state": own["state"], "version": version, "current_version": own["newest"],
         "ai": own["ai"], "external": own["external"], "updated_at": "2030-04-01T10:00:00.000Z",
     });
@@ -1218,6 +1220,53 @@ fn after_a_restore_there_nothing_unread_is_erased() {
         assert_eq!(kept(&place), (vec![], 0), "{case}");
         let denied = "SELECT key FROM scopes WHERE their_ai GLOB '*deny*'";
         assert_eq!(rows(&place, denied), [""; 0], "{case}");
+    }
+}
+
+/// 題と要点は、版を増やさずに直せる。控えから戻った後、直しただけなら、写した抜粋を消さず、照らし終えたものとする。消した跡があれば消す。
+/// 版ごとに本文のある文書では、跡がなくても消す。消したと知らされたときは、跡がなくても消す
+fn after_a_restore_a_reworded_summary_erases_nothing() {
+    let (first, wmh) = place("20");
+    let of = |kind: &str| format!("wmh:{kind}/01QAP3ZZQ02A706JGGTDZR1KV1");
+    let short: Vec<String> = ["task", "question", "goal", "artifact"].map(of).into();
+    let doc = of("doc");
+    let put = |id: &String, title: &str, summary: &str, body: &str| {
+        let mut new = record("current", Some(1), body);
+        (new["title"], new["summary"]) = (title.into(), summary.into());
+        wmh.write(|own| own["records"][id] = new);
+    };
+    for (id, title, summary) in [
+        (&short[0], "作業", "写した文。"),
+        (&short[1], "写した文。", "要点"),
+        (&short[2], "目標", "写した文。"),
+        (&short[3], "成果物", "写した文。"),
+    ] {
+        put(id, title, summary, "");
+    }
+    put(&doc, "文書", "要点", "写した文。");
+    let all = short.iter().chain([&doc]);
+    let all = all.map(|id| proof(&format!("{id}@1"), Some("写した文。"))[0].clone());
+    let more = json!({"evidence": all.collect::<Vec<_>>()});
+    known(&first, "五つ", more);
+
+    wmh.write(|own| own["generation"] = SECOND.into());
+    for (title, summary, left) in [
+        ("直した題", "直した要点", 4),
+        ("題", "［消去］を直す", 0),
+        ("［消去］の題", "要点", 0),
+    ] {
+        let place = copied(&first, &wmh);
+        short.iter().for_each(|id| put(id, title, summary, ""));
+        put(&doc, "文書", "要点", "書き直した文。");
+        assert_eq!(kept(&place), (vec![], left), "{title}");
+        // 変化があっても、もう照らさない
+        wmh.log(FAR, "state");
+        wmh.asked();
+        assert_eq!(kept(&place), (vec![], left), "{title}");
+        assert_eq!(wmh.asked(), ["changes"], "{title}");
+        wmh.log(&format!("{}@1", short[0]), "redacted");
+        assert_eq!(kept(&place).1, left.max(1) - 1, "{title}");
+        wmh.write(|own| own["log"] = json!([]));
     }
 }
 

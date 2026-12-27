@@ -12,7 +12,7 @@ use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::quote::{Match, Original, Words};
 use kbp_rules::record::{Answer, Condition, Product, Status, Still, Told, Used};
-use kbp_rules::redact::whole;
+use kbp_rules::redact::{is_marked, whole};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use kbp_rules::written::Basis;
@@ -100,11 +100,21 @@ impl Quoted {
         })
     }
 
-    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`
+    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`。
+    ///
+    /// 題と要点は、版を増やさずに直せる。消した跡がなければ、直しただけのものとみなし、照らし終えたものとして残す
     pub fn compared(&self, records: &Records) -> Option<bool> {
-        match records.original(&self.to).matches(&self.to, &self.body) {
+        let original = records.original(&self.to);
+        let versioned = |own: &Used| {
+            let kind = own.obj.kind();
+            matches!(kind, Kind::WmhDoc | Kind::WmhReport | Kind::Turn)
+        };
+        let marked = |own: &Original| matches!(own, Original::Open(own) if own.others.iter().any(|own| is_marked(own)));
+        match original.matches(&self.to, &self.body) {
             Match::Same => Some(true),
-            Match::Unlike => Some(false),
+            Match::Unlike => {
+                Some(!(marked(&original) || Used::all(&self.to).iter().any(versioned)))
+            }
             Match::Withheld | Match::Lost | Match::Unread => None,
         }
     }
