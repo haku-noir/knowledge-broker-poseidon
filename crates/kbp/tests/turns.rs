@@ -1129,7 +1129,7 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
     assert_eq!(stays(&own, &all, &[]), [false, true, false, true]);
 }
 
-/// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む
+/// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない
 fn after_a_restore_there_slow_turns_are_read_over_several_calls() {
     let (place, acz) = place();
     for no in [1, 3, 5, 7, 9, 11] {
@@ -1140,6 +1140,7 @@ fn after_a_restore_there_slow_turns_are_read_over_several_calls() {
     let config = place.root_of("APPDATA").join("kbp.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, text.replace("seconds = 20", "seconds = 5")).unwrap();
+    acz.put(11, "ai", denied(&["codex"]));
     acz.write(|own| own["generation"] = SECOND.into());
     let own = agent(&place, "ai:claude");
     let left = || {
@@ -1151,7 +1152,11 @@ fn after_a_restore_there_slow_turns_are_read_over_several_calls() {
     };
     let first = left();
     assert!((1..6).contains(&first), "{first}");
+    assert!(value(&place, &at(11)).contains("codex"));
+    acz.put(11, "ai", denied(&[]));
+    acz.log(TALK, "visibility", 11);
     assert!((0..6).any(|_| left() == 0));
+    assert!(!value(&place, &at(11)).contains("codex"));
 }
 
 // ---- 届かないとき ----

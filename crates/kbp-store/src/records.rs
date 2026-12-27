@@ -128,10 +128,10 @@ pub struct Asking {
     ours: Scope,
     /// 控えから戻した後、まだ読み直していないか
     restored: bool,
-    /// 値は読み直したが、写した抜粋を照らせていないか
-    pub waits: bool,
-    /// 変わったと知らされたか
-    named: bool,
+    /// 写した抜粋を、原本と照らせていないか
+    waits: bool,
+    /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
+    pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
     confirmed: bool,
     conditions: Vec<(Option<u64>, Condition)>,
@@ -215,7 +215,8 @@ pub struct Followed {
     pub asked: Vec<Asked>,
     /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる。会話なら、そのTurnから後の全部
     pub erased: Vec<Used>,
-    /// `erased` の版か、控えから戻った記録を指す抜粋を照らした結果。真なら残し、偽なら全体を消す。`None` なら、消さずに、後でまた照らす
+    /// `erased` の版か、控えから戻った記録を指す抜粋を照らした結果。真なら残し、偽なら全体を消す。`None` なら、消さずに、後でまた照らす。
+    /// 控えから戻った記録のものがなければ、まだ読めていないので、次に照らす
     pub quoted: BTreeMap<Ulid, Option<bool>>,
     /// 索引に入れるので、初めて値を覚える記録。位置が `from` のままのときだけ覚える
     pub begun: Vec<(Obj, Scope)>,
@@ -289,7 +290,7 @@ impl Followed {
             return Err(ChangeError::Again);
         }
         let mut marks: Vec<(Used, Mark)> = Vec::new();
-        let (mut gone, mut waits) = (Vec::new(), BTreeSet::new());
+        let (mut gone, mut waits) = (Vec::new(), BTreeMap::<Obj, i64>::new());
         let erased = quoted(tx, &self.erased)?;
         let read = (self.asked.iter()).filter(|own| own.sure && !own.told.is_empty());
         for own in unsettled(tx, read.map(|own| &own.own))? {
@@ -300,8 +301,10 @@ impl Followed {
                     marks.extend(used.map(|own| (own, Mark::SourceChanged)));
                 }
                 Some(Some(_)) => {}
-                Some(None) => waits.extend(used.map(|own| own.obj)),
-                None => return Err(ChangeError::Again),
+                own => {
+                    let left = if own.is_some() { 2 } else { 3 };
+                    used.for_each(|own| *waits.entry(own.obj).or_default() |= left);
+                }
             }
         }
         for own in &self.asked {
@@ -312,17 +315,14 @@ impl Followed {
                 }
             }
             let key = own.own.obj.to_string();
-            // 変わったと知らされていないか、どこにも送れないままなら、値は急がない。緩んだ値を後で取り込めるように、`restored` に戻さない
-            let sent = own.own.theirs.ai.readable_by(&Reader::Index);
-            let hidden = own.own.waits && !(own.own.named && sent);
-            let due = match own.told.is_empty() || !own.sure {
-                true => 1 + i64::from(hidden),
-                false => 2 * i64::from(waits.contains(&own.own.obj)),
+            let left = match own.told.is_empty() || !own.sure {
+                true => 1 + 2 * i64::from(own.own.waits),
+                false => waits.get(&own.own.obj).copied().unwrap_or(0),
             };
+            let due = if own.own.late { left & 2 } else { left };
             tx.prepare_cached("UPDATE scopes SET due = ?2 WHERE key = ?1 AND due <> ?2")?
                 .execute((&key, due))?;
-            // 次も、抜粋を照らす
-            if due == 1 && (own.own.waits || !own.told.is_empty() && own.own.restored) {
+            if !own.told.is_empty() && !own.sure && own.own.restored {
                 flag(tx, "key = ?1", [&key])?;
             }
         }
@@ -652,7 +652,7 @@ impl Store {
     pub fn held(&self, own: Product, but: &[Obj]) -> Result<Option<Held>, StoreError> {
         self.read_until(self.deadline(), |tx| {
             let sql = format!(
-                "SELECT max(restored = 1 OR due = 1) FROM scopes
+                "SELECT max(restored = 1 OR due & 1) FROM scopes
                  WHERE key >= ?1 AND key < ?2 AND {BUT} HAVING count(*) > 0"
             );
             let [first, last] = range(own);
@@ -675,9 +675,9 @@ impl Store {
         but: &[Obj],
     ) -> Result<Vec<Asking>, StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, due = 2 FROM scopes WHERE key >= ?1 AND key < ?2
+            let sql = "SELECT key, due FROM scopes WHERE key >= ?1 AND key < ?2
                          AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
-            let mut waits = BTreeSet::new();
+            let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
             for own in named {
                 if own.kind() != Kind::Turn {
@@ -694,7 +694,7 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
                 all.extend(once.insert(obj).then_some(obj));
-                waits.extend(row.get::<_, bool>(1)?.then_some(obj));
+                dues.insert(obj, row.get::<_, i64>(1)?);
             }
             let generation = changes::position(tx)?.generation;
             let mut asking = Vec::new();
@@ -705,6 +705,7 @@ impl Store {
                 if !own.confirmed && but.contains(&obj) {
                     continue;
                 }
+                let due = dues.get(&obj).copied().unwrap_or(0);
                 asking.push(Asking {
                     obj,
                     reads: Reads {
@@ -714,8 +715,8 @@ impl Store {
                     theirs: own.theirs,
                     ours: own.ours,
                     restored: own.restored,
-                    waits: waits.contains(&obj),
-                    named: at < first,
+                    waits: due > 1,
+                    late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,
                 });
@@ -730,7 +731,7 @@ impl Store {
         self.read_until(self.deadline(), |tx| {
             let sql = format!(
                 "SELECT key FROM scopes WHERE key >= ?1 AND key < ?2 AND {BUT}
-                 AND checked_at = 0 AND (restored = 1 OR due = 1)"
+                 AND checked_at = 0 AND (restored = 1 OR due & 1)"
             );
             let [first, last] = range(own);
             let mut found = tx.prepare_cached(&sql)?;
@@ -754,7 +755,7 @@ impl Store {
         cited: bool,
     ) -> Result<(Option<Time>, Option<Time>), StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, checked_at, restored = 1 OR due = 1 FROM scopes
+            let sql = "SELECT key, checked_at, restored = 1 OR due & 1 FROM scopes
                        WHERE key >= ?1 AND key < ?2 AND checked_at > 0
                          AND (NOT ?3 OR EXISTS (SELECT 1 FROM record_versions WHERE record = key))";
             let view = View::new(tx, reader);
@@ -867,11 +868,9 @@ impl Now<'_> {
             let own = own.unwrap_or_else(|| Condition::only(Status::Unread));
             put(self.tx, &used, &own, false)?;
             if own.status == Status::Unread {
-                // 様子を、次に読むときに尋ねる。照らせていない抜粋があれば、それも照らす
-                let key = used.obj.to_string();
-                flag(self.tx, "key = ?1 AND due = 2", [&key])?;
-                let sql = "UPDATE scopes SET due = 1 WHERE key = ?1";
-                write(self.tx, sql, [key])?;
+                // 様子を、次に読むときに尋ねる
+                let sql = "UPDATE scopes SET due = due | 1 WHERE key = ?1";
+                write(self.tx, sql, [used.obj.to_string()])?;
             }
         }
         Ok(())

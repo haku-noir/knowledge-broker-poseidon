@@ -329,7 +329,7 @@ impl Asker<'_> {
         back.retain(|own| !quoted.contains_key(&own.text));
         if failed.is_none() {
             // 前にも照らせなかったものは、ほかを待たせないように、後にする
-            let late = asking.iter().filter(|own| own.waits).map(|own| own.obj);
+            let late = asking.iter().filter(|own| own.late).map(|own| own.obj);
             let late: BTreeSet<Obj> = late.collect();
             let texts = back.iter().flat_map(|own| Used::all(&own.to));
             let texts = texts.map(|own| (late.contains(&own.obj), own));
@@ -348,14 +348,10 @@ impl Asker<'_> {
             }
             told.extend(more);
         }
-        let (known, mut unread) = (read(&told), BTreeSet::new());
-        for own in &back {
-            if sure && !own.is_unread(&known) {
-                quoted.insert(own.text, own.compared(&known));
-            } else {
-                unread.extend(Used::all(&own.to).into_iter().map(|own| own.obj));
-            }
-        }
+        let (known, all) = (read(&told), back.len());
+        back.retain(|own| sure && !own.is_unread(&known));
+        let unread = back.len() < all;
+        quoted.extend(back.iter().map(|own| (own.text, own.compared(&known))));
         let asked = asking.into_iter().map(|own| {
             let all = own.all();
             let told = all
@@ -363,8 +359,8 @@ impl Asker<'_> {
                 .map(|used| Some((*used, told.get(used)?.clone())));
             Asked {
                 told: told.collect::<Option<_>>().unwrap_or_default(),
-                sure: sure && !unread.contains(&own.obj),
                 own,
+                sure,
             }
         });
         let own = Followed {
@@ -393,7 +389,7 @@ impl Asker<'_> {
             }
         };
         *urgent = false;
-        let left = own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
+        let left = unread || own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
         Ok(failed.map_or(Caught::At(at, left), Caught::Failed))
     }
 
