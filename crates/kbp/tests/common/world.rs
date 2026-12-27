@@ -64,6 +64,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
     };
     Request {
         op: fresh(),
+        op_given: true,
         operation,
         given,
         checked: Err(Reason::KindUnknown),

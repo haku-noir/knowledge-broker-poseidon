@@ -226,6 +226,7 @@ impl World {
         };
         let request = Request {
             op: ids(),
+            op_given: true,
             operation,
             given: Given {
                 actor_arg: Some(Claim::parse(actor).unwrap()),

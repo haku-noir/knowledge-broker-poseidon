@@ -71,6 +71,7 @@ fn called(who: u128, reader: Reader) -> Caller {
 fn request() -> Request {
     Request {
         op: id(1),
+        op_given: true,
         operation: Operation::Review,
         given: Given::default(),
         checked: Err(Reason::KindUnknown),

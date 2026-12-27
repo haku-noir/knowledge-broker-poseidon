@@ -205,6 +205,7 @@ impl Call {
         }
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
+            op_given: self.args.value("op").is_some(),
             operation: change::Operation::from_name(self.args.operation.name)
                 .ok_or_else(internal)?,
             checked,

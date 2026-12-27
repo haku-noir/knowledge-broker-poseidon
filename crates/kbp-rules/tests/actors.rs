@@ -59,6 +59,7 @@ fn checked(number: u128, kind: ActorKind) -> Checked {
 fn request(operation: Operation, given: Given) -> Request {
     Request {
         op: id(1),
+        op_given: true,
         operation,
         given,
         checked: NONE,

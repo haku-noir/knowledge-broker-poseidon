@@ -165,6 +165,7 @@ fn request(source: Option<&str>) -> Request {
     };
     Request {
         op: Ulid::from_bits(2),
+        op_given: true,
         operation: Operation::Capture,
         given: Given::default(),
         checked: Err(Reason::KindUnknown),

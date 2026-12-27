@@ -143,6 +143,8 @@ pub type Source = Ref<Worded>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub op: Ulid,
+    /// 操作IDを渡されたか。渡されていなければ今作ったもので、再送ではない
+    pub op_given: bool,
     pub operation: Operation,
     pub given: Given,
     /// 名乗ったのがWMHのActorなら、鍵を取る前に尋ねた、WMHの答え

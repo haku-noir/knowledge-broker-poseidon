@@ -75,6 +75,7 @@ pub fn source(text: &str) -> Source {
 pub fn request(operation: Operation, by: Option<Claim>) -> Request {
     Request {
         op: fresh(),
+        op_given: true,
         operation,
         given: Given {
             actor_arg: by,

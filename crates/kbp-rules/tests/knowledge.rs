@@ -27,6 +27,7 @@ fn ids() -> impl FnMut() -> Ulid {
 fn request() -> Request {
     Request {
         op: id(1),
+        op_given: true,
         operation: Operation::Capture,
         given: Given::default(),
         checked: Err(Reason::KindUnknown),
