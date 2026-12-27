@@ -49,7 +49,7 @@ fn to(own: Obj) -> Ref {
 /// `position` で尋ねた値で、初めて使う
 fn answers(all: &[Obj], position: Position) -> Records {
     let answers = all.iter().map(|own| {
-        let used = Used::of(&to(*own)).unwrap();
+        let used = Used::all(&to(*own))[0];
         (used, Answer::Told(told(deny(&[]), 1)))
     });
     Records {
@@ -88,7 +88,7 @@ fn read(
 ) -> Followed {
     let named: BTreeSet<Obj> = all.iter().map(|own| own.0).collect();
     let asked = store
-        .asking(PRODUCT, &named)
+        .asking(PRODUCT, &named, &[])
         .unwrap()
         .into_iter()
         .map(|own| {
@@ -157,7 +157,7 @@ fn stopped(store: &Store, task: &str) -> bool {
         &[(doc(1), Some(answer)), (doc(2), None)],
     );
     if !value {
-        own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+        own.erased = vec![Used::all(&to(doc(1)))[0]];
     }
     store.follow(id(OP), Time(50), &own).unwrap().is_some()
 }
@@ -257,9 +257,9 @@ fn kbp_10_an_old_answer_never_loosens_what_another_has_read() {
     // 尋ね切れなかったものは、位置が進んでも残り、変化がなくても、次に尋ねる
     let left = read(&store, at(5), at(6), &[(doc(1), None), (doc(2), None)]);
     assert!(follow(&store, &left));
-    let held = store.held(PRODUCT).unwrap().unwrap();
+    let held = store.held(PRODUCT, &[]).unwrap().unwrap();
     assert_eq!((held.position, held.due), (Some(at(6)), true));
-    let asked = store.asking(PRODUCT, &BTreeSet::new()).unwrap();
+    let asked = store.asking(PRODUCT, &BTreeSet::new(), &[]).unwrap();
     assert_eq!(asked.len(), 2);
 }
 
@@ -277,12 +277,12 @@ fn kbp_10_an_unconfirmed_answer_only_tightens() {
     assert!(follow(&store, &unsure));
     assert_eq!(now(&store, doc(1)), Some(deny(&["agy", "codex"])));
     assert_eq!(marks(&store, known), ["scope"]);
-    assert!(store.held(PRODUCT).unwrap().unwrap().due);
+    assert!(store.held(PRODUCT, &[]).unwrap().unwrap().due);
     // 確かめられれば、緩んだ所も、新しい版も分かる
     assert!(follow(&store, &read(&store, at(5), at(5), &answer)));
     assert_eq!(now(&store, doc(1)), Some(deny(&["codex"])));
     assert_eq!(marks(&store, known), ["scope", "source_changed"]);
-    assert!(!store.held(PRODUCT).unwrap().unwrap().due);
+    assert!(!store.held(PRODUCT, &[]).unwrap().unwrap().due);
 }
 
 /// 控えから戻すと、位置は消え、次は始め直しになる。消した抜粋の印は残り、控えの後に変わったことには、読み直したときに印が付く
@@ -294,14 +294,14 @@ fn kbp_34_erased_excerpts_stay_hidden_after_a_restore() {
     let backup = back_up(&store, None);
     assert_eq!(excerpts(&store, known), [Some("写した文".into())]);
     let mut own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 2)))]);
-    own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+    own.erased = vec![Used::all(&to(doc(1)))[0]];
     assert!(follow(&store, &own));
     assert_eq!(excerpts(&store, known), [None]);
     assert_eq!(marks(&store, known), ["source_changed"]);
     again(&store, &backup);
     assert_eq!(excerpts(&store, known), [None]);
     assert_eq!(marks(&store, known), [""; 0]);
-    let held = store.held(PRODUCT).unwrap().unwrap();
+    let held = store.held(PRODUCT, &[]).unwrap().unwrap();
     assert_eq!((held.position, held.due), (None, true));
 
     // 間に別のものが始め直していれば、何もしない
@@ -331,5 +331,8 @@ fn what_stays_the_same_is_not_an_operation() {
     assert!(follow(&store, &own));
     assert_eq!(operations(&store), before);
     assert!(dump(&store) != first);
-    assert_eq!(store.held(PRODUCT).unwrap().unwrap().position, Some(at(8)));
+    assert_eq!(
+        store.held(PRODUCT, &[]).unwrap().unwrap().position,
+        Some(at(8))
+    );
 }

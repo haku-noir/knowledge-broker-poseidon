@@ -63,7 +63,8 @@ pub(crate) struct Saved {
     peer: Option<Peer>,
 }
 
-/// 相手から最後に読んだ値、それを尋ねる前に見た世代、読んだ回数、確かめた日時（示すためだけに持つ）
+/// 相手から最後に読んだ値、それを尋ねる前に見た世代、読んだ回数、確かめた日時。日時が0なら、発端に使っただけで、値を一度も
+/// 確かめていない
 #[derive(Clone, PartialEq)]
 struct Peer {
     theirs: Scope,
@@ -77,6 +78,11 @@ struct Peer {
 impl Saved {
     fn own(value: Scope) -> Self {
         Self { value, peer: None }
+    }
+
+    /// 値が分かっているか
+    fn is_confirmed(&self) -> bool {
+        self.peer.as_ref().is_none_or(|own| own.at > 0)
     }
 
     /// KBPが使う値と、相手の値。変わったかは、これで決める
@@ -148,6 +154,8 @@ pub(crate) struct Mirrored {
     pub(crate) ours: Scope,
     pub(crate) reads: u64,
     pub(crate) restored: bool,
+    /// 値を一度でも確かめたか
+    pub(crate) confirmed: bool,
 }
 
 /// 覚えていないか、KBPのものなら `None`
@@ -159,6 +167,7 @@ pub(crate) fn mirrored(conn: &Connection, obj: Obj) -> Result<Option<Mirrored>, 
             ours,
             reads: peer.reads.try_into().map_err(|_| broken())?,
             restored: peer.restored,
+            confirmed: peer.at > 0,
         })
     };
     found.map(read).transpose()
@@ -167,6 +176,11 @@ pub(crate) fn mirrored(conn: &Connection, obj: Obj) -> Result<Option<Mirrored>, 
 /// KBPが使う値。知らなければ `None`
 pub(crate) fn value(conn: &Connection, obj: Obj) -> Result<Option<Scope>, StoreError> {
     Ok(row(conn, obj)?.map(|own| own.value))
+}
+
+/// 値が分かっているか。発端に使っただけの会話のTurnは、尋ねるまで分からない
+pub(crate) fn is_confirmed(conn: &Connection, obj: Obj) -> Result<bool, StoreError> {
+    Ok(row(conn, obj)?.is_some_and(|own| own.is_confirmed()))
 }
 
 /// 元の中の、値の分かるものと、KBPが使う値。範囲の長さによらず、知っているTurnの数だけを読む
@@ -179,17 +193,23 @@ pub(crate) fn known(conn: &Connection, own: &Basis) -> Result<BTreeMap<Obj, Scop
         },
     };
     if first.part() == last {
-        let value = value(conn, first)?;
-        return Ok(value.map(|own| (first, own)).into_iter().collect());
+        let own = row(conn, first)?.filter(Saved::is_confirmed);
+        return Ok(own.map(|own| (first, own.value)).into_iter().collect());
     }
     let whole = format!("{}/{}", first.kind().name(), first.id());
-    let mut all = values_of(conn, &whole)?;
-    all.retain(|(obj, _)| (first.part()..=last).contains(&obj.part()));
-    Ok(all.into_iter().collect())
+    let all = rows_of(conn, &whole)?.into_iter();
+    let all =
+        all.filter(|(obj, own)| (first.part()..=last).contains(&obj.part()) && own.is_confirmed());
+    Ok(all.map(|(obj, own)| (obj, own.value)).collect())
 }
 
 /// 対象の、版かTurnごとの値のすべて。`whole` は、版もTurnも付けない鍵
 pub(crate) fn values_of(conn: &Connection, whole: &str) -> Result<Vec<(Obj, Scope)>, StoreError> {
+    let all = rows_of(conn, whole)?.into_iter();
+    Ok(all.map(|(obj, own)| (obj, own.value)).collect())
+}
+
+fn rows_of(conn: &Connection, whole: &str) -> Result<Vec<(Obj, Saved)>, StoreError> {
     // `#` と `@` は、`A` より前に並ぶ
     let sql = format!(
         "SELECT {COLUMNS} FROM scopes WHERE key = ?1 OR (key >= ?1 || '#' AND key < ?1 || 'A')"
@@ -198,8 +218,7 @@ pub(crate) fn values_of(conn: &Connection, whole: &str) -> Result<Vec<(Obj, Scop
     let mut found = conn.prepare_cached(&sql)?;
     let mut rows = found.query([whole])?;
     while let Some(row) = rows.next()? {
-        let (obj, own) = reader.saved(row)?;
-        all.push((obj, own.value));
+        all.push(reader.saved(row)?);
     }
     Ok(all)
 }
@@ -250,6 +269,16 @@ fn reached(
         &format!("{REACHED} SELECT item, source FROM reached JOIN basis ON source = key"),
         &[&keys(roots)],
     )
+}
+
+/// `roots` から伝わる、KBPのものの値
+pub(crate) fn told_by(conn: &Connection, roots: Vec<Obj>) -> Result<Vec<Scope>, StoreError> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = reached(conn, roots)?.0.into_iter();
+    let own = all.filter(|(obj, _)| obj.kind().is_own());
+    Ok(own.map(|(_, own)| own.value).collect())
 }
 
 /// すべての行と、つながり

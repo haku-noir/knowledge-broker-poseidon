@@ -7,16 +7,16 @@ use std::time::Instant;
 use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
-use kbp_rules::record::{Answer, Product, Told, Used};
+use kbp_rules::record::{Answer, Product, Status, Told, Used};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::Reader;
 use kbp_store::{Asked, ChangeError, Done, Followed, Position, Records, Store, StoreError};
 use serde_json::{Value, json};
 
 use crate::call::Call;
-use crate::peer::{Page, Peer, Unread, answers, needs_whole, page};
+use crate::peer::{Page, Peer, Unread, answers, needs_whole, page, said};
 use crate::refusal::Refusal;
-use crate::reply::{warnings, wmh_actor};
+use crate::reply::warnings;
 use crate::stamp::{NewIds, now, rfc3339};
 
 /// 一度に尋ねる参照の数の上限
@@ -68,9 +68,17 @@ fn unsaved(error: ChangeError, urgent: bool) -> Result<(), Halt> {
 
 impl Call {
     /// AIに返す前に、覚えている記録の変化を読み、値と印に反映する。届かなければ、最後に確かめた値で答えることを知らせる
-    pub fn follow(&self, store: &Store, actors: &Actors, reader: &Reader) -> Result<(), Refusal> {
+    ///
+    /// `but` は、書く操作の、発端のTurn。一度も確かめていなければ、尋ねず、知らせもしない
+    pub fn follow(
+        &self,
+        store: &Store,
+        actors: &Actors,
+        reader: &Reader,
+        but: &[Obj],
+    ) -> Result<(), Refusal> {
         if matches!(reader, Reader::AnyAi | Reader::Provider(_)) {
-            let told = self.catch_up(store, actors, reader)?;
+            let told = self.catch_up(store, actors, reader, but)?;
             told.into_iter().for_each(|own| self.warn(own));
         }
         Ok(())
@@ -82,14 +90,25 @@ impl Call {
         store: &Store,
         actors: &Actors,
         reader: &Reader,
+        but: &[Obj],
     ) -> Result<Vec<Value>, Refusal> {
         let mut stale = Vec::new();
         let Some(by) = actors.automation else {
             return Ok(stale);
         };
         for product in Product::ALL {
-            let caught = self.asker(store, by, product)?.catch_up(false)?;
-            if !matches!(caught, Caught::Nothing) {
+            let asker = Asker {
+                but,
+                ..self.asker(store, by, product)?
+            };
+            let unused = asker.peer.is_unused();
+            let caught = match unused {
+                true => Caught::Failed(Unread::Unreachable),
+                false => asker.catch_up(false)?,
+            };
+            // 除いたTurnが、元か根拠にも挙げられていれば、そのときに読む
+            let whole = but.is_empty() || product == Product::Wmh;
+            if whole && !unused && !matches!(caught, Caught::Nothing) {
                 self.caught.borrow_mut().insert(product, caught);
             }
             let why = match caught {
@@ -98,9 +117,9 @@ impl Call {
                 Caught::Failed(why) => Some(why),
             };
             // 送れない記録しかないなら、あることが分からないように、知らせない（KBP-11）
-            let (due, last) = store.confirmed(product, reader)?;
+            let (due, last) = store.confirmed(product, reader, unused)?;
             let (code, told) = match why {
-                Some(why) => why.about_records(),
+                Some(why) => why.about_records(product),
                 None => ("stale_source", "変化を、まだ読み終えていない".into()),
             };
             if let Some(at) = due.or(last.filter(|_| why.is_some())) {
@@ -108,6 +127,12 @@ impl Call {
                     "{told}。{}の記録の公開範囲と変化は、{} に確かめたもので答えた",
                     product.label(),
                     rfc3339(at)
+                );
+                stale.push(json!({"code": code, "message": message}));
+            }
+            if !unused && store.awaits(product, reader, but)? {
+                let message = format!(
+                    "{told}。書いたときの会話に、公開範囲をまだ一度も確かめていないものがある"
                 );
                 stale.push(json!({"code": code, "message": message}));
             }
@@ -141,10 +166,10 @@ impl Call {
     pub fn records(&self, store: &Store, refs: &[(Ref, bool)]) -> Result<Records, Refusal> {
         let mut wanted: BTreeMap<Product, BTreeMap<Used, bool>> = BTreeMap::new();
         for (to, text) in refs {
-            if let Some(used) = Used::of(to)
-                && let Some(product) = Product::of(used.obj)
-            {
-                *wanted.entry(product).or_default().entry(used).or_default() |= *text;
+            for used in Used::all(to) {
+                if let Some(product) = Product::of(used.obj) {
+                    *wanted.entry(product).or_default().entry(used).or_default() |= *text;
+                }
             }
         }
         let mut all = Records::default();
@@ -154,9 +179,21 @@ impl Call {
         let Some(by) = store.actors()?.automation else {
             return Ok(all);
         };
-        for (product, wanted) in wanted {
+        for (product, mut wanted) in wanted {
             let asker = self.asker(store, by, product)?;
+            let unused = asker.peer.is_unused();
+            if unused {
+                // 覚えていないものは、送り直しても通らないので、尋ねられなかったものとは分けて断る
+                let mut known = BTreeMap::new();
+                for (used, text) in wanted {
+                    known.extend(store.remembers(used.obj)?.then_some((used, text)));
+                }
+                wanted = known;
+            }
             let why = loop {
+                if unused {
+                    break None;
+                }
                 let caught = self.caught.borrow_mut().remove(&product);
                 let caught = match caught {
                     Some(own @ (Caught::At(..) | Caught::Failed(_))) => own,
@@ -189,7 +226,7 @@ impl Call {
                 }
             }
             if let Some(at) = store.checked_at(&left)? {
-                let (code, told) = unread.about_records();
+                let (code, told) = unread.about_records(product);
                 let message = format!(
                     "{told}。挙げられた記録は、{} に確かめた公開範囲で使った",
                     rfc3339(at)
@@ -212,6 +249,7 @@ impl Call {
             peer: self.peer(product)?,
             product,
             by,
+            but: &[],
         })
     }
 }
@@ -223,6 +261,8 @@ struct Asker<'a> {
     peer: &'a Peer,
     product: Product,
     by: Ulid,
+    /// 一度も確かめていなければ、尋ねないTurn
+    but: &'a [Obj],
 }
 
 impl Asker<'_> {
@@ -243,7 +283,7 @@ impl Asker<'_> {
 
     /// 変化を続きまで読み、出てきた記録と、まだ尋ね直していない記録を尋ね、まとめて保存する
     fn round(&self, fresh: bool, urgent: &mut bool) -> Result<Caught, Halt> {
-        let Some(held) = self.store.held(self.product)? else {
+        let Some(held) = self.store.held(self.product, self.but)? else {
             return Ok(match fresh {
                 true => Caught::At(self.changes(None, 1)?.position, false),
                 false => Caught::Nothing,
@@ -253,8 +293,9 @@ impl Asker<'_> {
             return Err(self.restart(None)?);
         };
         let (mut to, mut named, mut erased) = (from, BTreeSet::new(), BTreeSet::new());
+        let mut after = from.to_string();
         loop {
-            let page = match self.changes(Some(to), 200) {
+            let page = match self.changes_after(Some(&after), 200) {
                 Err(Unread::Resync) => return Err(self.restart(Some(from))?),
                 page => page?,
             };
@@ -264,14 +305,14 @@ impl Asker<'_> {
             }
             named.extend(page.changed);
             erased.extend(page.erased);
-            to = page.position;
+            (to, after) = (page.position, page.next);
             if !page.more {
                 break;
             }
         }
         let asking = match named.is_empty() && !held.due {
             true => Vec::new(),
-            false => self.store.asking(self.product, &named)?,
+            false => self.store.asking(self.product, &named, self.but)?,
         };
         if asking.is_empty() && to == from {
             return Ok(Caught::At(to, false));
@@ -345,14 +386,21 @@ impl Asker<'_> {
     }
 
     fn changes(&self, after: Option<Position>, limit: usize) -> Result<Page, Unread> {
-        let (after, limit) = (after.map(|own| own.to_string()), limit.to_string());
-        let mut args = vec!["changes"];
-        if let Some(own) = &after {
-            args.extend(["--after", own, "--limit", &limit]);
-        }
-        let named = wmh_actor(self.by);
-        args.extend(["--as", &named, "--for", "index"]);
-        page(&self.peer.ask(&args)?)
+        self.changes_after(after.map(|own| own.to_string()).as_deref(), limit)
+    }
+
+    fn changes_after(&self, after: Option<&str>, limit: usize) -> Result<Page, Unread> {
+        let limit = limit.to_string();
+        let more = after.map(|own| ["--after", own, "--limit", &limit]);
+        let more = more.as_ref().map_or(&[][..], |own| own);
+        page(&self.ask(&["changes"], more)?)
+    }
+
+    /// 自動処理として、`index` に返すものを読む
+    fn ask(&self, operation: &[&str], more: &[&str]) -> Result<Value, Unread> {
+        let named = self.peer.reading(self.by);
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        self.peer.ask(&[operation, &named, more].concat())
     }
 
     /// 残りの時間で、尋ねられるだけ尋ねる。後の確かめに要る時間は残す。使えなかった答えは入れず、止めた訳を返す。`wanted` の真は、原本の
@@ -361,9 +409,12 @@ impl Asker<'_> {
         &self,
         wanted: impl IntoIterator<Item = (Used, bool)>,
     ) -> (BTreeMap<Used, Told>, Option<Unread>) {
-        let wanted = wanted.into_iter();
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        let turns = self.product == Product::Acz;
+        let said = wanted.iter().filter(|own| turns && own.1);
+        let said: Vec<Used> = said.map(|own| own.0).collect();
         let (whole, plain): (Vec<_>, Vec<_>) =
-            wanted.partition(|(used, text)| *text || needs_whole(used));
+            (wanted.into_iter()).partition(|(used, text)| !turns && (*text || needs_whole(used)));
         let (mut all, mut slowest) = (BTreeMap::new(), None);
         for (operation, some) in [("resolve", plain), ("show", whole)] {
             let some: Vec<Used> = some.into_iter().map(|own| own.0).collect();
@@ -379,18 +430,69 @@ impl Asker<'_> {
                 slowest = slowest.max(Some(start.elapsed()));
             }
         }
-        (all, None)
+        let why = self.listen(&said, &mut all).err();
+        (all, why)
+    }
+
+    /// 会話の発言を、続いたTurnごとにまとめて読み、答えに入れる。値を尋ねて、送れると分かったものだけを読む
+    fn listen(&self, wanted: &[Used], all: &mut BTreeMap<Used, Told>) -> Result<(), Unread> {
+        let sent = |own: &&Used| {
+            let told = all
+                .get(own)
+                .filter(|own| own.condition.status == Status::Ok);
+            let value = told.and_then(|own| own.value.as_ref());
+            value.is_some_and(|own| own.ai.readable_by(&Reader::Index))
+        };
+        let mut runs: Vec<(Obj, Obj)> = Vec::new();
+        for own in wanted.iter().filter(sent).map(|own| own.obj) {
+            match runs.last_mut() {
+                Some((_, last))
+                    if last.id() == own.id() && last.part().map(|own| own + 1) == own.part() =>
+                {
+                    *last = own;
+                }
+                _ => runs.push((own, own)),
+            }
+        }
+        for (first, last) in runs {
+            let to = match first == last {
+                true => first.to_string(),
+                false => format!("{first}-{}", last.part().unwrap_or_default()),
+            };
+            let mut after = None::<String>;
+            loop {
+                let mut more = vec![&*to];
+                if let Some(own) = &after {
+                    more.extend(["--after", own]);
+                }
+                let (said, next) = said(&self.ask(&["thread", "read"], &more)?)?;
+                if next.is_some() && (said.is_empty() || next == after) {
+                    return Err(Unread::Unreachable);
+                }
+                for (no, words) in said {
+                    let obj = Obj::new(first.kind(), first.id(), Some(no));
+                    let used = obj.map(|obj| Used { obj, version: None });
+                    if let Some(told) = used.and_then(|own| all.get_mut(&own)) {
+                        told.words = Some(words);
+                    }
+                }
+                after = next;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 50件までを尋ねる。`show` は、大きさの上限で切れるので、続きも尋ねる
     fn ask_some(&self, operation: &str, wanted: &[Used]) -> Result<BTreeMap<Used, Told>, Unread> {
-        let (named, mut all) = (wmh_actor(self.by), BTreeMap::new());
+        let mut all = BTreeMap::new();
         let mut left: Vec<Used> = wanted.to_vec();
         while !left.is_empty() {
             let refs: Vec<String> = left.iter().map(ToString::to_string).collect();
-            let mut args = vec![operation, "--as", &named, "--for", "index"];
-            args.extend(refs.iter().map(String::as_str));
-            let own = answers(&self.peer.ask(&args)?, &left)?;
+            let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+            let own = answers(&self.ask(&[operation], &refs)?, &left)?;
             let before = left.len();
             left.retain(|used| !own.iter().any(|own| own.0 == *used));
             if left.len() == before {

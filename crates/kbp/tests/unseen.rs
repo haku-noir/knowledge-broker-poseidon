@@ -142,7 +142,7 @@ impl World {
                     value,
                     words,
                 };
-                (Used::of(own).unwrap(), Answer::Told(told))
+                (Used::all(own)[0], Answer::Told(told))
             });
             let looked = Records {
                 positions: [(Product::Wmh, place(1))].into(),
@@ -206,10 +206,15 @@ impl World {
 
     /// `n` 番目に、相手の記録の変化を読んだものとする
     fn follow(&self, n: u64, to: &str, change: usize) {
-        let used = Used::of(&Ref::parse(to).unwrap()).unwrap();
+        let used = Used::all(&Ref::parse(to).unwrap())[0];
         let named = [used.obj].into();
-        let asking = self.store.asking(Product::Wmh, &named).unwrap();
-        let from = self.store.held(Product::Wmh).unwrap().unwrap().position;
+        let asking = self.store.asking(Product::Wmh, &named, &[]).unwrap();
+        let from = self
+            .store
+            .held(Product::Wmh, &[])
+            .unwrap()
+            .unwrap()
+            .position;
         let (status, state) = match change {
             0 => (Status::Ok, "accepted"),
             1 => (Status::Ok, "returned"),

@@ -62,6 +62,9 @@ names! {
     }
 }
 
+/// 元、根拠、発端にする会話の範囲の、Turnの数の上限。Turnごとに尋ね、値を覚えるため
+pub const MOST_TURNS: u64 = 200;
+
 /// 参照一つの長さの上限。文字の数
 pub const LONGEST: usize = 2000;
 
@@ -253,6 +256,9 @@ impl Ref {
                     Some((Unit::Turn, from, to)) => whole(from).zip(whole(to)),
                     _ => None,
                 };
+                if turns.is_some_and(|(from, to)| to.saturating_sub(from) >= MOST_TURNS) {
+                    return Err(Reason::TooManyTurns);
+                }
                 let turns = turns.and_then(|(from, to)| Basis::turns(id, from, to));
                 turns.map_or(bad, |own| Ok(Some(own)))
             }

@@ -16,14 +16,18 @@ fn ok(state: &str, newest: Option<u64>) -> Condition {
     }
 }
 
-fn used(text: &str) -> Option<Used> {
-    Used::of(&Ref::parse(&text.replace("ID", ID)).unwrap())
+fn used(text: &str) -> Vec<Used> {
+    Used::all(&Ref::parse(&text.replace("ID", ID)).unwrap())
 }
 
-/// 尋ねるのは、元か根拠にできる形のWMHの記録だけ。箇所は除き、版は残す
+/// 尋ねるのは、元か根拠にできる形の記録だけ。箇所は除き、版は残す。会話の範囲は、Turnごとに分ける
 #[test]
 fn only_records_that_can_be_cited_are_asked_for() {
-    let shown = |text| used(text).map(|own| own.to_string().replace(ID, "ID"));
+    let shown = |text| {
+        let all = used(text).into_iter();
+        let all: Vec<_> = all.map(|own| own.to_string().replace(ID, "ID")).collect();
+        (!all.is_empty()).then(|| all.join(" "))
+    };
     for (text, asked) in [
         ("wmh:doc/ID@2#sec=甲", Some("wmh:doc/ID@2")),
         ("wmh:task/ID@1", Some("wmh:task/ID@1")),
@@ -32,7 +36,14 @@ fn only_records_that_can_be_cited_are_asked_for() {
         ("wmh:report/ID@1", None),
         ("wmh:run/ID", None),
         ("wmh:actor/ID", None),
-        ("acz:thread/ID#turn=1", None),
+        ("acz:thread/ID#turn=1", Some("acz:thread/ID#turn=1")),
+        (
+            "acz:thread/ID#turn=9-10",
+            Some("acz:thread/ID#turn=9 acz:thread/ID#turn=10"),
+        ),
+        ("acz:thread/ID#turn=1-201", None),
+        ("acz:thread/ID", None),
+        ("acz:message/ID", None),
         ("kbp:entry/ID", None),
         ("git:1111aaaa@2222bbbb:a.md", None),
     ] {
@@ -58,6 +69,7 @@ fn what_makes_a_cited_version_out_of_date() {
         (ok("recorded", None), None, Still::Same),
         (ok("returned", None), None, Still::Changed),
         (ok("corrected", None), None, Still::Changed),
+        (ok("undone", None), None, Still::Changed),
         (Condition::only(Status::Lost), None, Still::Missing),
         (Condition::only(Status::Missing), None, Still::Missing),
         (Condition::only(Status::Withheld), None, Still::Unknown),
@@ -68,6 +80,19 @@ fn what_makes_a_cited_version_out_of_date() {
     let mut own = ok("accepted", None);
     own.corrected = true;
     assert_eq!(own.still(None), Still::Changed);
+}
+
+/// 長い範囲は、Turnの数だけ尋ねて覚えることになるので断る
+#[test]
+fn a_range_of_turns_has_a_limit() {
+    let basis = |to: u64| {
+        let to = Ref::parse(&format!("acz:thread/{ID}#turn=2-{to}"));
+        to.unwrap().basis().map(|own| own.is_some())
+    };
+    assert_eq!(basis(201), Ok(true));
+    assert_eq!(used("acz:thread/ID#turn=2-201").len(), 200);
+    assert_eq!(basis(202), Err(Reason::TooManyTurns));
+    assert_eq!(basis((1 << 53) - 1), Err(Reason::TooManyTurns));
 }
 
 /// 印は、変わった訳が変わったときだけ付く。送れなかった間は、前に確かめた様子を残し、送れるようになってから比べる

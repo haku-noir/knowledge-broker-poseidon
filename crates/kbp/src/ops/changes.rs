@@ -43,7 +43,7 @@ pub fn changes(call: &Call) -> Result<Reply, Refusal> {
     let reader = call.reader(&actors)?;
     let mut stale = Vec::new();
     let mut catch_up = || {
-        stale = call.catch_up(&store, &actors, &reader)?;
+        stale = call.catch_up(&store, &actors, &reader, &[])?;
         Ok(())
     };
     let uncounted = kinds.is_some();

@@ -2,6 +2,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::iter::successors;
 
 use crate::change::Stricter;
 use crate::collection::Document;
@@ -39,6 +40,26 @@ impl Basis {
         let first = Obj::new(Kind::Turn, thread, Some(from))?;
         let last = Obj::new(Kind::Turn, thread, Some(to))?.part();
         (from <= to).then_some(Self::Objects { first, last })
+    }
+
+    /// 範囲の中の一つずつ。Gitの文書では空
+    pub fn objects(&self) -> impl Iterator<Item = Obj> {
+        let (first, last) = match self {
+            Self::Objects { first, last } => (Some(*first), *last),
+            Self::Document(_) => (None, None),
+        };
+        let next = move |own: &Obj| match own.part() < last {
+            true => Obj::new(own.kind(), own.id(), own.part().map(|own| own + 1)),
+            false => None,
+        };
+        successors(first, next)
+    }
+
+    /// 範囲の中にあるか
+    pub fn contains(&self, own: Obj) -> bool {
+        matches!(self, Self::Objects { first, last }
+            if (own.kind(), own.id()) == (first.kind(), first.id())
+                && (first.part()..=*last).contains(&own.part()))
     }
 
     /// 初めのもの。Gitの文書では `None`

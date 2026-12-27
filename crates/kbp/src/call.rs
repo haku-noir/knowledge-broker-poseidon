@@ -4,12 +4,13 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
+use std::rc::Rc;
 
 use kbp_rules::actors::{ActorKind, Actors, Answer, By, Claim, Found, Given, Named, standing};
 use kbp_rules::change::{self, Channel, Request, Source};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
-use kbp_rules::record::Product;
+use kbp_rules::record::{Product, Used};
 use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::setup::Checked;
 use kbp_rules::visibility::Reader;
@@ -96,7 +97,7 @@ impl Call {
                 Some(Reason::SecretFound) => own.next = vec![format!("{name} --secret-checked")],
                 Some(Reason::KindUnknown) => {
                     if let Some(why) = self.unread.get() {
-                        own.message += &format!("。{}", why.told().1);
+                        own.message += &format!("。{}", why.told(Product::Wmh).1);
                     }
                     if let Some(op) = self.op {
                         own.message += "。同じ操作IDで、後から送り直せる";
@@ -187,7 +188,12 @@ impl Call {
         };
         if let Some(own) = actors {
             // 書く操作でも、似た知識や、断る文を返す
-            self.follow(&self.store()?, own, &given.named()?.reader)?;
+            // 今書いている発端のTurnは、尋ねない。応答の途中のTurnを、ACZと待ち合わないため
+            let turns = source.as_ref().ok().and_then(Option::as_ref);
+            let turns = turns.map(|own| own.clone().map(|own| own.body));
+            let turns = turns.map(|own| Used::all(&own)).unwrap_or_default();
+            let turns: Vec<_> = turns.into_iter().map(|own| own.obj).collect();
+            self.follow(&self.store()?, own, &given.named()?.reader, &turns)?;
         }
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
@@ -243,7 +249,8 @@ impl Call {
                 }
             }
             (Some((_, before)), None) => {
-                let (code, why) = self.unread.get().unwrap_or(Unread::Unreachable).told();
+                let why = self.unread.get().unwrap_or(Unread::Unreachable);
+                let (code, why) = why.told(Product::Wmh);
                 let message = format!(
                     "{why}。{whose}は、{} に確かめた状態で決めた",
                     rfc3339(before)
@@ -367,7 +374,7 @@ impl Call {
         let store = self.store()?;
         let actors = store.actors()?;
         let reader = self.reader(&actors)?;
-        self.follow(&store, &actors, &reader)?;
+        self.follow(&store, &actors, &reader, &[])?;
         Ok((store, actors, reader))
     }
 
@@ -386,8 +393,9 @@ impl Call {
             None => {
                 let places = places(self.args.value("data"))?;
                 let settings = settings(&places.config_dir)?;
+                let left = Rc::new(Cell::new(settings.peer_wait));
                 let all = Product::ALL.into_iter();
-                let all = all.map(|own| Ok((own, Peer::of(own, &places, &settings)?)));
+                let all = all.map(|own| Ok((own, Peer::of(own, &places, &settings, &left)?)));
                 let all = all.collect::<Result<_, Refusal>>()?;
                 self.peers.get_or_init(|| all)
             }
