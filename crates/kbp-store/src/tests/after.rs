@@ -933,6 +933,9 @@ fn kbp_34_a_restore_does_not_go_on_without_reading_the_record() {
         }
         let before = fs::read(file(&root)).unwrap();
         let held = shut(&file(&root));
+        let asked = request(Operation::BackupRestore, Some(owner()));
+        let shown = store.preview_restore(&asked, Which::Id(own.id));
+        assert!(shown.is_err(), "{broken}");
         let which = Which::Id(own.id);
         let refused = super::restore::restore(&store, fresh(), which, true);
         assert!(
