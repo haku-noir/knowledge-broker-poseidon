@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::record::{Product, Used};
@@ -41,6 +42,41 @@ pub struct Refreshed {
 }
 
 impl Call {
+    /// 答える前の読み直し。WMHにつないでいなければ `None`。まだ一度も読んでいなければ、呼ばない
+    pub fn freshen_index(
+        &self,
+        store: &Store,
+        actors: &Actors,
+    ) -> Result<Option<Refreshed>, Refusal> {
+        let Some(by) = actors.automation else {
+            return Ok(None);
+        };
+        let hidden = || Refreshed {
+            all_hidden: true,
+            ..Refreshed::default()
+        };
+        let held = match store
+            .documents()
+            .and_then(|own| own.map(|own| own.wmh()).transpose())
+        {
+            Err(StoreError::Index(_)) => return Ok(Some(hidden())),
+            own => own?.unwrap_or_default(),
+        };
+        if held.state.is_none_or(|own| own.reload) {
+            return Ok(Some(Refreshed::default()));
+        }
+        let index = match store.index() {
+            Err(StoreError::Busy | StoreError::Index(_)) => None,
+            own => own?,
+        };
+        let mut index = index;
+        match self.reread_index(store, index.as_mut(), by, Reread::Changed) {
+            // 索引に書けなければ、どれも返さない
+            Err(own) if own.code == "unavailable" => Ok(Some(hidden())),
+            own => own.map(Some),
+        }
+    }
+
     /// 索引のWMHの記録を読み直す。索引の鍵を取れなかったときは、`index` は `None`。人と `index` に返すときも、値の変化を読む。
     /// 新しい文を、古い値と組で返さないため
     pub fn reread_index(

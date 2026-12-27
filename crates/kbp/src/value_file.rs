@@ -10,7 +10,7 @@ use kbp_rules::visibility::{Ai, Conversation, Reader};
 use serde_json::{Value, json};
 
 use crate::input;
-use crate::reply::{ai_json, cannot};
+use crate::reply::{ai_json, whom};
 
 pub struct ValueFile {
     /// 書き足す先
@@ -105,10 +105,12 @@ impl ValueFile {
             return;
         }
         for (own, ai) in all.filter(|(_, ai)| limited(ai)) {
-            let message = format!(
-                "{}。この内容を元に書くときは、basis に挙げてください",
-                cannot(ai)
-            );
+            let mut whom = whom(ai);
+            if whom.ends_with('に') {
+                whom.push('は');
+            }
+            let message =
+                format!("{whom}送れない。この内容を元に書くときは、basis に挙げてください");
             let own = json!({"code": "cite_source", "message": message, "ref": own});
             if !warnings.contains(&own) {
                 warnings.push(own);
