@@ -22,7 +22,7 @@ use crate::change::{broken, gather, id};
 use crate::erasures::Place;
 use crate::error::is_damage;
 use crate::visible::current;
-use crate::{ChangeError, Store, StoreError};
+use crate::{ChangeError, Store, StoreError, scopes};
 
 /// `texts` の1行
 #[derive(Clone)]
@@ -334,7 +334,7 @@ impl Store {
 }
 
 /// 持ち主を変化に書かない文章 `own` を、一覧で示すための対象の、今の版。公開範囲を変えた理由なら、変えたもの。発端の中の文字なら、
-/// その操作が返したもの。どちらでもないか、返したものがなければ空
+/// その操作が返したもの。どちらでもないか、返したものがなければ空。ここにない対象は飛ばす。示せないだけで、消すことを断らない
 fn near(conn: &Connection, own: Obj) -> Result<Vec<Obj>, StoreError> {
     let sql = match own.kind() {
         Kind::Text => "SELECT ifnull(root, key) FROM scope_changes WHERE reason = ?1",
@@ -348,9 +348,14 @@ fn near(conn: &Connection, own: Obj) -> Result<Vec<Obj>, StoreError> {
     })?;
     let public = [Kind::Knowledge, Kind::Proposal, Kind::Source, Kind::Entry];
     let all = all.iter().filter(|own| public.contains(&own.kind()));
-    let all = all.map(|own| current(conn, own.kind(), own.id())?.ok_or_else(broken));
-    let all: BTreeSet<Obj> = all.collect::<Result<_, _>>()?;
-    Ok(all.into_iter().collect())
+    let mut here = BTreeSet::new();
+    for own in all {
+        if scopes::value(conn, *own)?.is_some() {
+            // 値だけがあって、中身の行のないものには、今の版がない
+            here.insert(current(conn, own.kind(), own.id())?.unwrap_or(*own));
+        }
+    }
+    Ok(here.into_iter().collect())
 }
 
 /// 直したファイルから作り直した、題か要点。長くて跡が切れていれば、変わらない所の後に置く
