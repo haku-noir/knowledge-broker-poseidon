@@ -50,6 +50,8 @@ tests! {
     an_excerpt_that_cannot_be_checked_is_erased,
     quotes_and_excerpts_are_compared_with_the_record,
     after_a_restore_there_only_stricter_values_are_taken,
+    kbp_11_what_was_erased_before_a_restore_is_gone_too,
+    after_a_restore_there_nothing_unread_is_erased,
     many_records_are_read_over_several_calls,
     what_cannot_be_saved_is_refused_only_when_it_got_stricter,
     an_unconnected_space_cannot_use_records,
@@ -1085,6 +1087,137 @@ fn after_a_restore_there_only_stricter_values_are_taken() {
     wmh.write(|own| own["log"] = json!([]));
     codex.ok("show", &[&told], None);
     assert_eq!(rows(&place, POSITION), [format!("{SECOND}:0")]);
+}
+
+/// 消した後、KBPが読む前に、WMHかKBPが控えから戻ると、消したという変化は読めない。それでも、原本にもうない抜粋だけが消え、次の変更の後は
+/// どのファイルにも残らない
+fn kbp_11_what_was_erased_before_a_restore_is_gone_too() {
+    let (there, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    let with = |text: &str| json!({"evidence": proof(&doc, Some(text))});
+    let k = known(&there, "消す", with("甲の文。"));
+    let stays = known(&there, "残す", with("乙の文。"));
+    let p = propose(&agent(&there, "ai:claude"), "new", "案", with("甲の文。"));
+    let backup =
+        (there.with(&[])).ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+    let here = copied(&there, &wmh);
+    let erased = json!("# 甲\n［消去］\n# 乙\n乙の文。\n");
+    wmh.write(|own| own["records"][DOC]["detail"]["body"] = erased);
+    wmh.log(&doc, "redacted");
+    let args = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+    here.with(&[]).ok("backup restore", &args, None);
+    for place in [&here, &there] {
+        let own = agent(place, "ai:claude");
+        let got = own.ok("open", &[&k, "--level", "4"], None);
+        assert_eq!(codes(&got), [""; 0], "{got}");
+        let got = got.to_string() + &own.ok("proposal show", &[&p], None).to_string();
+        assert!(!got.contains("甲の文"), "{got}");
+        assert_eq!(marks(&own, &k), json!(["source_changed"]));
+        let got = own.ok("open", &[&stays, "--level", "4"], None).to_string();
+        assert!(got.contains("乙の文"), "{got}");
+        capture(&own, "次の変更", &doc);
+        assert_eq!(left(place, "甲の文"), Vec::<PathBuf>::new());
+        assert!(!left(place, "乙の文").is_empty(), "道具が見つけられるか");
+        // もう一つの領域では、WMHが戻る
+        wmh.write(|own| {
+            own["generation"] = SECOND.into();
+            own["log"] = json!([]);
+        });
+    }
+}
+
+/// 六つの文書の文を一つずつ写した知識を作り、どの原本からもその文を消して、WMHを控えから戻す
+fn six() -> (Place, Wmh, Vec<String>) {
+    let (place, wmh) = place("20");
+    let docs = (1..=6).map(|no| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR1KV{no}"));
+    let docs: Vec<String> = docs.collect();
+    let put = |doc: &str, body: &str| {
+        wmh.write(|own| own["records"][doc] = record("current", Some(1), body));
+    };
+    docs.iter().for_each(|doc| put(doc, "写した文。"));
+    let all = docs
+        .iter()
+        .map(|doc| proof(&format!("{doc}@1"), Some("写した文。"))[0].clone());
+    known(&place, "六つ", json!({"evidence": all.collect::<Vec<_>>()}));
+    docs.iter().for_each(|doc| put(doc, "［消去］"));
+    wmh.write(|own| own["generation"] = SECOND.into());
+    (place, wmh, docs)
+}
+
+/// AIとして読み、知らせと、消していない抜粋の数を返す
+fn kept(place: &Place) -> (Vec<String>, usize) {
+    let got = agent(place, "ai:claude").ok("changes", &[], None);
+    let told = codes(&got).into_iter().map(String::from).collect();
+    let sql = "SELECT id FROM texts WHERE body = '写した文。'";
+    (told, rows(place, sql).len())
+}
+
+/// 戻った後に、原本を読めないか、確かめ切れなければ、一つも消さない。消すと戻せないので、一度に全部を失わないようにする。続きを読めば済むものは
+/// 知らせて次に尋ね、失われたか送れないものは、変化があるまで尋ねない
+fn after_a_restore_there_nothing_unread_is_erased() {
+    let (first, wmh, docs) = six();
+    let world = wmh.read();
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    let late = ["stale_source".to_owned()];
+    for case in "late 9000,torn,crash,again,cut,lost,ai,hidden,gone".split(',') {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let value = match case {
+            "lost" => json!([1]),
+            "ai" => nobody(),
+            "hidden" => json!(["body"]),
+            "gone" => Value::Null,
+            "again" | "cut" => {
+                // 読む間に、もう一度戻って届かなくなるか、読んだ後の確かめだけが届かない
+                let again = case == "again";
+                fs::write(wmh.folder.join("pause"), "show 1").unwrap();
+                std::thread::scope(|scope| {
+                    let slow = scope.spawn(|| kept(&place));
+                    until(|| wmh.folder.join("paused").exists());
+                    wmh.write(|own| own["generation"] = if again { FIRST } else { SECOND }.into());
+                    wmh.mode(if again { "show" } else { "changes" }, "crash");
+                    fs::write(wmh.folder.join("go"), "").unwrap();
+                    assert_eq!(slow.join().unwrap(), (late.to_vec(), 6), "{case}");
+                });
+                let clear = |own| fs::remove_file(wmh.folder.join(own)).unwrap();
+                ["go", "paused"].into_iter().for_each(clear);
+                json!(0)
+            }
+            mode => {
+                settings(&place, &program, "3");
+                wmh.mode("show", mode);
+                json!(0)
+            }
+        };
+        if value == json!(0) {
+            assert_eq!(kept(&place), (late.to_vec(), 6), "{case}");
+            // 読めるようになれば、変化がなくても、次に続きを尋ねる
+            wmh.write(|own| own["modes"] = json!({}));
+            settings(&place, &program, "20");
+            assert_eq!(kept(&place), (vec![], 0), "{case}");
+            continue;
+        }
+        wmh.write(|own| {
+            for doc in &docs {
+                match case {
+                    "gone" => own["records"][doc] = Value::Null,
+                    name => own["records"][doc][name] = value.clone(),
+                }
+            }
+        });
+        assert_eq!(kept(&place), (vec![], 6), "{case}");
+        wmh.asked();
+        kept(&place);
+        assert_eq!(wmh.asked(), ["changes"], "{case}");
+        // 読めるように戻れば、どれかの変化を知ったときに照らす。値も、ふつうの読み直しと同じに緩む
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        wmh.log(FAR, "state");
+        assert_eq!(kept(&place), (vec![], 0), "{case}");
+        let denied = "SELECT key FROM scopes WHERE their_ai GLOB '*deny*'";
+        assert_eq!(rows(&place, denied), [""; 0], "{case}");
+    }
 }
 
 /// 一度に読み切れなければ、残りを次の操作で続ける。終わるまで知らせる。変化がなくなれば、位置だけを見る

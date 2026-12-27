@@ -6,7 +6,7 @@ mod indexed;
 pub use indexed::{Refreshed, Reread, unfinished};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kbp_rules::actors::Actors;
 use kbp_rules::ids::Ulid;
@@ -25,6 +25,9 @@ use crate::stamp::{NewIds, now, rfc3339};
 
 /// 一度に尋ねる参照の数の上限
 const MOST: usize = 50;
+
+/// 控えから戻った後に、一度に抜粋を照らす参照の数の上限。会話の範囲の上限と同じ
+const MOST_TEXTS: usize = 200;
 
 /// 変化を読み終えたか
 #[derive(Clone, Copy)]
@@ -208,7 +211,7 @@ impl Call {
                     Caught::Failed(why) => break Some(why),
                     Caught::Nothing => break None,
                 };
-                let (told, why) = asker.ask_all(wanted.clone());
+                let (told, why) = asker.ask_all(wanted.clone(), false);
                 match asker.changes(Some(at), 1) {
                     Ok(_) => {}
                     Err(Unread::Resync) => continue,
@@ -312,26 +315,43 @@ impl Asker<'_> {
         let erased: Vec<Used> = erased.into_iter().collect();
         let quoted = self.store.quoted(&erased)?;
         let first: BTreeSet<Used> = quoted.iter().flat_map(|own| Used::all(&own.to)).collect();
-        let (mut told, mut failed) = self.ask_all(first.iter().map(|own| (*own, true)));
+        let (mut told, mut failed) = self.ask_all(first.iter().map(|own| (*own, true)), false);
         let mut sure = first.is_empty() || self.is_sure(from, to, &mut failed)?;
-        let answers = told.iter().map(|own| (*own.0, Answer::Told(own.1.clone())));
-        let answers = answers.collect();
-        let read = Records {
-            answers,
+        let read = |told: &BTreeMap<Used, Told>| Records {
+            answers: (told.iter().map(|own| (*own.0, Answer::Told(own.1.clone())))).collect(),
             ..Records::default()
         };
-        let quoted = quoted.iter().map(|own| (own.text, own.stays(&read)));
-        let quoted = quoted.collect();
+        let known = read(&told);
+        let quoted = quoted.iter().map(|own| (own.text, Some(own.stays(&known))));
+        let mut quoted: BTreeMap<Ulid, Option<bool>> = quoted.collect();
+        // 控えから戻った記録を指す抜粋は、値と一緒に、原本の文も読む
+        let mut back = self.store.unsettled(&asking)?;
+        back.retain(|own| !quoted.contains_key(&own.text));
         if failed.is_none() {
+            // 前にも照らせなかったものは、ほかを待たせないように、後にする
+            let late = asking.iter().filter(|own| own.late).map(|own| own.obj);
+            let late: BTreeSet<Obj> = late.collect();
+            let texts = back.iter().flat_map(|own| Used::all(&own.to));
+            let texts = texts.map(|own| (late.contains(&own.obj), own));
+            let texts: BTreeSet<(bool, Used)> = texts.collect();
+            let mut once: BTreeSet<Used> = told.keys().copied().collect();
+            let texts = texts.into_iter().filter(|own| once.insert(own.1));
+            let texts: Vec<Used> = texts.map(|own| own.1).collect();
             let rest = asking.iter().flat_map(|own| own.all());
-            let rest = rest.filter(|own| !told.contains_key(own));
-            let (more, why) = self.ask_all(rest.map(|own| (own, false)).collect::<Vec<_>>());
+            let rest = rest.filter(|own| once.insert(*own)).map(|own| (own, false));
+            // 値を尋ねるだけで時間を使い切ると、いつまでも照らせないので、残りは次の操作にする
+            let texts = texts.iter().take(MOST_TEXTS).map(|own| (*own, true));
+            let (more, why) = self.ask_all(rest.chain(texts).collect::<Vec<_>>(), true);
             failed = why;
             if !more.is_empty() {
                 sure = self.is_sure(from, to, &mut failed)?;
             }
             told.extend(more);
         }
+        let (known, all) = (read(&told), back.len());
+        back.retain(|own| sure && !own.is_unread(&known));
+        let unread = back.len() < all;
+        quoted.extend(back.iter().map(|own| (own.text, own.compared(&known))));
         let asked = asking.into_iter().map(|own| {
             let all = own.all();
             let told = all
@@ -369,7 +389,7 @@ impl Asker<'_> {
             }
         };
         *urgent = false;
-        let left = own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
+        let left = unread || own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
         Ok(failed.map_or(Caught::At(at, left), Caught::Failed))
     }
 
@@ -446,10 +466,11 @@ impl Asker<'_> {
     }
 
     /// 残りの時間で、尋ねられるだけ尋ねる。後の確かめに要る時間は残す。使えなかった答えは入れず、止めた訳を返す。`wanted` の真は、原本の
-    /// 文も要るもの
+    /// 文も要るもの。`spares` なら、発言を読むときも、確かめに要る時間を残す
     fn ask_all(
         &self,
         wanted: impl IntoIterator<Item = (Used, bool)>,
+        spares: bool,
     ) -> (BTreeMap<Used, Told>, Option<Unread>) {
         let wanted: Vec<_> = wanted.into_iter().collect();
         let turns = self.product == Product::Acz;
@@ -472,12 +493,20 @@ impl Asker<'_> {
                 slowest = slowest.max(Some(start.elapsed()));
             }
         }
-        let why = self.listen(&said, &mut all).err();
+        let why = self
+            .listen(&said, &mut all, slowest.filter(|_| spares))
+            .err();
         (all, why)
     }
 
-    /// 会話の発言を、続いたTurnごとにまとめて読み、答えに入れる。値を尋ねて、送れると分かったものだけを読む
-    fn listen(&self, wanted: &[Used], all: &mut BTreeMap<Used, Told>) -> Result<(), Unread> {
+    /// 会話の発言を、続いたTurnごとにまとめて読み、答えに入れる。値を尋ねて、送れると分かったものだけを読む。`slowest` があれば、時間の
+    /// 残りが、その3倍を切る前にやめる
+    fn listen(
+        &self,
+        wanted: &[Used],
+        all: &mut BTreeMap<Used, Told>,
+        mut slowest: Option<Duration>,
+    ) -> Result<(), Unread> {
         let sent = |own: &&Used| {
             let told = all
                 .get(own)
@@ -503,11 +532,16 @@ impl Asker<'_> {
             };
             let mut after = None::<String>;
             loop {
+                if slowest.is_some_and(|own| self.peer.left() < own * 3) {
+                    return Ok(());
+                }
+                let start = Instant::now();
                 let mut more = vec![&*to];
                 if let Some(own) = &after {
                     more.extend(["--after", own]);
                 }
                 let (said, next) = said(&self.ask(&["thread", "read"], &more)?)?;
+                slowest = slowest.map(|own| own.max(start.elapsed()));
                 if next.is_some() && (said.is_empty() || next == after) {
                     return Err(Unread::Unreachable);
                 }

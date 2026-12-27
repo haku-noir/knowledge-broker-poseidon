@@ -304,7 +304,7 @@ impl World {
         let erased = if change == 4 { vec![used] } else { vec![] };
         let quoted = self.store.quoted(&erased).unwrap().into_iter();
         let own = Followed {
-            quoted: quoted.map(|own| (own.text, false)).collect(),
+            quoted: quoted.map(|own| (own.text, Some(false))).collect(),
             product,
             from: from.unwrap(),
             to: place(n),

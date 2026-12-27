@@ -295,8 +295,9 @@ CREATE TABLE scopes(
   checked_at     INTEGER CHECK (checked_at >= 0),
   -- 控えから戻した後、まだ読み直していないか
   restored       INTEGER NOT NULL DEFAULT 0 CHECK (restored IN (0, 1)),
-  -- 相手で変わったと読んだのに、まだ尋ね直していないか
-  due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1)),
+  -- 1は、相手で変わったと読んだのに、まだ尋ね直していない。2は、値は読み直したが、控えから戻った後に、写した抜粋を原本と
+  -- 照らせていない。3は、その両方
+  due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,

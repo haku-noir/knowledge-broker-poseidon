@@ -76,7 +76,7 @@ impl Records {
     }
 }
 
-/// 元の記録で本文が消されたので、今の原本と照らす抜粋
+/// 元の記録で本文が消されたか、控えから戻って、消されたかが分からないので、今の原本と照らす抜粋
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quoted {
     pub text: Ulid,
@@ -90,6 +90,23 @@ impl Quoted {
         let asked = |own: &Used| records.answers.contains_key(own);
         let whole = Used::all(&self.to).iter().all(asked);
         whole && records.original(&self.to).matches(&self.to, &self.body) == Match::Same
+    }
+
+    /// 続きを読めば照らせるか。失われたか送れないものは、相手が変わるまで照らせないので、偽
+    pub fn is_unread(&self, records: &Records) -> bool {
+        Used::all(&self.to).iter().any(|own| {
+            let told = records.answers.get(own).and_then(Answer::told);
+            told.is_none_or(|own| own.words.is_none() && own.condition.status == Status::Ok)
+        })
+    }
+
+    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`
+    pub fn compared(&self, records: &Records) -> Option<bool> {
+        match records.original(&self.to).matches(&self.to, &self.body) {
+            Match::Same => Some(true),
+            Match::Unlike => Some(false),
+            Match::Withheld | Match::Lost | Match::Unread => None,
+        }
     }
 }
 
@@ -111,6 +128,10 @@ pub struct Asking {
     ours: Scope,
     /// 控えから戻した後、まだ読み直していないか
     restored: bool,
+    /// 写した抜粋を、原本と照らせていないか
+    waits: bool,
+    /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
+    pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
     confirmed: bool,
     conditions: Vec<(Option<u64>, Condition)>,
@@ -194,8 +215,9 @@ pub struct Followed {
     pub asked: Vec<Asked>,
     /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる。会話なら、そのTurnから後の全部
     pub erased: Vec<Used>,
-    /// `erased` の版を指す抜粋を照らした結果。真なら残し、偽なら全体を消す
-    pub quoted: BTreeMap<Ulid, bool>,
+    /// `erased` の版か、控えから戻った記録を指す抜粋を照らした結果。真なら残し、偽なら全体を消す。`None` なら、消さずに、後でまた照らす。
+    /// 控えから戻った記録のものがなければ、まだ読めていないので、次に照らす
+    pub quoted: BTreeMap<Ulid, Option<bool>>,
     /// 索引に入れるので、初めて値を覚える記録。位置が `from` のままのときだけ覚える
     pub begun: Vec<(Obj, Scope)>,
 }
@@ -208,7 +230,7 @@ impl Followed {
 
     fn erases(&self) -> bool {
         let mut used = self.asked.iter().map(|own| &own.own);
-        self.quoted.values().any(|stays| !stays)
+        self.quoted.values().any(|own| *own == Some(false))
             || used.any(|own| {
                 let mut erased = self.erased.iter();
                 !own.conditions.is_empty() && erased.any(|erased| after(erased.obj, own.obj))
@@ -268,6 +290,23 @@ impl Followed {
             return Err(ChangeError::Again);
         }
         let mut marks: Vec<(Used, Mark)> = Vec::new();
+        let (mut gone, mut waits) = (Vec::new(), BTreeMap::<Obj, i64>::new());
+        let erased = quoted(tx, &self.erased)?;
+        let read = (self.asked.iter()).filter(|own| own.sure && !own.told.is_empty());
+        for own in unsettled(tx, read.map(|own| &own.own))? {
+            let used = Used::all(&own.to).into_iter();
+            match self.quoted.get(&own.text) {
+                Some(Some(false)) if !erased.contains(&own) => {
+                    gone.push(own.text);
+                    marks.extend(used.map(|own| (own, Mark::SourceChanged)));
+                }
+                Some(Some(_)) => {}
+                own => {
+                    let left = if own.is_some() { 2 } else { 3 };
+                    used.for_each(|own| *waits.entry(own.obj).or_default() |= left);
+                }
+            }
+        }
         for own in &self.asked {
             for (used, before, now) in own.conditions() {
                 marks.extend(now.mark(before, used.version).map(|own| (used, own)));
@@ -276,7 +315,11 @@ impl Followed {
                 }
             }
             let key = own.own.obj.to_string();
-            let due = own.told.is_empty() || !own.sure;
+            let left = match own.told.is_empty() || !own.sure {
+                true => 1 + 2 * i64::from(own.own.waits),
+                false => waits.get(&own.own.obj).copied().unwrap_or(0),
+            };
+            let due = if own.own.late { left & 2 } else { left };
             tx.prepare_cached("UPDATE scopes SET due = ?2 WHERE key = ?1 AND due <> ?2")?
                 .execute((&key, due))?;
             if !own.told.is_empty() && !own.sure && own.own.restored {
@@ -287,13 +330,12 @@ impl Followed {
             let all = erased_versions(tx, own)?.into_iter();
             marks.extend(all.map(|own| (own, Mark::SourceChanged)));
         }
-        let mut gone = Vec::new();
-        for own in quoted(tx, &self.erased)? {
+        for own in erased {
             match self.quoted.get(&own.text) {
-                Some(true) => {}
-                Some(false) => gone.push(own.text),
+                Some(Some(true)) => {}
+                Some(Some(false)) => gone.push(own.text),
                 // 照らした後に増えた
-                None => return Err(ChangeError::Again),
+                _ => return Err(ChangeError::Again),
             }
         }
         // 会話の範囲を挙げた知識には、Turnの数だけ重ねず、一つの印にする
@@ -506,6 +548,25 @@ fn quoted(conn: &Connection, erased: &[Used]) -> Result<Vec<Quoted>, StoreError>
     Ok(all.into_values().collect())
 }
 
+/// 控えから戻った後に、まだ照らしていない抜粋
+fn unsettled<'a>(
+    conn: &Connection,
+    asking: impl Iterator<Item = &'a Asking>,
+) -> Result<Vec<Quoted>, StoreError> {
+    let back = asking.filter(|own| own.restored || own.waits);
+    let back: BTreeSet<Obj> = back.map(|own| own.obj).collect();
+    let used = back.iter().map(|own| Used {
+        obj: *own,
+        version: None,
+    });
+    // 会話では、初めのTurnだけで、そこから後の全部に当たる
+    let mut used: Vec<Used> = used.collect();
+    used.dedup_by_key(|own| (own.obj.kind(), own.obj.id()));
+    let mut all = quoted(conn, &used)?;
+    all.retain(|own| (Used::all(&own.to).iter()).any(|own| back.contains(&own.obj)));
+    Ok(all)
+}
+
 /// 参照の版かTurnが、`used` に当たるか。`used` にどちらもなければ、どの版でも当たる
 fn meets(conn: &Connection, used: &Used, column: &str) -> Result<bool, StoreError> {
     if (used.version, used.obj.part()) == (None, None) {
@@ -577,6 +638,11 @@ impl Store {
         self.read_until(self.deadline(), |tx| quoted(tx, erased))
     }
 
+    /// 尋ね直す記録を指す抜粋のうち、控えから戻った後に、まだ照らしていないもの。相手に尋ねる前に読む
+    pub fn unsettled(&self, asking: &[Asking]) -> Result<Vec<Quoted>, StoreError> {
+        self.read_until(self.deadline(), |tx| unsettled(tx, asking.iter()))
+    }
+
     /// 値を覚えているか。発端に使っただけのTurnは、確かめるまで覚えていない
     pub fn remembers(&self, own: Obj) -> Result<bool, StoreError> {
         self.read_until(self.deadline(), |tx| scopes::is_confirmed(tx, own))
@@ -586,7 +652,7 @@ impl Store {
     pub fn held(&self, own: Product, but: &[Obj]) -> Result<Option<Held>, StoreError> {
         self.read_until(self.deadline(), |tx| {
             let sql = format!(
-                "SELECT max(restored = 1 OR due = 1) FROM scopes
+                "SELECT max(restored = 1 OR due & 1) FROM scopes
                  WHERE key >= ?1 AND key < ?2 AND {BUT} HAVING count(*) > 0"
             );
             let [first, last] = range(own);
@@ -609,8 +675,9 @@ impl Store {
         but: &[Obj],
     ) -> Result<Vec<Asking>, StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key FROM scopes WHERE key >= ?1 AND key < ?2
-                         AND (restored = 1 OR due = 1) ORDER BY checked_at, key";
+            let sql = "SELECT key, due FROM scopes WHERE key >= ?1 AND key < ?2
+                         AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
+            let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
             for own in named {
                 if own.kind() != Kind::Turn {
@@ -621,21 +688,24 @@ impl Store {
                 all.extend(turns.map(|turn| turn.0).filter(|turn| after(*own, *turn)));
             }
             let mut once: BTreeSet<Obj> = all.iter().copied().collect();
+            let first = all.len();
             let mut found = tx.prepare_cached(sql)?;
             let mut rows = found.query(range(own))?;
             while let Some(row) = rows.next()? {
                 let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
                 all.extend(once.insert(obj).then_some(obj));
+                dues.insert(obj, row.get::<_, i64>(1)?);
             }
             let generation = changes::position(tx)?.generation;
             let mut asking = Vec::new();
-            for obj in all {
+            for (at, obj) in all.into_iter().enumerate() {
                 let Some(own) = scopes::mirrored(tx, obj)? else {
                     continue;
                 };
                 if !own.confirmed && but.contains(&obj) {
                     continue;
                 }
+                let due = dues.get(&obj).copied().unwrap_or(0);
                 asking.push(Asking {
                     obj,
                     reads: Reads {
@@ -645,6 +715,8 @@ impl Store {
                     theirs: own.theirs,
                     ours: own.ours,
                     restored: own.restored,
+                    waits: due > 1,
+                    late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,
                 });
@@ -659,7 +731,7 @@ impl Store {
         self.read_until(self.deadline(), |tx| {
             let sql = format!(
                 "SELECT key FROM scopes WHERE key >= ?1 AND key < ?2 AND {BUT}
-                 AND checked_at = 0 AND (restored = 1 OR due = 1)"
+                 AND checked_at = 0 AND (restored = 1 OR due & 1)"
             );
             let [first, last] = range(own);
             let mut found = tx.prepare_cached(&sql)?;
@@ -683,7 +755,7 @@ impl Store {
         cited: bool,
     ) -> Result<(Option<Time>, Option<Time>), StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, checked_at, restored = 1 OR due = 1 FROM scopes
+            let sql = "SELECT key, checked_at, restored = 1 OR due & 1 FROM scopes
                        WHERE key >= ?1 AND key < ?2 AND checked_at > 0
                          AND (NOT ?3 OR EXISTS (SELECT 1 FROM record_versions WHERE record = key))";
             let view = View::new(tx, reader);
@@ -797,7 +869,7 @@ impl Now<'_> {
             put(self.tx, &used, &own, false)?;
             if own.status == Status::Unread {
                 // 様子を、次に読むときに尋ねる
-                let sql = "UPDATE scopes SET due = 1 WHERE key = ?1";
+                let sql = "UPDATE scopes SET due = due | 1 WHERE key = ?1";
                 write(self.tx, sql, [used.obj.to_string()])?;
             }
         }

@@ -50,6 +50,8 @@ tests! {
     an_undone_or_lost_turn_marks_what_cites_it,
     an_erased_turn_takes_only_the_excerpts_that_are_gone,
     an_excerpt_seen_before_the_time_ran_out_is_kept,
+    kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
+    after_a_restore_there_slow_turns_are_read_over_several_calls,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -206,9 +208,8 @@ fn answer(world: &Value, args: &[String]) -> Value {
             assert_eq!(args[..2], ["thread", "read"]);
             let to = args.iter().find(|own| own.starts_with("acz:")).unwrap();
             let (talk, from, last) = spot(to);
-            if turns(talk).unwrap()[from - 1]["slow"] == true {
-                std::thread::sleep(Duration::from_secs(30));
-            }
+            let slow = turns(talk).unwrap()[from - 1]["slow"].as_u64();
+            std::thread::sleep(Duration::from_millis(slow.unwrap_or(0)));
             let from = option("--after").map_or(from, |own| own.parse().unwrap());
             // 一度に、2 Turnまで返す
             let end = last.min(from + 1);
@@ -1077,7 +1078,7 @@ fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
         text.replace("peer_wait_seconds = 20", "peer_wait_seconds = 8"),
     )
     .unwrap();
-    acz.put(8, "slow", json!(true));
+    acz.put(8, "slow", json!(30_000));
     acz.log(TALK, "redacted", 1);
     let own = agent(&place, "ai:claude");
     let got = own.ok("show", &[&seen], None);
@@ -1090,8 +1091,72 @@ fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
     );
     assert_eq!(position, ["1"]);
     // 次に届けば、残りを尋ね直すだけで、もう何も消さない
-    acz.put(8, "slow", json!(false));
+    acz.put(8, "slow", json!(0));
     assert_eq!(stays(&own, &[&seen, &late], &[]), [true, false]);
+}
+
+/// ACZが控えから戻った後は、写した抜粋を照らし、範囲の全部を読めて、もうないものだけを消す
+fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
+    let (place, acz) = place();
+    let all = [(3, 5, 4), (7, 8, 8), (12, 12, 12), (14, 16, 14)];
+    let all = all.map(|own| quoting(&place, own.0, own.1, own.2));
+    let all: Vec<&String> = all.iter().collect();
+    let own = agent(&place, "ai:claude");
+    for (no, said) in [(4, "［消去］"), (12, "[伏せた値]"), (14, "［消去］")] {
+        acz.put(no, "said", json!([format!("{no}番目の問い。"), said]));
+    }
+    acz.put(16, "status", json!("lost"));
+    acz.mode("thread", Some("crash"));
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+    });
+    // 値は読めても、発言を読めない
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    acz.mode("changes", Some("crash"));
+    assert_eq!(stays(&own, &all, &[]), [true; 4]);
+    acz.write(|own| own["modes"] = json!({}));
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(stays(&own, &all, &[]), [false, true, true, true]);
+    assert_eq!(marks(&own, all[0]), json!(["source_changed"]));
+    assert_eq!(marks(&own, all[1]), json!([]));
+    // 失われたTurnと伏せられたTurnは、変化があったときに、また照らす
+    acz.put(12, "said", json!(["12番目の問い。", "［消去］"]));
+    acz.log(FAR, "state", None);
+    own.ok("changes", &[], None);
+    assert_eq!(stays(&own, &all, &[]), [false, true, false, true]);
+}
+
+/// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない
+fn after_a_restore_there_slow_turns_are_read_over_several_calls() {
+    let (place, acz) = place();
+    for no in [1, 3, 5, 7, 9, 11] {
+        quoting(&place, no, no, no);
+        acz.put(no, "said", json!(["［消去］"]));
+        acz.put(no, "slow", json!(700));
+    }
+    let config = place.root_of("APPDATA").join("kbp.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("seconds = 20", "seconds = 5")).unwrap();
+    acz.put(11, "ai", denied(&["codex"]));
+    acz.write(|own| own["generation"] = SECOND.into());
+    let own = agent(&place, "ai:claude");
+    let left = || {
+        let got = own.ok("changes", &[], None);
+        let sql = "SELECT body FROM texts WHERE field = 'excerpt' AND body GLOB '*番目*'";
+        let left = rows(&place, sql).len();
+        assert_eq!(codes(&got).is_empty(), left == 0, "{left} {got}");
+        left
+    };
+    let first = left();
+    assert!((1..6).contains(&first), "{first}");
+    assert!(value(&place, &at(11)).contains("codex"));
+    acz.put(11, "ai", denied(&[]));
+    acz.log(TALK, "visibility", 11);
+    assert!((0..6).any(|_| left() == 0));
+    assert!(!value(&place, &at(11)).contains("codex"));
 }
 
 // ---- 届かないとき ----
