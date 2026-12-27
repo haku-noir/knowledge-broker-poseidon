@@ -431,6 +431,31 @@ fn reading_does_not_take_the_lock() {
     assert_eq!(generation(&reader).as_deref(), Ok(GENERATION));
 }
 
+/// 読むだけの操作は、待ちの設定が0でも、DBと索引の短い間の鍵を待つ。書く側が接続を閉じる間などに当たる
+#[test]
+fn a_short_database_lock_does_not_make_a_read_busy() {
+    let dir = TempDir::new("read-held");
+    let root = made(&dir, "root");
+    drop(patient(&root).index().unwrap());
+    let reader = store(&root, Duration::ZERO);
+    // SQLiteの鍵を、少しの間だけ持つ
+    let held = |name: &str| {
+        let conn = Connection::open(folder(&root).join(name)).unwrap();
+        let hold = "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(a);";
+        conn.execute_batch(hold).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(conn);
+        })
+    };
+    let release = held("kbp.sqlite3");
+    assert_eq!(generation(&reader).as_deref(), Ok(GENERATION));
+    release.join().unwrap();
+    let release = held("index.sqlite3");
+    assert!(reader.documents().unwrap().is_some());
+    release.join().unwrap();
+}
+
 #[test]
 fn concurrent_init_creates_the_database_once() {
     let dir = TempDir::new("init-race");

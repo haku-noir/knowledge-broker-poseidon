@@ -58,7 +58,7 @@
 
 | 確かめること | 何をどう確かめているか | 主な試験 | 確かめていない所 |
 |---|---|---|---|
-| `lock_wait_seconds` が0でも、読むだけの操作が `busy` にならない | 子のプロセスがKBPの鍵を持つ間に読めることを確かめる。 | `kbp-store/src/tests.rs::reading_does_not_take_the_lock` | 別の作業：SQLiteの鍵に当たった読み出し（待たずに `busy` になる作りのまま） |
+| `lock_wait_seconds` が0でも、読むだけの操作が `busy` にならない | 子のプロセスがKBPの鍵を持つ間に読めることと、DBと索引のSQLiteの鍵が短い間持たれていても読めることを確かめる。 | `kbp-store/src/tests.rs::reading_does_not_take_the_lock`<br>`kbp-store/src/tests.rs::a_short_database_lock_does_not_make_a_read_busy` | なし |
 | 控えの後の記録を一時的に読めないとき、壊れた、ないとみなさない | 記録を読めないように持ったまま、変更と控えから戻す操作を行い、記録が置き換わらないことと、戻す操作が断ることを確かめる。 | `kbp-store/src/tests/after.rs::kbp_34_a_record_that_cannot_be_read_for_a_while_is_kept`<br>`kbp-store/src/tests/after.rs::kbp_34_a_restore_does_not_go_on_without_reading_the_record` | なし |
 | `sync` と `search` を同時に行う | 二つの `search` が同時に索引を読み直す場合、`sync` どうしが重なる場合、`sync --rebuild` の間に `search` する場合を確かめる。 | `kbp/tests/sync.rs::a_search_beside_a_sync_sees_one_commit`<br>`kbp/tests/follow.rs::a_slow_reader_does_not_bring_back_an_old_text`<br>`kbp/tests/sync.rs::two_processes_do_not_mix` | なし |
 | 公開範囲の変更と読み出しを同時に行う | `show` を続ける間に公開範囲を狭め、返事の後に始めた読み出しが中身を返さないことと、変化を待つ読み出しの間に変える場合を確かめる。 | `kbp/tests/visibility.rs::kbp_10_reading_beside_a_tightening_gets_nothing_after_the_reply`<br>`kbp/tests/changes.rs::kbp_39_waiting_ends_only_for_what_can_be_told` | なし |
