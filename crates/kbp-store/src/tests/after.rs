@@ -874,9 +874,9 @@ fn kbp_33_no_number_is_used_beside_a_foreign_record() {
     assert_eq!(noted(&root, 0), [(version(1), deny(&["codex"]))]);
 }
 
-/// 記録を読めないようにする。返したものを捨てるまで続く
+/// ファイルを読めないようにする。返したものを捨てるまで続く
 #[cfg(windows)]
-fn shut(root: &Path) -> impl Drop {
+pub(super) fn shut(path: &Path) -> impl Drop + use<> {
     use std::os::windows::fs::OpenOptionsExt;
     struct Held(#[allow(dead_code)] fs::File);
     impl Drop for Held {
@@ -884,11 +884,11 @@ fn shut(root: &Path) -> impl Drop {
     }
     let mut only = fs::File::options();
     // 読むことだけを断る。書くことと置き換えることは、できるままにする
-    Held(only.read(true).share_mode(6).open(file(root)).unwrap())
+    Held(only.read(true).share_mode(6).open(path).unwrap())
 }
 
 #[cfg(unix)]
-fn shut(root: &Path) -> impl Drop {
+pub(super) fn shut(path: &Path) -> impl Drop + use<> {
     use std::os::unix::fs::PermissionsExt;
     struct Held(PathBuf);
     impl Drop for Held {
@@ -896,8 +896,8 @@ fn shut(root: &Path) -> impl Drop {
             fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644)).unwrap();
         }
     }
-    fs::set_permissions(file(root), fs::Permissions::from_mode(0o000)).unwrap();
-    Held(file(root))
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    Held(path.to_owned())
 }
 
 /// KBP-34。記録を一時的に読めない間の変更は、知らせて続け、記録を始め直さない。読めるようになれば、続きに足す
@@ -908,7 +908,7 @@ fn kbp_34_a_record_that_cannot_be_read_for_a_while_is_kept() {
     let store = patient(&root);
     done(&store, vec![make(version(1))]);
     let (before, id) = (fs::read(file(&root)).unwrap(), read(&root).head.id);
-    let held = shut(&root);
+    let held = shut(&file(&root));
     let own = done(&store, tighten([(version(1), deny(&["codex"]))]));
     assert_eq!(own.warnings, FAILED);
     drop(held);
@@ -932,7 +932,7 @@ fn kbp_34_a_restore_does_not_go_on_without_reading_the_record() {
             super::restore::ruin(&root, 0);
         }
         let before = fs::read(file(&root)).unwrap();
-        let held = shut(&root);
+        let held = shut(&file(&root));
         let which = Which::Id(own.id);
         let refused = super::restore::restore(&store, fresh(), which, true);
         assert!(
