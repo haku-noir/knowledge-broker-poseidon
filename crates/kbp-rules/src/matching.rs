@@ -154,6 +154,8 @@ pub struct Tied {
     pub topic: Word,
     /// 結び付きを示すときに、会話の値のファイルに書く参照と値。すべて可のものは入れない
     pub told: Vec<(Obj, Ai)>,
+    /// 文字をそろえると同じ語を、対象の語に持つ知識の今の版と値
+    pub users: Vec<(Obj, Ai)>,
 }
 
 /// 当てはまる知識と、合った項目
@@ -422,8 +424,12 @@ impl Dictionary {
             let topics = [(name.into(), Hit { word, synonym })].into();
             let works = BTreeMap::new();
             let told = self.beside(&Picked { works, topics }, &[], &Ai::OPEN);
+            let users = self.known.iter();
+            let users = users.filter(|own| own.topics.iter().any(|own| own.even == even));
+            let users = users.map(|own| (own.obj, own.ai.clone())).collect();
             let (word, even) = (name.into(), even.into());
             Tied {
+                users,
                 topic: Word { word, even },
                 told: told.into_iter().collect(),
             }

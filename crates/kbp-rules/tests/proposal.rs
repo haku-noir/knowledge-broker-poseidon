@@ -228,6 +228,7 @@ fn tied(seen: &mut Seen, own: &str, topics: &[&str]) {
             even: topic.to_lowercase(),
         },
         told: vec![(known(at, 1), denying(&["codex"]).ai)],
+        users: Vec::new(),
     });
     let (even, tied, bound) = (own.to_lowercase(), tied.collect(), vec![]);
     seen.words.insert(own.into(), Looked { even, tied, bound });
