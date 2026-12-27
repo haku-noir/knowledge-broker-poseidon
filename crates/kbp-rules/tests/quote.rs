@@ -414,6 +414,7 @@ fn request() -> kbp_rules::change::Request {
         source: None,
         at: kbp_rules::ids::Time(1),
         source_failed: None,
+        during: None,
         secret_checked: false,
         dry_run: false,
     }

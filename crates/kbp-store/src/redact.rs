@@ -283,7 +283,7 @@ impl Store {
             author: Some(actors.automation.map_or(caller.by, By::Wmh)),
             agent: false,
             itself: true,
-            origin: None,
+            origin: Vec::new(),
         };
         let (redacted, tightened) = erase_all(work, request, &looked, (reason, what.words()), who)?;
         entry.write_text(&tx, &done.text(what.words()))?;

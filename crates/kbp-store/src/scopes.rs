@@ -187,6 +187,7 @@ pub(crate) fn is_confirmed(conn: &Connection, obj: Obj) -> Result<bool, StoreErr
 pub(crate) fn known(conn: &Connection, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
     let (first, last) = match own {
         Basis::Objects { first, last } => (*first, *last),
+        Basis::Before(own) => (*own, own.part()),
         Basis::Document(own) => match documents::find(conn, own)? {
             Some(own) => (own, None),
             None => return Ok(BTreeMap::new()),
@@ -404,12 +405,16 @@ impl<'a> Values<'a> {
     pub(crate) fn create(
         &mut self,
         new: &BTreeMap<Obj, New>,
-        origin: Option<&Basis>,
+        origin: &[Basis],
     ) -> Result<(), ChangeError> {
         for (obj, mut own) in values(self.tx, new)? {
             let written = new.get(&obj).map(|own| &own.conversation);
-            let origin = origin.filter(|_| written != Some(&Conversation::Copied));
-            for turn in origin.iter().flat_map(|own| own.objects()) {
+            let copied = written == Some(&Conversation::Copied);
+            for turn in origin
+                .iter()
+                .filter(|_| !copied)
+                .flat_map(|own| own.objects())
+            {
                 let known = self.expect(turn)?;
                 own.value.ai = own.value.ai.combine(&known.ai);
                 own.sources.insert(turn);
