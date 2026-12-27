@@ -171,18 +171,17 @@ fn kbp_41_a_repository_is_registered_once_by_a_person() {
     refused(&own, add, &["--op", OP], new("三", &folder), "op_mismatch");
 }
 
-/// KBP-5。登録の4つの操作の再送は、後で登録を変えても、その操作が書いた内容を返す。消した文字は、消したまま
+/// KBP-5。登録の4つの操作の再送は、後で登録を変えても、その操作が書いた内容を返す
 #[test]
 fn kbp_5_a_resent_registration_returns_what_it_wrote() {
-    const LATER: &str = "後で消す架空の名前";
     let place = place();
     let own = person(&place);
     let folder = repository(&place, "甲");
     let sent = [
         ("collection add", vec![], new("一", &folder)),
-        ("collection edit", vec!["一"], json!({"name": LATER})),
-        ("collection freeze", vec![LATER], Value::Null),
-        ("collection remove", vec![LATER], Value::Null),
+        ("collection edit", vec!["一"], json!({"name": "二"})),
+        ("collection freeze", vec!["二"], Value::Null),
+        ("collection remove", vec!["二"], Value::Null),
     ];
     let send = |at: usize| {
         let (op, args, input) = &sent[at];
@@ -195,12 +194,27 @@ fn kbp_5_a_resent_registration_returns_what_it_wrote() {
     for (at, first) in first.iter().enumerate() {
         assert_eq!(&send(at), first, "{}", sent[at].0);
     }
+}
+
+/// KBP-5。消した文字は、再送の返事にも戻らない
+#[test]
+fn kbp_5_a_resent_registration_keeps_erased_words_erased() {
+    const LATER: &str = "後で消す架空の名前";
+    let place = place();
+    let own = person(&place);
+    let folder = repository(&place, "甲");
+    run(&own, "collection add", &[], new("一", &folder));
+    let renamed = || {
+        let args = ["一", "--op", "01QAP8QZ00YYPN7BZNJT28ZW20"];
+        run(&own, "collection edit", &args, json!({"name": LATER}))
+    };
+    assert_eq!(renamed()["name"], LATER);
     let me = me();
     let args = ["redact", "--match", "-", "--reason", "貼り間違えた"];
     let args = [&args[..], &["--as", &me, "--json"]].concat();
     let erased = own.reply("redact", &args, Some(LATER));
     assert_eq!(erased["data"]["erased"], true, "{erased}");
-    assert_eq!(send(1)["name"], "［消去］");
+    assert_eq!(renamed()["name"], "［消去］");
 }
 
 #[test]
