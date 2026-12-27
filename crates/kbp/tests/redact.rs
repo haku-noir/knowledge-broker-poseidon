@@ -272,6 +272,34 @@ fn kbp_21_nothing_is_left_in_any_file() {
     assert!(shown.contains("地の文の本文"), "{shown}");
 }
 
+/// KBP-21。取り込み元のGitのファイルに今もある文字列は、索引を作り直すと、また検索に出る
+#[test]
+fn kbp_21_words_still_in_git_come_back_with_a_new_index() {
+    const WORDS: &str = "架空の合言葉";
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    let body = format!("# 題\n\n{WORDS}\n");
+    commit(&place, "写真", "main", "", &[file("docs/a.md", &body)]);
+    let input = with(new("写真", &place.path("写真")), json!({}));
+    let own = place.with(&[]);
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    let sync = [&["写真"][..], &HUMAN].concat();
+    own.ok("sync", &sync, None);
+    capture(&place, WORDS);
+    erased(&place, WORDS);
+    assert_eq!(
+        left(&place.root_of("LOCALAPPDATA"), WORDS),
+        Vec::<String>::new()
+    );
+
+    own.ok("sync", &sync, None);
+    let args = [&[WORDS, "--in", "documents"][..], &HUMAN].concat();
+    let got = own.ok("search", &args, None);
+    let found = got["data"]["documents"]["items"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{got}");
+}
+
 /// 利用者のリポジトリと、写しとして渡したフォルダは、中身も更新日時も変わらない
 #[test]
 fn kbp_38_the_users_material_is_never_rewritten() {
