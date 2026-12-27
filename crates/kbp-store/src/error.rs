@@ -40,6 +40,11 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// 開けないのが、中の誤りのためか。使用中や、OSの断りなら偽
+pub(crate) fn is_damage(error: &StoreError) -> bool {
+    !matches!(error, StoreError::Busy | StoreError::Unavailable(_))
+}
+
 impl From<std::io::Error> for StoreError {
     fn from(error: std::io::Error) -> Self {
         Self::Unavailable(format!("OS: {}", error.kind()))

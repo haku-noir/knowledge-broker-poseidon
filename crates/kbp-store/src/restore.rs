@@ -33,6 +33,7 @@ use crate::changes::position;
 use crate::collection::carry;
 use crate::config::sync_folder;
 use crate::erasures::{self, Mark, mark_json};
+use crate::error::is_damage;
 use crate::lock::Lock;
 use crate::redact;
 use crate::revs::Revised;
@@ -619,6 +620,11 @@ impl Store {
         current: Option<Side>,
         all: &[Backup],
     ) -> Result<Weighed, ChangeError> {
+        // 開けない控えを飛ばすと、先に進んだ控えや、記録を指す控えを見落とす。壊れたものは、待っても読めないので飛ばす
+        let mut unread = self.backup_reads()?.into_iter().filter_map(Result::err);
+        if unread.any(|error| !is_damage(&error)) {
+            return Err(StoreError::Busy.into());
+        }
         let path = match which {
             Which::Id(id) => all.iter().find(|own| own.id == id).map(|own| &*own.path),
             Which::File(path) => Some(path).filter(|path| path.is_absolute() && path.is_file()),

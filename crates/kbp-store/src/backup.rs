@@ -215,11 +215,23 @@ impl Store {
         Ok(all)
     }
 
-    /// 控えの場所に、`conn` のDBより先に進んだ控えがあるか
+    /// 控えの場所に、`conn` のDBより先に進んだ控えがあるか。一覧か、どれかの控えを読めなければ、あるとみなす。
+    /// 記録を始め直すときにだけ見るので、承知を余計に求める側に倒す
     pub(crate) fn outrun(&self, conn: &Connection) -> Result<bool, StoreError> {
-        let (now, all) = (Progress::read(conn)?, self.backups_in(&self.backups));
-        let all = all.unwrap_or_default();
-        Ok(all.iter().any(|own| own.progress.outruns(&now)))
+        let now = Progress::read(conn)?;
+        let Ok(all) = self.backup_reads() else {
+            return Ok(true);
+        };
+        Ok(all
+            .iter()
+            .any(|own| own.as_ref().map_or(true, |own| own.progress.outruns(&now))))
+    }
+
+    /// 控えの場所の控えを、1件ずつ開いた結果。名前の形が控えなら、KBPの印がなくても、壊れた控えとみなす
+    pub(crate) fn backup_reads(&self) -> io::Result<Vec<Result<Backup, StoreError>>> {
+        let all = backup_files(&self.backups, "")?.into_iter();
+        let read = all.map(|path| Ok(self.read_backup(&path, |_, _| Ok(()))?.0));
+        Ok(read.collect())
     }
 
     /// 控えが壊れていないかを確かめる。鍵は取らない

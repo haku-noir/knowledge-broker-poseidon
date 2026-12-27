@@ -19,6 +19,7 @@ use crate::after::Line;
 use crate::backup::{backup_files, problems};
 use crate::change::{broken, gather, id};
 use crate::erasures::Place;
+use crate::error::is_damage;
 use crate::{ChangeError, Store, StoreError};
 
 /// `texts` の1行
@@ -150,11 +151,6 @@ fn rows(conn: &Connection) -> Result<Vec<Row>, StoreError> {
             at: row.get(6)?,
         })
     })
-}
-
-/// 開けないのが、中の誤りのためか。使用中や、OSの断りなら偽
-pub(super) fn is_damage(error: &StoreError) -> bool {
-    !matches!(error, StoreError::Busy | StoreError::Unavailable(_))
 }
 
 impl Store {

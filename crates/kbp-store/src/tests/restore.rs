@@ -1462,6 +1462,84 @@ fn kbp_34_an_older_database_is_noticed_from_a_newer_backup() {
     }
 }
 
+/// 控えを使用中にする。返した接続を閉じるまで、読めない
+fn hold(path: &Path) -> rusqlite::Connection {
+    let own = rusqlite::Connection::open(path).unwrap();
+    own.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    own
+}
+
+/// KBP-34。記録を始め直すときに、先に進んだ控えが使用中でも壊れていても、今のDBが古いかもしれないことを忘れない
+#[test]
+fn kbp_34_a_newer_backup_that_cannot_be_read_is_still_counted() {
+    let dir = TempDir::new("older-unread");
+    for how in ["busy", "broken"] {
+        let (store, root) = small(&dir, how);
+        let (own, old) = (back_up(&store, None), body(&root));
+        applied(change(&store, fresh(), version_two()));
+        let codex = tighten([(knowledge(1, 1), deny(&["codex"]))]);
+        applied(change(&store, fresh(), codex));
+        let newer = back_up(&store, None).path;
+        put(&root, &old);
+        fs::remove_file(file(&root)).unwrap();
+        let held = (how == "busy").then(|| hold(&newer));
+        if how == "broken" {
+            let whole = fs::read(&newer).unwrap();
+            fs::write(&newer, &whole[..50]).unwrap();
+        }
+        let quick = super::store(&root, Duration::from_millis(100));
+        applied(change(&quick, fresh(), vec![]));
+        drop(held);
+        // 古いDBで作業が進み、数では新しい控えに追いつく
+        applied(change(&store, fresh(), version_two()));
+        let claude = tighten([(knowledge(1, 1), deny(&["claude"]))]);
+        applied(change(&store, fresh(), claude));
+        needs_consent(&store, Which::Id(own.id), how);
+    }
+}
+
+/// KBP-34。使用中の控えがあれば、承知があっても、何も変えずに `busy` で断る
+#[test]
+fn kbp_34_a_restore_is_refused_while_a_backup_is_busy() {
+    let dir = TempDir::new("busy-backup");
+    let (store, root) = small(&dir, "root");
+    let own = back_up(&store, None);
+    applied(change(&store, fresh(), version_two()));
+    let other = back_up(&store, None).path;
+    let quick = super::store(&root, Duration::from_millis(100));
+    let before = (dump(&store), store.backups().unwrap());
+    let held = hold(&other);
+    let refused = restore(&quick, fresh(), Which::Id(own.id), true);
+    assert!(
+        matches!(refused, Err(ChangeError::Store(StoreError::Busy))),
+        "{refused:?}"
+    );
+    drop(held);
+    assert_eq!((dump(&store), store.backups().unwrap()), before);
+    restore(&store, fresh(), Which::Id(own.id), true).unwrap();
+}
+
+/// KBP-34。控えの一覧を読めなければ、先に進んだ控えがあるとみなす。名前の形が控えのファイルは、
+/// 印がなくても、壊れた控えとみなす。控えがないか、ほかの名前のファイルだけなら、ないとする
+#[test]
+fn kbp_34_an_unlisted_backups_folder_counts_as_newer() {
+    let dir = TempDir::new("unlisted");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let conn = rusqlite::Connection::open(db(&root)).unwrap();
+    let backups = folder(&root).join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    assert!(!store.outrun(&conn).unwrap());
+    fs::write(backups.join("メモ.txt"), "控えではない").unwrap();
+    assert!(!store.outrun(&conn).unwrap());
+    fs::write(backups.join("kbp-20260101-0000.sqlite3"), "壊れた").unwrap();
+    assert!(store.outrun(&conn).unwrap());
+    fs::remove_dir_all(&backups).unwrap();
+    assert!(!store.outrun(&conn).unwrap());
+    fs::write(&backups, "フォルダではない").unwrap();
+    assert!(store.outrun(&conn).unwrap());
+}
+
 /// KBP-33。記録が続いていれば、今のDBが古くても値は確かめられるので、承知は要らない。番号は引き継がない
 #[test]
 fn kbp_33_an_older_database_with_its_record_only_skips_numbers() {
