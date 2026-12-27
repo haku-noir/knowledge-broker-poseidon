@@ -22,6 +22,12 @@ impl Store {
     pub fn collections(&self) -> Result<Vec<Collection>, StoreError> {
         self.read_until(self.deadline(), |tx| all(tx))
     }
+
+    /// 操作 `op` が書いた版の登録
+    pub fn collections_written_by(&self, op: Ulid) -> Result<Vec<Collection>, StoreError> {
+        let op = op.to_string();
+        self.read_until(self.deadline(), |tx| chosen(tx, Some(&op), |_, own| own))
+    }
 }
 
 /// 登録の新しい行を書く。型は、先に書く
@@ -76,14 +82,24 @@ pub(crate) fn all_as<T>(
     conn: &Connection,
     text: impl Fn(Ulid, String) -> T,
 ) -> Result<Vec<Collection<T>>, StoreError> {
+    chosen(conn, None, text)
+}
+
+/// 登録ごとに、最後の版。`by` があれば、その操作が書いた版だけ
+fn chosen<T>(
+    conn: &Connection,
+    by: Option<&str>,
+    text: impl Fn(Ulid, String) -> T,
+) -> Result<Vec<Collection<T>>, StoreError> {
     let words = |id| Ok::<_, StoreError>(text(id, words(conn, id)?));
     let mut rules: BTreeMap<Ulid, Vec<Rule<T>>> = BTreeMap::new();
     let mut found = conn.prepare(
         "SELECT id, pattern, class, ai, external FROM collection_rules AS own
-         WHERE version = (SELECT max(version) FROM collection_versions WHERE id = own.id)
+         WHERE version = (SELECT max(version) FROM collection_versions
+                          WHERE id = own.id AND (?1 IS NULL OR op_id = ?1))
          ORDER BY id, n",
     )?;
-    let mut rows = found.query([])?;
+    let mut rows = found.query([by])?;
     while let Some(row) = rows.next()? {
         let (class, ai): (String, Option<String>) = (row.get(2)?, row.get(3)?);
         let external: Option<String> = row.get(4)?;
@@ -100,9 +116,10 @@ pub(crate) fn all_as<T>(
     }
     let mut found = conn.prepare(
         "SELECT id, repo, max(version), active, assigned, name, place, branch, scope, frozen
-         FROM collection_versions JOIN collections USING (id) GROUP BY id ORDER BY id",
+         FROM collection_versions AS own JOIN collections USING (id)
+         WHERE ?1 IS NULL OR own.op_id = ?1 GROUP BY id ORDER BY id",
     )?;
-    let mut rows = found.query([])?;
+    let mut rows = found.query([by])?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         let (own, repo): (_, String) = (id(row, 0)?, row.get(1)?);

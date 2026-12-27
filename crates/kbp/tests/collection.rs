@@ -167,11 +167,40 @@ fn kbp_41_a_repository_is_registered_once_by_a_person() {
     );
     // KBP-5。場所がなくなった後の送り直しにも答え、二度は行わない
     fs::rename(&folder, place.path("移した")).unwrap();
-    assert_eq!(
-        run(&own, add, &["--op", OP], new("一", &folder))["name"],
-        "二"
-    );
+    assert_eq!(run(&own, add, &["--op", OP], new("一", &folder)), first);
     refused(&own, add, &["--op", OP], new("三", &folder), "op_mismatch");
+}
+
+/// KBP-5。登録の4つの操作の再送は、後で登録を変えても、その操作が書いた内容を返す。消した文字は、消したまま
+#[test]
+fn kbp_5_a_resent_registration_returns_what_it_wrote() {
+    const LATER: &str = "後で消す架空の名前";
+    let place = place();
+    let own = person(&place);
+    let folder = repository(&place, "甲");
+    let sent = [
+        ("collection add", vec![], new("一", &folder)),
+        ("collection edit", vec!["一"], json!({"name": LATER})),
+        ("collection freeze", vec![LATER], Value::Null),
+        ("collection remove", vec![LATER], Value::Null),
+    ];
+    let send = |at: usize| {
+        let (op, args, input) = &sent[at];
+        let id = format!("01QAP8QZ00YYPN7BZNJT28ZW1{at}");
+        let args = [&args[..], &["--op", &id]].concat();
+        run(&own, op, &args, input.clone())
+    };
+    let first = [0, 1, 2, 3].map(send);
+    run(&own, "collection add", &[], new("三", &folder));
+    for (at, first) in first.iter().enumerate() {
+        assert_eq!(&send(at), first, "{}", sent[at].0);
+    }
+    let me = me();
+    let args = ["redact", "--match", "-", "--reason", "貼り間違えた"];
+    let args = [&args[..], &["--as", &me, "--json"]].concat();
+    let erased = own.reply("redact", &args, Some(LATER));
+    assert_eq!(erased["data"]["erased"], true, "{erased}");
+    assert_eq!(send(1)["name"], "［消去］");
 }
 
 #[test]
