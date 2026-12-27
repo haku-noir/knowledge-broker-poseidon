@@ -412,16 +412,13 @@ impl Kept {
             None => head.copied_at.is_none() && head.place == place(&store.backups)?,
         };
         // どれかの控えが指す行がなければ、途中で切れたか、古いものに替わっている
-        let notes = || {
-            backups
-                .iter()
-                .filter_map(|own| Some((own.at, own.note.as_ref()?)))
-        };
-        let whole = notes().all(|(_, note)| note.id != head.id || own.holds(note));
-        // 最も新しい控えが別の記録を指していれば、記録ごと古いものに替わっている
-        let last = notes().map(|(at, _)| at).max();
-        let newest =
-            last.is_none() || notes().any(|(at, own)| Some(at) == last && own.id == head.id);
+        let noted = backups.iter().filter(|own| own.note.is_some());
+        let ours = |own: &&Backup| own.note.as_ref().is_some_and(|note| note.id == head.id);
+        let (ours, others): (Vec<_>, Vec<_>) = noted.partition(ours);
+        let mut notes = ours.iter().filter_map(|own| own.note.as_ref());
+        let whole = notes.all(|note| own.holds(note));
+        // 後の記録を指す控えがあれば、記録ごと古いものに替わっている
+        let newest = others.iter().all(|old| Backup::any_after(&ours, old));
         if same && whole && newest && head.space == store.space.name() {
             own.read = Some(read);
         }
@@ -433,13 +430,24 @@ impl Kept {
         &self.all
     }
 
-    /// 読めた行にある、消した文章
-    pub(crate) fn redacted(&self) -> Redacted {
+    fn sum(&self) -> Later {
         let mut sum = Later::default();
         for own in &self.all {
             own.add_to(&mut sum);
         }
-        sum.redacted
+        sum
+    }
+
+    /// 読めた行にある、消した文章
+    pub(crate) fn redacted(&self) -> Redacted {
+        self.sum().redacted
+    }
+
+    /// 使い続けている記録でなくても、読めた行のうち、控えに反映していないかもしれないもの。ほかにも行があったかもしれない
+    pub(crate) fn rest(&self, note: Option<&Note>, gap: Option<u64>) -> Later {
+        let left = self.left.as_ref();
+        let after = |note| left.and_then(|own| own.after(note, gap));
+        note.map_or_else(|| self.sum(), |note| after(note).unwrap_or_default())
     }
 
     fn holds(&self, note: &Note) -> bool {

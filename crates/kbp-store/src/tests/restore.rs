@@ -1335,7 +1335,6 @@ fn kbp_33_a_second_restore_from_the_same_copy_uses_new_numbers() {
 /// 基準から始まる
 #[test]
 fn kbp_33_copies_made_at_different_times_share_one_scale() {
-    const DAY: u64 = 86_400_000;
     let dir = TempDir::new("two-copies");
     let root = made(&dir, "root");
     let store = patient(&root);
@@ -1902,6 +1901,15 @@ fn is_closed(store: &Store, name: &str) -> bool {
     own.of(&Provider::new(name).unwrap()) == Permit::Deny
 }
 
+/// `day` 日目に作った控え
+fn back_up_on(store: &Store, day: u64) -> Backup {
+    let own = request(Operation::BackupCreate, Some(owner()));
+    let at = Time(NOW + day * DAY);
+    store.back_up(&Request { at, ..own }, None).unwrap().backup
+}
+
+const DAY: u64 = 86_400_000;
+
 /// KBP-34。記録を始め直した後に、本体が始め直す前の写しに替わっても、今の記録にある不可は、知らせなく消えない。
 /// 戻す前に別の操作をしても、その途中で止まっても同じ
 #[test]
@@ -1974,6 +1982,107 @@ fn kbp_34_a_record_that_went_another_way_makes_the_database_doubtful() {
             assert!(again(&store, &own).carried);
         }
         assert!(is_closed(&store, "claude") && is_closed(&store, "p1"));
+    }
+}
+
+/// KBP-34。時計が進んでいた間に作った控えが、前の記録を指していても、使い続けている記録を使う。前の記録に替わって
+/// いれば使わない。どの記録が新しいかは、日時で決めない
+#[test]
+fn kbp_34_the_record_in_use_does_not_depend_on_the_clock() {
+    let dir = TempDir::new("clock-back");
+    for (replaced, restored) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (store, root) = small(&dir, &format!("{replaced}-{restored}"));
+        let first = back_up_on(&store, 10);
+        let old = fs::read(file(&root)).unwrap();
+        if restored {
+            // 世代が変わり、番号の上限も進む
+            ruin(&root, 1);
+            restore_at(&store, NOW + DAY, Which::Id(first.id), false).unwrap();
+        }
+        fs::remove_file(file(&root)).unwrap();
+        applied(change(&store, fresh(), vec![]));
+        let second = back_up_on(&store, 1);
+        close(&store, &["codex"]);
+        if replaced {
+            fs::write(file(&root), &old).unwrap();
+        }
+        ruin(&root, 1);
+        let from = if replaced { &first } else { &second };
+        // 時計が控えより前なら、ほかの理由で断る
+        let day = if replaced { 11 } else { 2 };
+        let own = restore_at(&store, NOW + day * DAY, Which::Id(from.id), false);
+        if replaced {
+            let refused = matches!(&own, Err(ChangeError::Refused(own)) if own.reason == Reason::CannotReapply);
+            assert!(refused, "{restored}: {own:?}");
+        } else {
+            own.unwrap();
+            assert!(is_closed(&store, "codex"), "{restored}");
+        }
+    }
+}
+
+/// 後の記録を指す控えは、同じ世代なら始めた回数と進み具合で、違えば番号の上限で分かる。日時は、上限が同じときだけ見る。
+/// 言い切れなければ、後とはしない
+#[test]
+fn kbp_34_a_later_record_is_told_from_the_backups() {
+    let dir = TempDir::new("later-record");
+    let (store, root) = small(&dir, "root");
+    let restart = || {
+        fs::remove_file(file(&root)).unwrap();
+        applied(change(&store, fresh(), vec![]));
+    };
+    let (first, old) = (back_up_on(&store, 10), body(&root));
+    close(&store, &["codex"]);
+    let ahead = back_up_on(&store, 9);
+    restart();
+    let second = back_up_on(&store, 1);
+    let after = |all: &[&Backup], old: &Backup| Backup::any_after(all, old);
+    assert!(after(&[&second], &first) && after(&[&second], &ahead));
+    assert!(!after(&[&first], &second) && !after(&[&first, &ahead], &second));
+    assert!(!after(&[], &first));
+
+    // 古い写しに替わった本体が始めた記録は、始めた回数が多くても、先に進んだ控えより後とは言えない
+    put(&root, &old);
+    restart();
+    let behind = back_up_on(&store, 20);
+    assert!(after(&[&behind], &first) && !after(&[&behind], &ahead));
+    assert!(!after(&[&behind], &second) && !after(&[&second], &behind));
+
+    // 世代が違うとき
+    let other = |limit, day: u64| {
+        let mut own = second.clone();
+        (own.position.generation, own.limit) = (fresh(), first.limit + limit);
+        own.at = Time(NOW + day * DAY);
+        own
+    };
+    assert!(after(&[&other(1, 1)], &first) && !after(&[&first], &other(1, 1)));
+    assert!(after(&[&other(0, 11)], &first) && !after(&[&other(0, 9)], &first));
+    assert!(!after(&[&other(0, 11), &other(0, 9)], &first));
+}
+
+/// KBP-34。使える記録がなく、今のDBも読めなければ、承知の上でも、残っている記録の読める行の不可を当てる
+#[test]
+fn kbp_34_what_is_left_of_a_record_is_applied_even_with_consent() {
+    let dir = TempDir::new("left");
+    for how in ["other", "broken"] {
+        let (store, root) = small(&dir, how);
+        let own = back_up(&store, None);
+        if how == "other" {
+            fs::remove_file(file(&root)).unwrap();
+        }
+        for name in ["codex", "agy", "gpt"] {
+            close(&store, &[name]);
+        }
+        if how == "broken" {
+            lose_a_line(&root);
+        }
+        ruin(&root, 1);
+        needs_consent(&store, Which::Id(own.id), how);
+        assert!(is_closed(&store, "codex"), "{how}");
+        // 戻した後に、もう一度壊れても残る
+        ruin(&root, 1);
+        restore(&store, fresh(), Which::Id(own.id), true).unwrap();
+        assert!(is_closed(&store, "codex"), "{how}");
     }
 }
 
