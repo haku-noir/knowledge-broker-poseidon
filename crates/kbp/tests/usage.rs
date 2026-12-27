@@ -557,3 +557,25 @@ fn warnings_of_the_store_are_shown() {
     assert!(codes.contains(&"backup_failed"), "{codes:?}");
     assert!(codes.contains(&"backup_note_failed"), "{codes:?}");
 }
+
+/// 人向けの表示では、端末を操作する文字と、文字の向きを変える文字を、見える字に替える。`--json` では、そのまま返す
+#[test]
+fn text_for_people_cannot_disguise_itself() {
+    let place = place();
+    let turns = "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{61c}";
+    let body = format!("前{turns}\u{1b}後\u{200d}");
+    let me = me();
+    let person = ["--as", &*me, "--for", "human"];
+    let input = json!({"body": body}).to_string();
+    let made = place.with(&[]).ok("capture", &person, Some(&input));
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let args = [&["show", entry], &person[..]].concat();
+    let shown = place.run(&args).stdout;
+    let wanted = format!("前{}後\u{200d}", "\u{fffd}".repeat(13));
+    assert!(shown.contains(&wanted), "{shown:?}");
+    assert!(!shown.contains(|own| turns.contains(own)), "{shown:?}");
+    let shown = place.with(&[]).ok("show", &args[1..], None);
+    assert_eq!(shown["data"]["items"][0]["detail"]["body"], *body);
+    let args = [&["search", &*body, "--in", turns], &person[..]].concat();
+    assert!(!place.run(&args).stderr.contains(|own| turns.contains(own)));
+}

@@ -202,14 +202,15 @@ pub fn warnings(all: &[Warning]) -> Vec<Value> {
     written.collect()
 }
 
-/// 端末を操作する文字を、見える字に替える。記録の中身で、表示を偽れないようにするため
+/// 端末を操作する文字と、文字の向きを変える文字を、見える字に替える。記録の中身で、表示を偽れないようにするため
 fn plain(text: &str) -> String {
-    let shown = |c: char| {
-        if c.is_control() && c != '\n' && c != '\t' {
+    let shown = |c: char| match c {
+        '\n' | '\t' => c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
             '\u{fffd}'
-        } else {
-            c
         }
+        _ if c.is_control() => '\u{fffd}',
+        _ => c,
     };
     text.chars().map(shown).collect()
 }
