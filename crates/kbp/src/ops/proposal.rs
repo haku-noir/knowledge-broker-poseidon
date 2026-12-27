@@ -16,7 +16,7 @@ use kbp_rules::refs::{Ref, Target};
 use kbp_rules::scope::{Loosening, Wanted};
 use kbp_rules::visibility::{Ai, External, Reader};
 use kbp_rules::written::Basis;
-use kbp_store::{ChangeError, Done, Found, Now, Similar, StoreError, View};
+use kbp_store::{ChangeError, Done, Found, Looked, Now, Outside, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::{Call, claim, read_input};
@@ -256,9 +256,12 @@ fn home_path(own: &Proposal) -> Option<Value> {
 pub fn check(call: &Call) -> Result<Reply, Refusal> {
     let (_, own) = given(call)?;
     let (store, _, reader) = call.opened()?;
-    let in_git = look(call, &store, &reader, &own.git_refs(), true)?;
-    let own = own.with_commits(&in_git);
-    let seen = store.view_with(&reader, &in_git, |view| view.seen(&own, true))?;
+    let looked = Looked {
+        git: look(call, &store, &reader, &own.git_refs(), true)?,
+        records: call.records(&store, &own.records())?,
+    };
+    let own = own.with_commits(&looked.git);
+    let seen = store.view_with(&reader, &looked, |view| view.seen(&own, true))?;
     let examined = own.examined(call.args.has("secret_checked"), &seen);
     let mut reply = Reply {
         warnings: home_path(&own).into_iter().collect(),
@@ -674,41 +677,50 @@ fn save(
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
     let reader = request.given.named()?.reader;
-    let in_git = look(call, &store, &reader, &own.git_refs(), true)?;
-    let own = &own.clone().with_commits(&in_git);
+    let git = look(call, &store, &reader, &own.git_refs(), true)?;
+    let own = &own.clone().with_commits(&git);
+    let mut outside = Looked {
+        git,
+        ..Looked::default()
+    };
     let mut ids = NewIds::new(request.at)?;
     let (mut near, mut tied) = (None, Vec::new());
-    let done = store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
-        let view = now.view().with(&in_git);
-        near = Some((view.similar(own, &[])?, now.caller.named.reader.clone()));
-        // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-        let talk = ValueFile::read(&now.caller.named.reader).conversation;
-        let last = revised.map(|own| looked(now, own)).transpose()?;
-        let next = last.as_ref().map(|own| now.next_proposal(own.id));
-        let last = last.as_ref().zip(next.transpose()?);
-        let seen = view.seen(own, !accept)?;
-        now.use_documents(own.cited().map(|own| own.1), &in_git)?;
-        tied = own.examined(true, &seen).told;
-        let (caller, ids) = (&now.caller, &mut || ids.next());
-        let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
-        let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
-        let new = decision::unsaved(&made, &request, caller).filter(|_| accept);
-        let Some((state, saved)) = new else {
-            return Ok(made);
-        };
-        let of = saved.obj;
-        let read = now.adopting(state, saved, &in_git)?;
-        let next = next_version(now, own)?;
-        let actors = &now.actors;
-        let done = decision::accept_new(ids, &request, actors, caller, made, &read, next, known);
-        done.map_err(|mut error| {
-            // 保存しなかった変更案は、後から開けない
-            if let ChangeError::Refused(own) = &mut error {
-                own.refs.retain(|own| *own != of);
-            }
-            error
+    let done = call.asking(&store, &own.records(), |answers| {
+        outside.records = answers;
+        store.change(&request, input, |now: &Now| -> Result<_, ChangeError> {
+            let view = now.view().with(&outside);
+            near = Some((view.similar(own, &[])?, now.caller.named.reader.clone()));
+            // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
+            let talk = ValueFile::read(&now.caller.named.reader).conversation;
+            let last = revised.map(|own| looked(now, own)).transpose()?;
+            let next = last.as_ref().map(|own| now.next_proposal(own.id));
+            let last = last.as_ref().zip(next.transpose()?);
+            let seen = view.seen(own, !accept)?;
+            now.use_documents(own.cited().map(|own| own.1), &outside.git)?;
+            now.use_records(own.cited().map(|own| own.1), &outside.records)?;
+            tied = own.examined(true, &seen).told;
+            let (caller, ids) = (&now.caller, &mut || ids.next());
+            let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
+            let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
+            let new = decision::unsaved(&made, &request, caller).filter(|_| accept);
+            let Some((state, saved)) = new else {
+                return Ok(made);
+            };
+            let of = saved.obj;
+            let read = now.adopting(state, saved, &outside)?;
+            let next = next_version(now, own)?;
+            let actors = &now.actors;
+            let done =
+                decision::accept_new(ids, &request, actors, caller, made, &read, next, known);
+            done.map_err(|mut error| {
+                // 保存しなかった変更案は、後から開けない
+                if let ChangeError::Refused(own) = &mut error {
+                    own.refs.retain(|own| *own != of);
+                }
+                error
+            })
         })
-    });
+    })?;
     let done = done.map_err(|own| {
         let mut own = refuse(own, near.as_ref().map(|own| &own.1));
         if accept && own.reason == Some(Reason::OwnProposal) {
@@ -824,53 +836,61 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
     let decided = decided.filter(|own| !itself(own));
     let checked = call.now_of(decided.as_ref(), whose, request.at, &known)?;
     let named = request.given.named()?.reader;
-    let refs = match to {
-        State::Accepted => store.view(&named, |view| view.git_refs(id, Some(seen)))?,
-        _ => Vec::new(),
+    let (refs, records) = match to {
+        State::Accepted => store.view(&named, |view| view.outside(id, Some(seen)))?,
+        _ => Outside::default(),
     };
-    let in_git = look(call, &store, &named, &refs, true)?;
+    let mut outside = Looked {
+        git: look(call, &store, &named, &refs, true)?,
+        ..Looked::default()
+    };
     let (mut ids, mut reader) = (NewIds::new(request.at)?, None);
-    let done = store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
-        reader = Some(now.caller.named.reader.clone());
-        // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-        let talk = ValueFile::read(&now.caller.named.reader).conversation;
-        let (actors, ids) = (&now.actors, &mut || ids.next());
-        let (caller, mut first) = match &decided {
-            Some(own) => actors.on_behalf(&now.caller, &request, own, checked)?,
-            None => (now.caller.clone(), Outcome::default()),
-        };
-        let caller = &caller;
-        let mut then = |own: Outcome| {
-            first.changes.extend(own.changes);
-            let changes = std::mem::take(&mut first.changes);
-            Outcome { changes, ..own }
-        };
-        if to != State::Accepted {
-            let last = looked(now, (id, seen))?;
-            let (request, words) = (&request, &words);
-            let done =
-                decision::turn_down(ids, request, actors, caller, &last, expect, to, words, talk);
-            return Ok(then(done?));
-        }
-        now.use_documents(&refs, &in_git)?;
-        let read = now.adoption(id, &in_git)?;
-        let own = read.as_ref().map(|own| &own.saved.own);
-        let next = own.map(|own| next_version(now, own)).transpose()?.flatten();
-        let (read, asked) = (read.as_ref(), (id, seen, expect));
-        decision::accept(
-            ids,
-            &request,
-            actors,
-            caller,
-            asked,
-            read,
-            next,
-            &words,
-            talk,
-            |own| Ok(now.known(own)?),
-        )
-        .map(then)
-    });
+    let done = call.asking(&store, &records, |answers| {
+        outside.records = answers;
+        store.change(&request, &input, |now: &Now| -> Result<_, ChangeError> {
+            reader = Some(now.caller.named.reader.clone());
+            // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
+            let talk = ValueFile::read(&now.caller.named.reader).conversation;
+            let (actors, ids) = (&now.actors, &mut || ids.next());
+            let (caller, mut first) = match &decided {
+                Some(own) => actors.on_behalf(&now.caller, &request, own, checked)?,
+                None => (now.caller.clone(), Outcome::default()),
+            };
+            let caller = &caller;
+            let mut then = |own: Outcome| {
+                first.changes.extend(own.changes);
+                let changes = std::mem::take(&mut first.changes);
+                Outcome { changes, ..own }
+            };
+            if to != State::Accepted {
+                let last = looked(now, (id, seen))?;
+                let (request, words) = (&request, &words);
+                let done = decision::turn_down(
+                    ids, request, actors, caller, &last, expect, to, words, talk,
+                );
+                return Ok(then(done?));
+            }
+            now.use_documents(&refs, &outside.git)?;
+            now.use_records(records.iter().map(|own| &own.0), &outside.records)?;
+            let read = now.adoption(id, &outside)?;
+            let own = read.as_ref().map(|own| &own.saved.own);
+            let next = own.map(|own| next_version(now, own)).transpose()?.flatten();
+            let (read, asked) = (read.as_ref(), (id, seen, expect));
+            decision::accept(
+                ids,
+                &request,
+                actors,
+                caller,
+                asked,
+                read,
+                next,
+                &words,
+                talk,
+                |own| Ok(now.known(own)?),
+            )
+            .map(then)
+        })
+    })?;
     let done = done.map_err(|own| refuse(own, reader.as_ref()))?;
     let mut reply = written(done, |_, _, _| false);
     if decided.is_some() {

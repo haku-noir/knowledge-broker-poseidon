@@ -1,0 +1,1058 @@
+//! KBP-10、KBP-11、KBP-20。WMHの記録を元と根拠に使い、その後の変化を読んで反映する所を、代役のWMHで確かめる。
+//!
+//! この試験の実行ファイルを `wmh` の名前で置くと、代役になる。隣の `world.json` の記録と変化から答え、呼ばれ方を `asked` に残す。
+//! 試験の一覧と `main` を自分で持ち、1件ずつ流せる。
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, plan, propose};
+use common::{Caller, Place, copy_folder};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const DOC: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
+const FAR: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT2";
+const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
+const TASK: &str = "wmh:task/01QAP4EMF01XGQQACED87M4S8Q";
+const FIRST: &str = "01QAP30VM0WSGZ9J9NX2JTGCT9";
+const SECOND: &str = "01QAP30VM0EQENM13ZDN1N3G4V";
+const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+/// 代役の返事の題。KBPのどこにも残らない
+const TITLE: &str = "代役の題";
+
+type Test = (&'static str, fn());
+
+macro_rules! tests {
+    ($($name:ident,)+) => { const TESTS: &[Test] = &[$((stringify!($name), $name as fn())),+]; };
+}
+
+tests! {
+    kbp_10_a_record_tightened_there_is_gone_from_the_next_reply,
+    kbp_20_without_wmh_the_last_known_values_are_used_and_told,
+    kbp_20_an_answer_that_cannot_be_used_changes_nothing,
+    all_the_waiting_is_shared,
+    without_records_wmh_is_not_called,
+    people_read_without_calling_wmh,
+    a_first_use_is_asked_again_when_another_reader_has_passed_the_change,
+    what_changed_there_marks_what_cites_it,
+    a_corrected_or_returned_report_marks_what_cites_it,
+    kbp_11_marks_from_unsendable_records_do_not_show,
+    a_lost_or_missing_record_is_only_a_basis,
+    erased_text_is_returned_to_nobody,
+    quotes_and_excerpts_are_compared_with_the_record,
+    after_a_restore_there_only_stricter_values_are_taken,
+    many_records_are_read_over_several_calls,
+    what_cannot_be_saved_is_refused_only_when_it_got_stricter,
+    an_unconnected_space_cannot_use_records,
+    a_dry_run_keeps_what_was_read_but_not_the_change,
+}
+
+fn main() -> ExitCode {
+    let program = std::env::current_exe().unwrap();
+    if program.file_stem().unwrap() == "wmh" {
+        return stand_in(program.parent().unwrap());
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|own| own == "--list") {
+        TESTS.iter().for_each(|own| println!("{}: test", own.0));
+        return ExitCode::SUCCESS;
+    }
+    let named = args.iter().find(|own| !own.starts_with('-'));
+    let some = TESTS.iter().filter(|own| match named {
+        Some(name) if args.iter().any(|own| own == "--exact") => own.0 == name,
+        Some(name) => own.0.contains(&**name),
+        None => true,
+    });
+    let some: Vec<&Test> = some.collect();
+    std::thread::scope(|scope| some.iter().for_each(|own| drop(scope.spawn(own.1))));
+    println!(
+        "test result: ok. {} passed; 0 failed; 0 ignored;",
+        some.len()
+    );
+    ExitCode::SUCCESS
+}
+
+// ---- 代役 ----
+
+fn stand_in(folder: &Path) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let line = json!(args).to_string() + "\n";
+    let mut asked = fs::File::options();
+    let mut asked = asked
+        .create(true)
+        .append(true)
+        .open(folder.join("asked"))
+        .unwrap();
+    asked.write_all(line.as_bytes()).unwrap();
+    let world: Value =
+        serde_json::from_str(&fs::read_to_string(folder.join("world.json")).unwrap()).unwrap();
+    let reply = answer(&world, &args);
+    pause(folder, &args[0]);
+    let mode = world["modes"][&args[0]]
+        .as_str()
+        .or(world["modes"]["all"].as_str());
+    let (mode, much) = mode
+        .unwrap_or("")
+        .split_once(' ')
+        .unwrap_or((mode.unwrap_or(""), "0"));
+    let mut text = reply.to_string();
+    match mode {
+        "late" => std::thread::sleep(Duration::from_millis(much.parse().unwrap())),
+        "crash" => return ExitCode::from(3),
+        "torn" => text.truncate(text.len() / 2),
+        "old" => text = text.replacen("\"0.9\"", "\"0.8\"", 1),
+        "value" => text = text.replace("\"allow\"", "\"maybe\""),
+        "status" => text = text.replace("\"ok\",", "\"fine\","),
+        "position" => text = text.replace(FIRST, "x"),
+        _ => {}
+    }
+    println!("{text}");
+    ExitCode::from(u8::from(reply["ok"] != true))
+}
+
+/// `pause` に書かれた操作の、何番目かの答えを決めた後に、`go` が置かれるまで待つ
+fn pause(folder: &Path, operation: &str) {
+    let Ok(text) = fs::read_to_string(folder.join("pause")) else {
+        return;
+    };
+    let (name, left) = text.split_once(' ').unwrap();
+    let left: u32 = left.parse().unwrap();
+    if name != operation {
+        return;
+    }
+    if left > 1 {
+        return fs::write(folder.join("pause"), format!("{name} {}", left - 1)).unwrap();
+    }
+    fs::rename(folder.join("pause"), folder.join("paused")).unwrap();
+    until(|| folder.join("go").exists());
+}
+
+fn until(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "待っても進まない");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn answer(world: &Value, args: &[String]) -> Value {
+    let refused = |code: &str| json!({"contract": "0.9", "ok": false, "error": {"code": code}});
+    let told = |data: Value, limited: usize| {
+        json!({"contract": "0.9", "ok": true, "data": data,
+               "more": {"limited": limited, "withheld": 0, "next": null}})
+    };
+    let option = |name: &str| {
+        let at = args.iter().position(|own| own == name)?;
+        Some(args[at + 1].as_str())
+    };
+    assert_eq!(
+        (option("--as"), option("--for")),
+        (Some(AUTOMATION), Some("index"))
+    );
+    if world["retired"] == true {
+        return refused("not_permitted");
+    }
+    if args[0] == "changes" {
+        let log = world["log"].as_array().unwrap();
+        let generation = world["generation"].as_str().unwrap();
+        let place = |seq: usize| format!("{generation}:{seq}");
+        let Some(after) = option("--after") else {
+            return told(json!({"position": place(log.len()), "items": []}), 0);
+        };
+        let (theirs, seq) = after.split_once(':').unwrap();
+        let seq: usize = seq.parse().unwrap();
+        if theirs != generation || seq > log.len() {
+            return refused("resync");
+        }
+        let limit: usize = option("--limit").unwrap().parse().unwrap();
+        let end = log.len().min(seq + limit);
+        // どこにも送れないものの変化は、公開範囲と消去のほかは、件数だけになる
+        let items = log[seq..end].iter().filter(|own| !own[0].is_null());
+        let items = items.map(|own| json!({"ref": own[0], "type": own[1]}));
+        let items: Vec<Value> = items.collect();
+        return told(
+            json!({"position": place(end), "items": items}),
+            log.len() - end,
+        );
+    }
+    let refs = args[1..].iter().skip_while(|own| *own != "index").skip(1);
+    let refs = refs.take_while(|own| *own != "--space");
+    let items: Vec<Value> = refs
+        .map(|own| item(world, own, args[0] == "show"))
+        .collect();
+    assert!(items.len() <= 50);
+    told(json!({"items": items}), 0)
+}
+
+fn item(world: &Value, name: &str, whole: bool) -> Value {
+    if name.starts_with("wmh:actor/") {
+        let kind = match name {
+            ADMIN => "person",
+            AUTOMATION => "automation",
+            _ => "agent",
+        };
+        return json!({"ref": name, "status": "ok", "actor_kind": kind, "state": "active"});
+    }
+    let (id, version) = name.split_once('@').unwrap_or((name, ""));
+    let own = &world["records"][id];
+    let version: Option<u64> = version.parse().ok();
+    if own.is_null() || version > own["newest"].as_u64() {
+        return json!({"ref": name, "status": "not_found"});
+    }
+    if own["ai"] == json!({"all": "deny", "except": {}}) {
+        return json!({"ref": name, "status": "withheld"});
+    }
+    let lost = own["lost"].as_array().into_iter().flatten();
+    let lost = lost.filter(|own| own.as_u64() == version).count() > 0;
+    let mut item = json!({
+        "ref": name, "status": if lost { "lost" } else { "ok" }, "title": TITLE, "summary": "要点",
+        "state": own["state"], "version": version, "current_version": own["newest"],
+        "ai": own["ai"], "external": own["external"],
+    });
+    if whole && !lost {
+        item["detail"] = own["detail"].clone();
+        if own["hidden"].is_array() {
+            item["hidden"] = own["hidden"].clone();
+        }
+    }
+    item
+}
+
+// ---- 場所 ----
+
+/// 代役の世界。書き換えて、変化を足す
+struct Wmh {
+    folder: PathBuf,
+}
+
+fn denied(names: &[&str]) -> Value {
+    let except: BTreeMap<_, _> = names.iter().map(|own| (*own, "deny")).collect();
+    json!({"all": "allow", "except": except})
+}
+
+fn record(state: &str, newest: Option<u64>, body: &str) -> Value {
+    json!({"state": state, "newest": newest, "ai": denied(&[]), "external": "none",
+           "detail": {"body": body, "checked": "三回確かめた", "unchecked": null}})
+}
+
+impl Wmh {
+    fn read(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.folder.join("world.json")).unwrap()).unwrap()
+    }
+
+    fn write(&self, change: impl FnOnce(&mut Value)) {
+        let mut own = self.read();
+        change(&mut own);
+        fs::write(self.folder.join("world.json"), own.to_string()).unwrap();
+    }
+
+    /// 記録の項目を変え、変化を足す
+    fn set(&self, id: &str, name: &str, value: Value, kind: &str) {
+        self.write(|own| {
+            own["records"][id][name] = value;
+            own["log"].as_array_mut().unwrap().push(json!([id, kind]));
+        });
+    }
+
+    fn log(&self, name: &str, kind: &str) {
+        self.write(|own| own["log"].as_array_mut().unwrap().push(json!([name, kind])));
+    }
+
+    fn mode(&self, operation: &str, mode: &str) {
+        self.write(|own| own["modes"][operation] = mode.into());
+    }
+
+    /// 前に見てから、呼ばれた操作の名前
+    fn asked(&self) -> Vec<String> {
+        let path = self.folder.join("asked");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(path);
+        let all = text
+            .lines()
+            .map(|own| serde_json::from_str::<Vec<String>>(own).unwrap());
+        all.map(|own| own[0].clone()).collect()
+    }
+}
+
+/// 領域と、記録のある代役
+fn place(wait: &str) -> (Place, Wmh) {
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    let folder = place.dir.join("bin");
+    fs::create_dir_all(&folder).unwrap();
+    let to = folder.join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    let from = std::env::current_exe().unwrap();
+    if fs::hard_link(&from, &to).is_err() {
+        fs::copy(from, &to).unwrap();
+    }
+    settings(&place, &to, wait);
+    let records = json!({
+        DOC: record("current", Some(1), "# 甲\n甲の文。\n# 乙\n乙の文。\n"),
+        FAR: record("current", Some(1), "遠い文。\n"),
+        REPORT: record("accepted", None, "報告の文。\n"),
+        TASK: record("in_progress", Some(1), ""),
+    });
+    let own =
+        json!({"generation": FIRST, "log": [[DOC, "created"]], "records": records, "modes": {}});
+    fs::write(folder.join("world.json"), own.to_string()).unwrap();
+    (place, Wmh { folder })
+}
+
+fn settings(place: &Place, wmh: &Path, wait: &str) {
+    let config = place.root_of("APPDATA");
+    fs::create_dir_all(&config).unwrap();
+    // 鍵を待つ上限は、ふつうより長くする。変化の保存では、WMHを待つ残りまでしか待たない
+    let text = format!(
+        "wmh = {}\npeer_wait_seconds = {wait}\nlock_wait_seconds = 60\n",
+        json!(wmh)
+    );
+    fs::write(config.join("kbp.toml"), text).unwrap();
+}
+
+/// 同じ代役につないだ、領域の写し
+fn copied(from: &Place, wmh: &Wmh) -> Place {
+    let place = Place::new();
+    copy_folder(
+        &from.root_of("LOCALAPPDATA"),
+        &place.root_of("LOCALAPPDATA"),
+    );
+    fs::create_dir_all(place.dir.join("bin")).unwrap();
+    let program = format!("wmh{}", std::env::consts::EXE_SUFFIX);
+    settings(&place, &wmh.folder.join(program), "20");
+    place
+}
+
+fn agent<'a>(place: &'a Place, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", reader)])
+}
+
+fn capture(own: &Caller, body: &str, basis: &str) -> String {
+    let made = own.ok("capture", &["--body", body, "--basis", basis], None);
+    made["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+fn proof(to: &str, excerpt: Option<&str>) -> Value {
+    json!([{"ref": to, "role": "裏付け", "depth": "原文と照合", "excerpt": excerpt}])
+}
+
+/// 人が採用した知識
+fn known(place: &Place, mark: &str, more: Value) -> String {
+    let own = place.with(&[]);
+    let args = [&["--accept"][..], &PERSON].concat();
+    let made = own.ok(
+        "proposal add",
+        &args,
+        Some(&plan("new", mark, more).to_string()),
+    );
+    made["data"]["items"][1]["ref"].as_str().unwrap().into()
+}
+
+fn shown(own: &Caller, name: &str) -> Value {
+    own.ok("show", &[name], None)["data"]["items"][0].clone()
+}
+
+fn marks(own: &Caller, name: &str) -> Value {
+    shown(own, name)["detail"]["marks"].clone()
+}
+
+fn codes(own: &Value) -> Vec<&str> {
+    let all = own["warnings"].as_array().unwrap().iter();
+    all.map(|own| own["code"].as_str().unwrap()).collect()
+}
+
+fn rows(place: &Place, sql: &str) -> Vec<String> {
+    let db = Connection::open(place.db()).unwrap();
+    let mut found = db.prepare(sql).unwrap();
+    let rows = found.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+const POSITION: &str = "SELECT generation || ':' || seq FROM positions";
+
+// ---- 試験 ----
+
+/// 値を厳しくした後の初めの操作から、それを元にした知識、抜粋、引用、変更案が、送れない相手に出ない。操作ごとに、別の写しで試す
+fn kbp_10_a_record_tightened_there_is_gone_from_the_next_reply() {
+    let (first, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    let body = format!("[Quote] 「甲の文。」（{doc}）");
+    let more = json!({"basis": [doc], "evidence": proof(&doc, Some("甲の文。")), "body": body});
+    let k = known(&first, "隠す", more.clone());
+    let p = propose(&agent(&first, "ai:claude"), "new", "隠す案", more);
+    let e = capture(&agent(&first, "ai:claude"), "隠す投入", &doc);
+    let seen = agent(&first, "ai:codex")
+        .ok("show", &[&k, &p, &e], None)
+        .to_string();
+    assert!(
+        seen.contains("甲の文。") && seen.contains("隠す案"),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains(TITLE)
+            && !rows(&first, "SELECT body FROM texts")
+                .concat()
+                .contains(TITLE)
+    );
+
+    wmh.set(DOC, "ai", denied(&["codex"]), "visibility");
+    let text = json!({"text": "隠すの対象と隠すの語"}).to_string();
+    let similar = plan("new", "隠す", json!({})).to_string();
+    let tries: [(&str, Vec<&str>, Option<&str>); 9] = [
+        ("show", vec![&k, &p, &e], None),
+        ("resolve", vec![&k, &p, &e], None),
+        ("links", vec![&doc], None),
+        ("search", vec!["隠すの本文", "--all"], None),
+        ("match", vec![], Some(&text)),
+        ("open", vec![&k, "--level", "2"], None),
+        ("open", vec![&k, "--level", "4"], None),
+        ("proposal show", vec![&p], None),
+        ("proposal add", vec![], Some(&similar)),
+    ];
+    let id = rows(&first, "SELECT id FROM knowledge")[0].clone();
+    std::thread::scope(|scope| {
+        for (operation, args, input) in &tries {
+            let (place, id) = (copied(&first, &wmh), &id);
+            scope.spawn(move || {
+                let got = agent(&place, "ai:codex")
+                    .call(operation, args, *input)
+                    .to_string();
+                let ours = *operation == "proposal add";
+                for word in ["甲の文", "隠すの題", "隠す案", "隠す投入"] {
+                    let bare = word == "隠すの題" && ours;
+                    assert!(bare || !got.contains(word), "{operation}: {got}");
+                }
+                assert!(!ours || !got.contains(id), "{got}");
+            });
+        }
+        // 送れる相手には出て、会話の値のファイルに、新しい値が書かれる
+        let place = copied(&first, &wmh);
+        let k = &k;
+        scope.spawn(move || {
+            fs::write(
+                place.dir.join("ai.jsonl"),
+                "{\"ai\":{\"all\":\"allow\",\"except\":{}}}\n",
+            )
+            .unwrap();
+            let own = agent(&place, "ai:claude").set("KBP_AI", "@ai.jsonl");
+            assert!(own.ok("show", &[k], None).to_string().contains("隠すの題"));
+            let file = fs::read_to_string(place.dir.join("ai.jsonl")).unwrap();
+            assert!(file.lines().last().unwrap().contains("codex"), "{file}");
+        });
+    });
+    // 緩んでも、元にしたものは、自動では戻らない
+    agent(&first, "ai:codex").ok("match", &[], Some(&text));
+    wmh.set(DOC, "ai", denied(&[]), "visibility");
+    let got = agent(&first, "ai:codex").ok("resolve", &[&k], None);
+    assert_eq!(got["data"]["items"][0]["status"], "withheld");
+    let value = rows(
+        &first,
+        &format!("SELECT ai FROM scopes WHERE key = '{DOC}'"),
+    );
+    assert!(!value[0].contains("codex"), "{value:?}");
+}
+
+/// 止まっているとき、版が違うとき、担当が使えないとき：最後に確かめた値で答え、確かめた日時と一緒に知らせる。書く操作も止まらず、覚えて
+/// いない記録だけを断る
+fn kbp_20_without_wmh_the_last_known_values_are_used_and_told() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    let own = agent(&place, "ai:claude");
+    own.ok("capture", &["--body", "覚える担当"], None);
+    let before = rows(&place, POSITION);
+    let far = format!("{FAR}@1");
+    for (mode, code, refused) in [
+        ("crash", "stale_source", "unavailable"),
+        ("old", "product_mismatch", "unsupported"),
+    ] {
+        wmh.mode("all", mode);
+        let got = own.ok("show", &[&k], None);
+        assert_eq!(codes(&got), [code], "{got}");
+        assert_eq!(got["data"]["items"][0]["status"], "ok");
+        let message = got["warnings"][0]["message"].as_str().unwrap();
+        assert!(message.contains("20") && message.contains('Z'), "{message}");
+        assert_eq!(message.contains("WMH を更新"), mode == "old", "{message}");
+
+        let args = ["--body", "続き", "--basis", REPORT];
+        let got = own.ok("capture", &args, None);
+        assert!(codes(&got).contains(&code), "{got}");
+        let error = own.refused("capture", &["--body", "x", "--basis", &far], None, refused);
+        assert!(!error.to_string().contains(TITLE), "{error}");
+    }
+    wmh.mode("all", "");
+    wmh.write(|own| own["retired"] = true.into());
+    assert_eq!(codes(&own.ok("show", &[&k], None)), ["stale_source"]);
+    assert_eq!(rows(&place, POSITION), before);
+    wmh.write(|own| own["retired"] = false.into());
+    let got = own.ok("capture", &["--body", "戻った後", "--basis", &far], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+}
+
+/// 壊れた返事は、一つでも使わない。値も位置も変えず、直れば、同じ所から読む
+fn kbp_20_an_answer_that_cannot_be_used_changes_nothing() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    let codex = agent(&place, "ai:codex");
+    codex.ok("show", &[&k], None);
+    let kept = "SELECT key || ai || reads FROM scopes WHERE key LIKE 'wmh:%' ORDER BY key";
+    let before = [rows(&place, POSITION), rows(&place, kept)];
+    wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+    for (operation, mode) in [
+        ("changes", "torn"),
+        ("changes", "position"),
+        ("changes", "crash"),
+    ] {
+        wmh.mode(operation, mode);
+        assert_eq!(
+            codes(&codex.ok("show", &[&k], None)),
+            ["stale_source"],
+            "{mode}"
+        );
+        assert_eq!(
+            [rows(&place, POSITION), rows(&place, kept)],
+            before,
+            "{mode}"
+        );
+        wmh.mode(operation, "");
+    }
+    // 変わったことだけが分かれば、位置を進め、次の操作で尋ねる
+    for mode in ["torn", "value", "status", "crash"] {
+        wmh.mode("show", mode);
+        assert_eq!(
+            codes(&codex.ok("show", &[&k], None)),
+            ["stale_source"],
+            "{mode}"
+        );
+        assert_eq!(rows(&place, kept), before[1], "{mode}");
+    }
+    assert_ne!(rows(&place, POSITION), before[0]);
+    wmh.mode("show", "");
+    let got = codex.ok("show", &[&k], None);
+    assert_eq!(
+        (codes(&got), &got["data"]["items"][0]["status"]),
+        (vec![], &json!("withheld"))
+    );
+}
+
+/// 遅いとき、待つのは、担当、変化、値、本文の全部を合わせて、決めた上限まで
+fn all_the_waiting_is_shared() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    let own = agent(&place, "ai:claude");
+    own.ok("capture", &["--body", "覚える担当"], None);
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    settings(&place, &program, "0.8");
+    wmh.mode("all", "late 500");
+    wmh.asked();
+    let got = own.ok("capture", &["--body", "遅い間", "--basis", REPORT], None);
+    assert!(codes(&got).contains(&"stale_source"), "{got}");
+    // 担当の答えは間に合い、変化を待つ間に、残りが尽きる。本文や値は、もう尋ねない
+    let asked = wmh.asked();
+    assert!(asked.len() <= 2, "{asked:?}");
+    assert_eq!(rows(&place, POSITION).len(), 1);
+    own.ok("show", &[&k], None);
+}
+
+/// 値を覚えていない領域では、読む操作はWMHを起こさず、書く操作は担当だけを尋ねる
+fn without_records_wmh_is_not_called() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let e = own.ok("capture", &["--body", "元のない投入"], None);
+    let e = e["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+    assert_eq!(wmh.asked(), ["resolve"]);
+    own.ok("show", &[&e], None);
+    own.ok("search", &["投入"], None);
+    assert_eq!(wmh.asked(), [""; 0]);
+    capture(&own, "元のある投入", REPORT);
+    assert_eq!(wmh.asked(), ["resolve", "changes", "show", "changes"]);
+    own.ok("show", &[&e], None);
+    assert_eq!(wmh.asked(), ["changes"]);
+}
+
+/// 人に返すときは読まない。記録を挙げた操作では、人でも読む
+fn people_read_without_calling_wmh() {
+    let (place, wmh) = place("20");
+    let own = place.with(&[]);
+    let e = [&["--body", "人の投入", "--basis", REPORT][..], &PERSON].concat();
+    let e = own.ok("capture", &e, None)["data"]["items"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wmh.set(REPORT, "state", "returned".into(), "acceptance");
+    wmh.asked();
+    own.ok("show", &[&[&*e][..], &PERSON].concat(), None);
+    assert_eq!(wmh.asked(), [""; 0]);
+    own.ok(
+        "capture",
+        &[&["--body", "続き"][..], &PERSON].concat(),
+        None,
+    );
+    assert_eq!(wmh.asked(), ["resolve"]);
+    own.ok(
+        "capture",
+        &[&["--body", "続き", "--basis", REPORT][..], &PERSON].concat(),
+        None,
+    );
+    assert!(rows(&place, POSITION)[0].ends_with(":2"));
+}
+
+/// 初めて使う記録の値を読んでから保存するまでに、その記録が厳しくなり、別の `kbp` が、まだ使っていない記録の変化として読み飛ばしても、
+/// 緩い値のまま残らない
+fn a_first_use_is_asked_again_when_another_reader_has_passed_the_change() {
+    for used in [true, false] {
+        let (place, wmh) = place("20");
+        let own = agent(&place, "ai:claude");
+        own.ok("capture", &["--body", "覚える担当"], None);
+        // 位置があるときと、まだ何も覚えていないとき
+        if used {
+            capture(&own, "先の投入", REPORT);
+        }
+        fs::write(wmh.folder.join("pause"), "changes 2").unwrap();
+        let slow = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| capture(&own, "遅い投入", &format!("{DOC}@1")));
+            until(|| wmh.folder.join("paused").exists());
+            wmh.set(DOC, "ai", denied(&["codex"]), "visibility");
+            if used {
+                own.ok("search", &["投入"], None);
+            } else {
+                capture(&own, "先の投入", REPORT);
+            }
+            assert!(rows(&place, POSITION)[0].ends_with(":2"));
+            fs::write(wmh.folder.join("go"), "").unwrap();
+            slow.join().unwrap()
+        });
+        let got = agent(&place, "ai:codex").ok("resolve", &[&slow], None);
+        assert_eq!(got["data"]["items"][0]["status"], "withheld", "{used}");
+    }
+}
+
+/// 根拠を並べた段の、返事の文
+fn proofs(own: &Caller, of: &str) -> String {
+    let got = own.ok("open", &[of, "--level", "4"], None);
+    got["data"]["parts"].to_string()
+}
+
+fn clear(own: &Caller, of: &str) {
+    own.ok("mark clear", &[of, "--reason", "見直した"], None);
+}
+
+/// 新しい版と、やめたことで、直に挙げた知識に印が付き、根拠の `now` が変わる。消した印は、同じ訳では付け直さない
+fn what_changed_there_marks_what_cites_it() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let (doc, task) = (format!("{DOC}@1"), format!("{TASK}@1"));
+    let cites = known(
+        &place,
+        "文書から",
+        json!({"basis": [doc], "evidence": proof(&doc, None)}),
+    );
+    let works = known(&place, "作業から", json!({"basis": [task]}));
+    let entry = capture(&own, "挟む投入", &doc);
+    let through = known(&place, "投入から", json!({"basis": [entry]}));
+    assert!(proofs(&own, &cites).contains("\"same\""));
+
+    // 訳にならない変化では、付かない
+    wmh.set(TASK, "state", "done".into(), "state");
+    wmh.set(DOC, "newest", 2.into(), "version");
+    let item = shown(&own, &cites);
+    assert_eq!(item["detail"]["marks"], json!(["source_changed"]), "{item}");
+    let notes = item["detail"]["mark_notes"].as_array().unwrap();
+    assert_eq!((notes.len(), &notes[0]["by"]), (1, &json!(AUTOMATION)));
+    assert!(proofs(&own, &cites).contains("\"changed\""));
+    assert_eq!(marks(&own, &works), json!([]));
+    clear(&own, &cites);
+    wmh.log(DOC, "edited");
+    assert_eq!(marks(&own, &cites), json!([]));
+    wmh.set(DOC, "newest", 3.into(), "version");
+    wmh.set(TASK, "state", "cancelled".into(), "state");
+    assert_eq!(marks(&own, &cites), json!(["source_changed"]));
+    assert_eq!(marks(&own, &works), json!(["source_changed"]));
+    assert_eq!(marks(&own, &through), json!([]));
+}
+
+/// 受け入れられた報告は、訂正されても、状態が変わらない。訂正した報告を送れなければ、項目の名前だけが分かる
+fn a_corrected_or_returned_report_marks_what_cites_it() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let told = known(&place, "報告から", json!({"evidence": proof(REPORT, None)}));
+    let at = shown(&own, &told)["updated_at"].clone();
+    wmh.set(REPORT, "hidden", json!(["corrected_by"]), "replaced");
+    let item = shown(&own, &told);
+    assert_eq!(item["detail"]["marks"], json!(["source_changed"]));
+    assert_ne!(item["updated_at"], at);
+    clear(&own, &told);
+    wmh.write(|own| {
+        own["records"][REPORT]["hidden"] = json!([]);
+        own["records"][REPORT]["detail"]["corrected_by"] = REPORT.into();
+    });
+    wmh.log(REPORT, "link");
+    assert_eq!(marks(&own, &told), json!([]));
+    assert!(proofs(&own, &told).contains("\"changed\""));
+    // その後、受入も取り消される
+    wmh.set(REPORT, "state", "returned".into(), "acceptance");
+    assert_eq!(marks(&own, &told), json!(["source_changed"]));
+}
+
+/// 送れない記録から付いた印と日時は、送れる相手にだけ見える。届かないときの知らせも、送れる記録があるときだけ
+fn kbp_11_marks_from_unsendable_records_do_not_show() {
+    let (place, wmh) = place("20");
+    let [codex, claude] = ["ai:codex", "ai:claude"].map(|reader| agent(&place, reader));
+    let k = known(&place, "見える", json!({}));
+    wmh.write(|own| own["records"][DOC]["ai"] = denied(&["codex"]));
+    let link = plan(
+        "link",
+        "",
+        json!({"target": k, "evidence": proof(&format!("{DOC}@1"), None)}),
+    );
+    let args = [&["--accept"][..], &PERSON].concat();
+    place
+        .with(&[])
+        .ok("proposal add", &args, Some(&link.to_string()));
+    let before = shown(&codex, &k);
+    for (name, value, kind, mark) in [
+        ("newest", json!(2), "version", "source_changed"),
+        ("lost", json!([1]), "lost", "source_lost"),
+    ] {
+        wmh.set(DOC, name, value, kind);
+        let mut after = shown(&codex, &k);
+        after["rev"] = before["rev"].clone();
+        assert_eq!(after, before);
+        assert!(marks(&claude, &k).to_string().contains(mark));
+    }
+    wmh.mode("all", "crash");
+    assert_eq!(codes(&codex.ok("show", &[&k], None)), [""; 0]);
+    assert_eq!(codes(&claude.ok("show", &[&k], None)), ["stale_source"]);
+}
+
+/// 失われた記録は、値が分かれば本文の元には挙げられ、根拠と引用には挙げられない。ない記録は、どちらにも挙げられない
+fn a_lost_or_missing_record_is_only_a_basis() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let doc = format!("{DOC}@1");
+    let k = known(&place, "元のある", json!({"evidence": proof(&doc, None)}));
+    wmh.set(DOC, "newest", 2.into(), "version");
+    wmh.set(DOC, "lost", json!([1]), "lost");
+    capture(&own, "失われた元", &doc);
+    assert_eq!(marks(&own, &k), json!(["source_lost"]));
+    let refused = |more: Value| {
+        let input = plan("new", "新しい", more).to_string();
+        own.refused("proposal add", &[], Some(&input), "not_found")
+    };
+    refused(json!({"evidence": proof(&doc, None)}));
+    refused(json!({"basis": [doc], "body": format!("[Quote] 「甲の文。」（{doc}）")}));
+    let none = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT9@1";
+    refused(json!({"basis": [none]}));
+    own.refused(
+        "capture",
+        &["--body", "x", "--basis", none],
+        None,
+        "not_found",
+    );
+    own.refused(
+        "capture",
+        &["--body", "x", "--basis", &format!("{DOC}@9")],
+        None,
+        "not_found",
+    );
+    // もう挙げているものは、改訂を止めない
+    let more = json!({"target": k, "evidence": [], "basis": []});
+    add(&own, &[], &plan("revise", "直した", more));
+}
+
+/// 本文を消したと読んだら、前に写した抜粋を、人にも返さない。後で消した後の原本から写したものは返す
+fn erased_text_is_returned_to_nobody() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let [one, two] = [1, 2].map(|own| format!("{DOC}@{own}"));
+    wmh.write(|own| own["records"][DOC]["newest"] = 2.into());
+    let more = json!({"evidence": proof(&one, Some("甲の文。"))});
+    let k = known(&place, "消す", more.clone());
+    let other = known(
+        &place,
+        "残す",
+        json!({"evidence": proof(&two, Some("乙の文。"))}),
+    );
+    let p = propose(&own, "new", "案", more);
+    // 統合で写した抜粋にも、印を引き継ぐ
+    wmh.write(|own| {
+        own["records"][DOC]["detail"]["body"] = "# 甲\n［消去］\n# 乙\n乙の文。\n".into();
+        own["log"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([one, "redacted"]));
+    });
+    assert_eq!(marks(&own, &k), json!(["source_changed"]));
+    assert_eq!(marks(&own, &other), json!([]));
+    let merged = known(&place, "まとめた", json!({"replaces": [k]}));
+    let person = place.with(&[]);
+    for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
+        for of in [&k, &merged] {
+            let args = [&[&**of, "--level", "4"][..], more].concat();
+            let got = caller.ok("open", &args, None).to_string();
+            assert!(!got.contains("甲の文") && got.contains("excerpt"), "{got}");
+        }
+        let got = caller.ok("proposal show", &[&[&*p][..], more].concat(), None);
+        assert!(!got.to_string().contains("甲の文"), "{got}");
+        let links = caller.ok("links", &[&[&*one][..], more].concat(), None);
+        let links = links["data"]["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let sized = links
+            .iter()
+            .filter(|own| own["excerpt_bytes"].as_u64() > Some(0));
+        let sized: Vec<_> = sized.map(|own| own["ref"].as_str().unwrap()).collect();
+        // 残す知識と、それを作った変更案だけ
+        assert!(sized.contains(&&*other), "{sized:?}");
+        let gone = [&k, &merged, &p];
+        assert!(
+            !sized
+                .iter()
+                .any(|own| gone.iter().any(|gone| *own == **gone)),
+            "{sized:?}"
+        );
+        let got = caller.ok(
+            "open",
+            &[&[&*other, "--level", "4"][..], more].concat(),
+            None,
+        );
+        assert!(got.to_string().contains("乙の文"), "{got}");
+    }
+    let new = json!({"evidence": proof(&format!("{one}#sec=乙"), None)});
+    let new = known(&place, "写し直す", new);
+    let got = own.ok("open", &[&new, "--level", "4"], None);
+    assert!(got.to_string().contains("乙の文"), "{got}");
+}
+
+/// 引用と抜粋を、原本の示した箇所と照らす。抜粋を省けば、箇所から写す。原本を読めなければ、そのことを示す
+fn quotes_and_excerpts_are_compared_with_the_record() {
+    let (place, wmh) = place("20");
+    let own = agent(&place, "ai:claude");
+    let doc = format!("{DOC}@1");
+    let check = |more: Value| {
+        let got = own.ok(
+            "proposal check",
+            &[],
+            Some(&plan("new", "照らす", more).to_string()),
+        );
+        let checks = got["data"]["checks"].as_array().unwrap().iter();
+        let bad = checks.filter(|own| own["ok"] == false);
+        let bad: Vec<String> = bad
+            .map(|own| own["code"].as_str().unwrap().into())
+            .collect();
+        (bad, got["data"]["not_checked_at"].clone())
+    };
+    let quote = |text: &str, to: &str| json!({"basis": [doc, REPORT], "body": format!("[Quote] 「{text}」（{to}）")});
+    for (more, good) in [
+        (quote("甲の文。", &doc), true),
+        (quote("甲の文。", &format!("{doc}#sec=甲")), true),
+        (quote("甲の文。", &format!("{doc}#sec=乙")), false),
+        (quote("乙の文。", &format!("{doc}#line=4-4")), true),
+        (quote("報告の文。", REPORT), true),
+        (quote("三回確かめた", REPORT), true),
+        (quote("ない文", REPORT), false),
+        (json!({"evidence": proof(&doc, Some("ない文"))}), false),
+    ] {
+        let (bad, unread) = check(more.clone());
+        assert_eq!(
+            (bad.is_empty(), unread),
+            (good, json!({})),
+            "{more} {bad:?}"
+        );
+    }
+    let k = known(
+        &place,
+        "写す",
+        json!({"evidence": proof(&format!("{doc}#sec=乙"), None)}),
+    );
+    let got = own.ok("open", &[&k, "--level", "4"], None).to_string();
+    assert!(got.contains("乙の文。"), "{got}");
+    capture(&own, "報告も覚える", REPORT);
+    wmh.mode("show", "crash");
+    let (bad, unread) = check(quote("甲の文。", &doc));
+    assert_eq!((bad, unread["quote"].is_array()), (vec![], true));
+}
+
+/// WMHが控えから戻った後は、今の位置から始め直して全部を読み直し、厳しくなる向きだけを取り込む。対象ごと失われれば、印を付ける
+fn after_a_restore_there_only_stricter_values_are_taken() {
+    let (place, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    let far = format!("{FAR}@1");
+    let k = known(&place, "文書から", json!({"basis": [doc]}));
+    let other = known(&place, "遠くから", json!({"basis": [far]}));
+    let told = known(&place, "報告から", json!({"basis": [REPORT]}));
+    let codex = agent(&place, "ai:codex");
+    wmh.set(DOC, "ai", denied(&["codex"]), "visibility");
+    codex.ok("show", &[&k], None);
+    wmh.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([[DOC, "created"]]);
+        own["records"][DOC]["ai"] = denied(&[]);
+        own["records"][FAR]["ai"] = denied(&["codex"]);
+        own["records"].as_object_mut().unwrap().remove(REPORT);
+    });
+    let got = codex.ok("resolve", &[&k, &other], None);
+    let all = got["data"]["items"].as_array().unwrap().iter();
+    assert!(
+        all.map(|own| &own["status"]).all(|own| own == "withheld"),
+        "{got}"
+    );
+    assert_eq!(codes(&got), [""; 0]);
+    assert_eq!(marks(&codex, &told), json!(["source_lost"]));
+    assert_eq!(rows(&place, POSITION), [format!("{SECOND}:1")]);
+    let value = |of: &str| rows(&place, &format!("SELECT ai FROM scopes WHERE key = '{of}'"));
+    assert!(value(DOC)[0].contains("codex"));
+    // 一度不可にしてから可に戻せば、解ける
+    for names in [&["codex"][..], &[]] {
+        wmh.set(DOC, "ai", denied(names), "visibility");
+        codex.ok("show", &[&told], None);
+    }
+    assert!(!value(DOC)[0].contains("codex"));
+    // 同じ世代で、位置だけが前に戻っても、始め直す
+    wmh.write(|own| own["log"] = json!([]));
+    codex.ok("show", &[&told], None);
+    assert_eq!(rows(&place, POSITION), [format!("{SECOND}:0")]);
+}
+
+/// 一度に読み切れなければ、残りを次の操作で続ける。終わるまで知らせる。変化がなくなれば、位置だけを見る
+fn many_records_are_read_over_several_calls() {
+    let (place, wmh) = place("20");
+    let ids: Vec<String> = (0..120)
+        .map(|own| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR{own:04}"))
+        .collect();
+    wmh.write(|own| {
+        for id in &ids {
+            own["records"][id] = record("current", Some(1), "文。\n");
+        }
+    });
+    let own = agent(&place, "ai:claude");
+    for some in ids.chunks(50) {
+        let basis = some
+            .iter()
+            .flat_map(|own| ["--basis".to_owned(), format!("{own}@1")]);
+        let args: Vec<String> = ["--body".into(), "まとめて".into()]
+            .into_iter()
+            .chain(basis)
+            .collect();
+        own.ok(
+            "capture",
+            &args.iter().map(|own| &**own).collect::<Vec<_>>(),
+            None,
+        );
+    }
+    wmh.write(|own| {
+        for id in &ids {
+            own["records"][id]["ai"] = denied(&["codex"]);
+            own["log"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([id, "visibility"]));
+            own["log"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([null, "state"]));
+        }
+        own["modes"]["resolve"] = "late 1500".into();
+    });
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    settings(&place, &program, "4");
+    let left = || {
+        let sql = "SELECT CAST(count(*) AS TEXT) FROM scopes WHERE due = 1";
+        rows(&place, sql)[0].parse::<usize>().unwrap()
+    };
+    let got = own.ok("entry list", &[], None);
+    assert!(codes(&got).contains(&"stale_source"), "{got}");
+    // 変化は読み終えたので、位置は進み、尋ね切れなかった分だけが残る
+    assert!(left() > 0);
+    assert!(rows(&place, POSITION)[0].ends_with(":241"));
+    wmh.mode("resolve", "");
+    settings(&place, &program, "20");
+    own.ok("entry list", &[], None);
+    assert_eq!(left(), 0);
+    wmh.asked();
+    let got = own.ok("entry list", &[], None);
+    assert!(!codes(&got).contains(&"stale_source"), "{got}");
+    assert_eq!(wmh.asked(), ["changes"]);
+}
+
+/// 鍵を取れないとき、厳しくなったと分かっていれば断り、ほかの変化なら、今の値で答える。位置は進めない
+fn what_cannot_be_saved_is_refused_only_when_it_got_stricter() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    let own = agent(&place, "ai:claude");
+    own.ok("show", &[&k], None);
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    settings(&place, &program, "2");
+    let before = rows(&place, POSITION);
+    let lock = place.db().with_file_name("lock");
+    let lock = fs::File::options().write(true).open(lock).unwrap();
+    lock.lock().unwrap();
+    wmh.set(REPORT, "state", "returned".into(), "acceptance");
+    let start = Instant::now();
+    assert_eq!(marks(&own, &k), json!([]));
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+    wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+    own.refused("show", &[&k], None, "busy");
+    assert_eq!(rows(&place, POSITION), before);
+    lock.unlock().unwrap();
+    assert_eq!(marks(&own, &k), json!(["scope", "source_changed"]));
+}
+
+fn an_unconnected_space_cannot_use_records() {
+    let (first, wmh) = place("20");
+    let place = Place::new();
+    fs::create_dir_all(place.dir.join("bin")).unwrap();
+    settings(
+        &place,
+        &wmh.folder
+            .join(format!("wmh{}", std::env::consts::EXE_SUFFIX)),
+        "20",
+    );
+    place.init();
+    let name = format!("name:{}", common::OWNER);
+    let args = [
+        "--body", "x", "--basis", REPORT, "--as", &name, "--for", "human",
+    ];
+    let error = place
+        .with(&[])
+        .refused("capture", &args, None, "unsupported");
+    assert_eq!(error["next"], json!(["actor link"]));
+    assert_eq!(wmh.asked(), [""; 0]);
+    drop(first);
+}
+
+/// 試すだけでも、読んだ変化は残す。挙げた記録は、残さない
+fn a_dry_run_keeps_what_was_read_but_not_the_change() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+    let own = agent(&place, "ai:claude");
+    let far = format!("{FAR}@1");
+    own.ok(
+        "capture",
+        &["--body", "試す", "--basis", &far, "--dry-run"],
+        None,
+    );
+    assert!(rows(&place, POSITION)[0].ends_with(":2"));
+    let keys = rows(&place, "SELECT key FROM scopes WHERE key LIKE 'wmh:%'");
+    assert_eq!(keys, [REPORT]);
+    let value = rows(&place, &format!("SELECT ai FROM scopes WHERE key = '{k}'"));
+    assert!(value[0].contains("codex"), "{value:?}");
+}

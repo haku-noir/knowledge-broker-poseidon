@@ -20,6 +20,8 @@ pub enum Original {
     Open(Words),
     /// 読む相手に送れない
     Withheld,
+    /// 元の製品で、中身が失われている
+    Lost,
     /// 読む所がまだないか、読めない
     Unread,
 }
@@ -120,6 +122,7 @@ pub enum Match {
     Same,
     Unlike,
     Withheld,
+    Lost,
     Unread,
 }
 
@@ -134,6 +137,7 @@ impl Original {
         let own = match self {
             Self::Open(own) => own,
             Self::Withheld => return Match::Withheld,
+            Self::Lost => return Match::Lost,
             Self::Unread => return Match::Unread,
         };
         let text = even(text);

@@ -11,7 +11,6 @@ use common::world::{
 };
 use common::{Caller, Place};
 use kbp_rules::ids::Ulid;
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, relate};
 use kbp_rules::objects::Obj;
 use kbp_rules::visibility::{Ai, Permit};
@@ -417,7 +416,10 @@ fn partly_hidden(place: &Place, mark: &str, other: bool) -> Vec<(String, String)
         let mut texts = Vec::new();
         world::adopt(place, |now, _| {
             let own = now
-                .adoption(Obj::parse(plan).unwrap().id(), &InGit::default())?
+                .adoption(
+                    Obj::parse(plan).unwrap().id(),
+                    &kbp_store::Looked::default(),
+                )?
                 .unwrap()
                 .saved;
             let proof = own.evidence.iter().flat_map(|own| [own.excerpt, own.note]);
