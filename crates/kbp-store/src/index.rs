@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kbp_rules::collection::{Class, Collection, Files, Skipped};
+use kbp_rules::collection::{Class, Collection, Files, Skipped, report_ids};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::markdown::Document;
 use kbp_rules::search::{Found, Kinds, Part, Query};
@@ -35,7 +35,7 @@ const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
 const APPLICATION_ID: i32 = 0x4b42_5069;
 /// 索引の表の形の版。変わったら、消して作り直す
-pub(crate) const INDEX_VERSION: i32 = 4;
+pub(crate) const INDEX_VERSION: i32 = 5;
 
 /// `evened` は、探すために、文字をそろえた本文。`sections` の行に入れると、端から読む量が増えて遅くなる
 const TABLES: &str = "
@@ -60,6 +60,10 @@ CREATE TABLE sections(
 CREATE TABLE evened(
     section INTEGER PRIMARY KEY REFERENCES sections ON DELETE CASCADE, body TEXT NOT NULL
 ) STRICT;
+CREATE TABLE report_ids(
+    document INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE, key TEXT NOT NULL,
+    PRIMARY KEY (document, key)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE skipped(
     collection TEXT NOT NULL, path TEXT NOT NULL, why TEXT NOT NULL, tip TEXT
 ) STRICT;
@@ -194,6 +198,17 @@ fn listed(row: &rusqlite::Row, collection: Ulid, path: String) -> rusqlite::Resu
         elsewhere: elsewhere.map(|(branch, commit)| Elsewhere { branch, commit }),
         others: row.get(6)?,
     })
+}
+
+/// 旧いIDの報告
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported {
+    pub collection: Ulid,
+    pub path: String,
+    /// 中身の照合値
+    pub blob: String,
+    /// 本線にないパスなら、読んだ枝のコミット
+    pub tip: Option<String>,
 }
 
 /// 読むために開いた索引。開いた時点の中身だけを読む
@@ -475,6 +490,24 @@ impl Documents {
         Ok(found)
     }
 
+    /// 旧いID `key` の報告のすべて。今の登録で送れるかは、呼ぶ側が決める
+    pub fn reports(&self, key: &str) -> Result<Vec<Reported>, StoreError> {
+        left(told((|| {
+            let sql = "SELECT collection, path, blob, tip FROM report_ids
+                       JOIN documents ON id = document WHERE key = ?1";
+            let mut found = self.0.prepare(sql)?;
+            let all = found.query_map([key], |row| {
+                Ok(Reported {
+                    collection: named(row.get::<_, String>(0)?, Ulid::parse)?,
+                    path: row.get(1)?,
+                    blob: row.get(2)?,
+                    tip: row.get(3)?,
+                })
+            })?;
+            all.collect()
+        })()))
+    }
+
     /// 文書の節のすべて
     pub fn parts(&self, own: &Listed) -> Result<Vec<Part>, StoreError> {
         left(told((|| {
@@ -667,6 +700,12 @@ fn put(tx: &Transaction, collection: &str, file: &File, until: Instant) -> rusql
         file.others,
     ])?;
     let document = tx.last_insert_rowid();
+    if file.class == Class::Report {
+        for key in report_ids(&file.path, &file.text) {
+            tx.prepare_cached("INSERT INTO report_ids(document, key) VALUES (?1, ?2)")?
+                .execute((document, key))?;
+        }
+    }
     for (n, section) in own.sections.iter().enumerate() {
         if Instant::now() >= until {
             return Ok(false);

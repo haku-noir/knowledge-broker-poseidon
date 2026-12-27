@@ -122,6 +122,26 @@ pub fn is_markdown(path: &str) -> bool {
     })
 }
 
+/// 廃止した製品の報告の、旧いID。置いたフォルダの名前の実行のIDと、始めの10行にある
+/// `作業: <作業のID> / 実行: <実行のID>` の行のID
+pub fn report_ids(path: &str, text: &str) -> BTreeSet<String> {
+    let id = |own: &str, head: &str| {
+        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let fits = own
+            .strip_prefix(head)
+            .is_some_and(|own| (8..=32).contains(&own.len()) && own.bytes().all(hex));
+        fits.then(|| String::from(own))
+    };
+    let folder = path.rsplit('/').nth(1);
+    let mut all: BTreeSet<String> = folder.and_then(|own| id(own, "x-")).into_iter().collect();
+    let line = text.lines().take(10).find_map(|own| {
+        let (work, run) = own.strip_prefix("作業: ")?.split_once(" / 実行: ")?;
+        Some([id(work, "w-")?, id(run.trim_end(), "x-")?])
+    });
+    all.extend(line.into_iter().flatten());
+    all
+}
+
 /// `star` は0個以上に、ほかは一つに当たる型の照合。長さの積より多くは調べない
 fn wild<P, T>(
     pattern: &[P],

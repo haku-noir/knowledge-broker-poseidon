@@ -651,6 +651,16 @@ fn old_references_open_as_the_examples() {
 /// 約束の例の `resolve.old-refs`。実行のIDは、読める報告があれば報告に、なければ写しの記録になる
 #[test]
 fn old_references_resolve_as_the_example() {
+    resolves_as_the_example(true);
+}
+
+/// 印に `report=` がなくても、索引にある報告の実行のIDで、同じ報告になる
+#[test]
+fn a_run_id_leads_to_the_indexed_report_without_a_mark() {
+    resolves_as_the_example(false);
+}
+
+fn resolves_as_the_example(marked: bool) {
     const REPO: &str = "7c6b5a49382716055f4e3d2c1b0a99887766554a";
     const THERE: &str = "9999bbbb0000cccc1111dddd2222eeee3333ffff";
     const REPORT: &str = "docs/ai-context/x-0123456789abcdef/RESULT.md";
@@ -666,11 +676,15 @@ fn old_references_resolve_as_the_example() {
                       "ai": {"all": "allow"}, "rules": [{"pattern": "**", "class": "report"}]});
     let made = person.ok("collection add", &["--as", ADMIN], Some(&repo.to_string()));
     assert_eq!(made["ok"], true, "{made}");
+    let report = match marked {
+        true => format!(" report=git:{REPO}@{head}:{REPORT}"),
+        false => String::new(),
+    };
     let goal = format!(
         "---\narchive: wp-goal\nold: \"wp:goal/photo/g-0123456789abcdef01234567\"\ntitle: 撮った日で写真を探せる\n\
          project: photo\nstate: closed\n---\n\
-         <!-- wp id=x-0123456789abcdef kind=run state=succeeded at=2030-04-01T09:01:00.000Z \
-         report=git:{REPO}@{head}:{REPORT} -->\n写真20枚で、日付を読めた。\n\n"
+         <!-- wp id=x-0123456789abcdef kind=run state=succeeded at=2030-04-01T09:01:00.000Z\
+         {report} -->\n写真20枚で、日付を読めた。\n\n"
     );
     let files = [
         (EXAMPLE_TALK, &*example_talk()),
