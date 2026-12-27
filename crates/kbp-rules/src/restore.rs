@@ -3,7 +3,7 @@
 //! 今のDBにある対象は今のDBで、ほかは控えの後の記録で補う。今のDBが読めても、記録は要る。古い控えに
 //! 戻した後で新しい控えに戻すと、今のDBにない対象が、控えから戻ってくるため。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -44,6 +44,19 @@ pub struct Gone {
     pub of: Vec<Obj>,
 }
 
+/// 消した写しのファイル。控えの台帳を、実際のファイルと合う照合値にするために残す
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Copied {
+    /// `archive/` の中の名前
+    pub file: String,
+    /// 何回目の消去か。台帳に合うものと認めないファイルでは0
+    pub erasures: u32,
+    pub sha256: String,
+    pub bytes: u64,
+    /// このファイルを指す資料
+    pub of: Vec<Obj>,
+}
+
 /// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Later {
@@ -52,6 +65,7 @@ pub struct Later {
     /// その対象だけに効く
     pub alone: BTreeMap<Obj, Scope>,
     pub redacted: BTreeMap<Ulid, Gone>,
+    pub copies: BTreeSet<Copied>,
 }
 
 impl Later {

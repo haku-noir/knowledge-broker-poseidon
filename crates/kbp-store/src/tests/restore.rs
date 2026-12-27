@@ -309,6 +309,8 @@ struct Truth {
     counts: [usize; 24],
     /// 登録した取り込み元の、使った文書
     documents: Used,
+    /// 補えないものがあるまま戻したことがある
+    unknown: bool,
 }
 
 /// DBの本体と、そのときの内容
@@ -636,6 +638,7 @@ impl Truth {
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
+            self.unknown = true;
         }
         self.counts[2 + usize::from(readable)] += 1;
         // 読めないまま、使える記録もなければ、新しく始まる
@@ -2468,6 +2471,7 @@ fn history(
     fs::create_dir(&out).unwrap();
     let (store, mut dice) = (patient(root), dice(104 + round));
     super::review::join(&store);
+    super::archive::put(&store, fresh()).unwrap();
     let roll = &mut dice;
     // 読む側の目は、操作の列を変えないように、分けておく
     let mut other = super::scopes::dice(904 + round);
@@ -2494,6 +2498,7 @@ fn history(
         replaced: BTreeMap::new(),
         counts: [0; 24],
         documents: super::documents::begin(&store),
+        unknown: false,
     };
     let first = |own: &Obj| (*own, levels(&now(&store, *own).unwrap()));
     truth.theirs = truth.documents.keys().map(first).collect();
@@ -2514,7 +2519,11 @@ fn history(
         let values = values_of(&rows(&store, VALUES));
         // 作った順に並べる。KBPが作るIDの順は、流すたびに変わる
         let keys = rows(&store, "SELECT key FROM scopes ORDER BY rowid");
-        let keys: Vec<Obj> = keys.iter().filter_map(|own| Obj::parse(own)).collect();
+        // 写しは、改訂できず、抜粋の文も持たないので、ほかの操作の相手にしない
+        let copies = "SELECT own FROM source_versions WHERE class = 'archive'";
+        let copies: BTreeSet<String> = rows(&store, copies).into_iter().collect();
+        let keys = keys.iter().filter(|own| !copies.contains(*own));
+        let keys: Vec<Obj> = keys.filter_map(|own| Obj::parse(own)).collect();
         let own = keys.iter().copied().filter(|own| own.kind().is_own());
         let own: Vec<Obj> = own.collect();
         let pick =
@@ -2607,7 +2616,8 @@ fn history(
             }
             6..8 if !own.is_empty() => {
                 // 中身のあるものは、実際の操作で厳しくする
-                let real = super::visible::whole(&store);
+                let mut real = super::visible::whole(&store);
+                real.retain(|one| own.contains(one));
                 let whole = !real.is_empty() && roll(2) == 0;
                 let obj = pick(roll, if whole { &real } else { &own });
                 let (to, op) = (scope(roll), fresh());
@@ -2659,8 +2669,16 @@ fn history(
             }
             10 if writable => {
                 // 取り込み元の型と、使った文書のパスも消す
-                let parts = ["の本文", "の補足", "の抜粋", "docs/x", "**/a"];
-                let part = parts[roll(5) as usize];
+                let parts = [
+                    "の本文",
+                    "の補足",
+                    "の抜粋",
+                    "docs/x",
+                    "**/a",
+                    "更新日",
+                    "写真",
+                ];
+                let part = parts[roll(7) as usize];
                 let sql = format!("SELECT id FROM texts WHERE instr(body, '{part}') > 0");
                 let texts = rows(&store, &sql);
                 // 時々、確定した直後に止まる
@@ -2851,6 +2869,13 @@ fn history(
             continue;
         }
         super::documents::check(&store, &truth.documents, &why);
+        // 消しても、どの控えから戻しても、写しは台帳と合う。確定した直後に止まり、まだ置いていない間、DBが古い間と、記録も失って外の控えから戻した後は、分からない
+        let waits = !rows(&store, "SELECT what FROM unpacked WHERE what = 'archive'").is_empty();
+        if !(waits || truth.swapped || truth.stale || truth.unknown) {
+            let found = store.verify_copies(&Reader::Human).unwrap().differ;
+            let changed: Vec<_> = found.iter().filter(|own| own.changed).collect();
+            assert!(changed.is_empty(), "{why}: {changed:?}");
+        }
         // 戻した後は、変わった知識から順に、また尋ねる
         for (id, problem) in super::visible::unsettled(&raw(root)) {
             let key = format!("kbp:knowledge/{id}");

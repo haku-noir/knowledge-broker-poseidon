@@ -2,6 +2,7 @@
 //! まとめ方、JSONの文字列、パーセント符号）を解いて探し、元の位置を置き換える。
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -104,6 +105,16 @@ impl Words {
                 Some(last) if own.start < last.end => last.end = last.end.max(own.end),
                 _ => all.push(own),
             }
+        }
+        all
+    }
+
+    /// 当たりの始まる行ごとの、当たった数。行は0から数える
+    pub fn by_line(&self, text: &str) -> BTreeMap<usize, u64> {
+        let mut all = BTreeMap::new();
+        for own in self.places(text) {
+            *all.entry(text[..own.start].matches('\n').count())
+                .or_default() += 1;
         }
         all
     }

@@ -369,7 +369,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
         let clear = "DELETE FROM backup; DELETE FROM unwritten; DELETE FROM positions;
-                     DELETE FROM erasing; DELETE FROM unpacked;
+                     DELETE FROM erasing; DELETE FROM copying; DELETE FROM unpacked;
                      UPDATE meta SET note_lost = 0, note_gap = NULL;";
         tx.execute_batch(clear)?;
         use_number(&tx, own.plan.floor)?;
@@ -448,7 +448,7 @@ impl Store {
         if erases {
             redact::finished(&tx, op)?;
         }
-        redact::after_restore(&tx, live.as_ref(), own.kept.lines())?;
+        redact::after_restore(self, &tx, live.as_ref(), own.kept.lines())?;
         tx.commit()?;
         if !problems(&conn, &own.backup)?.is_empty() {
             return Err(unavailable("控えを直した写しが壊れている").into());
@@ -524,10 +524,10 @@ impl Store {
             redact::erase(tx, *own, &body, erasures)?;
         }
         let mut objs: Vec<Obj> = fixed.iter().map(|own| own.0).collect();
-        let (count, told) = (
-            objs.len() as u64,
-            tell_erased(tx, op, own, live, fixed, &mut objs)?,
-        );
+        let count = objs.len() as u64;
+        let copies = self.settle_copies(tx, live, own.kept.lines())?;
+        fixed.extend(copies.into_iter().map(|own| (own, Vec::new())));
+        let told = tell_erased(tx, op, own, live, fixed, &mut objs)?;
         // 番号は、もう引き継いである。失われた分の番号とも、重ならない。控えのファイルをもう直してあるものも、
         // 控えの番号のままでは、消す前に読んだ番号で書き戻せるので、上げる
         let all = values.own().into_iter().chain(objs).collect();
@@ -790,7 +790,8 @@ fn tell_erased(
     let from = own.backup.note.as_ref().map_or(0, |own| own.n);
     let later = lines
         .iter()
-        .filter(|own| unsure && own.n > from && !own.redacted.is_empty());
+        .filter(|own| unsure && own.n > from)
+        .filter(|own| !(own.redacted.is_empty() && own.copies.is_empty()));
     for (line, gone) in later.filter_map(|own| Some((own, own.op?))) {
         if all.contains_key(&gone) || all.values().any(|own| own.covers().any(|own| own == gone)) {
             continue;
@@ -803,6 +804,8 @@ fn tell_erased(
             }
         }
     }
+    let copied = redact::copied_since(&own.conn)?.into_iter();
+    rest.extend(copied.map(|own| (own, Vec::new())));
     // 控えのファイルを直した後で、記録も失っていることがある
     for (id, of) in redact::erased_since(&own.conn)? {
         rest.push((text_of(tx, id)?.ok_or_else(broken)?, of));

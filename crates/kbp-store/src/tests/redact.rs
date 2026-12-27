@@ -18,7 +18,7 @@ use crate::{ChangeError, Redacted, Redacting, words};
 /// 架空の秘密
 pub const SECRET: &str = "ひみつの合言葉-甲乙";
 
-fn asked(op: Ulid) -> Request {
+pub fn asked(op: Ulid) -> Request {
     let mut own = request(Operation::Redact, Some(owner()));
     (own.op, own.given.reader_arg) = (op, Some(Reader::Human));
     own
@@ -558,21 +558,6 @@ fn kbp_21_what_cannot_be_erased_is_shown() {
     assert_eq!(left_in(&root, SECRET), left);
 }
 
-/// 写しは、この版では消せないので、何も変えない
-#[test]
-fn what_cannot_be_redacted_yet_is_refused() {
-    let dir = TempDir::new("redact-unsupported");
-    let (store, root) = started(&dir, "root", &format!("話、{SECRET}"));
-    fs::create_dir_all(folder(&root).join("archive/ad-thread")).unwrap();
-    fs::write(folder(&root).join("archive/ad-thread/a.md"), SECRET).unwrap();
-    let before = super::change::dump(&store);
-    assert_eq!(
-        refused(redact_as(&store, fresh(), SECRET)),
-        Reason::CannotRedact
-    );
-    assert_eq!(super::change::dump(&store), before);
-}
-
 /// `part` を消す。`stops` なら、確定した直後に落ちる。扱えない所に当たるなどで、断られれば偽
 pub fn part(store: &Store, part: &str, stops: bool) -> bool {
     let words = words(part).unwrap();
@@ -740,10 +725,10 @@ fn kbp_21_a_target_is_erased_with_its_proposal() {
     let ask = |what: &Redacting, reason| store.redact(&asked(fresh()), what, reason);
     let odd = Obj::new(made.kind(), made.id(), Some(9)).unwrap();
     assert_eq!(
-        refused(ask(&Redacting::Target(odd), None)),
+        refused(ask(&Redacting::Target(odd, None), None)),
         Reason::NothingToRedact
     );
-    let what = Redacting::Target(made);
+    let what = Redacting::Target(made, None);
     let why = Some("目印の要点が要らない");
     assert_eq!(refused(ask(&what, why)), Reason::ReasonHoldsIt);
     let own = ask(&what, Some("要らない")).unwrap();

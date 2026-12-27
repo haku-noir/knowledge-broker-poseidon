@@ -80,7 +80,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 26] = [
+const FIXED: [&str; 25] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -88,7 +88,6 @@ const FIXED: [&str; 26] = [
     "version_exceptions",
     "source_versions",
     "source_toc",
-    "source_files",
     "proposal_versions",
     "proposal_texts",
     "proposal_evidence",
@@ -157,6 +156,7 @@ CREATE TABLE unwritten(
   op_id     TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   tightened TEXT NOT NULL CHECK (json_valid(tightened)),
   redacted  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(redacted)),
+  copies    TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(copies)),
   -- 済んだ消去。確定した後に、それだけの行として足す
   erased    TEXT CHECK (json_valid(erased))
 ) STRICT;
@@ -167,9 +167,16 @@ CREATE TABLE erasing(
   erasures INTEGER NOT NULL CHECK (erasures >= 1),
   body     TEXT
 ) STRICT;
--- まだ済んでいない、消去の片付け。DBを詰め直してWALを空にする、索引のファイルを消す
+-- 控えの台帳の中で、まだ直していない写しのファイルと、消した後の照合値と大きさ、何回目の消去か
+CREATE TABLE copying(
+  file     TEXT PRIMARY KEY,
+  erasures INTEGER NOT NULL CHECK (erasures >= 1),
+  sha256   TEXT NOT NULL CHECK (length(sha256) = 64),
+  bytes    INTEGER NOT NULL CHECK (bytes >= 0)
+) STRICT;
+-- まだ済んでいない、消去の片付け。DBを詰め直してWALを空にする、索引のファイルを消す、直した写しを置く
 CREATE TABLE unpacked(
-  what TEXT PRIMARY KEY CHECK (what IN ('db', 'index'))
+  what TEXT PRIMARY KEY CHECK (what IN ('db', 'index', 'archive'))
 ) STRICT;
 
 -- 控えの中だけに、1行ある。原本では空
@@ -810,6 +817,8 @@ CREATE TABLE source_files(
   name    TEXT NOT NULL,
   sha256  TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
   bytes   INTEGER NOT NULL CHECK (bytes >= 0),
+  -- 写しの本文を、何回消したか。消すと、照合値と大きさも変わる
+  erasures INTEGER NOT NULL DEFAULT 0 CHECK (erasures >= 0),
   own     TEXT AS ('kbp:source/' || id || '@' || version),
   PRIMARY KEY (id, version, n),
   FOREIGN KEY (id, version) REFERENCES source_versions DEFERRABLE INITIALLY DEFERRED,
@@ -907,6 +916,11 @@ CREATE TRIGGER texts_fixed BEFORE UPDATE OF id, obj, field, op_id ON texts
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER texts_erased BEFORE UPDATE OF body, erasures ON texts
 WHEN NEW.erasures <= OLD.erasures OR instr(NEW.body, '［消去］') = 0
+BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
+CREATE TRIGGER source_files_fixed BEFORE UPDATE OF id, version, n, name ON source_files
+BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
+CREATE TRIGGER source_files_erased BEFORE UPDATE OF sha256, bytes, erasures ON source_files
+WHEN NEW.erasures <= OLD.erasures
 BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER actors_fixed BEFORE UPDATE OF id, home, kind, name_text, op_id ON actors
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;

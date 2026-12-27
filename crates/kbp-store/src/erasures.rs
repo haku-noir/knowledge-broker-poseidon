@@ -24,6 +24,8 @@ pub struct Place {
     pub of: Vec<Obj>,
     pub field: Field,
     pub count: u64,
+    /// 写しなら、当たった行
+    pub line: Option<u64>,
     /// 担当か取り込み元なら、当たった部分を伏せた、今の名前。返すときに読み、残さない
     pub name: Option<String>,
 }
@@ -32,6 +34,9 @@ impl Place {
     pub(crate) fn json(&self) -> Value {
         let mut own = mark_json(&(self.obj, self.of.clone()));
         (own["field"], own["count"]) = (self.field.name().into(), self.count.into());
+        if let Some(line) = self.line {
+            own["line"] = line.into();
+        }
         own
     }
 
@@ -41,6 +46,7 @@ impl Place {
             of: of(own)?,
             field: Field::from_name(own["field"].as_str()?)?,
             count: own["count"].as_u64()?,
+            line: own["line"].as_u64(),
             name: None,
         })
     }

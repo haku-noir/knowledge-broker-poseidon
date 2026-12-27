@@ -1,20 +1,19 @@
 //! 消す所を、今のDBと控えから探す。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
 
 use kbp_rules::change::Field;
 use kbp_rules::collection::told_apart;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::{ERASED, Words, whole};
+use kbp_rules::redact::{ERASED, Words, is_marked, whole};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-use super::clean::{ERASING, entries, tasks};
-use super::{Redacted, Task, What, owners};
+use super::clean::{ERASING, tasks};
+use super::copies::{Found, Ledger};
+use super::{Loose, Redacted, Task, What, owners};
 use crate::after::Line;
 use crate::backup::{backup_files, problems};
 use crate::change::{broken, gather, id};
@@ -59,6 +58,7 @@ pub(super) struct Looked {
     pub(super) hits: Vec<Hit>,
     /// 今の回数より前のままの控えがある文章。後から置かれた控えなど
     pub(super) stale: Vec<Task>,
+    pub(super) copies: Found,
     /// 書き換える控えの数
     backups: u64,
     elsewhere: bool,
@@ -77,10 +77,15 @@ struct Latest {
 }
 
 impl Looked {
+    pub(super) fn is_empty(&self) -> bool {
+        self.hits.is_empty() && self.copies.is_empty()
+    }
+
     pub(super) fn result(&self) -> Redacted {
         let mut found: BTreeMap<_, u64> = BTreeMap::new();
         let mut sources = BTreeSet::new();
-        for own in &self.hits {
+        // 写しの題と要点は、ファイルから作るものなので、ファイルの方だけを数える
+        for own in self.hits.iter().filter(|own| own.count > 0) {
             let key = (own.obj, own.of.clone(), own.field);
             *found.entry(key).or_default() += own.count;
             sources.extend(own.source.clone());
@@ -90,10 +95,32 @@ impl Looked {
             of,
             field,
             count,
+            line: None,
             name: None,
         });
+        let mut found: Vec<Place> = found.collect();
+        let mut loose = Vec::new();
+        for own in &self.copies.hits {
+            let (line, count) = (own.spot.line, own.spot.count);
+            match own.of {
+                Some(obj) => found.push(Place {
+                    obj,
+                    of: Vec::new(),
+                    field: Field::Body,
+                    count,
+                    line: Some(line),
+                    name: None,
+                }),
+                None => loose.push(Loose {
+                    old: own.old.clone(),
+                    line,
+                    count,
+                }),
+            }
+        }
         Redacted {
-            found: found.collect(),
+            found,
+            loose,
             backups: self.backups,
             elsewhere: self.elsewhere,
             sources: sources.into_iter().collect(),
@@ -136,11 +163,11 @@ impl Store {
         let all = rows(conn)?;
         let chosen = match what {
             What::Words { .. } => BTreeSet::new(),
-            What::Target(own) => chosen(conn, *own, &all)?,
+            What::Target(own, _) => chosen(conn, *own, &all)?,
         };
         let erase = |row: &Row| match what {
             What::Words { words, .. } if words.is_in(&row.body) => words.erase(&row.body),
-            What::Target(_) if chosen.contains(&row.id) => {
+            What::Target(..) if chosen.contains(&row.id) => {
                 let body = whole(&row.body);
                 let changed = u64::from(body != row.body);
                 (body, changed)
@@ -159,6 +186,8 @@ impl Store {
         for row in all {
             latest.insert(row.id, new(row, true));
         }
+        let mut ledger = Ledger::default();
+        ledger.add(conn, true)?;
         // 控えごとの、文章と、消した回数
         let mut seen: Vec<BTreeMap<Ulid, i64>> = Vec::new();
         for path in backup_files(&self.backups, "")? {
@@ -172,6 +201,7 @@ impl Store {
                 Err(_) => return Err(StoreError::Busy.into()),
             };
             let mut whole = None;
+            ledger.add(&conn, false)?;
             seen.push(all.iter().map(|own| (own.id, own.erasures)).collect());
             for row in all {
                 let (id, erasures, left) = (row.id, row.erasures, erase(&row).1);
@@ -212,21 +242,32 @@ impl Store {
             }
         }
 
+        let copies = self.look_at_copies(what, &ledger, lines)?;
         let mut looked = Looked {
             elsewhere: match what.words() {
-                Some(words) => elsewhere(conn, words)?,
+                Some(words) => copies.elsewhere || elsewhere(conn, words)?,
                 None => false,
             },
+            copies,
             ..Looked::default()
         };
         for (id, own) in latest {
+            if ledger.fixed.contains(&id) {
+                looked.elsewhere |= what.words().is_some_and(|words| words.is_in(&own.row.body));
+                continue;
+            }
             let (mut body, mut count) = erase(&own.row);
             // 回数の少ない控えは、今の形に直すだけでよい。同じか多ければ、回数を増やさないと直せない
             let other = own.other.filter(|(at, _)| *at >= own.row.erasures);
             if let (0, Some((_, left))) = (count, other) {
                 (body, count) = (own.row.body.clone(), left);
             }
-            if count > 0 {
+            let mut changed = count > 0;
+            if let Some(new) = looked.copies.derived.get(&id) {
+                (body, count) = (derived(new, &own.row.body), 0);
+                changed = body != own.row.body;
+            }
+            if changed {
                 let of = match own.live {
                     true => owners(conn, id)?,
                     false => own.of,
@@ -256,61 +297,32 @@ impl Store {
                 });
             }
         }
-        let behind = |all: &&BTreeMap<Ulid, i64>| {
+        let behind = |all: &BTreeMap<Ulid, i64>| {
             let less = |id: &Ulid, to: i64| all.get(id).is_some_and(|at| *at < to);
             looked.hits.iter().any(|own| less(&own.id, own.erasures))
                 || looked.stale.iter().any(|own| less(&own.text, own.erasures))
         };
-        looked.backups = seen.iter().filter(behind).count() as u64;
+        let mut late = ledger.behind(&looked.copies);
+        late.extend((0..seen.len()).filter(|at| behind(&seen[*at])));
+        looked.backups = late.len() as u64;
         if let Some(words) = what.words() {
             tell_apart(conn, words, &mut looked.hits)?;
         }
-        self.supported(conn, what, &looked)?;
         Ok(looked)
-    }
-
-    /// まだ消せない所に当たれば、何も消さずに断る
-    fn supported(
-        &self,
-        conn: &Connection,
-        what: &What,
-        looked: &Looked,
-    ) -> Result<(), ChangeError> {
-        let copy = "SELECT 1 FROM source_versions WHERE id = ?1 AND class = 'archive'";
-        for own in &looked.hits {
-            let own = own.obj;
-            if own.kind() == Kind::Source
-                && conn.prepare_cached(copy)?.exists([own.id().to_string()])?
-            {
-                return Err(Reason::CannotRedact.into());
-            }
-        }
-        let Some(words) = what.words() else {
-            return Ok(());
-        };
-        for folder in [&self.folder, &self.backups] {
-            for name in ["archive", "archive.part"] {
-                if holds(&folder.join(name), words)? {
-                    return Err(Reason::CannotRedact.into());
-                }
-            }
-        }
-        Ok(())
     }
 }
 
-/// フォルダの中のどれかのファイルにあるか
-fn holds(folder: &Path, words: &Words) -> Result<bool, StoreError> {
-    for own in entries(folder)? {
-        let found = match own.is_dir() {
-            true => holds(&own, words)?,
-            false => words.is_in_bytes(&fs::read(own)?),
-        };
-        if found {
-            return Ok(true);
-        }
+/// 直したファイルから作り直した、題か要点。長くて跡が切れていれば、変わらない所の後に置く
+fn derived(new: &str, old: &str) -> String {
+    if new == old || is_marked(new) {
+        return new.into();
     }
-    Ok(false)
+    let same = new
+        .chars()
+        .zip(old.chars())
+        .take_while(|own| own.0 == own.1);
+    let same: String = same.map(|own| own.0).collect();
+    format!("{same}{ERASED}")
 }
 
 /// 今ある取り込み元の名前を消した跡が、ほかの名前と重なれば、番号を付ける
@@ -369,6 +381,11 @@ fn chosen(conn: &Connection, own: Obj, all: &[Row]) -> Result<BTreeSet<Ulid>, Ch
         AppliesWhen, Body, Caution, CheckedScope, EnvNote, Exception, NotWhen, Place, Summary,
         TocHeading, TocPlace,
     };
+    // 写しは、ファイルから消す
+    let copy = "SELECT 1 FROM source_versions WHERE own = ?1 AND class = 'archive'";
+    if conn.prepare_cached(copy)?.exists([own.to_string()])? {
+        return Ok(BTreeSet::new());
+    }
     let fields: &[Field] = match own.kind() {
         Kind::Entry => &[Body],
         Kind::Source => &[Summary, Caution, Place, TocHeading, TocPlace],

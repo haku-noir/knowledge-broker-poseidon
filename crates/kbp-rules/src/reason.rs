@@ -273,7 +273,7 @@ reasons! {
     WrittenAgain,
     /// 操作する人自身の、結んでいない名前に当たった
     OwnNameHit,
-    /// 消すことをまだ扱えない所に当たった
+    /// 消すと、写しの形が崩れる
     CannotRedact,
     /// 指された版に、消す本文がない
     NothingToRedact,
@@ -814,7 +814,7 @@ impl Reason {
             Self::CannotRedact => (
                 Unsupported,
                 None,
-                "写しにも当たる。この版では消せないので、何も消していない",
+                "写しの形を保ったまま、消せない所に当たる。何も消していない",
             ),
             Self::NothingToRedact => (NotFound, None, "その版はないか、消す本文を持たない"),
             Self::ExportNeedsPerson => (

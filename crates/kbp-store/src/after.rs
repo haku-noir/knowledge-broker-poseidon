@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{LARGEST, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::restore::{Gone, Later};
+use kbp_rules::restore::{Copied, Gone, Later};
 use kbp_rules::visibility::{External, Scope};
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
@@ -61,6 +61,7 @@ pub(crate) struct Entry {
     pub(crate) op: Ulid,
     pub(crate) tightened: Tightened,
     pub(crate) redacted: Redacted,
+    pub(crate) copies: BTreeSet<Copied>,
 }
 
 /// 見出し
@@ -125,11 +126,18 @@ pub(crate) struct Line {
     pub(crate) alone: Tightened,
     /// 消し始めた文章
     pub(crate) redacted: Redacted,
+    /// 消し始めた写し
+    pub(crate) copies: BTreeSet<Copied>,
     /// 済んだ消去（[`crate::erasures`]）。ほかの項目は空
     pub(crate) erased: Option<Value>,
 }
 
 impl Line {
+    fn add_to(&self, all: &mut Later) {
+        all.add(&self.tightened, &self.alone, &self.redacted);
+        all.copies.extend(self.copies.iter().cloned());
+    }
+
     fn text(&self) -> String {
         let (n, at, limit) = (self.n, self.at, self.limit);
         let chain = &self.chain;
@@ -144,6 +152,9 @@ impl Line {
         }
         if !self.redacted.is_empty() {
             text += &format!(r#","redact":{}"#, redacted_text(&self.redacted));
+        }
+        if !self.copies.is_empty() {
+            text += &format!(r#","copies":{}"#, copies_text(&self.copies));
         }
         if let Some(own) = &self.erased {
             text += &format!(r#","erased":{own}"#);
@@ -173,6 +184,10 @@ impl Line {
             tightened: read("tighten")?,
             alone: read("alone")?,
             redacted: redacted?,
+            copies: match &own["copies"] {
+                Value::Null => BTreeSet::new(),
+                all => read_copies(all)?,
+            },
             erased: Some(own["erased"].clone()).filter(|own| !own.is_null()),
         })
     }
@@ -193,6 +208,31 @@ fn redacted_text(all: &Redacted) -> Value {
         json!({"text": id.to_string(), "n": own.erasures, "of": of})
     });
     all.collect()
+}
+
+fn copies_text(all: &BTreeSet<Copied>) -> Value {
+    let all = all.iter().map(|own| {
+        let of: Vec<_> = own.of.iter().map(Obj::to_string).collect();
+        json!({"file": own.file, "n": own.erasures, "sha256": own.sha256, "bytes": own.bytes,
+               "of": of})
+    });
+    all.collect()
+}
+
+fn read_copies(all: &Value) -> Option<BTreeSet<Copied>> {
+    let read = |own: &Value| {
+        let of = own["of"].as_array()?.iter();
+        Some(Copied {
+            file: own["file"].as_str()?.into(),
+            erasures: own["n"].as_u64()?.try_into().ok()?,
+            sha256: own["sha256"].as_str()?.into(),
+            bytes: own["bytes"].as_u64()?,
+            of: of
+                .map(|own| Obj::parse(own.as_str()?))
+                .collect::<Option<_>>()?,
+        })
+    };
+    all.as_array()?.iter().map(read).collect()
 }
 
 fn read_redacted(all: &Value) -> Option<Redacted> {
@@ -398,7 +438,7 @@ impl Kept {
     pub(crate) fn redacted(&self) -> Redacted {
         let mut sum = Later::default();
         for own in &self.all {
-            sum.add(&own.tightened, &own.alone, &own.redacted);
+            own.add_to(&mut sum);
         }
         sum.redacted
     }
@@ -447,8 +487,7 @@ impl Kept {
         };
         let mut all = None;
         for line in self.lines.iter().map(|(line, _)| line).filter(lost) {
-            let all = all.get_or_insert_with(Later::default);
-            all.add(&line.tightened, &line.alone, &line.redacted);
+            line.add_to(all.get_or_insert_with(Later::default));
         }
         all
     }
@@ -501,7 +540,7 @@ impl Broken {
         let from = gap.map_or(from, |gap| gap.min(from));
         let mut all = Later::default();
         for line in lines().filter(|line| line.n >= from) {
-            all.add(&line.tightened, &line.alone, &line.redacted);
+            line.add_to(&mut all);
         }
         old.then_some(all)
     }
@@ -650,7 +689,7 @@ impl After {
         if let Some(late) = late
             && own.append(&tx, None, late, 0)?
         {
-            let sql = "UPDATE unwritten SET tightened = '[]', redacted = '[]'";
+            let sql = "UPDATE unwritten SET tightened = '[]', redacted = '[]', copies = '[]'";
             tx.execute(sql, [])?;
             changed = true;
         }
@@ -755,6 +794,7 @@ impl After {
             tightened: told.tightened,
             alone: told.alone,
             redacted: told.redacted,
+            copies: told.copies,
             erased: None,
         };
         self.replaced = fs::exists(&self.path)?;
@@ -838,23 +878,33 @@ impl After {
         }
         // 上限を伸ばすだけの行にも、操作を書く。後で、反映した行かを見分けられる
         let op = own.as_ref().map(|own| own.op);
-        let own = own.filter(|own| !own.tightened.is_empty() || !own.redacted.is_empty());
+        let own = own.filter(|own| {
+            !(own.tightened.is_empty() && own.redacted.is_empty() && own.copies.is_empty())
+        });
         if own.is_none() && extended(now.number, now.limit) == now.limit {
             return Ok(());
         }
         let more = own.as_ref().map(|own| Later {
             tightened: own.tightened.clone(),
             redacted: own.redacted.clone(),
+            copies: own.copies.clone(),
             ..Later::default()
         });
         if self.append(tx, op, more.unwrap_or_default(), now.number)? {
             return Ok(());
         }
         if let Some(own) = own {
-            let sql = "INSERT INTO unwritten(op_id, tightened, redacted) VALUES (?1, ?2, ?3)
-                       ON CONFLICT(op_id) DO UPDATE SET tightened = ?2, redacted = ?3";
+            let sql = "INSERT INTO unwritten(op_id, tightened, redacted, copies)
+                       VALUES (?1, ?2, ?3, ?4) ON CONFLICT(op_id) DO UPDATE
+                       SET tightened = ?2, redacted = ?3, copies = ?4";
             let redacted = redacted_text(&own.redacted).to_string();
-            let row = (own.op.to_string(), tightened_text(&own.tightened), redacted);
+            let copies = copies_text(&own.copies).to_string();
+            let row = (
+                own.op.to_string(),
+                tightened_text(&own.tightened),
+                redacted,
+                copies,
+            );
             write(tx, sql, row)?;
         }
         match now.number > now.limit {
@@ -895,7 +945,7 @@ impl After {
             }
         }
         let sql = "DELETE FROM unwritten
-                   WHERE (tightened, redacted) = ('[]', '[]') AND erased IS NULL";
+                   WHERE (tightened, redacted, copies) = ('[]', '[]', '[]') AND erased IS NULL";
         Ok(tx.execute(sql, [])? > 0)
     }
 
@@ -927,6 +977,7 @@ impl After {
                 tightened: own.tightened,
                 alone: own.alone,
                 redacted: own.redacted,
+                copies: own.copies,
                 erased,
             };
             let text = line.text();
@@ -959,8 +1010,7 @@ impl After {
 
 /// 前の操作で書けなかった分。一つにまとめる
 pub(crate) fn unwritten(tx: &Connection) -> Result<Option<Later>, StoreError> {
-    let sql =
-        "SELECT tightened, redacted FROM unwritten WHERE (tightened, redacted) <> ('[]', '[]')";
+    let sql = "SELECT tightened, redacted, copies FROM unwritten WHERE (tightened, redacted, copies) <> ('[]', '[]', '[]')";
     let mut found = tx.prepare(sql)?;
     let mut rows = found.query([])?;
     let mut all: Option<Later> = None;
@@ -970,6 +1020,8 @@ pub(crate) fn unwritten(tx: &Connection) -> Result<Option<Later>, StoreError> {
         let sum = all.get_or_insert_default();
         let (tightened, redacted) = tightened.zip(redacted).ok_or_else(broken)?;
         sum.add(&tightened, &Tightened::new(), &redacted);
+        sum.copies
+            .extend(read_copies(&read(2)?).ok_or_else(broken)?);
     }
     Ok(all)
 }

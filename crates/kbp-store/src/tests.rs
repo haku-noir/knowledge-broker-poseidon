@@ -39,6 +39,7 @@ mod material;
 mod proposal;
 mod records;
 mod redact;
+mod redact_copies;
 mod restore;
 mod review;
 mod scopes;

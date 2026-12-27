@@ -12,7 +12,7 @@ thread_local! {
 }
 
 /// 止められる所のすべて。試験は、この一覧を順に試す
-pub const POINTS: [&str; 59] = [
+pub const POINTS: [&str; 63] = [
     "claim:written",
     "claim:placed",
     "init:locked",
@@ -62,6 +62,10 @@ pub const POINTS: [&str; 59] = [
     "archive:staged",
     "archive:placed",
     "archive:listed",
+    "redact:staged",
+    "redact:placed",
+    "redact:listed",
+    "redact:copies",
     "redact:noted",
     "redact:committed",
     "redact:said",

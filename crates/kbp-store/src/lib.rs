@@ -73,7 +73,9 @@ pub use matching::{even, nfc, word};
 pub use proposal::{Apart, Cancelled, Decided, Outside, Plan, Proved, Reviewed};
 pub use reading::Citing;
 pub use records::{Asked, Asking, Followed, Held, Looked, Records};
-pub use redact::{Outside as LeftOutside, OutsideKind, Redacted, What as Redacting, words};
+pub use redact::{
+    Loose as LooseCopy, Outside as LeftOutside, OutsideKind, Redacted, What as Redacting, words,
+};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use search::{Texts, evened, mark, mark_text};
