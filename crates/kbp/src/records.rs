@@ -26,7 +26,7 @@ use crate::stamp::{NewIds, now, rfc3339};
 /// 一度に尋ねる参照の数の上限
 const MOST: usize = 50;
 
-/// 控えから戻った後に、一度に抜粋を照らす参照の数の上限。会話の範囲の上限と同じ
+/// 控えから戻った後に、一度に抜粋を照らす参照の数の上限。会話の範囲の上限と同じ。照らすのを待つだけのものの、値を尋ねる数の上限でもある
 const MOST_TEXTS: usize = 200;
 
 /// 変化を読み終えたか
@@ -336,12 +336,17 @@ impl Asker<'_> {
             let texts: BTreeSet<(bool, Used)> = texts.collect();
             let mut once: BTreeSet<Used> = told.keys().copied().collect();
             let texts = texts.into_iter().filter(|own| once.insert(own.1));
-            let texts: Vec<Used> = texts.map(|own| own.1).collect();
-            let rest = asking.iter().flat_map(|own| own.all());
-            let rest = rest.filter(|own| once.insert(*own)).map(|own| (own, false));
-            // 値を尋ねるだけで時間を使い切ると、いつまでも照らせないので、残りは次の操作にする
-            let texts = texts.iter().take(MOST_TEXTS).map(|own| (*own, true));
-            let (more, why) = self.ask_all(rest.chain(texts).collect::<Vec<_>>(), true);
+            let mut wanted: Vec<(Used, bool)> =
+                (texts.take(MOST_TEXTS).map(|own| (own.1, true))).collect();
+            // 照らすのを次の操作に回すものも、値は尋ねる。確かめ終えた値は、一度に少しずつにする。値を尋ねるだけで時間を使い切ると、
+            // いつまでも照らせない
+            for (waits, most) in [(false, usize::MAX), (true, MOST_TEXTS)] {
+                let rest = asking.iter().filter(|own| own.only_waits() == waits);
+                let rest = rest.flat_map(|own| own.all());
+                let rest = rest.filter(|own| once.insert(*own)).take(most);
+                wanted.extend(rest.map(|own| (own, false)));
+            }
+            let (more, why) = self.ask_all(wanted, true);
             failed = why;
             if !more.is_empty() {
                 sure = self.is_sure(from, to, &mut failed)?;

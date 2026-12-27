@@ -130,6 +130,8 @@ pub struct Asking {
     restored: bool,
     /// 写した抜粋を、原本と照らせていないか
     waits: bool,
+    /// 変わったと知らされたか
+    named: bool,
     /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
     pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
@@ -141,6 +143,11 @@ impl Asking {
     /// 元か根拠に使った記録か
     pub fn is_used(&self) -> bool {
         !self.conditions.is_empty()
+    }
+
+    /// 控えから戻った後の値はもう確かめ、変わったとも知らされていず、抜粋を照らすのを待つだけか
+    pub fn only_waits(&self) -> bool {
+        self.waits && !self.restored && !self.named
     }
 
     /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
@@ -719,6 +726,7 @@ impl Store {
                     ours: own.ours,
                     restored: own.restored,
                     waits: due > 1,
+                    named: at < first,
                     late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,
