@@ -50,8 +50,8 @@ pub(crate) fn save(tx: &Transaction, own: &Collection<Ulid>, op: &str) -> Result
     write(
         tx,
         "INSERT INTO collection_versions(id, version, active, assigned, name, place, branch, scope,
-                                         op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                         op_id, frozen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             own.version,
@@ -61,7 +61,8 @@ pub(crate) fn save(tx: &Transaction, own: &Collection<Ulid>, op: &str) -> Result
             settings.place.to_string(),
             settings.branch.to_string(),
             scope_text(&settings.scope),
-            op
+            op,
+            own.frozen
         ],
     )
 }
@@ -89,7 +90,7 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
         rules.entry(id(row, 0)?).or_default().push(own);
     }
     let mut found = conn.prepare(
-        "SELECT id, repo, max(version), active, assigned, name, place, branch, scope
+        "SELECT id, repo, max(version), active, assigned, name, place, branch, scope, frozen
          FROM collection_versions JOIN collections USING (id) GROUP BY id ORDER BY id",
     )?;
     let mut rows = found.query([])?;
@@ -103,6 +104,7 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
             repo: Repo::parse(&repo).ok_or_else(broken)?,
             active: row.get(3)?,
             assigned: row.get(4)?,
+            frozen: row.get(9)?,
             settings: Settings {
                 name: words(conn, id(row, 5)?)?,
                 place: words(conn, id(row, 6)?)?,

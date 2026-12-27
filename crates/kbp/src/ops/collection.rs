@@ -136,6 +136,19 @@ pub fn remove(call: &Call) -> Result<Reply, Refusal> {
     })
 }
 
+pub fn freeze(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    fields.alone(Reason::NeedsPerson)?;
+    let undo = fields.read("undo", Value::as_bool)? == Some(true);
+    fields.finish()?;
+    let name = named(call)?;
+    let store = call.store()?;
+    let request = call.request(Some(&store.actors()?))?;
+    change(&store, &request, &json!([name, undo]), |ids, now, all| {
+        collection::freeze(ids, &now.caller, all, name, undo)
+    })
+}
+
 pub fn list(call: &Call) -> Result<Reply, Refusal> {
     let (store, _, reader) = call.opened()?;
     let all = store.collections()?;
@@ -290,7 +303,7 @@ fn shown(own: &Collection, reader: &Reader) -> Value {
     let classes: Vec<_> = settings.classes().into_iter().map(Class::name).collect();
     let classes = settings.is_open_to(reader).then_some(classes);
     let mut out = json!({"name": settings.name, "form": "git", "branch": settings.branch,
-                         "classes": classes});
+                         "classes": classes, "frozen": own.frozen});
     if *reader == Reader::Human {
         let rules = settings.rules.iter().map(|own| {
             json!({"pattern": own.pattern, "class": own.class.name(),

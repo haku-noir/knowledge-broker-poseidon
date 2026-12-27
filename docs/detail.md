@@ -118,7 +118,7 @@ CLI → 入力の検査 → WMH・ACZの変化を確かめる → DBから読む
 | | `topic_words` | 足した同義語と、足した作業の種類を拾う語。採用した変更案の版の文章を指すだけで、値は持たない。足した操作と、外した操作 |
 | | `examples` | 知識ごとの、出るべき作業と出るべきでない作業の文。採用した変更案の版の文章を指すだけで、値は持たない。IDは、その文章のID。足した操作と、外した操作 |
 | 取り込み元 | `collections` | リポジトリID。取り外しても残す |
-| | `collection_versions` | 登録の内容：名前、場所、枝、全体の公開範囲、IDを人が割り当てたか、取り外したか。変えるたびに1行を足し、最後の行を今のものとする。行の番号は、外へ出さない |
+| | `collection_versions` | 登録の内容：名前、場所、枝、全体の公開範囲、IDを人が割り当てたか、取り外したか、凍結の印。変えるたびに1行を足し、最後の行を今のものとする。行の番号は、外へ出さない |
 | | `collection_rules` | 内容ごとの、パスの型の並び。分類と、型だけの公開範囲 |
 | | `documents` | 元か根拠に使った、Gitの文書。取り込み元とパス（コミットの全体なら空）。公開範囲の値は、このIDで持つ |
 | | `document_commits` | 使ったコミットごとの、中身の照合値。今の版と比べるため |
@@ -1416,7 +1416,7 @@ WMHかACZから `redacted` を読んだら、消された版を指す抜粋を�
 - 発端に、パスや見出しのような文字があるときは、`texts` に、操作を持ち主として置く。秘密の検査は発端にも当てる。`--secret-checked` は、変更の操作に共通の指定とする。
 - `backup create --dry-run` は、権限と写す先を確かめ、できるはずの控えの情報を返す。ファイルにもDBにも書かない。
 - `actor add` の入力は、`name` と `kind`、またはWMHのActorを指す `actor`。`actor link` は、`name`、`actor`、最初だけ `automation`。返事は `data.items` の形で、版と更新番号は `null`。`actor list` は、担当ごとに `ref`（名前だけの担当は `name:<名前>`）、`actor_kind`、`linked_to`、`automation` を返す。
-- `collection add` の入力は、`name`、`place`、`branch`（省くと `main`）、`ai`（必ず要る）、`external`（省くと `none`）、`repo_id`、`rules`。`rules` は、`pattern`、`class` と、要れば `ai`、`external` を持つものの並びで、`--input` でだけ渡せる。`collection edit` は同じ項目を受け、省いたものは変えない。
+- `collection add` の入力は、`name`、`place`、`branch`（省くと `main`）、`ai`（必ず要る）、`external`（省くと `none`）、`repo_id`、`rules`。`rules` は、`pattern`、`class` と、要れば `ai`、`external` を持つものの並びで、`--input` でだけ渡せる。`collection edit` は同じ項目を受け、省いたものは変えない。`collection freeze` は、名前と `undo` だけを受ける。
   - 返事の `data.items` の `ref` は `collection:<名前>`、版と更新番号は `null`、状態は `active` か `removed`。`collection list` が返す、登録の項目も入れる。
   - 人のほかが行おうとしたときは、リポジトリを調べる前に断る。渡された場所で、`git` を動かさないため。
 - `backup restore --dry-run` は、控え、今のDBが読めるか、番号の扱い、当て直すもの、失われるもの、当て直せないものを返す。文章は、件数だけにする。対象の参照を出せない相手にも、失われる数（`lost_count`）と当て直せない数（`unknown_count`）は必ず返す。当て直せないものがあることに、気づけるようにするため。

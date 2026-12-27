@@ -119,6 +119,7 @@ fn collection(id: u128, repo: &str, name: &str, whole: &[&str], rules: Vec<Rule>
         repo,
         assigned: false,
         active: true,
+        frozen: false,
         settings,
     }
 }

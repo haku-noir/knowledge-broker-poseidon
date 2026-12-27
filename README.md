@@ -51,6 +51,7 @@ kbp export --as "name:<自分の名前>" --to <まだないファイルの絶対
 kbp collection add --name "<取り込み元の名前>" --place <リポジトリの根元の絶対パス> --branch main --ai allow,codex=deny --as "name:<自分の名前>" --for human
 kbp collection edit <取り込み元の名前> --name "<新しい名前>" --as "name:<自分の名前>" --for human
 kbp collection remove <取り込み元の名前> --as "name:<自分の名前>" --for human
+kbp collection freeze <取り込み元の名前> --as "name:<自分の名前>" --for human
 kbp collection list --as "name:<自分の名前>" --for human
 kbp sync
 kbp search <語>

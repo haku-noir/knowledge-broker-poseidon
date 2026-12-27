@@ -308,6 +308,8 @@ reasons! {
     NoCollection,
     AlreadyCollected,
     CollectionNameTaken,
+    AlreadyFrozen,
+    NotFrozen,
     /// 場所と枝を調べた後に、ほかの操作で登録が変わった
     CollectionMoved,
     /// 変えた後の場所と枝が、登録したものと別のリポジトリ
@@ -893,6 +895,8 @@ impl Reason {
                 "同じリポジトリが、もう登録してある。複製とworktreeも、同じリポジトリとみなす",
             ),
             Self::CollectionNameTaken => (Blocked, Some(41), "同じ名前の取り込み元がもうある"),
+            Self::AlreadyFrozen => (Blocked, None, "もう凍結の印が付いている"),
+            Self::NotFrozen => (Blocked, None, "凍結の印は付いていない"),
             Self::CollectionMoved => (
                 Conflict,
                 None,

@@ -83,6 +83,8 @@ pub struct Collection<T = String> {
     pub assigned: bool,
     /// 取り外していないか
     pub active: bool,
+    /// 開発を終えたものとして、すべての枝を読み、「過去の記録」に分けるか
+    pub frozen: bool,
     pub settings: Settings<T>,
 }
 
@@ -382,6 +384,7 @@ pub fn add(
         repo,
         assigned: looked.assigned,
         active: true,
+        frozen: false,
         settings: new.clone(),
     };
     Ok(written(ids, before, own))
@@ -465,6 +468,31 @@ pub fn remove(
     Ok(written(ids, Some(now), own))
 }
 
+/// 凍結の印を付けるか、`undo` で外す。値と型は変わらない
+pub fn freeze(
+    ids: &mut dyn FnMut() -> Ulid,
+    caller: &Caller,
+    all: &[Collection],
+    name: &str,
+    undo: bool,
+) -> Result<(Collection, Outcome), Reject> {
+    caller.person()?;
+    let now = active(all, name).ok_or(Reason::NoCollection)?;
+    if now.frozen != undo {
+        let why = match undo {
+            true => Reason::NotFrozen,
+            false => Reason::AlreadyFrozen,
+        };
+        return Err(why.into());
+    }
+    let own = Collection {
+        version: now.version + 1,
+        frozen: !undo,
+        ..now.clone()
+    };
+    Ok(written(ids, Some(now), own))
+}
+
 /// 文章を置いてから、行を書く
 fn written(
     ids: &mut dyn FnMut() -> Ulid,
@@ -509,6 +537,7 @@ impl Collection {
             repo: self.repo,
             assigned: self.assigned,
             active: self.active,
+            frozen: self.frozen,
             settings,
         }
     }
@@ -567,6 +596,7 @@ pub fn restored(
             repo: was.repo.clone(),
             assigned: base.assigned,
             active: base.active && !taken,
+            frozen: base.frozen,
             settings,
         };
         let same = Collection {

@@ -49,6 +49,7 @@ kbp export --as "name:<your name>" --to <absolute path of a new file>
 kbp collection add --name "<collection name>" --place <absolute path of the repository root> --branch main --ai allow,codex=deny --as "name:<your name>" --for human
 kbp collection edit <collection name> --name "<new name>" --as "name:<your name>" --for human
 kbp collection remove <collection name> --as "name:<your name>" --for human
+kbp collection freeze <collection name> --as "name:<your name>" --for human
 kbp collection list --as "name:<your name>" --for human
 kbp sync
 kbp search <words>

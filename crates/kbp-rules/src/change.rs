@@ -53,6 +53,7 @@ names! {
         CollectionAdd = "collection add",
         CollectionEdit = "collection edit",
         CollectionRemove = "collection remove",
+        CollectionFreeze = "collection freeze",
     }
     /// 経路
     Channel {

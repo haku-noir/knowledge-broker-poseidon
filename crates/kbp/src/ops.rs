@@ -467,6 +467,15 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "collection freeze",
+        about: "開発を終えたリポジトリの取り込み元に「凍結」の印を付ける。sync が手元のすべての枝を一度だけ読み、過去の記録に分ける。--undo で外す。人だけができる",
+        run: Run::Change(collection::freeze),
+        alone: true,
+        flags: &["undo"],
+        target: Some(collection::NAMED),
+        ..PLAIN
+    },
+    Operation {
         name: "collection list",
         about: "取り込み元を並べる。場所、公開範囲、型は、人が --for human で見るときだけ示す",
         run: Run::Read(collection::list),
