@@ -639,3 +639,75 @@ fn kbp_21_an_excerpt_is_never_in_the_index() {
         "{left:?}"
     );
 }
+
+/// 企画の名前が入ることのある、リポジトリの名前。登録したものと、していないもの
+const NAMED: &str = "projectx-secret9";
+
+fn named(commit: &str, path: &str) -> String {
+    format!("git:{NAMED}@{}:{path}", commit.repeat(20))
+}
+
+fn captured(place: &Place, body: &str, source: &str, refs: &[&str]) -> String {
+    let args = ["--source", source, "--for", "human", "--as", ADMIN];
+    let input = json!({"body": body, "refs": refs}).to_string();
+    let done = place.with(&[]).ok("capture", &args, Some(&input));
+    done["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+fn linked(place: &Place, to: &str) -> Vec<String> {
+    let args = [&["links", to][..], &HUMAN, &["--json"]].concat();
+    let done = place.with(&[]).reply("links", &args, None);
+    let all = done["data"]["results"][0]["items"].as_array();
+    let all = all.unwrap_or_else(|| panic!("{done}")).iter();
+    all.map(|own| own["ref"].as_str().unwrap().into()).collect()
+}
+
+fn registered(place: &Place) {
+    configure(place, "");
+    let files = [file("docs/a.md", "# 題\n\n話\n")];
+    commit(place, "元", "main", "", &files);
+    let input = with(new("元", &place.path("元")), json!({"repo_id": NAMED}));
+    let own = place.with(&[]);
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+}
+
+/// KBP-21。登録したIDは、消せないので知らせるが、消す操作が残す返事、変化、控えの後の記録には書かない。前に書いた発端は、登録した
+/// 後も引ける
+#[test]
+fn kbp_21_a_registered_name_is_not_written_again() {
+    let place = Place::new();
+    world::connected(&place);
+    let (source, body) = (named("ab", "docs/a.md"), format!("{NAMED}の話"));
+    let before = captured(&place, "先の話", &source, &[]);
+    registered(&place);
+    assert_eq!(linked(&place, &named("cd", "docs/a.md")), [before]);
+    captured(&place, &body, &source, &[]);
+    let done = words(&place, &["--reason", "貼り間違えた"], NAMED);
+    assert_eq!(
+        (&done["data"]["erased"], &done["data"]["pending"]),
+        (&json!(true), &json!(false)),
+        "{done}"
+    );
+    assert!(
+        done["warnings"].to_string().contains("文章でない所"),
+        "{done}"
+    );
+    let shown = outside(&done["data"], "source").join(" ");
+    assert!(
+        shown.contains("［消去］@") && !shown.contains(NAMED),
+        "{shown}"
+    );
+    let noted = fs::read_to_string(place.db().with_file_name("backups").join("after.jsonl"));
+    assert!(!noted.unwrap().contains(NAMED));
+    let conn = rusqlite::Connection::open(place.db()).unwrap();
+    let sql = "SELECT count(*) FROM operations JOIN events USING (op_id)
+               WHERE name = 'redact' AND (instr(reply, ?1) OR instr(events.source, ?1))";
+    let left: i64 = conn.query_row(sql, [NAMED], |row| row.get(0)).unwrap();
+    assert_eq!(left, 0);
+    // 送り直しにも、同じものを返し、変化も読める
+    let op = done["op"].as_str().unwrap();
+    let again = words(&place, &["--reason", "貼り間違えた", "--op", op], NAMED);
+    assert_eq!(again["data"]["found"], done["data"]["found"]);
+    place.with(&[]).ok("changes", &HUMAN, None);
+}
+
