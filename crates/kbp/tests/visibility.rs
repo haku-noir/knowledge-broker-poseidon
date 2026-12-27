@@ -3,6 +3,9 @@
 mod common;
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, propose, prove, version};
@@ -661,4 +664,42 @@ fn kbp_34_a_denial_after_the_backup_survives_a_restore() {
             "{broken} {shown}"
         );
     }
+}
+
+/// KBP-10。公開範囲を狭める操作の返事の後に始めた読み出しには、中身を返さない。重なる読み出しは `busy` にならない
+#[test]
+fn kbp_10_reading_beside_a_tightening_gets_nothing_after_the_reply() {
+    let place = place();
+    let k = version(&place, None, "元", Impact::Normal);
+    let reader = agent(&place, AGENT, "ai:codex");
+    let (tightened, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (before, after) = (AtomicU32::new(0), AtomicU32::new(0));
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let closed = tightened.load(Ordering::SeqCst);
+                    let got = reader.call("show", &[&k], None).to_string();
+                    assert!(!got.contains("\"busy\""), "{got}");
+                    assert!(!closed || !got.contains("元の題"), "{got}");
+                    let count = if closed { &after } else { &before };
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        let waited = |count: &AtomicU32| {
+            let started = Instant::now();
+            while count.load(Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        waited(&before);
+        let args = [&[bare(&k), "--ai", CODEX][..], &PERSON].concat();
+        let done = place.with(&[]).call("visibility", &args, None);
+        tightened.store(true, Ordering::SeqCst);
+        waited(&after);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(done["ok"], true, "{done}");
+    });
+    assert!(before.load(Ordering::SeqCst) >= 2 && after.load(Ordering::SeqCst) >= 2);
 }

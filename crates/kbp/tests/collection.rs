@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 
+use common::at_once;
 use common::repos::*;
 use common::world::ruin;
 use serde_json::{Value, json};
@@ -368,4 +369,27 @@ fn kbp_34_restoring_keeps_registrations_or_tells_it_is_too_strict() {
         &["一"],
         json!({"ai": {"all": "allow"}, "rules": rules}),
     );
+}
+
+/// KBP-41。同じリポジトリか同じ名前の登録を同時に行うと、一つだけが通る
+#[test]
+fn kbp_41_two_registrations_at_once_keep_only_one() {
+    let place = place();
+    let own = person(&place);
+    let me = me();
+    let add = |name: &str, folder: &str| {
+        let input = new(name, folder).to_string();
+        own.call("collection add", &["--as", &me], Some(&input))
+    };
+    let folders = ["甲", "乙", "丙"].map(|name| repository(&place, name));
+    let same_repository = at_once(|| add("一", &folders[0]), || add("二", &folders[0]));
+    let same_name = at_once(|| add("三", &folders[1]), || add("三", &folders[2]));
+    for done in [same_repository, same_name] {
+        let at = usize::from(done[0]["ok"] != true);
+        assert_eq!(
+            (&done[at]["ok"], &done[1 - at]["error"]["code"]),
+            (&json!(true), &json!("blocked")),
+            "{done:?}"
+        );
+    }
 }

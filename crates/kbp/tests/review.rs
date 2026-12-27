@@ -3,9 +3,12 @@
 
 mod common;
 
+use std::thread;
+use std::time::Duration;
+
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, add, deny_codex, plan, propose, prove, version};
-use common::{Caller, OWNER, Place};
+use common::{Caller, OWNER, Place, at_once};
 use kbp_rules::knowledge::{Impact, Proof};
 use kbp_rules::objects::Obj;
 use regex::Regex;
@@ -618,4 +621,51 @@ fn kbp_11_a_reason_for_cancelling_is_hidden_with_its_version() {
         all
     });
     assert_eq!(replies[0], replies[1]);
+}
+
+/// KBP-32。代理の採用の取り消しと、同じ知識の改訂の採用が同時に来ても、通った改訂の中身は消えない
+#[test]
+fn kbp_32_cancelling_and_revising_at_once_keeps_the_adopted_body() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let person = place.with(&[]);
+    // 一回目は取り消しを、二回目は改訂の採用を、少し遅らせて、どちらの順も通す
+    for round in 1..=2 {
+        let later = |late: bool| {
+            if late {
+                thread::sleep(Duration::from_millis(400));
+            }
+        };
+        let k = known(&place, &format!("目印{round}"));
+        let more = |k: &str, body: &str| json!({"target": k, "body": body});
+        let first = propose(&own, "revise", "目印", more(&k, "甲の、長く書き直した本文"));
+        let args = [&[&*first, "--expect", "1"], &PROXY[..]].concat();
+        own.ok("proposal accept", &args, None);
+        let next = k.replace("@1", "@2");
+        let second = propose(
+            &own,
+            "revise",
+            "目印",
+            more(&next, "乙の、長く書き直した本文"),
+        );
+        let record = asked(&[&number(&own, &first)], "cancel");
+        let cancel = || {
+            later(round == 1);
+            person.call("review", &PERSON, Some(&record))
+        };
+        let accept = || {
+            later(round == 2);
+            let args = [&[&*second, "--expect", "1"], &PERSON[..]].concat();
+            person.call("proposal accept", &args, None)
+        };
+        let [cancelled, accepted] = at_once(cancel, accept);
+        assert_eq!(cancelled["ok"], true, "{cancelled}");
+        let current = k.split('@').next().unwrap();
+        let body = person
+            .ok("open", &[current, "--level", "3"], None)
+            .to_string();
+        let kept = accepted["ok"] == true;
+        assert_eq!(body.contains("乙の、長く"), kept, "{accepted} {body}");
+        assert!(!body.contains("甲の、長く"), "{body}");
+    }
 }

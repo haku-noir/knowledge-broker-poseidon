@@ -251,3 +251,14 @@ pub fn contract(path: &str) -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
     serde_json::from_str(&fs::read_to_string(root.join(path)).unwrap()).unwrap()
 }
+
+/// 二つの操作を、別々のプロセスから同時に行い、二つの返事を返す
+pub fn at_once(
+    one: impl FnOnce() -> Value + Send,
+    two: impl FnOnce() -> Value + Send,
+) -> [Value; 2] {
+    std::thread::scope(|scope| {
+        let (one, two) = (scope.spawn(one), scope.spawn(two));
+        [one.join().unwrap(), two.join().unwrap()]
+    })
+}

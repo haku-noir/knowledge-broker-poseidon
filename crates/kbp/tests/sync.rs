@@ -852,3 +852,36 @@ fn a_name_that_cannot_be_referred_to_is_left_out() {
     let input = json!({"body": "投入", "basis": refs}).to_string();
     own.ok("capture", &["--dry-run", "--as", &me], Some(&input));
 }
+
+/// 読み直している間の検索は `busy` にならず、どの返事も、一つのコミットの中身だけでできている
+#[test]
+fn a_search_beside_a_sync_sees_one_commit() {
+    let place = place();
+    let own = person(&place);
+    let write = |n: u32, from: &str| {
+        let body = format!("# 目印 {n}\n");
+        let files = [file("docs/a.md", &body), file("docs/b.md", &body)];
+        commit(&place, "甲", "main", from, &files);
+    };
+    write(0, "");
+    run(&own, "collection add", &[], new("甲", &place.path("甲")));
+    sync(&own, &[]);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1..=2 {
+                write(n, "main");
+                sync(&own, &["--rebuild"]);
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        let (me, mut searched) = (me(), 0);
+        while !done.load(Ordering::SeqCst) || searched < 2 {
+            let got = own.ok("search", &["目印", "--as", &me], None);
+            let found = got["data"]["documents"]["items"].as_array().unwrap();
+            let titles: Vec<_> = found.iter().map(|own| &own["title"]).collect();
+            assert!(titles.len() == 2 && titles[0] == titles[1], "{got}");
+            searched += 1;
+        }
+    });
+}
