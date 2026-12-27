@@ -1460,6 +1460,7 @@ WMHかACZから `redacted` を読んだら、消された版を指す抜粋を�
 - `links` は、上限を付けずに全部を返す。会話を消す前に、結んだものを漏れなく確かめるため。
 - 発端に、パスや見出しのような文字があるときは、`texts` に、操作を持ち主として置く。秘密の検査は発端にも当てる。`--secret-checked` は、変更の操作に共通の指定とする。
 - `backup create --dry-run` は、権限と写す先を確かめ、できるはずの控えの情報を返す。ファイルにもDBにも書かない。
+- `backup list` の `objects` は、約束の形にある、控えに入っているKBP全体のものの数。読む相手に送れないものも数え、KBP-11の「件数」には入れない。
 - `actor add` の入力は、`name` と `kind`、またはWMHのActorを指す `actor`。`actor link` は、`name`、`actor`、最初だけ `automation`。返事は `data.items` の形で、版と更新番号は `null`。`actor list` は、担当ごとに `ref`（名前だけの担当は `name:<名前>`）、`actor_kind`、`linked_to`、`automation` を返す。
 - `collection add` の入力は、`name`、`place`、`branch`（省くと `main`）、`ai`（必ず要る）、`external`（省くと `none`）、`repo_id`、`rules`。`rules` は、`pattern`、`class` と、要れば `ai`、`external` を持つものの並びで、`--input` でだけ渡せる。`collection edit` は同じ項目を受け、省いたものは変えない。`collection freeze` は、名前と `undo` だけを受ける。
   - 返事の `data.items` の `ref` は `collection:<名前>`、版と更新番号は `null`、状態は `active` か `removed`。`collection list` が返す、登録の項目も入れる。
