@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::example::{example, replaced, same};
 use common::world::{self, ADMIN, connected, deny_codex, knowledge, ruin};
@@ -42,6 +42,84 @@ fn names(folder: &PathBuf) -> BTreeSet<String> {
     let all = fs::read_dir(folder).unwrap();
     all.map(|own| own.unwrap().file_name().into_string().unwrap())
         .collect()
+}
+
+/// ファイルを読めないようにする。返したものを捨てるまで続く
+#[cfg(windows)]
+fn shut(path: &Path) -> impl Drop + use<> {
+    use std::os::windows::fs::OpenOptionsExt;
+    struct Held(#[allow(dead_code)] File);
+    impl Drop for Held {
+        fn drop(&mut self) {}
+    }
+    Held(File::options().read(true).share_mode(6).open(path).unwrap())
+}
+
+#[cfg(unix)]
+fn shut(path: &Path) -> impl Drop + use<> {
+    use std::os::unix::fs::PermissionsExt;
+    struct Held(PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    Held(path.to_owned())
+}
+
+/// 控えを一つ作り、返事と、できた控えのファイルを返す
+fn first_backup(place: &Place, more: &[&str]) -> (Value, PathBuf) {
+    place.init();
+    let own = place.with(&[]);
+    own.ok("backup list", &[], None);
+    let before =
+        fs::read_dir(folder(place)).map_or_else(|_| BTreeSet::new(), |_| names(&folder(place)));
+    let me = me();
+    let args = [&["--as", &me][..], more].concat();
+    let made = own.ok("backup create", &args, None);
+    let new = names(&folder(place));
+    let new: Vec<_> = new
+        .difference(&before)
+        .filter(|own| own.ends_with(".sqlite3"))
+        .collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    (made, folder(place).join(new[0]))
+}
+
+/// KBP-5。開けない控えがある間、`--op` を渡した作成は、二つ目かもしれないので断る。開ければ、最初の控えを返す
+#[test]
+fn kbp_5_a_resent_backup_is_refused_while_one_cannot_be_opened() {
+    let place = Place::new();
+    let (first, path) = first_backup(&place, &["--op", OP]);
+    let own = place.with(&[]);
+    let me = me();
+    let args = ["--as", &me, "--op", OP];
+    let all = names(&folder(&place));
+    let held = shut(&path);
+    for more in [&["--json"][..], &["--json", "--dry-run"]] {
+        let sent = [&["backup", "create"][..], &args, more].concat();
+        let got = own.reply("backup create", &sent, None);
+        assert_eq!(got["error"]["code"], "unavailable", "{got}");
+    }
+    drop(held);
+    assert_eq!(names(&folder(&place)), all);
+    assert_eq!(own.ok("backup create", &args, None)["data"], first["data"]);
+}
+
+/// `--op` を渡さなければ、送り直しではないので、開けない控えがあっても作る。開けない控えは、そのまま残る
+#[test]
+fn kbp_5_a_new_backup_is_made_while_one_cannot_be_opened() {
+    let place = Place::new();
+    let (first, path) = first_backup(&place, &[]);
+    let own = place.with(&[]);
+    let (me, before) = (me(), fs::read(&path).unwrap());
+    let held = shut(&path);
+    own.ok("backup create", &["--as", &me, "--dry-run"], None);
+    let made = own.ok("backup create", &["--as", &me], None);
+    drop(held);
+    assert_ne!(id(&made["data"]["backup"]), id(&first["data"]["backup"]));
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 // ---- 例 ----

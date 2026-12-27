@@ -92,6 +92,8 @@ pub struct Restored {
     pub redacted: u64,
     /// 当て直した不可を、全体と、すべての型に当てた取り込み元
     pub spread: Vec<Ulid>,
+    /// `spread` の、戻した時点の名前。返事の行には、文字を残さない（KBP-21）
+    pub names: Vec<String>,
     /// 戻す前の内容の控えか、読めなかったDBのファイルを移したフォルダ。DBがなかったなら `None`
     pub previous: Option<PathBuf>,
     /// 再送では、今のDBが読めないまま戻したことだけを知らせる
@@ -422,6 +424,7 @@ impl Store {
             tightened,
             redacted: redacted.0,
             spread: own.spread().map(|own| own.id).collect(),
+            names: Vec::new(),
             previous,
             warnings: live
                 .is_none()
@@ -451,6 +454,7 @@ impl Store {
             redact::finished(&tx, op)?;
         }
         redact::after_restore(self, &tx, live.as_ref(), own.kept.lines(), &own.gone)?;
+        done.names = crate::collection::names_at(&tx, &done.spread, op)?;
         tx.commit()?;
         if !problems(&conn, &own.backup)?.is_empty() {
             return Err(unavailable("控えを直した写しが壊れている").into());
@@ -763,7 +767,11 @@ impl Store {
             let key = Key::new(request, named, Some(caller.by), input);
             let text = seen_text(conn, request.op, &key)?;
             let read = |text: String| Restored::read(&text, &actors).ok_or_else(broken);
-            Ok(text.map(read).transpose()?)
+            let mut found = text.map(read).transpose()?;
+            if let Some(own) = &mut found {
+                own.names = crate::collection::names_at(conn, &own.spread, request.op)?;
+            }
+            Ok(found)
         };
         if readable && let Some(own) = self.read_until(self.deadline(), |tx| find(tx))? {
             return Ok(Some(own));
@@ -950,6 +958,7 @@ impl Restored {
             carried: all["carried"].as_bool()?,
             tightened: all["tightened"].as_u64()?,
             redacted: all["redacted"].as_u64()?,
+            names: Vec::new(),
             previous: all["previous"].as_str().map(PathBuf::from),
             spread: {
                 let all = all["spread"].as_array()?.iter();

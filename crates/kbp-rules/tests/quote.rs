@@ -406,6 +406,7 @@ fn kbp_29_only_text_found_in_the_original_escapes_the_conversation() {
 fn request() -> kbp_rules::change::Request {
     kbp_rules::change::Request {
         op: Ulid::from_bits(1),
+        op_given: true,
         operation: kbp_rules::change::Operation::ProposalAdd,
         given: Default::default(),
         checked: Err(Reason::KindUnknown),

@@ -9,7 +9,7 @@ use kbp_rules::objects::Obj;
 use kbp_rules::refs::Repo;
 use kbp_rules::scope::Wanted;
 use kbp_rules::visibility::{External, Scope};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
 use crate::change::{broken, id, words, write, write_words};
@@ -139,6 +139,27 @@ fn chosen<T>(
                 rules: rules.remove(&own).unwrap_or_default(),
             },
         });
+    }
+    Ok(all)
+}
+
+/// 操作 `op` の時点の名前（KBP-5）。消した文字は、消したまま
+pub(crate) fn names_at(
+    conn: &Connection,
+    ids: &[Ulid],
+    op: Ulid,
+) -> Result<Vec<String>, StoreError> {
+    let mut found = conn.prepare(
+        "SELECT collection_versions.name FROM collection_versions JOIN operations USING (op_id)
+         WHERE id = ?1 AND operations.rowid <= (SELECT rowid FROM operations WHERE op_id = ?2)
+         ORDER BY version DESC LIMIT 1",
+    )?;
+    let mut all = Vec::new();
+    for own in ids {
+        let row = found.query_row([own.to_string(), op.to_string()], |row| Ok(id(row, 0)));
+        if let Some(name) = row.optional()? {
+            all.push(words(conn, name?)?);
+        }
     }
     Ok(all)
 }

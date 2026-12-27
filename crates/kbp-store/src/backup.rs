@@ -318,7 +318,9 @@ impl Store {
             };
         }
         // 開けない控えが、この操作のものかもしれない。二つ目を作らずに断る（KBP-5）
-        if let Some(error) = unread {
+        if request.op_given
+            && let Some(error) = unread
+        {
             return Err(error.into());
         }
         // 始めてよいかは、写さないときも確かめる

@@ -236,6 +236,7 @@ fn tied(seen: &mut Seen, own: &str, topics: &[&str]) {
 fn request() -> Request {
     Request {
         op: id(1),
+        op_given: true,
         operation: Operation::ProposalAdd,
         given: Given::default(),
         checked: Err(Reason::KindUnknown),

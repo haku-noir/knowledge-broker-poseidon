@@ -32,6 +32,11 @@ harness = false
 name = "turns"
 harness = false
 
+# gitの代役にもなる
+[[test]]
+name = "looks"
+harness = false
+
 # 一巡の試験。WMHとACZの代役にもなる
 [[test]]
 name = "round"
