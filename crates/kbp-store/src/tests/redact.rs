@@ -16,15 +16,15 @@ use super::*;
 use crate::{ChangeError, Redacted, Redacting, words};
 
 /// 架空の秘密
-const SECRET: &str = "ひみつの合言葉-甲乙";
+pub const SECRET: &str = "ひみつの合言葉-甲乙";
 
-fn asked(op: Ulid) -> Request {
+pub fn asked(op: Ulid) -> Request {
     let mut own = request(Operation::Redact, Some(owner()));
     (own.op, own.given.reader_arg) = (op, Some(Reader::Human));
     own
 }
 
-fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeError> {
+pub fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeError> {
     let words = words(secret).unwrap();
     let what = Redacting::Words {
         words: &words,
@@ -33,13 +33,13 @@ fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeEr
     store.redact(&asked(op), &what, Some("貼り間違えた"))
 }
 
-fn redact(store: &Store, secret: &str) -> Redacted {
+pub fn redact(store: &Store, secret: &str) -> Redacted {
     let own = redact_as(store, fresh(), secret).unwrap();
     assert_eq!(own.remaining, Vec::<String>::new());
     own
 }
 
-fn refused(own: Result<Redacted, ChangeError>) -> Reason {
+pub fn refused(own: Result<Redacted, ChangeError>) -> Reason {
     match own {
         Err(ChangeError::Refused(own)) => own.reason,
         other => panic!("{other:?}"),
@@ -47,7 +47,7 @@ fn refused(own: Result<Redacted, ChangeError>) -> Reason {
 }
 
 /// 領域をここに作り、`body` を投入する
-fn started(dir: &TempDir, name: &str, body: &str) -> (Store, PathBuf) {
+pub fn started(dir: &TempDir, name: &str, body: &str) -> (Store, PathBuf) {
     let root = dir.join(name);
     let store = patient(&root);
     init(&store, GENERATION).unwrap();
@@ -85,7 +85,7 @@ fn spellings(secret: &str) -> BTreeSet<Vec<u8>> {
 }
 
 /// `root` の中で、秘密がバイトの並びとして残っているファイル
-fn left_in(root: &Path, secret: &str) -> Vec<String> {
+pub fn left_in(root: &Path, secret: &str) -> Vec<String> {
     let all = spellings(secret).into_iter();
     let all: Vec<_> = all.map(|own| String::from_utf8(own).unwrap()).collect();
     // 文字でないバイトは、置き換わるだけで、前後の文字は残る
@@ -252,8 +252,8 @@ fn prepared(dir: &TempDir) -> PathBuf {
 fn fake_index(store: &Store, secret: &str) {
     drop(store.index().unwrap().unwrap());
     let conn = Connection::open(store.backups.with_file_name("index.sqlite3")).unwrap();
-    let sql = "INSERT INTO documents(collection, path, blob, class, title, summary, size)
-               VALUES ('a', 'b', 'c', 'd', ?1, 'e', 1)";
+    let sql = "INSERT INTO documents(collection, path, blob, class, title, summary, size, others)
+               VALUES ('a', 'b', 'c', 'd', ?1, 'e', 1, 0)";
     conn.execute(sql, [secret]).unwrap();
 }
 
@@ -558,23 +558,6 @@ fn kbp_21_what_cannot_be_erased_is_shown() {
     assert_eq!(left_in(&root, SECRET), left);
 }
 
-/// 写しと担当の名前は、この版では消せないので、何も変えない
-#[test]
-fn what_cannot_be_redacted_yet_is_refused() {
-    let dir = TempDir::new("redact-unsupported");
-    let (store, root) = started(&dir, "root", &format!("話、{SECRET}"));
-    fs::create_dir_all(folder(&root).join("archive/ad-thread")).unwrap();
-    fs::write(folder(&root).join("archive/ad-thread/a.md"), SECRET).unwrap();
-    let before = super::change::dump(&store);
-    for secret in [SECRET, super::change::OWNER] {
-        assert_eq!(
-            refused(redact_as(&store, fresh(), secret)),
-            Reason::CannotRedact
-        );
-    }
-    assert_eq!(super::change::dump(&store), before);
-}
-
 /// `part` を消す。`stops` なら、確定した直後に落ちる。扱えない所に当たるなどで、断られれば偽
 pub fn part(store: &Store, part: &str, stops: bool) -> bool {
     let words = words(part).unwrap();
@@ -585,7 +568,8 @@ pub fn part(store: &Store, part: &str, stops: bool) -> bool {
         };
         store.redact(&asked(fresh()), &what, None)
     };
-    let Err(ChangeError::Unconfirmed(count)) = ask(None) else {
+    // 短くなくても、件数が違えば、消さずに今の件数を返す
+    let Err(ChangeError::Unconfirmed(count)) = ask(Some(u64::MAX)) else {
         return false;
     };
     if !stops || !crash_at("redact:committed", || drop(ask(Some(count)))) {
@@ -741,10 +725,10 @@ fn kbp_21_a_target_is_erased_with_its_proposal() {
     let ask = |what: &Redacting, reason| store.redact(&asked(fresh()), what, reason);
     let odd = Obj::new(made.kind(), made.id(), Some(9)).unwrap();
     assert_eq!(
-        refused(ask(&Redacting::Target(odd), None)),
+        refused(ask(&Redacting::Target(odd, None), None)),
         Reason::NothingToRedact
     );
-    let what = Redacting::Target(made);
+    let what = Redacting::Target(made, None);
     let why = Some("目印の要点が要らない");
     assert_eq!(refused(ask(&what, why)), Reason::ReasonHoldsIt);
     let own = ask(&what, Some("要らない")).unwrap();

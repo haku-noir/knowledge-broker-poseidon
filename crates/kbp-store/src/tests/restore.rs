@@ -153,14 +153,14 @@ pub fn ruin(root: &Path, how: u32) {
 }
 
 /// DBの本体。WALの内容も、すべて入れる
-fn body(root: &Path) -> Vec<u8> {
+pub fn body(root: &Path) -> Vec<u8> {
     let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
     raw(root).query_row(sql, [], |_| Ok(())).unwrap();
     fs::read(db(root)).unwrap()
 }
 
 /// 本体だけを、前に取っておいたものに替える
-fn put(root: &Path, bytes: &[u8]) {
+pub fn put(root: &Path, bytes: &[u8]) {
     for end in crate::store::BESIDE {
         let _ = fs::remove_file(crate::store::beside(&db(root), end));
     }
@@ -309,6 +309,8 @@ struct Truth {
     counts: [usize; 24],
     /// 登録した取り込み元の、使った文書
     documents: Used,
+    /// 補えないものがあるまま戻したことがある
+    unknown: bool,
 }
 
 /// DBの本体と、そのときの内容
@@ -530,6 +532,7 @@ impl Truth {
         let after = values_of(&rows(&store, VALUES));
         assert!(after.keys().eq(shot.values.keys()), "{why}");
         // 文書は、戻した後の登録のとおり。前に読んだ値を引き継げなければ、すべて可から始めたのと同じに伝わる
+        self.documents.extend(super::documents::paths(&store));
         super::documents::check(&store, &self.documents, why);
         let sure = known && !behind;
         if sure && let Some(own) = &registered {
@@ -635,6 +638,7 @@ impl Truth {
         // 承知で失ったものは、戻ってよい
         if !known {
             self.forget_erased(&store);
+            self.unknown = true;
         }
         self.counts[2 + usize::from(readable)] += 1;
         // 読めないまま、使える記録もなければ、新しく始まる
@@ -1446,7 +1450,6 @@ fn kbp_33_a_second_restore_from_the_same_copy_uses_new_numbers() {
 /// 基準から始まる
 #[test]
 fn kbp_33_copies_made_at_different_times_share_one_scale() {
-    const DAY: u64 = 86_400_000;
     let dir = TempDir::new("two-copies");
     let root = made(&dir, "root");
     let store = patient(&root);
@@ -2001,6 +2004,279 @@ fn kbp_34_an_older_record_is_not_used() {
     );
 }
 
+/// 控えの後の記録で、知識を `names` に不可にする
+fn close(store: &Store, names: &[&str]) {
+    let own = tighten([(knowledge(1, 1), deny(names))]);
+    applied(change(store, fresh(), own));
+}
+
+/// 知識が `name` に不可か
+fn is_closed(store: &Store, name: &str) -> bool {
+    let own = now(store, knowledge(1, 1)).unwrap().ai;
+    own.of(&Provider::new(name).unwrap()) == Permit::Deny
+}
+
+/// `day` 日目に作った控え
+fn back_up_on(store: &Store, day: u64) -> Backup {
+    let own = request(Operation::BackupCreate, Some(owner()));
+    let at = Time(NOW + day * DAY);
+    store.back_up(&Request { at, ..own }, None).unwrap().backup
+}
+
+const DAY: u64 = 86_400_000;
+
+/// KBP-34。記録を始め直した後に、本体が始め直す前の写しに替わっても、今の記録にある不可は、知らせなく消えない。
+/// 戻す前に別の操作をしても、その途中で止まっても同じ
+#[test]
+fn kbp_34_a_database_from_before_the_record_restarted_is_noticed() {
+    let dir = TempDir::new("before-restart");
+    for how in ["direct", "changed", "note:placed"] {
+        let (store, root) = small(&dir, &how.replace(':', "-"));
+        let (own, old) = (back_up(&store, None), body(&root));
+        fs::remove_file(file(&root)).unwrap();
+        close(&store, &["codex"]);
+        let new = Change::Create([(knowledge(1, 5000), new(deny(&[]), &[]))].into());
+        applied(change(&store, fresh(), vec![new]));
+        let limit = read(&root).last.limit;
+        put(&root, &old);
+        let none = || drop(applied(change(&store, fresh(), vec![])));
+        if how == "note:placed" {
+            assert!(crash_at(how, none));
+        }
+        if how != "direct" {
+            none();
+            // よけた記録の番号は、もう使ったかもしれない
+            assert_eq!(read(&root).last.limit, limit, "{how}");
+        }
+        needs_consent(&store, Which::Id(own.id), how);
+        assert!(is_closed(&store, "codex"), "{how}");
+        assert!(again(&store, &own).carried, "{how}: 戻し終えた後");
+    }
+}
+
+/// KBP-34。同じ番号の記録でも、今のDBが覚えている行の所で中身が違えば、別に進んだもの。どこから分かれたかは分からない
+/// ので、すべての行の不可を当てる。覚えている行より前で終わっていれば、古いのは記録の方なので、今のDBは疑わない
+#[test]
+fn kbp_34_a_record_that_went_another_way_makes_the_database_doubtful() {
+    let dir = TempDir::new("another-way");
+    for (how, changed) in [
+        ("forked", false),
+        ("forked", true),
+        ("short", false),
+        ("short", true),
+    ] {
+        let (store, root) = small(&dir, &format!("{how}-{changed}"));
+        let own = back_up(&store, None);
+        let early = fs::read(file(&root)).unwrap();
+        let other = dir.join(format!("other-{changed}"));
+        if how == "forked" {
+            copy_to(&root, &other);
+            for name in ["codex", "agy", "gpt"] {
+                close(&patient(&other), &[name]);
+            }
+        }
+        for name in ["claude", "p1"] {
+            close(&store, &[name]);
+        }
+        match how {
+            "forked" => drop(fs::copy(file(&other), file(&root)).unwrap()),
+            _ => fs::write(file(&root), early).unwrap(),
+        }
+        if changed {
+            let done = applied(change(&store, fresh(), vec![]));
+            assert_eq!(done.warnings, [Warning::NoteRestarted]);
+        }
+        if how == "forked" {
+            needs_consent(&store, Which::Id(own.id), how);
+            assert!(
+                ["codex", "agy", "gpt"]
+                    .iter()
+                    .all(|own| is_closed(&store, own))
+            );
+        } else {
+            assert!(again(&store, &own).carried);
+        }
+        assert!(is_closed(&store, "claude") && is_closed(&store, "p1"));
+    }
+}
+
+/// KBP-34。時計が進んでいた間に作った控えが、前の記録を指していても、使い続けている記録を使う。前の記録に替わって
+/// いれば使わない。どの記録が新しいかは、日時で決めない
+#[test]
+fn kbp_34_the_record_in_use_does_not_depend_on_the_clock() {
+    let dir = TempDir::new("clock-back");
+    for (replaced, restored) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (store, root) = small(&dir, &format!("{replaced}-{restored}"));
+        let first = back_up_on(&store, 10);
+        let old = fs::read(file(&root)).unwrap();
+        if restored {
+            // 世代が変わり、番号の上限も進む
+            ruin(&root, 1);
+            restore_at(&store, NOW + DAY, Which::Id(first.id), false).unwrap();
+        }
+        fs::remove_file(file(&root)).unwrap();
+        applied(change(&store, fresh(), vec![]));
+        let second = back_up_on(&store, 1);
+        close(&store, &["codex"]);
+        if replaced {
+            fs::write(file(&root), &old).unwrap();
+        }
+        ruin(&root, 1);
+        let from = if replaced { &first } else { &second };
+        // 時計が控えより前なら、ほかの理由で断る
+        let day = if replaced { 11 } else { 2 };
+        let own = restore_at(&store, NOW + day * DAY, Which::Id(from.id), false);
+        if replaced {
+            let refused = matches!(&own, Err(ChangeError::Refused(own)) if own.reason == Reason::CannotReapply);
+            assert!(refused, "{restored}: {own:?}");
+        } else {
+            own.unwrap();
+            assert!(is_closed(&store, "codex"), "{restored}");
+        }
+    }
+}
+
+/// 後の記録を指す控えは、同じ世代なら始めた回数と進み具合で、違えば番号の上限で分かる。日時は、上限が同じときだけ見る。
+/// 言い切れなければ、後とはしない
+#[test]
+fn kbp_34_a_later_record_is_told_from_the_backups() {
+    let dir = TempDir::new("later-record");
+    let (store, root) = small(&dir, "root");
+    let restart = || {
+        fs::remove_file(file(&root)).unwrap();
+        applied(change(&store, fresh(), vec![]));
+    };
+    let (first, old) = (back_up_on(&store, 10), body(&root));
+    close(&store, &["codex"]);
+    let ahead = back_up_on(&store, 9);
+    restart();
+    let second = back_up_on(&store, 1);
+    let after = |all: &[&Backup], old: &Backup| Backup::any_after(all, old);
+    assert!(after(&[&second], &first) && after(&[&second], &ahead));
+    assert!(!after(&[&first], &second) && !after(&[&first, &ahead], &second));
+    assert!(!after(&[], &first));
+
+    // 古い写しに替わった本体が始めた記録は、始めた回数が多くても、先に進んだ控えより後とは言えない
+    put(&root, &old);
+    restart();
+    let behind = back_up_on(&store, 20);
+    assert!(after(&[&behind], &first) && !after(&[&behind], &ahead));
+    assert!(!after(&[&behind], &second) && !after(&[&second], &behind));
+
+    // 世代が違うとき
+    let other = |limit, day: u64| {
+        let mut own = second.clone();
+        (own.position.generation, own.limit) = (fresh(), first.limit + limit);
+        own.at = Time(NOW + day * DAY);
+        own
+    };
+    assert!(after(&[&other(1, 1)], &first) && !after(&[&first], &other(1, 1)));
+    assert!(after(&[&other(0, 11)], &first) && !after(&[&other(0, 9)], &first));
+    assert!(!after(&[&other(0, 11), &other(0, 9)], &first));
+}
+
+/// KBP-34。使える記録がなく、今のDBも読めなければ、承知の上でも、残っている記録の読める行の不可を当てる
+#[test]
+fn kbp_34_what_is_left_of_a_record_is_applied_even_with_consent() {
+    let dir = TempDir::new("left");
+    for how in ["other", "broken"] {
+        let (store, root) = small(&dir, how);
+        let own = back_up(&store, None);
+        if how == "other" {
+            fs::remove_file(file(&root)).unwrap();
+        }
+        for name in ["codex", "agy", "gpt"] {
+            close(&store, &[name]);
+        }
+        if how == "broken" {
+            lose_a_line(&root);
+        }
+        ruin(&root, 1);
+        needs_consent(&store, Which::Id(own.id), how);
+        assert!(is_closed(&store, "codex"), "{how}");
+        // 戻した後に、もう一度壊れても残る
+        ruin(&root, 1);
+        restore(&store, fresh(), Which::Id(own.id), true).unwrap();
+        assert!(is_closed(&store, "codex"), "{how}");
+    }
+}
+
+/// KBP-34。止まらず、ファイルも入れ替えなければ、どの操作の後でも、どの控えからでも、承知なしに戻せる
+#[test]
+fn kbp_34_ordinary_use_never_needs_consent() {
+    let dir = TempDir::new("ordinary");
+    let (store, mut root) = small(&dir, "root");
+    let mut store = store;
+    let first = back_up(&store, None);
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    for (at, how) in [
+        "close",
+        "refused",
+        "copy",
+        "restore",
+        "close",
+        "back up",
+        "ruin",
+        "loosen",
+        "move",
+        "erase",
+        "restore",
+        "read-only",
+        "back up",
+        "ruin",
+        "close",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let why = format!("{at} {how}");
+        match how {
+            "close" => close(&store, &["codex", "agy"][at % 2..]),
+            "refused" => {
+                let (name, to) = (fresh(), fresh());
+                let wrong = change(&store, fresh(), vec![Change::Link { name, to }]);
+                assert!(wrong.is_err());
+            }
+            "copy" => drop(back_up(&store, Some(&out))),
+            "back up" => drop(back_up(&store, None)),
+            "restore" => assert!(again(&store, &first).carried, "{why}"),
+            "ruin" => {
+                ruin(&root, 1);
+                again(&store, &first);
+            }
+            "loosen" => loosen(&root, knowledge(1, 1), &deny(&[])),
+            "erase" => drop(redact(&store, id(OP), "甲")),
+            "read-only" => {
+                set_writable(&root, false);
+                close(&store, &["gpt"]);
+                set_writable(&root, true);
+                applied(change(&store, fresh(), vec![]));
+            }
+            _ => {
+                let to = dir.join("moved");
+                fs::rename(&root, &to).unwrap();
+                (store, root) = (patient(&to), to);
+                applied(change(&store, fresh(), vec![]));
+            }
+        }
+        assert_eq!(
+            rows(&store, "SELECT note_gap FROM meta WHERE note_gap > 0").len(),
+            0,
+            "{why}"
+        );
+        for own in store.backups().unwrap() {
+            let shown = store.preview_restore(&asked(fresh()), Which::Id(own.id));
+            let shown = shown.unwrap();
+            assert!(shown.carried && shown.unknown.is_empty(), "{why}");
+            assert!(shown.unknown_texts.is_empty(), "{why}");
+        }
+    }
+    let names = fs::read_dir(folder(&root).join("backups")).unwrap();
+    let mut names = names.map(|own| own.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|own| own.starts_with("after.jsonl.old")));
+}
+
 /// 戻すときに文章の全体を消したことも、記録に残る。一部だけを消した控えに戻しても、残りは戻らない
 #[test]
 fn kbp_34_text_erased_by_a_restore_stays_erased() {
@@ -2288,6 +2564,8 @@ fn plain_words(store: &Store) -> BTreeSet<(String, String)> {
         let back = gone.remove(plan).unwrap_or_default().into_iter();
         live.extend(back.filter(|own| !undone.contains(&own.0)));
     }
+    // 消した跡のある語は、使わない
+    live.retain(|own| !own.1.contains("［消去］"));
     live
 }
 
@@ -2580,6 +2858,20 @@ fn merged(store: &Store, made: Obj, own: Obj) {
     assert_eq!(rows(store, &differ), [""; 0]);
 }
 
+/// `of` のどれかの版を元にしたものに、値の行だけで、中身のない知識があるか
+fn reaches_bare(store: &Store, of: Obj) -> bool {
+    let sql = format!(
+        "WITH RECURSIVE r(key) AS (
+             SELECT key FROM scopes WHERE key LIKE '{}/{}%'
+             UNION SELECT item FROM basis JOIN r ON source = key)
+         SELECT key FROM r WHERE key LIKE 'kbp:knowledge/%'
+             AND substr(key, 15, 26) NOT IN (SELECT id FROM knowledge)",
+        of.kind().name(),
+        of.id()
+    );
+    !rows(store, &sql).is_empty()
+}
+
 /// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか
 fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) {
     let mark = "甲の話、乙の話";
@@ -2669,6 +2961,7 @@ fn history(
     fs::create_dir(&out).unwrap();
     let (store, mut dice) = (patient(root), dice(104 + round));
     super::review::join(&store);
+    super::archive::put(&store, fresh()).unwrap();
     let roll = &mut dice;
     // 読む側の目は、操作の列を変えないように、分けておく
     let mut other = super::scopes::dice(904 + round);
@@ -2695,12 +2988,15 @@ fn history(
         replaced: BTreeMap::new(),
         counts: [0; 24],
         documents: super::documents::begin(&store),
+        unknown: false,
     };
     let first = |own: &Obj| (*own, levels(&now(&store, *own).unwrap()));
     truth.theirs = truth.documents.keys().map(first).collect();
     let mut writable = true;
     for step in 0..steps {
         let why = format!("{round}-{step}");
+        // 消すか、戻すか、DBを替えると、パスが変わる
+        truth.documents.extend(super::documents::paths(&store));
         let mut held = Some(super::reader(root));
         let loosened = || {
             rows(
@@ -2713,7 +3009,11 @@ fn history(
         let values = values_of(&rows(&store, VALUES));
         // 作った順に並べる。KBPが作るIDの順は、流すたびに変わる
         let keys = rows(&store, "SELECT key FROM scopes ORDER BY rowid");
-        let keys: Vec<Obj> = keys.iter().filter_map(|own| Obj::parse(own)).collect();
+        // 写しは、改訂できず、抜粋の文も持たないので、ほかの操作の相手にしない
+        let copies = "SELECT own FROM source_versions WHERE class = 'archive'";
+        let copies: BTreeSet<String> = rows(&store, copies).into_iter().collect();
+        let keys = keys.iter().filter(|own| !copies.contains(*own));
+        let keys: Vec<Obj> = keys.filter_map(|own| Obj::parse(own)).collect();
         let own = keys.iter().copied().filter(|own| own.kind().is_own());
         let own: Vec<Obj> = own.collect();
         let pick =
@@ -2806,12 +3106,14 @@ fn history(
             }
             6..8 if !own.is_empty() => {
                 // 中身のあるものは、実際の操作で厳しくする
-                let real = super::visible::whole(&store);
+                let mut real = super::visible::whole(&store);
+                real.retain(|one| own.contains(one));
                 let whole = !real.is_empty() && roll(2) == 0;
                 let obj = pick(roll, if whole { &real } else { &own });
                 let (to, op) = (scope(roll), fresh());
                 let more = denied(&values[&obj], &levels(&to));
-                let whole = whole && more != OPEN;
+                // 値の行だけの知識は、製品では作れない。それに伝わるなら、実際の操作では返事を作れない
+                let whole = whole && more != OPEN && !reaches_bare(&store, obj);
                 truth.counts[18] += usize::from(whole);
                 // 今の版は、版を省いて指すので、すべての版に効く
                 let same = |one: &&Obj| (one.kind(), one.id()) == (obj.kind(), obj.id());
@@ -2856,17 +3158,34 @@ fn history(
                 truth.counts[7] += 1;
             }
             10 if writable => {
-                let part = ["の本文", "の補足", "の抜粋"][roll(3) as usize];
+                // 取り込み元の型と、使った文書のパスも消す
+                let parts = [
+                    "の本文",
+                    "の補足",
+                    "の抜粋",
+                    "docs/x",
+                    "**/a",
+                    "更新日",
+                    "写真",
+                ];
+                let part = parts[roll(7) as usize];
                 let sql = format!("SELECT id FROM texts WHERE instr(body, '{part}') > 0");
                 let texts = rows(&store, &sql);
                 // 時々、確定した直後に止まる
                 let stops = roll(3) == 0;
-                // 語が跡の文字になると、同じ語どうしに見える（2の段で直す）
-                let words = format!("{sql} AND field IN ('topic', 'cue', 'synonym', 'cut')");
-                if rows(&store, &words).is_empty() && super::redact::part(&store, part, stops) {
+                if super::redact::part(&store, part, stops) {
                     let texts = texts.into_iter().map(|own| (own, part.into()));
                     truth.erased.extend(texts);
                     truth.counts[23] += 1;
+                    truth.documents.extend(super::documents::paths(&store));
+                    let to = super::documents::registered(&store).settings;
+                    for (obj, path) in &truth.documents {
+                        if values.contains_key(obj) {
+                            let value = levels(&super::documents::plain(&to, path.as_deref()));
+                            let last = truth.theirs.insert(*obj, value).unwrap();
+                            happen(*obj, denied(&last, &value), true);
+                        }
+                    }
                 }
             }
             11 | 12 if writable => {
@@ -3040,6 +3359,13 @@ fn history(
             continue;
         }
         super::documents::check(&store, &truth.documents, &why);
+        // 消しても、どの控えから戻しても、写しは台帳と合う。確定した直後に止まり、まだ置いていない間、DBが古い間と、記録も失って外の控えから戻した後は、分からない
+        let waits = !rows(&store, "SELECT what FROM unpacked WHERE what = 'archive'").is_empty();
+        if !(waits || truth.swapped || truth.stale || truth.unknown) {
+            let found = store.verify_copies(&Reader::Human).unwrap().differ;
+            let changed: Vec<_> = found.iter().filter(|own| own.changed).collect();
+            assert!(changed.is_empty(), "{why}: {changed:?}");
+        }
         // 戻した後は、変わった知識から順に、また尋ねる
         for (id, problem) in super::visible::unsettled(&raw(root)) {
             let key = format!("kbp:knowledge/{id}");

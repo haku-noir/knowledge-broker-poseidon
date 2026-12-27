@@ -1,6 +1,6 @@
 //! DBの場所と、作り方、開き方。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
@@ -445,6 +445,7 @@ impl Store {
             op,
             tightened,
             redacted: BTreeMap::new(),
+            copies: BTreeSet::new(),
         };
         after.settle(&tx, Some(own))?;
         after.told(&tx)?;

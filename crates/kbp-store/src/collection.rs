@@ -50,8 +50,8 @@ pub(crate) fn save(tx: &Transaction, own: &Collection<Ulid>, op: &str) -> Result
     write(
         tx,
         "INSERT INTO collection_versions(id, version, active, assigned, name, place, branch, scope,
-                                         op_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                         op_id, frozen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             own.version,
@@ -61,13 +61,23 @@ pub(crate) fn save(tx: &Transaction, own: &Collection<Ulid>, op: &str) -> Result
             settings.place.to_string(),
             settings.branch.to_string(),
             scope_text(&settings.scope),
-            op
+            op,
+            own.frozen
         ],
     )
 }
 
 pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
-    let mut rules: BTreeMap<Ulid, Vec<Rule>> = BTreeMap::new();
+    all_as(conn, |_, own| own)
+}
+
+/// `text` は、文章のIDと中身から、項目を作る
+pub(crate) fn all_as<T>(
+    conn: &Connection,
+    text: impl Fn(Ulid, String) -> T,
+) -> Result<Vec<Collection<T>>, StoreError> {
+    let words = |id| Ok::<_, StoreError>(text(id, words(conn, id)?));
+    let mut rules: BTreeMap<Ulid, Vec<Rule<T>>> = BTreeMap::new();
     let mut found = conn.prepare(
         "SELECT id, pattern, class, ai, external FROM collection_rules AS own
          WHERE version = (SELECT max(version) FROM collection_versions WHERE id = own.id)
@@ -79,7 +89,7 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
         let external: Option<String> = row.get(4)?;
         let read = |own: String| External::from_name(&own).ok_or_else(broken);
         let own = Rule {
-            pattern: words(conn, id(row, 1)?)?,
+            pattern: words(id(row, 1)?)?,
             class: Class::from_name(&class).ok_or_else(broken)?,
             wanted: Wanted {
                 ai: ai.map(|own| read_ai(&own).ok_or_else(broken)).transpose()?,
@@ -89,7 +99,7 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
         rules.entry(id(row, 0)?).or_default().push(own);
     }
     let mut found = conn.prepare(
-        "SELECT id, repo, max(version), active, assigned, name, place, branch, scope
+        "SELECT id, repo, max(version), active, assigned, name, place, branch, scope, frozen
          FROM collection_versions JOIN collections USING (id) GROUP BY id ORDER BY id",
     )?;
     let mut rows = found.query([])?;
@@ -103,10 +113,11 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
             repo: Repo::parse(&repo).ok_or_else(broken)?,
             active: row.get(3)?,
             assigned: row.get(4)?,
+            frozen: row.get(9)?,
             settings: Settings {
-                name: words(conn, id(row, 5)?)?,
-                place: words(conn, id(row, 6)?)?,
-                branch: words(conn, id(row, 7)?)?,
+                name: words(id(row, 5)?)?,
+                place: words(id(row, 6)?)?,
+                branch: words(id(row, 7)?)?,
                 scope: read_scope(&scope).ok_or_else(broken)?,
                 rules: rules.remove(&own).unwrap_or_default(),
             },

@@ -13,6 +13,9 @@ const PASSED: [&str; 5] = ["SystemRoot", "TEMP", "TMP", "TMPDIR", "TZ"];
 /// 終わったかを見る間隔
 const INTERVAL: Duration = Duration::from_millis(5);
 
+/// 読む警告の大きさの上限。バイト数
+const HEARD: u64 = 64 << 10;
+
 /// 返事を読めなかった訳
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stopped {
@@ -45,17 +48,40 @@ pub fn run(
     largest: u64,
     deadline: Instant,
 ) -> Result<(Vec<u8>, bool), Stopped> {
+    run_heard(command, input, largest, deadline, None)
+}
+
+/// [`run`] と同じ。`heard` があれば、標準エラーの初めの方も読む
+pub fn run_heard(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    largest: u64,
+    deadline: Instant,
+    heard: Option<&mut Vec<u8>>,
+) -> Result<(Vec<u8>, bool), Stopped> {
     let given = input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped());
+    let errors = heard.as_ref().map_or_else(Stdio::null, |_| Stdio::piped());
     let mut child = command
         .stdin(given)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn()
         .map_err(|_| Stopped::NotStarted)?;
     if let Some((mut to, input)) = child.stdin.take().zip(input) {
         // 相手が先に終われば書けないが、終了コードで分かる
         spawn(move || drop(to.write_all(&input)));
     }
+    let told = child.stderr.take().map(|mut own| {
+        let (send, receive) = channel();
+        spawn(move || {
+            let mut all = Vec::new();
+            let _ = (&mut own).take(HEARD).read_to_end(&mut all);
+            // 上限を超えた分も受けて、相手を止めない
+            let _ = std::io::copy(&mut own, &mut std::io::sink());
+            let _ = send.send(all);
+        });
+        receive
+    });
     let output = child.stdout.take();
     let (send, receive) = channel();
     // 読み続けないと、出力の多い相手が書けずに止まる。相手がさらに起こしたものが出力を持ち続けても
@@ -72,6 +98,13 @@ pub fn run(
         _ => Err(Stopped::Broken),
     };
     let done = read.and_then(|all| Ok((all, ended(&mut child, deadline)?)));
+    let done = done.and_then(|own| {
+        if let Some((to, told)) = heard.zip(told) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            *to = told.recv_timeout(left).map_err(|_| Stopped::TimedOut)?;
+        }
+        Ok(own)
+    });
     if done.is_err() {
         let _ = child.kill();
         let _ = child.wait();

@@ -10,6 +10,7 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::knowledge::{Impact, Support, Work};
 use kbp_rules::matching::{Axis, Condition, Dictionary, KINDS, Synonym, Word};
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::redact::is_marked;
 use kbp_rules::review::Left;
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use rusqlite::{Connection, Transaction};
@@ -62,6 +63,14 @@ struct Taught {
     /// 対象の語も、書かれたまま
     to: Axis,
     word: String,
+}
+
+impl Taught {
+    /// 照合に使うか。消した跡は、消す前と同じ語とも、ほかの跡と同じ語とも見ない
+    fn is_used(&self) -> bool {
+        let topic = matches!(&self.to, Axis::Topic(own) if is_marked(own));
+        !topic && !is_marked(&self.word)
+    }
 }
 
 /// `topic_words` のうち、`filter` に当たる行を、語の文字の順に。`key` は、その中の `?1`
@@ -162,7 +171,7 @@ pub(crate) fn unlearn(tx: &Transaction, of: Obj, op: &str) -> Result<(), StoreEr
     };
     let cuts: BTreeSet<_> = own.cuts().map(key).collect();
     let mut all = taught(tx, "removed IS NULL", &[])?;
-    all.retain(|own| cuts.contains(&key((&own.to, &own.word))));
+    all.retain(|own| own.is_used() && cuts.contains(&key((&own.to, &own.word))));
     turn(tx, &all, Some(op))?;
     let mut all = first(tx, "removed IS NULL", &[])?;
     all.retain(|own| cuts.contains(&(Axis::Work(own.0), even(&own.2))));
@@ -202,7 +211,7 @@ pub(crate) fn muted(tx: &Transaction, values: &Values) -> Result<Vec<(Ulid, Obj)
             "removed IS NULL AND proposal = ?1",
             &[&of.id().to_string()],
         )?;
-        let topics = words.iter().filter(|own| own.of == of);
+        let topics = words.iter().filter(|own| own.of == of && own.is_used());
         let topics = topics.filter_map(|own| match &own.to {
             Axis::Topic(own) => Some(even(own)),
             Axis::Work(_) => None,
@@ -232,7 +241,8 @@ pub(crate) fn left(view: &View, of: Obj, op: &str) -> Result<Vec<Left>, StoreErr
     let mut all = View::new(view.tx, &Reader::Human).whole_dictionary(None)?;
     // 自分が足した語は、一緒に外す
     all.synonyms.retain(|own| own.of != of);
-    let taken = gone(view.tx, op)?.into_iter().any(|own| match own.to {
+    let back = gone(view.tx, op)?.into_iter().filter(Taught::is_used);
+    let taken = { back }.any(|own| match own.to {
         Axis::Topic(topic) => {
             let (topic, tied) = (even(&topic), all.tied(&word(own.word)));
             tied.iter().any(|own| own.topic.even != topic)
@@ -261,7 +271,8 @@ impl View<'_> {
     fn taught(&self) -> Result<[Vec<Synonym>; 2], StoreError> {
         let mut values = BTreeMap::new();
         let [mut topics, mut works] = [Vec::new(), Vec::new()];
-        for own in taught(self.tx, "removed IS NULL", &[])? {
+        let all = taught(self.tx, "removed IS NULL", &[])?.into_iter();
+        for own in all.filter(Taught::is_used) {
             if let Entry::Vacant(to) = values.entry(own.of) {
                 let found = self.within(&Scope::OPEN, || self.pass(own.of, |value| Ok(value.ai)));
                 to.insert(match found? {
@@ -292,7 +303,8 @@ impl View<'_> {
         Ok(own)
     }
 
-    /// `changed` があれば、知識は、それだけを入れる
+    /// 消した跡を含む語は、入れない。対象の語がすべて消えた知識は、改訂するまで照合に出さない。`changed` があれば、知識は、
+    /// それだけを入れる
     pub(crate) fn whole_dictionary(
         &self,
         changed: Option<&Revised>,
@@ -343,6 +355,7 @@ impl View<'_> {
                 known.insert((obj.id().to_string(), obj.part()), own);
             }
         }
+        let mut lost = BTreeSet::new();
         // 知識ごとに問い合わせると、件数が多いときに遅い。どちらも、主キーの順
         for sql in [
             "SELECT v.id, version, v.kind, body FROM version_words AS v
@@ -352,17 +365,21 @@ impl View<'_> {
             let mut found = self.tx.prepare_cached(sql)?;
             let mut rows = found.query([])?;
             while let Some(row) = rows.next()? {
-                let Some(own) = known.get_mut(&(row.get(0)?, row.get(1)?)) else {
+                let key = (row.get(0)?, row.get(1)?);
+                let Some(own) = known.get_mut(&key) else {
                     continue;
                 };
-                let text = row.get(3)?;
+                let text: String = row.get(3)?;
                 match &*row.get::<_, String>(2)? {
+                    "topic" if is_marked(&text) => _ = lost.insert(key),
+                    "cue" if is_marked(&text) => {}
                     "topic" => own.topics.push(word(text)),
                     "cue" => own.cues.push(word(text)),
                     _ => own.works.push(Work::from_name(&text).ok_or_else(broken)?),
                 }
             }
         }
+        known.retain(|key, own| !own.topics.is_empty() || !lost.contains(key));
         all.known = known.into_values().collect();
         Ok(all)
     }

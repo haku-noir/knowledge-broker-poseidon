@@ -69,7 +69,7 @@ fn capture(own: &Caller, body: &str, more: &[&str]) -> String {
     text(&made["data"]["items"][0]["ref"])
 }
 
-/// 約束の8件。`redact` はまだないので、消した変化だけは、直に残す
+/// 約束の8件。消した変化だけは、直に残す
 #[test]
 fn changes_match_the_examples() {
     let place = place();

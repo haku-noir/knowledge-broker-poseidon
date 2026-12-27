@@ -112,9 +112,15 @@ impl Asked {
         }
     }
 
-    /// 取り込み元の文書を探すか
+    /// 取り込み元の文書を探すか。凍結したものは、過去の記録の欄
     fn documents(&self) -> bool {
-        self.columns[1] && matches!(self.class, None | Some(Wanted::Document(_)))
+        (self.columns[1] || self.columns[2])
+            && matches!(self.class, None | Some(Wanted::Document(_)))
+    }
+
+    /// 取り込み元の文書が入る欄を、選んだか
+    fn column_of(&self, own: &Collection) -> bool {
+        self.columns[if own.frozen { 2 } else { 1 }]
     }
 
     /// WMHの報告と文書を探すか
@@ -203,7 +209,10 @@ pub fn find(call: &Call) -> Result<Reply, Refusal> {
         return Err(Reason::NoCollection.into());
     }
     let late = match asked.documents() {
-        true => sync::freshen(&store, &settings, chosen)?,
+        true => {
+            let fresh = |own: &Collection| chosen(own) && asked.column_of(own);
+            sync::freshen(&store, &settings, fresh)?
+        }
         false => BTreeSet::new(),
     };
     let wmh = match asked.records() {
@@ -408,7 +417,7 @@ impl Looking<'_> {
         let mut to = Vec::new();
         for own in all {
             if let Some(state) = states.get(&own.id).filter(|own| own.unread.is_some()) {
-                to.push(sync::unreadable(own, state));
+                to.push(sync::unreadable(own, state, self.reader));
             }
         }
         let read = |own: &Collection| states.get(&own.id).is_some_and(|own| own.read_at.is_some());
@@ -443,12 +452,18 @@ impl Looking<'_> {
     ) -> Vec<Document<'a>> {
         let found = listed.iter().filter_map(|own| {
             let of = all.iter().find(|one| one.id == own.collection)?;
+            // 凍結を外した後、読み直すまでは、枝にだけある文書が索引に残る
+            let left = !of.frozen && own.elsewhere.is_some();
+            if left || !self.asked.column_of(of) {
+                return None;
+            }
             let class = of.settings.indexed(&own.path, nfc)?;
             let wanted = self.asked.class;
             let wanted = wanted.is_none_or(|own| own == Wanted::Document(class));
             let value = of.settings.scope_of(&own.path, nfc);
             let sent = value.ai.readable_by(self.reader);
-            let commit = states.get(&of.id)?.commit.as_ref()?;
+            let mainline = states.get(&of.id)?.commit.as_ref()?;
+            let commit = own.elsewhere.as_ref().map_or(mainline, |own| &own.commit);
             (wanted && sent).then_some(Document {
                 own,
                 of,
@@ -527,7 +542,7 @@ impl Looking<'_> {
         for (own, found) in documents.iter().zip(found.into_iter().flatten()) {
             if query.fits(found.all) {
                 let (repo, path) = (own.of.repo.as_str(), encoded(&own.own.path));
-                all[1].push(Row {
+                all[if own.of.frozen { 2 } else { 1 }].push(Row {
                     name: format!("git:{repo}@{}:{path}", own.commit.0),
                     value: own.of.settings.scope_of(&own.own.path, nfc),
                     at: own.commit.1,
@@ -717,7 +732,17 @@ pub fn head(
 fn document(own: &Row, found: &Document) -> Value {
     let of = (&*own.name, &own.value, own.at);
     let place = (&*found.of.settings.name, found.class);
-    in_collection(of, place, &found.own.title, &found.own.summary)
+    let mut item = in_collection(of, place, &found.own.title, &found.own.summary);
+    let branch = found.own.elsewhere.as_ref().map(|own| &*own.branch);
+    origin(&mut item, found.of.frozen, branch, found.own.others);
+    item
+}
+
+/// 見出しに、凍結した取り込み元のものかと、読んだ枝と、ほかの版の数を入れる
+pub fn origin(item: &mut Value, frozen: bool, branch: Option<&str>, others: u32) {
+    item["frozen"] = frozen.into();
+    item["branch"] = branch.into();
+    item["other_versions"] = others.into();
 }
 
 /// 取り込み元の文書の見出し。`of` は、参照、値、読んだコミットの日時

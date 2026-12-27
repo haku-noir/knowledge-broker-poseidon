@@ -13,8 +13,10 @@ use crate::objects::{Kind, Obj};
 use crate::secrets;
 use crate::visibility::{Conversation, Scope};
 
+mod erase;
 mod sections;
 
+pub use erase::{Erased, Erasing, Spot, erase};
 pub use sections::{Mark, Section, Sections, bodies_by_line, opening, records_at, sections, time};
 
 /// 一覧のファイルの名前

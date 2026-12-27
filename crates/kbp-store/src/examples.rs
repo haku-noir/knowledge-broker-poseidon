@@ -14,6 +14,7 @@ use kbp_rules::mark::Mark;
 use kbp_rules::matching::{Axis, Condition, Dictionary, Example, Index, Side, Synonym};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal, Seen};
+use kbp_rules::redact::is_marked;
 use kbp_rules::trial::{Case, Fallen, Tried, refusal, trial};
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
@@ -77,7 +78,7 @@ struct Kept {
     of: Option<Obj>,
 }
 
-/// 外していない例の全部。`fresh` は、この操作で足すか戻した例
+/// 外していない例のうち、試すものの全部。消した跡を含むものは、試さない。`fresh` は、この操作で足すか戻した例
 fn every(conn: &Connection, fresh: &BTreeSet<Ulid>) -> Result<Vec<Kept>, StoreError> {
     let sql = "SELECT e.id, field, body, obj, knowledge FROM examples AS e JOIN texts USING (id)
                WHERE removed IS NULL ORDER BY knowledge, e.id";
@@ -86,6 +87,9 @@ fn every(conn: &Connection, fresh: &BTreeSet<Ulid>) -> Result<Vec<Kept>, StoreEr
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         let (own, of) = read(row)?;
+        if is_marked(&own.text) {
+            continue;
+        }
         let case = Case {
             knowledge: id(row, 4)?,
             side: own.side,
@@ -283,7 +287,10 @@ fn supposed(now: &Dictionary, own: &Proposal, id: Ulid) -> Result<Dictionary, St
         .chain([id])
         .collect();
     all.known.retain(|own| !gone.contains(&own.obj.id()));
-    let words = |own: &[String]| own.iter().map(|own| word(own.clone())).collect();
+    let words = |own: &[String]| {
+        let all = own.iter().filter(|own| !is_marked(own));
+        all.map(|own| word(own.clone())).collect()
+    };
     let obj = knowledge::object(id, 1)?;
     all.known.push(Condition {
         obj,
@@ -302,6 +309,9 @@ fn supposed(now: &Dictionary, own: &Proposal, id: Ulid) -> Result<Dictionary, St
         ai: Ai::OPEN,
     });
     all.synonyms.extend(synonyms);
+    if draft.topics.iter().all(|own| is_marked(own)) && !draft.topics.is_empty() {
+        all.known.pop();
+    }
     Ok(all)
 }
 
@@ -389,7 +399,8 @@ impl View<'_> {
             false => Vec::new(),
         };
         for (side, texts) in own.examples() {
-            all.extend(texts.iter().map(|text| Kept {
+            let texts = texts.iter().filter(|own| !is_marked(own));
+            all.extend(texts.map(|text| Kept {
                 id,
                 case: Case {
                     knowledge: id,

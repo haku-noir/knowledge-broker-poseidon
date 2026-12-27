@@ -59,21 +59,37 @@ pub struct Backup {
     pub(crate) progress: Progress,
 }
 
-/// DBの世代、変化の通し番号、最後の操作の行。同じ世代の中では、どちらの番号も減らない。変化の残らない操作も
-/// あるので、両方を見る
+/// DBの世代、変化の通し番号、最後の操作の行、控えの後の記録を始めた回数。同じ世代の中では、どの番号も減らない。
+/// 変化の残らない操作もあるので、通し番号と行の両方を見る
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Progress(Position, i64);
+pub(crate) struct Progress(Position, i64, i64);
 
 impl Progress {
     pub(crate) fn read(conn: &Connection) -> Result<Self, StoreError> {
-        let sql = "SELECT coalesce(max(rowid), 0) FROM operations";
-        let last = conn.query_row(sql, [], |row| row.get(0))?;
-        Ok(Self(position(conn)?, last))
+        let sql = "SELECT coalesce(max(rowid), 0), (SELECT note_starts FROM meta) FROM operations";
+        let (last, starts) = conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(Self(position(conn)?, last, starts))
     }
 
     /// `now` のDBより先に進んでいるか。そうなら、`now` は古い写しに替わっている
     pub(crate) fn outruns(&self, now: &Self) -> bool {
         self.0.generation == now.0.generation && (self.0.seq > now.0.seq || self.1 > now.1)
+    }
+}
+
+impl Backup {
+    /// `all` が指す記録は、`old` が指す別の記録より後のものか。`all` は、同じ一つの記録を指す控えのすべて。時計は、
+    /// 戻ることも、進みすぎることもあるので、日時は、ほかに決め手がないときだけ見る。言い切れなければ偽
+    pub(crate) fn any_after(all: &[&Self], old: &Self) -> bool {
+        let same = |own: &Self| own.position.generation == old.position.generation;
+        let after = |own: &&Self| match same(own) {
+            // 進み具合が逆なら、本体が古い写しに替わった後のもの
+            true => own.progress.2 > old.progress.2 && !old.progress.outruns(&own.progress),
+            // 上限は、戻しても減らない
+            false => own.limit > old.limit,
+        };
+        let later = |own: &&Self| !same(own) && own.limit == old.limit && own.at > old.at;
+        all.iter().any(after) || (!all.is_empty() && all.iter().all(later))
     }
 }
 
@@ -549,7 +565,7 @@ impl Store {
             row,
         )?;
         // 控えの中では、控えを作った後に消した文章だけを指す
-        conn.execute_batch("DELETE FROM erasing; DELETE FROM unpacked")?;
+        conn.execute_batch("DELETE FROM erasing; DELETE FROM copying; DELETE FROM unpacked")?;
         // 一つのファイルにし、読むだけで隣にファイルができないようにする
         set_journal_mode(&conn, "delete")?;
         conn.close().map_err(|(_, error)| error)?;

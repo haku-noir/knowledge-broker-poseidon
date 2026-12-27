@@ -16,7 +16,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::redact::whole as erased_whole;
-use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, plan, restorer};
+use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, fix, plan, restorer};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::types::Value as Cell;
@@ -121,12 +121,23 @@ struct Side {
     generation: Ulid,
     progress: Progress,
     unwritten: Later,
-    collections: Vec<Collection>,
+    /// 文章のIDと、中身を持つ
+    collections: Vec<Collection<(Ulid, String)>>,
     /// 残っている操作。反映していない行があり得るときだけ読む
     done: Done,
 }
 
 impl Side {
+    /// 取り込み元の登録。`erased` の文章は、全体を消したものとして読む
+    fn registered(&self, erased: impl Fn(&Ulid) -> bool) -> Vec<Collection> {
+        let text = |(id, own): (Ulid, String)| match erased(&id) {
+            true => erased_whole(&own),
+            false => own,
+        };
+        let all = self.collections.iter().cloned();
+        all.map(|own| own.worded(text)).collect()
+    }
+
     fn read(conn: &Connection) -> Result<Self, StoreError> {
         for table in tables() {
             if !conn.table_exists(None, table)? {
@@ -172,7 +183,7 @@ impl Side {
             generation: position(conn)?.generation,
             progress: Progress::read(conn)?,
             unwritten: unwritten(conn)?.unwrap_or_default(),
-            collections: crate::collection::all(conn)?,
+            collections: crate::collection::all_as(conn, |id, own| (id, own))?,
             known,
             done,
         })
@@ -359,7 +370,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
         let clear = "DELETE FROM backup; DELETE FROM unwritten; DELETE FROM positions;
-                     DELETE FROM erasing; DELETE FROM unpacked;
+                     DELETE FROM erasing; DELETE FROM copying; DELETE FROM unpacked;
                      UPDATE meta SET note_lost = 0, note_gap = NULL;";
         tx.execute_batch(clear)?;
         use_number(&tx, own.plan.floor)?;
@@ -438,7 +449,7 @@ impl Store {
         if erases {
             redact::finished(&tx, op)?;
         }
-        redact::after_restore(&tx, live.as_ref(), own.kept.lines())?;
+        redact::after_restore(self, &tx, live.as_ref(), own.kept.lines())?;
         tx.commit()?;
         if !problems(&conn, &own.backup)?.is_empty() {
             return Err(unavailable("控えを直した写しが壊れている").into());
@@ -514,10 +525,10 @@ impl Store {
             redact::erase(tx, *own, &body, erasures)?;
         }
         let mut objs: Vec<Obj> = fixed.iter().map(|own| own.0).collect();
-        let (count, told) = (
-            objs.len() as u64,
-            tell_erased(tx, op, own, live, fixed, &mut objs)?,
-        );
+        let count = objs.len() as u64;
+        let copies = self.settle_copies(tx, live, own.kept.lines())?;
+        fixed.extend(copies.into_iter().map(|own| (own, Vec::new())));
+        let told = tell_erased(tx, op, own, live, fixed, &mut objs)?;
         // 番号は、もう引き継いである。失われた分の番号とも、重ならない。控えのファイルをもう直してあるものも、
         // 控えの番号のままでは、消す前に読んだ番号で書き戻せるので、上げる
         let all = values.own().into_iter().chain(objs).collect();
@@ -631,6 +642,11 @@ impl Store {
         let kept = Kept::find(self, note, all)?;
         let later = backup.note.as_ref();
         let later = later.and_then(|note| kept.later(note, held.known.gap, &held.done));
+        // 今のDBも読めなければ、使える記録でなくても、読める行を当てる。それで確かめられたことにはしない
+        let rest = later.is_none() && current.is_none();
+        let rest = rest.then(|| kept.rest(backup.note.as_ref(), held.known.gap));
+        let partial = rest.is_some() || held.known.gap == Some(1);
+        let later = later.or(rest);
         // 同じ世代の中では、何も減らない。控えにあるものが今のDBになければ、今のDBの方が古い
         let seen = current.as_ref().map(|own| {
             let (now, then) = (&own.contents, &held.contents);
@@ -659,20 +675,34 @@ impl Store {
             let sum = denied.entry(*obj).or_insert(Scope::OPEN);
             *sum = sum.combine(own);
         }
-        let now = current.as_ref().map(|own| &*own.collections);
-        let collections = restored(&held.collections, now, &denied, unseen.is_some());
-        // 控えの後にパスを消した文書は、コミットの全体と同じ値にする
-        let erased = |id: &Ulid| {
-            let now = current.as_ref().and_then(|own| own.contents.texts.get(id));
-            noted.redacted.contains_key(id) || now.is_some_and(|own| own.erasures > 0)
+        // 消した文字のある登録から決めると、足す行で戻り、値も緩む。今のDBが古ければ、今のDBの登録も同じ
+        let gone = kept.redacted();
+        let times = |all: &after::Redacted, id: &Ulid| all.get(id).map_or(0, |own| own.erasures);
+        let late = |id: &Ulid| unseen.as_ref().map_or(0, |own| times(&own.redacted, id));
+        let texts = current.as_ref().map(|own| &own.contents.texts);
+        let fixed = |id: &Ulid| {
+            let own = held.contents.texts.get(id)?;
+            fix(
+                own,
+                texts.and_then(|all| all.get(id)),
+                late(id),
+                times(&gone, id),
+            )
         };
+        let registered = held.registered(|id| fixed(id).is_some());
+        let now = current.as_ref().map(|own| {
+            let known = |id: &Ulid| own.contents.texts.get(id).map_or(0, |own| own.erasures);
+            own.registered(|id| late(id) > known(id))
+        });
+        let old = unseen.is_some();
+        let collections = restored(&registered, now.as_deref(), &denied, old);
         let mut documents = BTreeMap::new();
         for (obj, of, path) in documents::all(&conn).map_err(not_whole)? {
             let new = collections.iter().find(|own| own.id == of);
             let new = new.and_then(|own| own.new.as_ref());
-            let own = new.or(held.collections.iter().find(|own| own.id == of));
+            let own = new.or(registered.iter().find(|own| own.id == of));
             let settings = &own.ok_or_else(broken)?.settings;
-            let path = path.filter(|own| !erased(own));
+            let path = path.filter(|own| fixed(own).is_none());
             documents.insert(obj, documents::value(&conn, settings, path)?);
         }
         let limits = all.iter().map(|own| own.limit);
@@ -683,7 +713,7 @@ impl Store {
             later,
             redacted: kept.redacted(),
             // 記録を始め直す前の行は、もう分からない
-            partial: held.known.gap == Some(1),
+            partial,
             unseen,
             doubtful,
             documents: documents.clone(),
@@ -771,7 +801,8 @@ fn tell_erased(
     let from = own.backup.note.as_ref().map_or(0, |own| own.n);
     let later = lines
         .iter()
-        .filter(|own| unsure && own.n > from && !own.redacted.is_empty());
+        .filter(|own| unsure && own.n > from)
+        .filter(|own| !(own.redacted.is_empty() && own.copies.is_empty()));
     for (line, gone) in later.filter_map(|own| Some((own, own.op?))) {
         if all.contains_key(&gone) || all.values().any(|own| own.covers().any(|own| own == gone)) {
             continue;
@@ -784,6 +815,8 @@ fn tell_erased(
             }
         }
     }
+    let copied = redact::copied_since(&own.conn)?.into_iter();
+    rest.extend(copied.map(|own| (own, Vec::new())));
     // 控えのファイルを直した後で、記録も失っていることがある
     for (id, of) in redact::erased_since(&own.conn)? {
         rest.push((text_of(tx, id)?.ok_or_else(broken)?, of));

@@ -2,12 +2,31 @@
 //! まとめ方、JSONの文字列、パーセント符号）を解いて探し、元の位置を置き換える。
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::change::Request;
+use crate::reason::{Place, Reject};
+use crate::secrets;
+
 /// 消した所に置く文字
 pub const ERASED: &str = "［消去］";
+
+/// 消した跡を含むか。書き手が同じ文字を書いただけのものも含む
+pub fn is_marked(text: &str) -> bool {
+    text.contains(ERASED)
+}
+
+/// 消す理由に、鍵の形の文字列がないか
+pub fn check_reason(request: &Request, reason: &str) -> Result<(), Reject> {
+    match request.secret_checked {
+        true => Ok(()),
+        false => secrets::text(reason, |_| Place::Named("reason")),
+    }
+}
+
 /// 置き換えを繰り返す上限。過ぎたら、全部の行を消す
 const ROUNDS: usize = 8;
 
@@ -98,6 +117,16 @@ impl Words {
                 Some(last) if own.start < last.end => last.end = last.end.max(own.end),
                 _ => all.push(own),
             }
+        }
+        all
+    }
+
+    /// 当たりの始まる行ごとの、当たった数。行は0から数える
+    pub fn by_line(&self, text: &str) -> BTreeMap<usize, u64> {
+        let mut all = BTreeMap::new();
+        for own in self.places(text) {
+            *all.entry(text[..own.start].matches('\n').count())
+                .or_default() += 1;
         }
         all
     }

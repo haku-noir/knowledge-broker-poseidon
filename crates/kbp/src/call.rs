@@ -428,7 +428,7 @@ impl Call {
         // 読み方の指定で、項目ではない
         let texts = texts
             .iter()
-            .filter(|own| !["input", "limit"].contains(*own));
+            .filter(|own| !["input", "limit", "match", "count"].contains(*own));
         for name in texts.chain(alone) {
             let own = match *name {
                 "ai" => self.args.read(name, ai_argument)?,

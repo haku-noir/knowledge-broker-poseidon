@@ -45,18 +45,32 @@ pub fn holding(store: &Store) -> Held {
     let known = known.iter().map(|row| {
         let mine = |all: &[Vec<String>], kind: &str| -> BTreeSet<String> {
             let all = all.iter().filter(|one| one[0] == row[0] && one[1] == kind);
-            all.map(|one| one[2].clone()).collect()
+            let all = all.map(|one| one[2].clone());
+            // 消した跡のある語は、使わない
+            all.filter(|own| !own.contains("［消去］")).collect()
         };
         let words = [mine(&words, "topic"), mine(&words, "cue")];
         (row, words, mine(&works, "work"))
     });
-    let known: Vec<_> = known.collect();
-    let tried = examples.iter().map(|own| {
+    // 対象の語がすべて消えた知識は、照合に出ない
+    let gone = |own: &Vec<String>, kind| {
+        let mut all = words
+            .iter()
+            .filter(|one| one[0] == own[0] && one[1] == kind)
+            .peekable();
+        all.peek().is_some() && all.all(|one| one[2].contains("［消去］"))
+    };
+    let known: Vec<_> = known.filter(|own| !gone(own.0, "topic")).collect();
+    let examples = examples
+        .iter()
+        .filter(|own| !own[3].contains("［消去］") && known.iter().any(|one| one.0[0] == own[1]));
+    let tried = examples.map(|own| {
         let text = &own[3];
         let mut found: Vec<_> = Vec::new();
         for (row, [topics, cues], works) in &known {
             let hit = |topic: &&String| {
-                let mut more = synonyms.iter().filter(|one| one[0] == **topic);
+                let more = synonyms.iter().filter(|one| one[0] == **topic);
+                let mut more = more.filter(|one| !one[1].contains("［消去］"));
                 text.contains(*topic) || more.any(|one| text.contains(&one[1]))
             };
             let topics = topics.iter().filter(hit).count();

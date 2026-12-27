@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use super::{AD_FROM, Record, Unquote, WP_KIND, breaks, read};
 use crate::ids::Time;
 use crate::reading::MOST;
+use crate::redact::is_marked;
 
 /// 写しの一つの節
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +131,12 @@ fn add(all: &mut Vec<Section>, own: &Record) {
     let mark = Mark {
         key: field(own, if ad { "seq" } else { "id" }).into(),
         lines,
-        report: own.fields.get("report").cloned(),
+        // 消した跡は、参照ではない。写しの記録を返す
+        report: own
+            .fields
+            .get("report")
+            .filter(|own| !is_marked(own))
+            .cloned(),
     };
     let mut text = label(own);
     let size = text.len() + own.lines().map(|line| line.len() + 1).sum::<usize>();

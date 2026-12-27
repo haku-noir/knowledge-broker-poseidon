@@ -66,15 +66,25 @@ pub fn ai_file(own: &Caller) -> Vec<Value> {
 
 /// 会話の値のファイルを、例の呼ぶ前の行にしてから、例のとおりに呼ぶ。呼んだ後の行も比べる
 pub fn same_with_file(own: &Caller, example: &Value) -> Value {
+    same_with_both(own, example, None)
+}
+
+/// 標準入力も渡す
+pub fn same_with_both(own: &Caller, example: &Value, given: Option<&str>) -> Value {
     let lines = |when: &str| example["ai_file"][when].as_array().unwrap();
     write_ai_file(own, lines("before"));
-    let got = same(own, example);
+    let got = same_given(own, example, given);
     assert_eq!(&ai_file(own), lines("after"), "{}", example["name"]);
     got
 }
 
 /// 例のとおりに呼び、決まらない値のほかを比べて、返事を返す。形、終了コード、標準エラーは、いつも確かめる
 pub fn same(own: &Caller, example: &Value) -> Value {
+    same_given(own, example, None)
+}
+
+/// 標準入力に、例の `input` でなく、`given` を渡す
+pub fn same_given(own: &Caller, example: &Value, given: Option<&str>) -> Value {
     let mut own = own.clone();
     for (name, value) in example["env"].as_object().unwrap() {
         own = own.set(name, value.as_str().unwrap());
@@ -82,7 +92,7 @@ pub fn same(own: &Caller, example: &Value) -> Value {
     let argv = example["argv"].as_array().unwrap()[1..].iter();
     let argv: Vec<&str> = argv.map(|own| own.as_str().unwrap()).collect();
     let input = Some(&example["input"]).filter(|own| !own.is_null());
-    let input = input.map(Value::to_string);
+    let input = given.map(String::from).or(input.map(Value::to_string));
     let got = own.reply(example["op"].as_str().unwrap(), &argv, input.as_deref());
     let (mut even, mut wanted) = (even(got.clone()), even(example["stdout"].clone()));
     if example["op"] == "proposal show" {

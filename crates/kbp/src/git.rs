@@ -4,6 +4,7 @@
 //! リポジトリの設定に書かれたプログラムも動かさせない。
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,13 @@ const PATHS: usize = 24_000;
 /// ファイルの中身のほかの、返事の大きさの上限。バイト数
 const LARGEST: u64 = 64 << 20;
 
+/// 読めない枝の名前を示すときの、字数の上限
+const SHOWN: usize = 100;
+
 /// `git` に渡す環境変数。リポジトリの設定より強いものは、ここで決める
-const FIXED: [(&str, &str); 9] = [
+const FIXED: [(&str, &str); 10] = [
+    // 警告を読むので、訳されないようにする
+    ("LC_ALL", "C"),
     // PCと利用者の設定
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -107,6 +113,20 @@ pub struct Tip {
     pub at: Option<Time>,
 }
 
+/// 手元の枝の一つ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub commit: Oid,
+    /// 先頭のコミットの木の番号
+    pub tree: Oid,
+    /// コミットした日時
+    pub at: Time,
+}
+
+/// 読めない枝の、示す名前と訳
+pub type Unreadable = (String, &'static str);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     File,
@@ -130,6 +150,11 @@ impl Entry {
     /// リポジトリの根元からのパス。UTF-8でなければ `None`
     pub fn path(&self) -> Option<&str> {
         str::from_utf8(&self.path).ok()
+    }
+
+    /// パスのバイトのまま
+    pub fn bytes(&self) -> &[u8] {
+        &self.path
     }
 
     /// 人に示す名前。UTF-8でない所は、別の文字になる
@@ -205,6 +230,69 @@ impl Git {
             })
         };
         read().ok_or(Unread::Broken)
+    }
+
+    /// 手元の枝（`refs/heads/`）のすべて。ほかを指すだけの枝（symref）は読まない。一つでも読めないものがあれば、
+    /// その名前と訳を返す
+    pub fn branches(&self) -> Result<Result<Vec<Branch>, Vec<Unreadable>>, Unread> {
+        const HEADS: &str = "refs/heads/";
+        let format = "--format=%(objectname)%00%(symref)%00%(refname)";
+        // 名前か中身の壊れた枝は、`git` が警告を出して飛ばす
+        let mut told = Vec::new();
+        let all = self.heard(
+            &["for-each-ref", format, HEADS],
+            None,
+            LARGEST,
+            Some(&mut told),
+        )?;
+        let shown = |name: &str| -> String {
+            let plain = |own: char| if own.is_control() { '?' } else { own };
+            name.chars().take(SHOWN).map(plain).collect()
+        };
+        let told = String::from_utf8_lossy(&told);
+        let told = told.lines().filter_map(|own| own.split_once(HEADS));
+        let mut broken: Vec<Unreadable> = told
+            .map(|own| (shown(own.1), "名前か中身が壊れている"))
+            .collect();
+        let mut listed = Vec::new();
+        for own in all.split(|b| *b == b'\n').filter(|own| !own.is_empty()) {
+            let mut parts = own.split(|b| *b == 0);
+            let (Some(id), Some(symref), Some(name)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(Unread::Broken);
+            };
+            if !symref.is_empty() {
+                continue;
+            }
+            let id = str::from_utf8(id).ok().and_then(Oid::parse);
+            let name = name.strip_prefix(HEADS.as_bytes()).ok_or(Unread::Broken)?;
+            match str::from_utf8(name) {
+                Ok(name) => listed.push((name.to_owned(), id.ok_or(Unread::Broken)?)),
+                Err(_) => {
+                    let name = shown(&String::from_utf8_lossy(name));
+                    broken.push((name, "名前がUTF-8でない"));
+                }
+            }
+        }
+        let ids: Vec<Oid> = listed.iter().map(|own| own.1.clone()).collect();
+        let mut found = Vec::new();
+        for ((name, commit), text) in listed.into_iter().zip(self.objects(&ids, LARGEST)?) {
+            match text.as_deref().and_then(committed) {
+                Some((tree, at)) => found.push(Branch {
+                    name,
+                    commit,
+                    tree,
+                    at,
+                }),
+                None => broken.push((shown(&name), "先頭のコミットか、その日時を読めない")),
+            }
+        }
+        Ok(if broken.is_empty() {
+            Ok(found)
+        } else {
+            broken.sort();
+            Err(broken)
+        })
     }
 
     /// `commit` からさかのぼって着く、親のないコミット。浅い複製では、その切れ目
@@ -310,14 +398,18 @@ impl Git {
     /// 中身は、コミットにあるとおりで、改行も直さない
     pub fn read(&self, entries: &[Entry]) -> Result<Vec<Result<String, Skipped>>, Unread> {
         let all = entries.iter().filter(|own| own.skipped().is_none());
-        let (ids, sizes): (Vec<_>, Vec<_>) = all.map(|own| (own.id.clone(), own.size)).unzip();
+        // 同じ中身は、一度だけ読む
+        let all: BTreeMap<&str, _> = all.map(|own| (own.id.as_str(), own)).collect();
+        let ids: Vec<Oid> = all.values().map(|own| own.id.clone()).collect();
         // 中身のほかに、照合値、種類、大きさの行が付く
-        let largest = sizes.iter().map(|own| own.unwrap_or(0) + 128).sum();
-        let mut texts = self.objects(&ids, largest)?.into_iter();
+        let largest = all.values().map(|own| own.size.unwrap_or(0) + 128).sum();
+        let texts = all.keys().copied().zip(self.objects(&ids, largest)?);
+        let texts: BTreeMap<&str, Option<Vec<u8>>> = texts.collect();
         let all = entries.iter().map(|own| match own.skipped() {
             Some(own) => Err(own),
             None => {
-                let text = texts.next().flatten().ok_or(Skipped::Missing)?;
+                let text = texts.get(own.id.as_str()).cloned().flatten();
+                let text = text.ok_or(Skipped::Missing)?;
                 String::from_utf8(text).map_err(|_| Skipped::NotText)
             }
         });
@@ -357,12 +449,36 @@ impl Git {
 
     /// 読むだけの命令を一つ行い、標準出力を返す
     fn ask(&self, args: &[&str], input: Option<Vec<u8>>, largest: u64) -> Result<Vec<u8>, Unread> {
+        self.heard(args, input, largest, None)
+    }
+
+    fn heard(
+        &self,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        largest: u64,
+        told: Option<&mut Vec<u8>>,
+    ) -> Result<Vec<u8>, Unread> {
         let mut command = child::command(&self.program);
         command.envs(FIXED).arg("-C").arg(&self.folder);
         command.args(FIRST).args(args);
-        match child::run(&mut command, input, largest, self.deadline)? {
+        match child::run_heard(&mut command, input, largest, self.deadline, told)? {
             (all, true) => Ok(all),
             (_, false) => Err(Unread::Broken),
         }
     }
+}
+
+/// コミットの中身から、木の番号と、コミットした日時。読めないか、扱える範囲になければ `None`
+fn committed(text: &[u8]) -> Option<(Oid, Time)> {
+    let mut head = text
+        .split(|b| *b == b'\n')
+        .take_while(|own| !own.is_empty());
+    let tree = head.next()?.strip_prefix(b"tree ")?;
+    let tree = Oid::parse(str::from_utf8(tree).ok()?)?;
+    let own = head.find_map(|own| own.strip_prefix(b"committer "))?;
+    // 終わりの2語が、秒と時差
+    let seconds = own.rsplit(|b| *b == b' ').nth(1)?;
+    let seconds = str::from_utf8(seconds).ok()?.parse::<i64>().ok()?;
+    (seconds <= LAST).then(|| (tree, Time(u64::try_from(seconds).unwrap_or(0) * 1000)))
 }

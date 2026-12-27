@@ -30,6 +30,12 @@ pub struct Paper {
     pub value: Scope,
     /// 索引が最後に読んだコミットの日時
     pub at: Time,
+    /// 凍結した取り込み元のものか
+    pub frozen: bool,
+    /// 本線にないパスの、今の文書なら、読んだ枝
+    pub branch: Option<String>,
+    /// 今の文書なら、ほかの枝の先頭にある、中身の違う版の種類の数
+    pub others: u32,
     pub title: String,
     pub summary: String,
     /// 索引が最後に読んだコミットの中身と違えば、その参照。そこになければ `Some(None)`
@@ -62,9 +68,11 @@ struct Place<'a> {
     of: &'a Collection,
     path: Option<String>,
     value: Scope,
-    /// 索引が最後に読んだコミットと日時
+    /// 索引が最後に読んだコミットと日時。本線にないパスなら、読んだ枝のもの
     commit: Hex,
     at: Time,
+    branch: Option<String>,
+    others: u32,
 }
 
 /// `asked` は、参照と、全体の文が要るか。索引が今の登録で読んだ、全体の番号のコミットの文書は、索引から読む。`fresh` なら、いつも
@@ -88,7 +96,9 @@ pub fn read(
     let mut left = Vec::new();
     for (to, whole) in asked {
         let key = to.without_spot().to_string();
-        let place = match place(&registered, reader, to, |of| states.get(&of.id)) {
+        let place = match place(&registered, reader, to, index.as_ref(), |of| {
+            states.get(&of.id)
+        }) {
             Ok(own) => own,
             Err(own) => {
                 papers.0.insert(key, Err(own));
@@ -121,6 +131,7 @@ fn place<'a>(
     registered: &'a [Collection],
     reader: &Reader,
     to: &Ref,
+    index: Option<&Documents>,
     state: impl Fn(&Collection) -> Option<&'a Indexed>,
 ) -> Result<Place<'a>, Closed> {
     let own = to.document().ok_or(Closed::Unregistered)?;
@@ -140,6 +151,16 @@ fn place<'a>(
     }
     let commit = state(of).and_then(|own| own.commit.as_ref());
     let commit = commit.and_then(|own| Some((Hex::parse(&own.0)?, own.1)));
+    // 凍結したものは、文書ごとに、読んだ枝が違う
+    let found = own.path.as_deref().filter(|_| of.frozen).zip(index);
+    let found = found.and_then(|(path, index)| index.file(of.id, path).ok()?);
+    let others = found.as_ref().map_or(0, |own| own.others);
+    let elsewhere = found.and_then(|own| own.elsewhere);
+    let branch = elsewhere.as_ref().map(|own| own.branch.clone());
+    let commit = match elsewhere {
+        Some(own) => Hex::parse(&own.commit.0).map(|commit| (commit, own.commit.1)),
+        None => commit,
+    };
     let (commit, at) = commit.ok_or_else(|| {
         let name = &of.settings.name;
         Closed::Unread(format!(
@@ -152,6 +173,8 @@ fn place<'a>(
         value,
         commit,
         at,
+        branch,
+        others,
     })
 }
 
@@ -165,7 +188,7 @@ fn indexed(
 ) -> Option<Paper> {
     let path = place.path.as_deref()?;
     let same = matches!(to, Ref::Git { commit, .. } if *commit == place.commit);
-    if !same || state.indexing.as_ref() != Some(&indexing(&place.of.settings)) {
+    if !same || state.indexing.as_ref() != Some(&indexing(place.of)) {
         return None;
     }
     let found = index.file(place.of.id, path).ok()??;
@@ -202,7 +225,11 @@ fn sought(looked: &InGit, to: &Ref, place: Place) -> Result<Paper, Closed> {
         Some(Sought::Found { .. }) => Some(Some(current)),
         _ => Some(None),
     };
-    let own = place.paper(name(to, commit, path), newer);
+    let mut own = place.paper(name(to, commit, path), newer);
+    // 前のコミットは、どの枝のものか分からない
+    if *commit != place.commit {
+        (own.branch, own.others) = (None, 0);
+    }
     let Some(path) = path else {
         let short: String = commit.as_str().chars().take(12).collect();
         return Ok(Paper {
@@ -245,6 +272,9 @@ impl Place<'_> {
                 .and_then(|own| settings.indexed(own, nfc)),
             value: self.value.clone(),
             at: self.at,
+            frozen: self.of.frozen,
+            branch: self.branch.clone(),
+            others: self.others,
             title: String::new(),
             summary: String::new(),
             newer,

@@ -13,6 +13,7 @@ mod page;
 mod plan;
 mod proposal;
 mod read;
+mod redact;
 mod review;
 mod search;
 mod source;
@@ -442,6 +443,14 @@ pub const OPERATIONS: &[Operation] = &[
         ..PLAIN
     },
     Operation {
+        name: "redact",
+        about: "誤って書いた本文を消す。文字列で消すなら --match - を付けて標準入力から渡し、対象の本文をまとめて消すなら --target で指す。控え、索引、写しからも消す。先に --dry-run で、消す所を見る。元に戻せない。人だけができる",
+        run: Run::Restore(redact::redact),
+        alone: true,
+        texts: &["match", "count", "target", "reason"],
+        ..PLAIN
+    },
+    Operation {
         name: "collection add",
         about: "Gitのリポジトリの枝を、文書の取り込み元に登録する。公開範囲（--ai）は必ず要る。パスの型は、--input の rules（pattern、class、ai、external）で渡し、省くと、初めに用意したものを使う。人だけができる",
         run: Run::Change(collection::add),
@@ -463,6 +472,15 @@ pub const OPERATIONS: &[Operation] = &[
         about: "取り込み元を外す。登録の行は残り、同じリポジトリをもう一度登録できる。人だけができる",
         run: Run::Change(collection::remove),
         alone: true,
+        target: Some(collection::NAMED),
+        ..PLAIN
+    },
+    Operation {
+        name: "collection freeze",
+        about: "開発を終えたリポジトリの取り込み元に「凍結」の印を付ける。sync が手元のすべての枝を一度だけ読み、過去の記録に分ける。--undo で外す。人だけができる",
+        run: Run::Change(collection::freeze),
+        alone: true,
+        flags: &["undo"],
         target: Some(collection::NAMED),
         ..PLAIN
     },

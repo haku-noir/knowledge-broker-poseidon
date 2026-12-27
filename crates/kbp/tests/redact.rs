@@ -1,0 +1,402 @@
+//! 本文を消す（`redact`）。例（`contracts/kbp-io/examples/redact.*`）と、実際のファイルに残らないこと。どこで止めても終わることは、
+//! `kbp-store` の試験で確かめる。
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::copies;
+use common::example::{example, replaced, same_given, same_with_both};
+use common::repos::{commit, configure, file, new, with};
+use common::world::{self, ADMIN, AGENT};
+use common::{Caller, OWNER, Place};
+use kbp_rules::knowledge::Proof;
+use kbp_rules::visibility::Ai;
+use serde_json::{Value, json};
+
+const HUMAN: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+const TALK: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
+const DOC: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
+/// 改行、引用符、まとめ方の二つある字を含む、架空の秘密
+const SECRET: &str = "ひみつが\"甲\"\n乙の話";
+
+fn words(place: &Place, args: &[&str], secret: &str) -> Value {
+    let args = [&["--match", "-"][..], args].concat();
+    asked(&place.with(&[]), &args, secret)
+}
+
+/// 標準入力は、消す文字列だけに使う
+fn asked(own: &Caller, args: &[&str], secret: &str) -> Value {
+    let args = [&["redact"][..], args, &HUMAN, &["--json"]].concat();
+    own.reply("redact", &args, Some(secret))
+}
+
+fn erased(place: &Place, secret: &str) -> Value {
+    let done = words(place, &["--reason", "貼り間違えた"], secret);
+    assert_eq!(done["data"]["erased"], true, "{done}");
+    assert_eq!(
+        (&done["data"]["pending"], done["data"].get("remaining")),
+        (&false.into(), None)
+    );
+    done["data"].clone()
+}
+
+fn capture(place: &Place, body: &str) {
+    let args = ["--source", TALK, "--for", "human", "--as", ADMIN];
+    let input = json!({"body": body}).to_string();
+    place.with(&[]).ok("capture", &args, Some(&input));
+}
+
+fn back_up(place: &Place) {
+    place.with(&[]).ok("backup create", &["--as", ADMIN], None);
+}
+
+/// 思い付く限りの書き方
+fn spellings(secret: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for own in [secret.to_owned(), secret.replace('が', "か\u{3099}")] {
+        for own in [own.clone(), own.replace('\n', "\r\n")] {
+            let quoted = Value::from(&*own).to_string();
+            all.push(quoted[1..quoted.len() - 1].into());
+            let units = own.encode_utf16().map(|own| format!("\\u{own:04x}"));
+            all.push(units.collect());
+            let bytes = own.bytes().map(|own| format!("%{own:02X}"));
+            all.push(bytes.collect());
+            all.push(own);
+        }
+    }
+    all
+}
+
+/// 領域のファイルのうち、残っているもの
+fn left(folder: &Path, secret: &str) -> Vec<String> {
+    let (all, mut found, mut waiting) = (spellings(secret), Vec::new(), vec![folder.to_owned()]);
+    while let Some(folder) = waiting.pop() {
+        for own in fs::read_dir(folder).unwrap() {
+            let path = own.unwrap().path();
+            if path.is_dir() {
+                waiting.push(path);
+                continue;
+            }
+            let text = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&text);
+            if all.iter().any(|own| text.contains(own)) {
+                found.push(path.to_str().unwrap().into());
+            }
+        }
+    }
+    found
+}
+
+fn refs(own: &Value) -> Vec<(&str, &str)> {
+    let all = own["found"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{own}"))
+        .iter();
+    all.map(|own| (own["ref"].as_str().unwrap(), own["field"].as_str().unwrap()))
+        .collect()
+}
+
+fn outside<'a>(own: &'a Value, kind: &str) -> Vec<&'a str> {
+    let all = own["outside"].as_array().unwrap().iter();
+    let all = all.filter(|own| own["kind"] == *kind);
+    all.map(|own| own["place"].as_str().unwrap()).collect()
+}
+
+// ---- 例 ----
+
+/// 例の世界：同じ文字列が、投入と、写しの44行目にある。どちらも7つの控えにあり、別の一つを外へ写してある
+#[test]
+fn looking_and_erasing_match_the_examples() {
+    const SECRET: &str = "架空の合言葉";
+    let place = Place::new();
+    world::connected(&place);
+    let head = "---\narchive: ad-thread\nold: \"ad:thread/0a1b2c3d4e5f\"\ntitle: 相談\n---\n";
+    let talk = format!(
+        "{head}{}{}",
+        copies::said(1, "user", 0, &["行"; 35].join("\n")),
+        copies::said(2, "user", 1, &format!("鍵は {SECRET}"))
+    );
+    assert!(talk.lines().nth(43).unwrap().contains(SECRET), "{talk}");
+    let copy = copies::put(&place, &[(copies::EXAMPLE_TALK, &talk)], "allow").remove(0);
+    capture(&place, &format!("{SECRET}を貼った"));
+    (0..7).for_each(|_| back_up(&place));
+    let to = place.path("外").replace('\\', "/");
+    fs::create_dir(&to).unwrap();
+    let made = ["--as", ADMIN, "--for", "human", "--to", &to];
+    let made = place.with(&[]).ok("backup create", &made, None);
+    world::indexed(&place, &[]);
+    let sql = "SELECT id FROM entries";
+    let entry = rusqlite::Connection::open(place.db()).unwrap();
+    let entry: String = entry.query_row(sql, [], |row| row.get(0)).unwrap();
+    // 例では、写した先はフォルダだけ、写しの元は控えだけを示す
+    let pairs = [
+        ("01QAP87FN0Q6P07CZBS9Y0ENJE", &*entry),
+        (copies::EXAMPLE_COPY, &copy[11..37]),
+        (
+            "外付けの保存場所",
+            made["data"]["backup"]["place"].as_str().unwrap(),
+        ),
+        (
+            "旧版のDBの控え",
+            "廃止した製品のDBとその控え、写しを作ったフォルダ",
+        ),
+    ];
+    let own = place.with(&[]);
+    same_given(
+        &own,
+        &replaced(&example("redact.look"), &pairs),
+        Some(SECRET),
+    );
+    same_given(&own, &replaced(&example("redact.ok"), &pairs), Some(SECRET));
+    let differ = own.ok("archive verify", &HUMAN, None);
+    assert_eq!(differ["data"]["items"], json!([]), "{differ}");
+}
+
+#[test]
+fn refusals_match_the_examples() {
+    let place = Place::new();
+    world::connected(&place);
+    let own = place.with(&[]);
+    capture(&place, "番号は 4321。");
+    capture(&place, "もう一度、4321。");
+    let got = same_given(&own, &example("redact.count-needed"), Some("4321"));
+    assert!(
+        got["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("今は2件"),
+        "{got}"
+    );
+    same_with_both(&own, &example("redact.agent"), Some("4321"));
+
+    let wanted = example("redact.op-mismatch");
+    let op = wanted["stdout"]["op"].as_str().unwrap();
+    let secret = "架空の合言葉";
+    capture(&place, secret);
+    words(
+        &place,
+        &["--reason", "鍵を貼り付けていた", "--op", op],
+        secret,
+    );
+    capture(&place, secret);
+    same_given(&own, &wanted, Some(secret));
+}
+
+// ---- 残らないこと ----
+
+/// 投入、抜粋、Gitの文書とWMHの記録の索引、写し、控え、控えの後の記録の、どこからも、どの書き方でも消える。返事にも出ない。
+/// 写した元は示し、索引に戻るのは、元に残っているものだけ
+#[test]
+fn kbp_21_nothing_is_left_in_any_file() {
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    let body = format!("# 題\n\n{SECRET}\n");
+    commit(
+        &place,
+        "写真",
+        "main",
+        "",
+        &[file("docs/a.md", &body), file("docs/b.md", "# 別\n")],
+    );
+    let input = with(new("写真", &place.path("写真")), json!({}));
+    let own = place.with(&[]);
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    own.ok("sync", &["写真", "--as", ADMIN, "--for", "human"], None);
+    world::read_from_peer(&place, DOC, None);
+    world::indexed(
+        &place,
+        &[[
+            &format!("{DOC}@2"),
+            "2030-04-01T09:00:00.000Z",
+            "題",
+            "要点",
+            SECRET,
+        ]],
+    );
+    let known = world::knows(
+        &place,
+        None,
+        &world::write(&world::draft("地の文"), Ai::OPEN, &[]),
+    );
+    let to = format!("{DOC}@2");
+    world::prove(
+        &place,
+        &known,
+        &[(&to, Proof::Support, SECRET, Some("補足"))],
+    );
+    let talk = format!(
+        "---\narchive: ad-thread\nold: \"ad:thread/x\"\ntitle: 相談\n---\n{}",
+        copies::said(1, "user", 0, SECRET)
+    );
+    let copy = copies::put(&place, &[("ad-thread/x.md", &talk)], "allow").remove(0);
+    for own in spellings(SECRET) {
+        capture(&place, &format!("前、{own}、後"));
+    }
+    back_up(&place);
+    let root = place.root_of("LOCALAPPDATA");
+    assert!(left(&root, SECRET).len() >= 5, "道具が見つけられるか");
+    let looked = words(&place, &["--dry-run"], SECRET);
+    let done = erased(&place, SECRET);
+    assert_eq!(looked["data"]["found"], done["found"]);
+    assert_eq!(left(&root, SECRET), Vec::<String>::new());
+    let found = refs(&done);
+    let count = |field: &str| found.iter().filter(|own| own.1 == field).count();
+    assert_eq!(
+        (count("body"), count("excerpt"), count("archive")),
+        (16, 1, 1),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&(&known, "excerpt"))
+            && found.contains(&(&format!("{copy}#line=7"), "archive"))
+    );
+    let originals = outside(&done, "original");
+    assert_eq!(
+        originals
+            .iter()
+            .filter(|own| own.starts_with("git:"))
+            .count(),
+        1,
+        "{originals:?}"
+    );
+    assert!(
+        originals.contains(&&*to) && originals.iter().any(|own| own.starts_with("廃止した製品"))
+    );
+    assert_eq!(outside(&done, "source"), [TALK]);
+    let shown = own
+        .ok("show", &[&[&*known][..], &HUMAN].concat(), None)
+        .to_string();
+    assert!(shown.contains("地の文の本文"), "{shown}");
+}
+
+/// 名前、取り込み元の型も消える。型が消えても、送れない文書は送れないまま。直すまでは読まず、直せば、型のとおりに戻る
+#[test]
+fn kbp_21_an_erased_registration_is_not_read_until_it_is_mended() {
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    commit(
+        &place,
+        "写真",
+        "main",
+        "",
+        &[
+            file("docs/a.md", "# 題\n\n探す話\n"),
+            file("別の秘密/b.md", "# 別\n\n探す話\n"),
+        ],
+    );
+    let own = place.with(&[]);
+    let closed = json!({"pattern": "別の秘密/**", "class": "document", "ai": {"all": "allow", "except": {"codex": "deny"}}});
+    let open = json!({"pattern": "**", "class": "document"});
+    let rules = json!({"rules": [closed, open]});
+    let input = with(new("写真", &place.path("写真")), rules.clone());
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    let sync = ["写真", "--as", ADMIN, "--for", "human"];
+    own.ok("sync", &sync, None);
+    let codex = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:codex")]);
+    let found = |own: &Caller| {
+        let own = own.ok("search", &["探す話"], None);
+        own["data"]["documents"]["items"].as_array().unwrap().len()
+    };
+    assert_eq!(found(&codex), 1);
+    let at = own.ok("changes", &HUMAN, None);
+    let at = at["data"]["position"].as_str().unwrap().to_owned();
+    let done = erased(&place, "別の秘密");
+    told_as_changes(&own, &at, &HUMAN);
+    assert_eq!(refs(&done), [("collection:写真", "pattern")]);
+    assert_eq!(found(&codex), 0);
+    let synced = own.ok("sync", &sync, None);
+    assert_eq!(
+        synced["data"]["items"][0]["result"], "unreadable",
+        "{synced}"
+    );
+    let rules = json!({"rules": [json!({"pattern": "docs/**", "class": "document"})]});
+    own.ok(
+        "collection edit",
+        &[&["写真"][..], &HUMAN].concat(),
+        Some(&rules.to_string()),
+    );
+    own.ok("sync", &sync, None);
+    assert_eq!(found(&codex), 1);
+}
+
+/// 担当の名前も消える。自分の、結んでいない名前なら、試すだけでも断る
+#[test]
+fn kbp_21_a_name_is_erased_but_not_ones_own() {
+    let place = Place::new();
+    place.init();
+    let me = format!("name:{OWNER}");
+    let who = ["--as", &*me, "--for", "human"];
+    let own = place.with(&[]);
+    let add = ["--name", "架空の旧姓さん", "--kind", "agent"];
+    own.ok("actor add", &[&add[..], &who].concat(), None);
+    let at = own.ok("changes", &who, None);
+    let at = at["data"]["position"].as_str().unwrap().to_owned();
+    let ask = |more: &[&str], secret| {
+        let args = [&["redact", "--match", "-"][..], more, &who, &["--json"]].concat();
+        own.reply("redact", &args, Some(secret))
+    };
+    let done = ask(&["--reason", "架空"], "旧姓さん");
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(refs(&done["data"]), [("name:架空の［消去］", "name")]);
+    told_as_changes(&own, &at, &who);
+    for more in [&["--dry-run"][..], &["--reason", "架空"]] {
+        let got = ask(more, "持ち主");
+        assert_eq!(got["error"]["code"], "blocked", "{got}");
+        assert_eq!(got["error"]["next"], json!(["actor link"]));
+    }
+}
+
+/// 担当と取り込み元の変化は、参照を示さずに、位置だけが進む
+fn told_as_changes(own: &Caller, after: &str, who: &[&str]) {
+    let args = [&["--type", "redacted", "--after", after][..], who].concat();
+    let all = own.ok("changes", &args, None);
+    assert_ne!(all["data"]["position"], after);
+    assert_eq!(
+        (&all["data"]["items"], &all["more"]["withheld"]),
+        (&json!([]), &Value::Null)
+    );
+}
+
+/// 文字列は、引数では受け取らず、断る文にも出さない。写しのほかでは、行を指せない
+#[test]
+fn kbp_21_the_words_are_never_taken_from_arguments_or_shown() {
+    let place = Place::new();
+    world::connected(&place);
+    capture(&place, "架空の合言葉");
+    let own = place.with(&[]);
+    let entry = "kbp:entry/01QAP87FN0Q6P07CZBS9Y0ENJE";
+    let lines = format!("{entry}#line=1");
+    let reason = ["--reason", "架空"];
+    let bad: [(&[&str], &str); 7] = [
+        (&["--match", "架空の合言葉"], "invalid_input"),
+        (&[], "invalid_input"),
+        (&["--match", "-", "--target", entry], "invalid_input"),
+        (&["--target", entry, "--count", "1"], "invalid_input"),
+        (&["--target", &lines], "invalid_input"),
+        (
+            &["--target", "kbp:knowledge/01QAP87FN0Q6P07CZBS9Y0ENJE"],
+            "invalid_input",
+        ),
+        (&["--target", entry], "not_found"),
+    ];
+    for (args, code) in bad {
+        let got = asked(&own, &[args, &reason].concat(), "架空の合言葉");
+        assert_eq!(got["error"]["code"], code, "{args:?} {got}");
+        assert!(!got.to_string().contains("合言葉"), "{got}");
+    }
+    let told = ["--match", "-", "--reason", "合言葉は、架空の合言葉"];
+    for args in [&told[..], &["--match", "-"]] {
+        let got = asked(&own, args, "架空の合言葉");
+        assert_eq!(got["error"]["code"], "invalid_input", "{got}");
+        assert!(!got.to_string().contains("架空の合言葉"));
+    }
+    // 消えていない
+    assert_eq!(
+        words(&place, &["--dry-run"], "架空の合言葉")["data"]["found"][0]["count"],
+        1
+    );
+}

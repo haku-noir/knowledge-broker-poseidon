@@ -5,17 +5,21 @@
 //! 使うので、途中で止まり、次に別の文字列を消す操作が来ても、混ざらない。
 
 mod clean;
+mod copies;
 mod look;
+mod original;
 
 pub(crate) use clean::{hides_index, is_left};
+pub(crate) use copies::copied_since;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kbp_rules::actors::{Actors, By, Origin};
 use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::Words;
+use kbp_rules::redact::{Words, check_reason};
 use kbp_rules::restore::Gone;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -23,12 +27,13 @@ use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::after::{self, After, Line};
-use crate::change::{Entry, Key, Work, broken, cited, millis, read_actors, seen_text, write};
+use crate::asked::Who;
+use crate::change::{Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write};
 use crate::erasures::{Erasure, Place, known, places, tell};
-use crate::revs::{Revised, holders};
+use crate::revs::holders;
 use crate::store::{Store, hashed_id};
 use crate::visible::current;
-use crate::{ChangeError, StoreError, Warning};
+use crate::{ChangeError, StoreError, Warning, documents};
 
 use look::Looked;
 
@@ -44,25 +49,27 @@ pub enum What<'a> {
         words: &'a Words,
         count: Option<u64>,
     },
-    /// その版の、本文の全体
-    Target(Obj),
+    /// その版の、本文の全体。写しなら、行の範囲にかかる記録だけにもできる
+    Target(Obj, Option<(u64, u64)>),
 }
 
 impl What<'_> {
     fn words(&self) -> Option<&Words> {
         match self {
             Self::Words { words, .. } => Some(words),
-            Self::Target(_) => None,
+            Self::Target(..) => None,
         }
     }
 }
 
 /// KBPから消えない所の種類
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutsideKind {
     BackupCopy,
     Export,
     Broken,
+    /// 写した元
+    Original,
     /// 文章が書かれた会話か記録
     Source,
 }
@@ -73,6 +80,7 @@ impl OutsideKind {
             Self::BackupCopy => "backup_copy",
             Self::Export => "export",
             Self::Broken => "broken",
+            Self::Original => "original",
             Self::Source => "source",
         }
     }
@@ -86,10 +94,20 @@ pub struct Outside {
     pub at: Option<u64>,
 }
 
+/// 台帳にない写しの、当たった行
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loose {
+    /// 旧い参照。当たる部分があれば伏せる
+    pub old: String,
+    pub line: u64,
+    pub count: u64,
+}
+
 /// 消した結果
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redacted {
     pub found: Vec<Place>,
+    pub loose: Vec<Loose>,
     pub erased: bool,
     /// まだ残っている場所。空でなければ、済んでいない。次の操作で続ける
     pub remaining: Vec<String>,
@@ -98,12 +116,18 @@ pub struct Redacted {
     pub outside: Vec<Outside>,
     /// 文章でない所（プロバイダの名前、控えを写した場所など）に、同じ文字列がある。消せない
     pub elsewhere: bool,
+    /// 索引を開けないか、まだ読んでいないものがあり、取り込み元とWMHの記録に、同じ文字列があるかを調べきれていない
+    pub unsearched: bool,
     /// 送り直しだが、最初の結果が失われている。空の項目は、なかったという意味ではない
     pub lost: bool,
     /// 控えの場所で起きたこと。残さないので、再送では、その時のもの
     pub warnings: Vec<Warning>,
     /// 消した文章を書いた操作の、発端（`operations` の列の形）と日時
     sources: Vec<(String, i64)>,
+    /// 消した抜粋の参照先。同じく、列の形
+    quoted: Vec<String>,
+    /// 消す前の索引で当たったもの。残さない
+    indexed: Vec<Outside>,
 }
 
 /// 控えの中で直す文章。本文がなければ、全体を消す
@@ -120,11 +144,20 @@ impl Store {
             person(tx, request)?;
             let lines = after::lines(&self.backups)?;
             let looked = self.look(tx, what, &lines)?;
+            let actors = read_actors(tx)?;
+            own_name(
+                &actors,
+                actors.caller(request.given.named()?, request.checked)?.by,
+                &looked,
+            )?;
             let mut own = looked.result();
+            own.backups = 0;
+            own.masked(tx, what.words())?;
             if clean::is_left(tx)? {
                 own.remaining.push("backups".into());
             }
-            own.outside = self.left_outside(tx, what.words(), &own.sources, &lines)?;
+            self.search_index(tx, what, &mut own)?;
+            self.show_outside(tx, what, &lines, &mut own)?;
             Ok(own)
         })
     }
@@ -142,7 +175,14 @@ impl Store {
         let (_lock, mut conn) = self.hold(false)?;
         // 誰の操作かを、探すより先に確かめる。後にすると、断り方で、あるかどうかが分かる
         person(&conn, request)?;
+        if let Some(reason) = reason {
+            check_reason(request, reason)?;
+        }
         self.keep_going(&mut conn, self.wait)?;
+        // 前に直した写しをまだ置けていなければ、混ぜない
+        if copies::waits(&conn)? {
+            return Err(StoreError::Busy.into());
+        }
         let mut after = After::ready(&mut conn, self, request.op, request.at, true)?;
         let lines = after.lines();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -150,7 +190,8 @@ impl Store {
         let caller = actors.caller(request.given.named()?, request.checked)?;
         let input = json!({"target": match what {
             What::Words { .. } => None,
-            What::Target(own) => Some(own.to_string()),
+            What::Target(own, None) => Some(own.to_string()),
+            What::Target(own, Some((from, to))) => Some(format!("{own}#line={from}-{to}")),
         }, "reason": reason});
         let key = Key::new(request, &caller.named, Some(caller.by), &input);
         let looked = match self.look(&tx, what, &lines) {
@@ -160,7 +201,8 @@ impl Store {
         };
         let missing = looked.is_none();
         let mut looked = looked.unwrap_or_default();
-        let left = looked.hits.iter().any(|own| own.live || own.fixable);
+        let left = looked.hits.iter().any(|own| own.live || own.fixable)
+            || !looked.copies.files.is_empty();
 
         let first = match seen_text(&tx, request.op, &key)? {
             Some(own) => Some(serde_json::from_str(&own).map_err(|_| broken())?),
@@ -176,6 +218,7 @@ impl Store {
             if left {
                 return Err(Reason::WrittenAgain.into());
             }
+            self.search_index(&tx, what, &mut done)?;
             tx.rollback()?;
             done.warnings = after.warnings;
             return self.finish(&mut conn, what, &lines, done);
@@ -188,7 +231,7 @@ impl Store {
             match left {
                 // 消し始めた文章に残っていれば、確定していないので、いつもどおり消す。ほかの所だけにあれば、後から
                 // 書いたものか、違う文字列
-                true if !looked.hits.iter().any(|own| begun.contains_key(&own.id)) => {
+                true if !begun.is_in(&looked) => {
                     return Err(Reason::WrittenAgain.into());
                 }
                 true => {}
@@ -197,6 +240,7 @@ impl Store {
                     lost = !all.iter().all(|own| *own == Some(false));
                     gone = lost && all.contains(&Some(true));
                     looked.hits.clear();
+                    looked.copies = Default::default();
                 }
             }
         } else if missing {
@@ -204,8 +248,17 @@ impl Store {
         }
         let begin = actors.begin(&caller, request)?;
         let mut done = looked.result();
-        (done.lost, done.erased) = (lost, gone || !looked.hits.is_empty());
+        (done.lost, done.erased) = (lost, gone || !looked.is_empty());
+        own_name(&actors, caller.by, &looked)?;
         check(what, reason, &looked, &done)?;
+        self.search_index(&tx, what, &mut done)?;
+        // 旧い参照は、記録に書く前に伏せる
+        done.masked(&tx, what.words())?;
+
+        // 直した写しは、確定する前に、別のフォルダに書いておく
+        self.stage_copies(&looked.copies.files)?;
+        #[cfg(test)]
+        crate::stop::at("redact:staged");
 
         let mut work = Work::new(&tx, request.op, request.at)?;
         for change in &begin.changes {
@@ -220,21 +273,33 @@ impl Store {
             source: request.source.as_ref(),
             at: millis(request.at)?,
         };
-        let redacted = erase_all(&tx, request, &looked, reason)?;
+        let who = Who {
+            author: Some(actors.automation.map_or(caller.by, By::Wmh)),
+            agent: false,
+            itself: true,
+            origin: None,
+        };
+        let (redacted, tightened) = erase_all(work, request, &looked, reason, who)?;
         entry.write_text(&tx, &done.text())?;
         add_tasks(&tx, &looked.stale)?;
+        copies::add_tasks(&tx, &looked.copies.tasks)?;
+        copies::add_tasks(&tx, &looked.copies.stale)?;
+        if !looked.copies.is_empty() {
+            copies::wait(&tx)?;
+        }
         clean::begin(&tx)?;
         // 消したことは、確定する前に記録する。後にすると、止まるのとDBが壊れるのが重なったときに、元に戻る
         let own = after::Entry {
             op: request.op,
-            tightened: after::Tightened::new(),
+            tightened,
             redacted,
+            copies: looked.copies.noted(),
         };
         after.settle(&tx, Some(own))?;
         #[cfg(test)]
         crate::stop::at("redact:noted");
         finished(&tx, request.op)?;
-        if looked.hits.is_empty() {
+        if looked.is_empty() {
             // 何も消さないので、確定する前に書いてよい。確定した後に止まっても、失われない
             after.say_erased(&tx)?;
         }
@@ -262,7 +327,8 @@ impl Store {
     ) -> Result<Redacted, ChangeError> {
         let left = self.clean_up(conn, self.wait);
         done.remaining = left.unwrap_or_else(|_| vec!["ocean".into()]);
-        done.outside = self.left_outside(conn, what.words(), &done.sources, lines)?;
+        self.show_outside(conn, what, lines, &mut done)?;
+        done.masked(conn, what.words())?;
         if let Some(words) = what.words() {
             let (left, foreign) = self.remains(conn, words)?;
             done.remaining.extend(left);
@@ -274,9 +340,66 @@ impl Store {
         }
         #[cfg(test)]
         crate::stop::at("redact:done");
+        done.outside.sort_by_key(|own| own.kind);
         done.remaining.sort();
         done.remaining.dedup();
         Ok(done)
+    }
+}
+
+impl Store {
+    fn search_index(
+        &self,
+        conn: &Connection,
+        what: &What,
+        own: &mut Redacted,
+    ) -> Result<(), StoreError> {
+        if let Some(words) = what.words() {
+            let (found, whole) = self.indexed_originals(conn, words)?;
+            (own.indexed, own.unsearched) = (found, !whole);
+        }
+        Ok(())
+    }
+
+    /// KBPから消えない所を並べる。当たる部分は伏せる
+    fn show_outside(
+        &self,
+        conn: &Connection,
+        what: &What,
+        lines: &[Line],
+        own: &mut Redacted,
+    ) -> Result<(), StoreError> {
+        let mut all = self.left_outside(conn, lines)?;
+        let sources = own
+            .sources
+            .iter()
+            .map(|own| (&own.0, own.1.try_into().ok()));
+        let sources = sources.map(|own| (OutsideKind::Source, own));
+        let quoted = own
+            .quoted
+            .iter()
+            .map(|own| (OutsideKind::Original, (own, None)));
+        for (kind, (column, at)) in sources.chain(quoted) {
+            all.extend(source(conn, column).map(|place| Outside { kind, place, at }));
+        }
+        all.append(&mut own.indexed);
+        if !own.loose.is_empty() || own.found.iter().any(|own| own.line.is_some()) {
+            all.push(Outside {
+                kind: OutsideKind::Original,
+                place: original::RETIRED.into(),
+                at: None,
+            });
+        }
+        if let Some(words) = what.words() {
+            all.iter_mut()
+                .for_each(|own| own.place = words.erase(&own.place).0);
+        }
+        // 一つの会話で、いくつも書くことがある。抜粋の参照先が、索引でも当たることもある。新しい日時の1件にする
+        all.sort_by_key(|own| (own.kind, std::cmp::Reverse(own.at)));
+        let mut once = BTreeSet::new();
+        all.retain(|own| once.insert((own.kind, own.place.clone())));
+        own.outside = all;
+        Ok(())
     }
 }
 
@@ -293,16 +416,36 @@ fn person(conn: &Connection, request: &Request) -> Result<(), ChangeError> {
     }
 }
 
+/// 操作する人自身の、WMHのActorに結んでいない名前を消すと、だれも操作できなくなり得る
+fn own_name(actors: &Actors, by: By, looked: &Looked) -> Result<(), ChangeError> {
+    let By::Name(id) = by else {
+        return Ok(());
+    };
+    let own = actors.all.get(&id).map(|own| &own.origin);
+    let tied = matches!(
+        own,
+        Some(Origin::Kbp {
+            linked: Some(_),
+            ..
+        })
+    );
+    match !tied && looked.hits.iter().any(|own| own.obj == Obj::actor(id)) {
+        true => Err(Reason::OwnNameHit.into()),
+        false => Ok(()),
+    }
+}
+
 fn check(
     what: &What,
     reason: Option<&str>,
     looked: &Looked,
     done: &Redacted,
 ) -> Result<(), ChangeError> {
-    if looked.hits.is_empty() {
+    if looked.is_empty() {
         return Ok(());
     }
-    let count: u64 = done.found.iter().map(|own| own.count).sum();
+    let count = done.found.iter().map(|own| own.count);
+    let count: u64 = count.chain(done.loose.iter().map(|own| own.count)).sum();
     if let What::Words { words, count: seen } = what
         && *seen != Some(count)
         && (words.is_short() || seen.is_some())
@@ -312,7 +455,10 @@ fn check(
     let held = |reason: &str| match what.words() {
         Some(words) => words.is_in(reason),
         None => {
-            let mut old = looked.hits.iter().map(|own| own.old.trim());
+            let copies = looked.copies.hits.iter();
+            let copies = copies.filter_map(|own| own.spot.old.as_deref());
+            let old = looked.hits.iter().map(|own| &*own.old).chain(copies);
+            let mut old = old.map(str::trim);
             old.any(|own| !own.is_empty() && reason.contains(own))
         }
     };
@@ -322,13 +468,15 @@ fn check(
     }
 }
 
-/// 文章、更新番号、変化、理由、控えの中で直す文章を書く。控えの後の記録に書く分を返す
+/// 文章、値、更新番号、変化、理由、控えの中で直す文章を書く。控えの後の記録に書く分を返す
 fn erase_all(
-    tx: &Transaction,
+    mut work: Work,
     request: &Request,
     looked: &Looked,
     reason: Option<&str>,
-) -> Result<after::Redacted, ChangeError> {
+    who: Who,
+) -> Result<(after::Redacted, after::Tightened), ChangeError> {
+    let tx = work.tx;
     let (op, mut gone) = (request.op.to_string(), after::Redacted::new());
     let mut objs: BTreeMap<Obj, bool> = BTreeMap::new();
     for own in &looked.hits {
@@ -352,6 +500,22 @@ fn erase_all(
             }
         }
     }
+    for own in &looked.copies.tasks {
+        copies::fix(tx, own)?;
+    }
+    let of = looked.copies.hits.iter().filter_map(|own| own.of);
+    let of = of.chain(
+        looked
+            .copies
+            .tasks
+            .iter()
+            .flat_map(|own| own.of.iter().copied()),
+    );
+    let here: BTreeSet<Obj> = copies::rows(tx)?.iter().map(|own| own.of).collect();
+    for own in of.collect::<BTreeSet<_>>() {
+        tell(tx, request.op, own)?;
+        *objs.entry(own).or_default() |= here.contains(&own);
+    }
     for (n, (obj, _)) in objs.iter().filter(|own| *own.1).enumerate() {
         if let Some(reason) = reason.filter(|_| obj.kind().is_own()) {
             let id = hashed_id(request.at, &format!("redact {op} {n}"));
@@ -366,14 +530,33 @@ fn erase_all(
     }
     // 消す前に読んだ番号のまま、消した本文を書き戻せないようにする
     let live = objs.into_iter().filter(|own| own.1).map(|own| own.0);
-    Revised::default().settle(tx, &op, live.collect())?;
+    let live: Vec<Obj> = live.collect();
+    // 型かパスが消えた文書の値を、登録から決め直す。厳しくなるだけで、`collection edit` と同じに伝える
+    let mut registered = BTreeSet::new();
+    for own in &live {
+        match own.kind() {
+            Kind::Collection => _ = registered.insert(own.id()),
+            Kind::Document => {
+                let sql = "SELECT collection FROM documents WHERE id = ?1";
+                let key = [own.id().to_string()];
+                registered.insert(tx.query_row(sql, key, |row| Ok(id(row, 0)))??);
+            }
+            _ => {}
+        }
+    }
+    for own in registered {
+        work.values.reread(&documents::readings(tx, own)?)?;
+    }
+    work.revised.moved(tx, live)?;
+    work.settle(&[], &[], who)?;
+    let (_, tightened) = work.values.record()?;
     let tasks = looked.hits.iter().map(|own| Task {
         text: own.id,
         erasures: own.erasures,
         body: Some(own.body.clone()),
     });
     add_tasks(tx, &tasks.collect::<Vec<_>>())?;
-    Ok(gone)
+    Ok((gone, tightened))
 }
 
 /// 一つの文章を書き換え、その対象に変化を残したか、返事に挙げた操作の、入力の照合値を消す。文章を足さなかった
@@ -391,13 +574,21 @@ pub(crate) fn erase(
     let obj: String = conn.query_row(sql, [&text], |row| row.get(0))?;
     let obj = Obj::parse(&obj).ok_or_else(broken)?;
     let of = owners(conn, id)?;
-    for own in [obj].iter().chain(&of) {
-        let sql = "UPDATE operations SET input = NULL WHERE input IS NOT NULL AND (
-                     op_id = (SELECT op_id FROM texts WHERE id = ?1)
-                     OR op_id IN (SELECT op_id FROM events WHERE instr(obj, ?2) > 0)
-                     OR instr(reply, ?2) > 0)";
-        conn.execute(sql, [&text, &own.id().to_string()])?;
-    }
+    let sql = "UPDATE operations SET input = NULL WHERE input IS NOT NULL
+                 AND op_id = (SELECT op_id FROM texts WHERE id = ?1)";
+    conn.execute(sql, [&text])?;
+    [obj]
+        .iter()
+        .chain(&of)
+        .try_for_each(|own| forget_input(conn, *own))
+}
+
+/// `own` に変化を残したか、返事に挙げた操作の、入力の照合値を消す
+fn forget_input(conn: &Connection, own: Obj) -> Result<(), StoreError> {
+    let sql = "UPDATE operations SET input = NULL WHERE input IS NOT NULL AND (
+                 op_id IN (SELECT op_id FROM events WHERE instr(obj, ?1) > 0)
+                 OR instr(reply, ?1) > 0)";
+    conn.execute(sql, [&own.id().to_string()])?;
     Ok(())
 }
 
@@ -443,28 +634,60 @@ pub(crate) fn erased_since(conn: &Connection) -> Result<Vec<(Ulid, Vec<Obj>)>, S
         .collect()
 }
 
-/// `op` が消し始めたと記録にある文章と、何回目の消去になるか
-fn begun(lines: &[Line], op: Ulid) -> BTreeMap<Ulid, i64> {
-    let own = lines.iter().filter(|own| own.op == Some(op));
-    let own = own.flat_map(|own| &own.redacted);
-    own.map(|(id, own)| (*id, own.erasures.into())).collect()
+/// 消し始めたと記録にある文章と写しのファイルと、何回目の消去になるか
+struct Begun {
+    texts: BTreeMap<Ulid, i64>,
+    copies: BTreeMap<String, i64>,
 }
 
-/// 消し始めた文章のそれぞれの、今のDBでの回数が、足りているか。今のDBになければ `None`
-fn reached(
-    conn: &Connection,
-    begun: &BTreeMap<Ulid, i64>,
-) -> Result<Vec<Option<bool>>, StoreError> {
+impl Begun {
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.copies.is_empty()
+    }
+
+    fn is_in(&self, looked: &Looked) -> bool {
+        let mut texts = looked.hits.iter().filter(|own| own.count > 0);
+        let mut copies = looked.copies.hits.iter();
+        texts.any(|own| self.texts.contains_key(&own.id))
+            || copies.any(|own| self.copies.contains_key(&own.file))
+    }
+}
+
+/// `op` が消し始めたもの
+fn begun(lines: &[Line], op: Ulid) -> Begun {
+    let own = || lines.iter().filter(|own| own.op == Some(op));
+    let texts = own().flat_map(|own| &own.redacted);
+    let copies = own().flat_map(|own| &own.copies);
+    Begun {
+        texts: texts.map(|(id, own)| (*id, own.erasures.into())).collect(),
+        copies: copies
+            .map(|own| (own.file.clone(), own.erasures.into()))
+            .collect(),
+    }
+}
+
+/// 消し始めたもののそれぞれの、今のDBでの回数が、足りているか。今のDBになければ `None`
+fn reached(conn: &Connection, begun: &Begun) -> Result<Vec<Option<bool>>, StoreError> {
+    let rows = copies::rows(conn)?;
+    let copies = begun.copies.iter().map(|(file, to)| {
+        let mut rows = rows.iter().filter(|own| own.file == *file);
+        // 台帳に合うと認めないファイルの回数は、残らない
+        rows.next()
+            .filter(|_| *to > 0)
+            .map(|own| own.erasures >= *to)
+    });
+    let copies: Vec<_> = copies.map(Ok).collect();
     let sql = "SELECT erasures >= ?2 FROM texts WHERE id = ?1";
-    let all = begun.iter().map(|(id, to)| {
+    let all = begun.texts.iter().map(|(id, to)| {
         let own = conn.query_row(sql, (id.to_string(), to), |row| row.get(0));
         Ok(own.optional()?)
     });
-    all.collect()
+    all.chain(copies).collect()
 }
 
 /// 控えから戻した写しに、直した後も続ける片付けを入れる。`lines` は、使い続けている記録の行
 pub(crate) fn after_restore(
+    store: &Store,
     tx: &Transaction,
     live: Option<&Connection>,
     lines: &[Line],
@@ -485,7 +708,8 @@ pub(crate) fn after_restore(
             });
         }
     }
-    if all.is_empty() {
+    let copies = store.continue_copies(tx, live, lines)?;
+    if all.is_empty() && !copies {
         return Ok(());
     }
     add_tasks(tx, &all)?;
@@ -493,11 +717,26 @@ pub(crate) fn after_restore(
 }
 
 impl Redacted {
+    /// 名前と旧い参照の、当たる部分を伏せる
+    fn masked(&mut self, conn: &Connection, words: Option<&Words>) -> Result<(), StoreError> {
+        if let Some(words) = words {
+            for own in &mut self.loose {
+                own.old = words.erase(&own.old).0;
+            }
+        }
+        look::name(conn, words, &mut self.found)
+    }
+
     /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列も、場所も残さない
     fn text(&self) -> String {
         let found: Vec<_> = self.found.iter().map(Place::json).collect();
-        let own = json!({"found": found, "erased": self.erased, "backups": self.backups,
-            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources});
+        let loose = self.loose.iter();
+        let loose: Vec<_> = loose
+            .map(|own| json!([own.old, own.line, own.count]))
+            .collect();
+        let own = json!({"found": found, "loose": loose, "erased": self.erased, "backups": self.backups,
+            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources,
+            "quoted": self.quoted});
         json!({"items": [], "settings": null, "redacted": own}).to_string()
     }
 
@@ -505,7 +744,21 @@ impl Redacted {
         let own = &own["redacted"];
         let read = || {
             let sources = own["sources"].as_array()?.iter();
+            let loose = own["loose"].as_array()?.iter();
+            let quoted = own["quoted"].as_array()?.iter();
             Some(Self {
+                quoted: quoted
+                    .map(|own| Some(own.as_str()?.into()))
+                    .collect::<Option<_>>()?,
+                loose: loose
+                    .map(|own| {
+                        Some(Loose {
+                            old: own[0].as_str()?.into(),
+                            line: own[1].as_u64()?,
+                            count: own[2].as_u64()?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
                 erased: own["erased"].as_bool()?,
                 backups: own["backups"].as_u64()?,
                 elsewhere: own["elsewhere"].as_bool()?,

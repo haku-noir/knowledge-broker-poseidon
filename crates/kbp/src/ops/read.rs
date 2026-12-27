@@ -96,30 +96,51 @@ fn moved(
     let closed = |status, note: &str| Ok(Answer::Closed(status, Some(note.into())));
     let found = match own {
         Old::Found(own) => own,
+        Old::Report(to, _) => {
+            return Ok(match papers.of(to) {
+                _ if view.hides(to)? => Answer::Closed("withheld", None),
+                Some(Ok(found)) if found.class.is_some() => {
+                    Answer::Open(Box::new(reported(view, given, to, found, whole)?))
+                }
+                Some(Err(Closed::Unread(why))) => Answer::Closed("unavailable", Some(why.clone())),
+                _ => Answer::Closed("unavailable", Some("報告を読めない".into())),
+            });
+        }
         Old::Missing(note) => return closed("not_found", note),
         Old::Unread => return closed("unavailable", old::UNREAD),
         Old::Withheld => return Ok(Answer::Closed("withheld", None)),
         Old::Ambiguous(all) => return Ok(Answer::Apart(all.clone())),
     };
-    let report = match &found.report {
-        Some(to) if !view.hides(to)? => match papers.of(to) {
-            Some(Ok(paper)) if paper.class.is_some() => Some((to, paper)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let (mut open, to) = match report {
-        Some((to, found)) => {
-            let value = view.pointed(to)?;
-            let value = value.as_ref().unwrap_or(&found.value);
-            (paper(given, to, found, value, whole), to)
+    for to in &found.reports {
+        if !view.hides(to)?
+            && let Some(Ok(paper)) = papers.of(to)
+            && paper.class.is_some()
+        {
+            let own = reported(view, given, to, paper, whole)?;
+            return Ok(Answer::Open(Box::new(own)));
         }
-        None => {
-            let mut open = source(given, &found.to, &found.found, whole.is_some());
-            open.item["updated_at"] = rfc3339(found.at).into();
-            (open, &found.to)
-        }
-    };
+    }
+    let mut open = source(given, &found.to, &found.found, whole.is_some());
+    open.item["updated_at"] = rfc3339(found.at).into();
+    Ok(Answer::Open(Box::new(archived(open, given, &found.to))))
+}
+
+/// 旧い参照を、報告として返す。値は、報告の値
+fn reported(
+    view: &View,
+    given: &str,
+    to: &Ref,
+    found: &Paper,
+    whole: Option<&Actors>,
+) -> Result<Open, StoreError> {
+    let value = view.pointed(to)?;
+    let value = value.as_ref().unwrap_or(&found.value);
+    let own = paper(given, to, found, value, whole);
+    Ok(archived(own, given, to))
+}
+
+/// `to` に置き換わった、旧い参照の返事にする
+fn archived(mut open: Open, given: &str, to: &Ref) -> Open {
     for name in ["version", "current_version"] {
         open.item[name] = Value::Null;
     }
@@ -127,7 +148,7 @@ fn moved(
     open.item["changed"] = false.into();
     open.item["replaced_by"] = to.to_string().into();
     open.told = given.into();
-    Ok(Answer::Open(Box::new(open)))
+    open
 }
 
 /// `whole` があれば、全体を付ける
@@ -278,9 +299,10 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
     });
     let former: Vec<Option<Old>> = former.collect::<Result<_, _>>()?;
     let mut asked = asked;
-    let reports = former.iter().filter_map(|own| match own {
-        Some(Old::Found(own)) => own.report.clone(),
-        _ => None,
+    let reports = former.iter().flat_map(|own| match own {
+        Some(Old::Found(own)) => own.reports.clone(),
+        Some(Old::Report(to, _)) => vec![to.clone()],
+        _ => Vec::new(),
     });
     asked.extend(reports.map(|own| (own, true)));
     // 今も読めるかを示すので、索引だけでは答えない

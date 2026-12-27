@@ -101,16 +101,9 @@ impl Revised {
         all.filter_map(|((_, id), (_, to))| Some((*id, (*to)?)))
     }
 
-    /// 番号を上げる。`values` は、値が変わったもの。抜粋、補足、理由なら、それを持つ知識と変更案を上げる。
-    ///
-    /// 値の行だけがあって、中身の行のないものには、番号がない
-    pub(crate) fn settle(
-        mut self,
-        tx: &Transaction,
-        op: &str,
-        values: Vec<Obj>,
-    ) -> Result<(), ChangeError> {
-        for obj in values {
+    /// 値か文章が変わったもの。抜粋、補足、理由なら、それを持つ知識と変更案を変わったものとする
+    pub(crate) fn moved(&mut self, tx: &Transaction, all: Vec<Obj>) -> Result<(), StoreError> {
+        for obj in all {
             if obj.kind() != Kind::Text {
                 self.touched(obj.kind(), obj.id(), Cause::one(obj));
                 continue;
@@ -119,6 +112,19 @@ impl Revised {
                 self.touched(kind, id, cause);
             }
         }
+        Ok(())
+    }
+
+    /// 番号を上げる。`values` は、値が変わったもの（[`Self::moved`]）。
+    ///
+    /// 値の行だけがあって、中身の行のないものには、番号がない
+    pub(crate) fn settle(
+        mut self,
+        tx: &Transaction,
+        op: &str,
+        values: Vec<Obj>,
+    ) -> Result<(), ChangeError> {
+        self.moved(tx, values)?;
         for (own @ (kind, id), end) in &self.states {
             let before = match kind {
                 // この操作で作ったものは、操作の行がまだないので、状態だけを読む

@@ -3,7 +3,7 @@
 //! 今のDBにある対象は今のDBで、ほかは控えの後の記録で補う。今のDBが読めても、記録は要る。古い控えに
 //! 戻した後で新しい控えに戻すと、今のDBにない対象が、控えから戻ってくるため。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -44,6 +44,19 @@ pub struct Gone {
     pub of: Vec<Obj>,
 }
 
+/// 消した写しのファイル。控えの台帳を、実際のファイルと合う照合値にするために残す
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Copied {
+    /// `archive/` の中の名前
+    pub file: String,
+    /// 何回目の消去か。台帳に合うものと認めないファイルでは0
+    pub erasures: u32,
+    pub sha256: String,
+    pub bytes: u64,
+    /// このファイルを指す資料
+    pub of: Vec<Obj>,
+}
+
 /// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Later {
@@ -52,6 +65,7 @@ pub struct Later {
     /// その対象だけに効く
     pub alone: BTreeMap<Obj, Scope>,
     pub redacted: BTreeMap<Ulid, Gone>,
+    pub copies: BTreeSet<Copied>,
 }
 
 impl Later {
@@ -118,6 +132,23 @@ pub enum Fix {
     Current,
     /// 全体を消す
     Erase,
+}
+
+/// 控えにある文章 `held` の直し方。直さなくてよければ `None`。`now` は今のDBのもの、`unseen` は今のDBが反映していない行、
+/// `noted` は記録の読める行にある、消した回数
+pub fn fix(held: &Text, now: Option<&Text>, unseen: u32, noted: u32) -> Option<Fix> {
+    match now {
+        Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
+        Some(now) if now == held => None,
+        Some(now) if now.erasures > held.erasures => Some(Fix::Current),
+        // 控えのファイルは、消した後に直してある。まだ消していない今のDBより、多く消してある
+        Some(now) if now.erasures == 0 && held.erasures > 0 => None,
+        // 別々に消した。どちらで消した所も残さない
+        Some(_) => Some(Fix::Erase),
+        // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
+        None if noted > held.erasures => Some(Fix::Erase),
+        None => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,19 +235,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         let unseen = given.unseen.as_ref();
         let unseen = unseen.map_or(0, |own| erasures(&own.redacted));
         let noted = erasures(&given.redacted);
-        let fix = match now {
-            Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
-            Some(now) if now == held => None,
-            Some(now) if now.erasures > held.erasures => Some(Fix::Current),
-            // 控えのファイルは、消した後に直してある。まだ消していない今のDBより、多く消してある
-            Some(now) if now.erasures == 0 && held.erasures > 0 => None,
-            // 別々に消した。どちらで消した所も残さない
-            Some(_) => Some(Fix::Erase),
-            // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
-            None if noted > held.erasures => Some(Fix::Erase),
-            None => None,
-        };
-        if let Some(fix) = fix {
+        if let Some(fix) = fix(held, now, unseen, noted) {
             texts.insert(*id, fix);
         }
     }

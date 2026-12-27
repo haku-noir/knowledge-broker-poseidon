@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::repos::{Change as File, commit, configure, file};
 use common::world::{self, ADMIN, AGENT, OTHER, store};
 use common::{Caller, Place, copy_folder};
 use kbp_rules::actors::{Claim, Given};
@@ -585,6 +586,65 @@ fn same(worlds: &[World; 2], reader: &str, refs: &[Obj], turn: usize, why: &str)
     }
 }
 
+/// 凍結した取り込み元の報告。`codex` に送れない報告のある枝は、前の領域が読んだ後に足すので、後の領域だけが読む
+fn frozen(worlds: &[World; 2], reader: &str, seed: u64, why: &str) {
+    const RUNS: [&str; 3] = ["x-0000aaaa", "x-0000bbbb", "x-0000cccc"];
+    const WORKS: [&str; 2] = ["w-1111aaaa", "w-1111bbbb"];
+    let mut dice = Dice(seed * 2 + 1);
+    // 送れない報告の一つは、送れる報告と同じ実行のIDにする
+    let also = RUNS[dice.roll(2)];
+    let mut report = |folder: &str, run: &str| {
+        let work = WORKS[dice.roll(2)];
+        let body = format!("# 撮影日の記録\n作業: {work} / 実行: {run}\n\n撮影日の本文。\n");
+        (format!("{folder}/{run}/RESULT.md"), body)
+    };
+    let [one, two] = worlds;
+    let shown = [report("open", RUNS[0]), report("open", RUNS[1])];
+    // 送れる報告と同じ実行のIDか、別のID
+    let hidden = [report("hidden", also), report("hidden", RUNS[2])];
+    configure(&one.place, "");
+    configure(&two.place, "");
+    fn at(own: &(String, String)) -> File<'_> {
+        file(&own.0, &own.1)
+    }
+    commit(&one.place, "repo", "main", "", &[at(&shown[0])]);
+    commit(&one.place, "repo", "side", "main", &[at(&shown[1])]);
+    let denied = json!({"all": "allow", "except": {"codex": "deny"}});
+    let rules = json!([
+        {"pattern": "hidden/**", "class": "report", "ai": denied},
+        {"pattern": "**", "class": "report"},
+    ]);
+    let input = json!({"name": "前のもの", "place": one.place.path("repo"), "repo_id": "a".repeat(40),
+                       "ai": {"all": "allow"}, "rules": rules});
+    let input = input.to_string();
+    let act = |own: &World, args: &[&str], input: Option<&str>| {
+        let person = own.place.with(&[]);
+        person.ok(args[0], &[&args[1..], &PERSON].concat(), input);
+    };
+    for own in worlds {
+        act(own, &["collection add"], Some(&input));
+        act(own, &["collection freeze", "前のもの"], None);
+    }
+    act(one, &["sync"], None);
+    let files = [at(&hidden[0]), at(&hidden[1])];
+    commit(&one.place, "repo", "more", "main", &files);
+    act(two, &["sync"], None);
+    let asked = [
+        [&["resolve"][..], &RUNS, &WORKS].concat(),
+        vec!["search", "撮影日"],
+        vec!["open", WORKS[0]],
+        vec!["open", RUNS[2]],
+    ];
+    for args in asked {
+        let args = [&args[..], &["--json"]].concat();
+        let [bare, full] = all_of(worlds, |own| {
+            let got = own.agent(reader).run(&args, None);
+            plain(&args, &got.json())
+        });
+        assert_eq!(bare, full, "{why} {args:?}");
+    }
+}
+
 /// 送れる相手と人には、すべての印と日時が出る
 fn whole(own: &World, why: &str) {
     let sql = "SELECT id || ' ' || at || ' ' || ifnull((
@@ -1066,6 +1126,7 @@ fn random(seed: u64) {
     let reader = ["ai:codex", "ai:codex", "ai:codex", "ai"][seed as usize % 4];
     same(&own.worlds, reader, &own.refs, seed as usize, &why);
     whole(&own.worlds[1], &why);
+    frozen(&own.worlds, reader, seed, &why);
 }
 
 /// 送れないものを緩めれば、印も日時も見える。もう一度厳しくすれば、また見えなくなる

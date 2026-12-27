@@ -5,12 +5,15 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use kbp_rules::archive::{MANIFEST, safe_path};
 use kbp_rules::ids::Ulid;
 use kbp_rules::redact::{Words, whole};
+use kbp_rules::restore::Copied;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-use super::{Outside, OutsideKind, Task, add_tasks, erase, source};
+use super::copies;
+use super::{Outside, OutsideKind, Task, add_tasks, erase};
 use crate::after::{AFTER, Line, is_line};
 use crate::backup::{UNFINISHED, backup_files, problems};
 use crate::change::{gather, id};
@@ -34,7 +37,8 @@ pub(super) fn begin(tx: &Transaction) -> Result<(), StoreError> {
 }
 
 pub(crate) fn is_left(conn: &Connection) -> Result<bool, StoreError> {
-    let sql = "SELECT text FROM erasing UNION ALL SELECT what FROM unpacked";
+    let sql = "SELECT text FROM erasing UNION ALL SELECT file FROM copying
+               UNION ALL SELECT what FROM unpacked";
     Ok(conn.prepare_cached(sql)?.exists([])?)
 }
 
@@ -84,20 +88,33 @@ impl Store {
         wait: Duration,
     ) -> Result<Vec<String>, StoreError> {
         let mut left = Vec::new();
-        let tasks = tasks(conn, ERASING)?;
+        let (tasks, copied) = (tasks(conn, ERASING)?, copies::tasks(conn)?);
+        // 控えの台帳より先に、ファイルを直す
+        if copies::waits(conn)? {
+            match self.finish_copies(conn) {
+                Ok(()) => {
+                    let sql = "DELETE FROM unpacked WHERE what = 'archive'";
+                    conn.execute(sql, [])?;
+                }
+                Err(_) => left.push("archive".into()),
+            }
+            #[cfg(test)]
+            crate::stop::at("redact:copies");
+        }
+        let known = left.len();
         if self.backups.is_dir() {
             remove_unfinished(&self.backups, UNFINISHED)?;
         }
-        if !tasks.is_empty() {
+        if !(tasks.is_empty() && copied.is_empty()) {
             for path in backup_files(&self.backups, "")? {
-                if self.fix_backup(&path, &tasks).is_err() {
+                if self.fix_backup(&path, &tasks, &copied).is_err() {
                     left.push(self.named(&path));
                 }
                 #[cfg(test)]
                 crate::stop::at("redact:backup");
             }
-            if left.is_empty() {
-                conn.execute("DELETE FROM erasing", [])?;
+            if left.len() == known {
+                conn.execute_batch("DELETE FROM erasing; DELETE FROM copying")?;
             }
         }
         match self.remove_index() {
@@ -127,7 +144,7 @@ impl Store {
 
     /// 控えの写しの中で書き換え、詰め直し、開けることを確かめて入れ替える。直す所がないか、中が壊れていれば、
     /// 触れない。壊れた控えは、[`Store::left_outside`] が示す
-    fn fix_backup(&self, path: &Path, tasks: &[Task]) -> Result<(), StoreError> {
+    fn fix_backup(&self, path: &Path, tasks: &[Task], copied: &[Copied]) -> Result<(), StoreError> {
         let (from, own) = match self.open_backup(path) {
             Ok(own) => own,
             Err(error) if is_damage(&error) => return Ok(()),
@@ -148,7 +165,13 @@ impl Store {
                 }
             }
         }
-        if due.is_empty() {
+        let rows = copies::rows(&from)?;
+        let copied = copied.iter().filter(|to| {
+            let mut rows = rows.iter().filter(|own| own.file == to.file);
+            rows.any(|own| own.erasures < to.erasures.into())
+        });
+        let copied: Vec<Copied> = copied.cloned().collect();
+        if due.is_empty() && copied.is_empty() {
             return Ok(());
         }
         if !problems(&from, &own)?.is_empty() {
@@ -182,6 +205,10 @@ impl Store {
                     }],
                 )?;
             }
+            for own in &copied {
+                copies::fix(&tx, own)?;
+            }
+            copies::add_tasks(&tx, &copied)?;
             tx.commit()?;
             conn.execute_batch("VACUUM")?;
             set_journal_mode(&conn, "delete")?;
@@ -212,22 +239,22 @@ impl Store {
         own.to_string_lossy().replace('\\', "/")
     }
 
-    /// KBPから消えない所。場所の名前に、消す文字列があれば伏せる
+    /// ほかの場所に書いた控えと書き出し、壊れていて直せないもの
     pub(super) fn left_outside(
         &self,
         conn: &Connection,
-        words: Option<&Words>,
-        sources: &[(String, i64)],
         lines: &[Line],
     ) -> Result<Vec<Outside>, StoreError> {
         let sql = "SELECT kind, place, name, at FROM copies ORDER BY at, op_id";
         let mut all: Vec<Outside> = gather(conn, sql, [], |row| {
-            let place = Path::new(&row.get::<_, String>(1)?).join(row.get::<_, String>(2)?);
+            let (kind, name): (String, String) = (row.get(0)?, row.get(2)?);
+            let (kind, name) = match &*kind {
+                "backup" => (OutsideKind::BackupCopy, name + ".sqlite3"),
+                _ => (OutsideKind::Export, name),
+            };
+            let place = Path::new(&row.get::<_, String>(1)?).join(name);
             Ok(Outside {
-                kind: match &*row.get::<_, String>(0)? {
-                    "backup" => OutsideKind::BackupCopy,
-                    _ => OutsideKind::Export,
-                },
+                kind,
                 place: place.to_string_lossy().into_owned(),
                 at: row.get::<_, i64>(3)?.try_into().ok(),
             })
@@ -249,18 +276,6 @@ impl Store {
             let name = own.file_name().map(|own| own.to_string_lossy());
             if own.is_dir() && name.is_some_and(|own| own.starts_with("broken-")) {
                 all.push(self.outside_file(OutsideKind::Broken, &own));
-            }
-        }
-        for (own, at) in sources {
-            all.extend(source(conn, own).map(|place| Outside {
-                kind: OutsideKind::Source,
-                place,
-                at: (*at).try_into().ok(),
-            }));
-        }
-        for own in &mut all {
-            if let Some(words) = words {
-                own.place = words.erase(&own.place).0;
             }
         }
         Ok(all)
@@ -317,6 +332,12 @@ impl Store {
                     continue;
                 }
                 let bytes = fs::read(&path)?;
+                if let Some(there) = self.remains_in_copy(&path, &bytes, words) {
+                    if there {
+                        left.push(self.named(&path));
+                    }
+                    continue;
+                }
                 if !words.is_in_bytes(&bytes) {
                     continue;
                 }
@@ -355,6 +376,26 @@ impl Store {
     }
 }
 
+impl Store {
+    /// 写しか、書いてある途中のものなら、消せる所に残っているか。番号や日時だけに当たるものは、残りとは数えない
+    fn remains_in_copy(&self, path: &Path, bytes: &[u8], words: &Words) -> Option<bool> {
+        for root in self.copy_roots() {
+            if path.starts_with(&root.fresh) || path.starts_with(&root.staging) {
+                return Some(words.is_in_bytes(bytes));
+            }
+            let Ok(name) = path.strip_prefix(&root.path) else {
+                continue;
+            };
+            let name = name.to_string_lossy().replace('\\', "/");
+            if name == MANIFEST {
+                return Some(copies::in_manifest(bytes, words).0);
+            }
+            return safe_path(&name).then(|| copies::is_left(bytes, words));
+        }
+        None
+    }
+}
+
 /// フォルダの中のもの。フォルダがなければ空
 pub(super) fn entries(folder: &Path) -> Result<Vec<std::path::PathBuf>, StoreError> {
     match fs::read_dir(folder) {
@@ -372,11 +413,19 @@ fn is_fixed(conn: &Connection, words: &Words) -> Result<bool, StoreError> {
     let mut all: Vec<(String, String)> =
         gather(conn, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
     all.push(("sqlite_schema".into(), "sql".into()));
+    // 写しの場所、旧い参照、ファイルの名前は、文章として持つが、消せない
+    let fixed = "SELECT place FROM source_versions WHERE class = 'archive'
+                 UNION SELECT old FROM source_versions WHERE class = 'archive'
+                 UNION SELECT f.name FROM source_files AS f JOIN source_versions AS v
+                   ON (v.id, v.version) = (f.id, f.version) WHERE class = 'archive'";
     // 文章の列を先に見る
     let texts = |own: &(String, String)| ["texts", "erasing"].contains(&&*own.0) && own.1 == "body";
     all.sort_by_key(|own| !texts(own));
     for (table, column) in all {
-        let sql = format!("SELECT \"{column}\" FROM \"{table}\"");
+        let mut sql = format!("SELECT \"{column}\" FROM \"{table}\"");
+        if (&*table, &*column) == ("texts", "body") {
+            sql += &format!(" WHERE id NOT IN ({fixed})");
+        }
         let mut found = conn.prepare(&sql)?;
         let mut rows = found.query([])?;
         while let Some(row) = rows.next()? {
@@ -390,5 +439,7 @@ fn is_fixed(conn: &Connection, words: &Words) -> Result<bool, StoreError> {
             }
         }
     }
-    Ok(false)
+    let sql = format!("SELECT body FROM texts WHERE id IN ({fixed})");
+    let all: Vec<String> = gather(conn, &sql, [], |row| Ok(row.get(0)?))?;
+    Ok(all.iter().any(|own| words.is_in(own)))
 }

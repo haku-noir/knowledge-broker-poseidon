@@ -189,6 +189,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
             "inbox",
             "changes",
             "visibility",
+            "redact",
         ]
         .contains(&op)
             || op.starts_with("backup ")

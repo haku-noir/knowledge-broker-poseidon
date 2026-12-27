@@ -71,26 +71,28 @@ pub struct Verified {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Missing,
     Same,
     Differs,
 }
 
-struct Root {
+pub(crate) struct Root {
     name: &'static str,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     /// 書き終える前のファイルを置く所。途中で止まって残っても、次に入れるときに消す
-    staging: PathBuf,
+    pub(crate) staging: PathBuf,
+    /// 本文を消した後のファイル。DBを書いてから、`path` へ動かす
+    pub(crate) fresh: PathBuf,
     differs: &'static str,
 }
 
-fn hex(digest: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
     let all = digest.as_ref().iter();
     all.map(|own| format!("{own:02x}")).collect()
 }
 
-fn state(path: &Path, sha256: &str) -> State {
+pub(crate) fn state(path: &Path, sha256: &str) -> State {
     let found = || -> io::Result<State> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Ok(State::Differs);
@@ -131,7 +133,7 @@ fn read_plain(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-fn listed(line: &str) -> Option<Listed> {
+pub(crate) fn listed(line: &str) -> Option<Listed> {
     let own: Value = serde_json::from_str(line).ok()?;
     let text = |name: &str| own[name].as_str().map(String::from);
     Some(Listed {
@@ -144,7 +146,7 @@ fn listed(line: &str) -> Option<Listed> {
     })
 }
 
-fn listed_line(own: &Listed) -> String {
+pub(crate) fn listed_line(own: &Listed) -> String {
     let line = json!({"file": own.file, "archive": own.archive, "old": own.old,
                       "records": own.records, "bytes": own.bytes, "sha256": own.sha256});
     format!("{line}\n")
@@ -324,11 +326,25 @@ fn sync_names(root: &Root) -> io::Result<()> {
 
 /// その場所にある写しの全部の一覧を、置き換える。台帳にないファイルの行も、前の一覧にあれば残す。
 /// 控えから戻して台帳から消えた写しを、もう一度入れられるようにするため
-fn list_files(root: &Root, ledger: &[Listed]) -> io::Result<()> {
+///
+/// `erased` は、本文を消したファイルの、今の照合値と大きさ。台帳にないものの行を直す
+fn list_files(
+    root: &Root,
+    ledger: &[Listed],
+    erased: &BTreeMap<String, (String, u64)>,
+) -> io::Result<()> {
     let before = read_plain(&root.path.join(MANIFEST)).unwrap_or_default();
     let before = String::from_utf8_lossy(&before);
     let before = before.lines().filter_map(listed);
     let before = before.filter(|own| archive::safe_path(&own.file));
+    let before = before.map(|own| match erased.get(&own.file).cloned() {
+        Some((sha256, bytes)) => Listed {
+            sha256,
+            bytes,
+            ..own
+        },
+        None => own,
+    });
     let mut all: BTreeMap<String, Listed> = before.map(|own| (own.file.clone(), own)).collect();
     all.extend(ledger.iter().map(|own| (own.file.clone(), own.clone())));
     let there = all
@@ -339,11 +355,12 @@ fn list_files(root: &Root, ledger: &[Listed]) -> io::Result<()> {
 }
 
 impl Store {
-    fn copy_roots(&self) -> [Root; 2] {
+    pub(crate) fn copy_roots(&self) -> [Root; 2] {
         let root = |name, under: &Path, differs| Root {
             name,
             path: under.join("archive"),
             staging: under.join("archive.part"),
+            fresh: under.join("archive.new"),
             differs,
         };
         let first = "ocean/archive に置いてあるファイルの中身が違う。書き換えずに断る";
@@ -413,7 +430,7 @@ impl Store {
             }
         }
         for root in &roots {
-            list_files(root, &added.all)?;
+            list_files(root, &added.all, &BTreeMap::new())?;
             #[cfg(test)]
             crate::stop::at("archive:listed");
             sync_names(root)?;
@@ -421,6 +438,82 @@ impl Store {
             let _ = fs::remove_dir(&root.staging);
         }
         Ok(())
+    }
+
+    /// 前に消し始めて、確定しなかった写しと、入れる途中のものを消す
+    pub(crate) fn clear_new_copies(&self) -> io::Result<()> {
+        for root in &self.copy_roots() {
+            for own in [&root.fresh, &root.staging] {
+                match fs::remove_dir_all(own) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 本文を消したファイルを、確定する前に、別のフォルダに書いて届ける。`files` は、置く所の番号と、名前と、中身
+    pub(crate) fn stage_copies(&self, files: &[(usize, String, Vec<u8>)]) -> io::Result<()> {
+        self.clear_new_copies()?;
+        let roots = self.copy_roots();
+        for (at, name, raw) in files {
+            let to = roots[*at].fresh.join(name);
+            let parent = to.parent().unwrap_or(&roots[*at].fresh);
+            fs::create_dir_all(parent)?;
+            let mut file = File::create(&to)?;
+            file.write_all(raw)?;
+            file.sync_all()?;
+            sync_folder(parent)?;
+        }
+        for root in roots.iter().filter(|own| own.fresh.is_dir()) {
+            sync_folder(&root.fresh)?;
+            root.fresh.parent().map_or(Ok(()), sync_folder)?;
+        }
+        Ok(())
+    }
+
+    /// 書いてある、消した後の写し。置く所の番号と名前
+    pub(crate) fn new_copies(&self) -> io::Result<Vec<(usize, String)>> {
+        let mut all = Vec::new();
+        for (at, root) in self.copy_roots().iter().enumerate() {
+            let found = walk(&root.fresh, &mut Vec::new())?;
+            all.extend(found.into_iter().map(|own| (at, own)));
+        }
+        Ok(all)
+    }
+
+    /// [`Self::stage_copies`] で書いたものを決まった名前に変え、一覧を置き換える。何度行っても同じ
+    pub(crate) fn place_copies(
+        &self,
+        ledger: &[Listed],
+        erased: &BTreeMap<String, (String, u64)>,
+    ) -> io::Result<()> {
+        let roots = self.copy_roots();
+        for (at, name) in self.new_copies()? {
+            let to = roots[at].path.join(&name);
+            fs::create_dir_all(to.parent().unwrap_or(&roots[at].path))?;
+            fs::rename(roots[at].fresh.join(&name), to)?;
+            #[cfg(test)]
+            crate::stop::at("redact:placed");
+        }
+        for root in roots.iter().filter(|own| own.path.is_dir()) {
+            fs::create_dir_all(&root.staging)?;
+            list_files(root, ledger, erased)?;
+            #[cfg(test)]
+            crate::stop::at("redact:listed");
+            sync_names(root)?;
+        }
+        self.clear_new_copies()
+    }
+
+    /// `file` が、置いてあるものか、消した後のものの、どれかと同じか
+    pub(crate) fn has_copy(&self, file: &str, sha256: &str) -> bool {
+        let mut all = self
+            .copy_roots()
+            .into_iter()
+            .flat_map(|own| [own.path, own.fresh]);
+        archive::safe_path(file) && all.any(|own| state(&own.join(file), sha256) == State::Same)
     }
 
     /// 写しを入れる。ファイルを先に置き、DBを後で書く。途中で止まれば、同じフォルダをもう一度入れると続きになる。

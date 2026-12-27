@@ -14,6 +14,7 @@ use crate::markdown::RULES_VERSION;
 use crate::names::names;
 use crate::objects::Obj;
 use crate::reason::{Place, Reason, Reject};
+use crate::redact::is_marked;
 use crate::refs::Repo;
 use crate::scope::Wanted;
 use crate::secrets;
@@ -83,6 +84,8 @@ pub struct Collection<T = String> {
     pub assigned: bool,
     /// 取り外していないか
     pub active: bool,
+    /// 開発を終えたものとして、すべての枝を読み、「過去の記録」に分けるか
+    pub frozen: bool,
     pub settings: Settings<T>,
 }
 
@@ -118,6 +121,26 @@ pub fn is_markdown(path: &str) -> bool {
             .iter()
             .any(|it| own.eq_ignore_ascii_case(it))
     })
+}
+
+/// 廃止した製品の報告の、旧いID。置いたフォルダの名前の実行のIDと、始めの10行にある
+/// `作業: <作業のID> / 実行: <実行のID>` の行のID
+pub fn report_ids(path: &str, text: &str) -> BTreeSet<String> {
+    let id = |own: &str, head: &str| {
+        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let fits = own
+            .strip_prefix(head)
+            .is_some_and(|own| (8..=32).contains(&own.len()) && own.bytes().all(hex));
+        fits.then(|| String::from(own))
+    };
+    let folder = path.rsplit('/').nth(1);
+    let mut all: BTreeSet<String> = folder.and_then(|own| id(own, "x-")).into_iter().collect();
+    let line = text.lines().take(10).find_map(|own| {
+        let (work, run) = own.strip_prefix("作業: ")?.split_once(" / 実行: ")?;
+        Some([id(work, "w-")?, id(run.trim_end(), "x-")?])
+    });
+    all.extend(line.into_iter().flatten());
+    all
 }
 
 /// `star` は0個以上に、ほかは一つに当たる型の照合。長さの積より多くは調べない
@@ -265,8 +288,10 @@ impl Settings {
         own.unwrap_or_else(|| self.scope.clone())
     }
 
-    /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする
+    /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする。登録に消した跡があるときも、
+    /// 消えた型の厳しい値が外れないように、同じにする
     pub fn scope_at(&self, path: Option<&str>, nfc: Nfc) -> Scope {
+        let path = path.filter(|_| !self.is_erased());
         path.map_or_else(|| self.denied(), |own| self.scope_of(own, nfc))
     }
 
@@ -298,6 +323,15 @@ impl Settings {
         let pairs = self.scopes().zip(before.scopes());
         let all: Vec<_> = pairs.map(|(now, was)| now.denied_since(&was)).collect();
         Scope::combine_all(&Scope::OPEN, &all)
+    }
+
+    /// 消した跡があるか。直すまで、この取り込み元は読まない
+    pub fn is_erased(&self) -> bool {
+        let rules = self.rules.iter().map(|own| &own.pattern);
+        let mut all = [&self.name, &self.place, &self.branch]
+            .into_iter()
+            .chain(rules);
+        all.any(|own| is_marked(own))
     }
 
     /// 全体と型にある不可のすべて
@@ -360,6 +394,15 @@ fn active<'a>(all: &'a [Collection], name: &str) -> Option<&'a Collection> {
         .find(|own| own.active && own.settings.name == name)
 }
 
+/// 消した跡のある名前が、ほかと重なれば、名指しできるように、後ろに番号を付ける
+pub fn told_apart(name: String, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_marked(&name) || !is_taken(&name) {
+        return name;
+    }
+    let mut all = (2_u64..).map(|n| format!("{name}{n}"));
+    all.find(|own| !is_taken(own)).unwrap_or_default()
+}
+
 /// 新しい取り込み元を登録する。外したものと同じリポジトリなら、同じ行を使う
 pub fn add(
     ids: &mut dyn FnMut() -> Ulid,
@@ -385,6 +428,7 @@ pub fn add(
         repo,
         assigned: looked.assigned,
         active: true,
+        frozen: false,
         settings: new.clone(),
     };
     Ok(written(ids, before, own))
@@ -468,6 +512,31 @@ pub fn remove(
     Ok(written(ids, Some(now), own))
 }
 
+/// 凍結の印を付けるか、`undo` で外す。値と型は変わらない
+pub fn freeze(
+    ids: &mut dyn FnMut() -> Ulid,
+    caller: &Caller,
+    all: &[Collection],
+    name: &str,
+    undo: bool,
+) -> Result<(Collection, Outcome), Reject> {
+    caller.person()?;
+    let now = active(all, name).ok_or(Reason::NoCollection)?;
+    if now.frozen != undo {
+        let why = match undo {
+            true => Reason::NotFrozen,
+            false => Reason::AlreadyFrozen,
+        };
+        return Err(why.into());
+    }
+    let own = Collection {
+        version: now.version + 1,
+        frozen: !undo,
+        ..now.clone()
+    };
+    Ok(written(ids, Some(now), own))
+}
+
 /// 文章を置いてから、行を書く
 fn written(
     ids: &mut dyn FnMut() -> Ulid,
@@ -512,6 +581,24 @@ impl Collection {
             repo: self.repo,
             assigned: self.assigned,
             active: self.active,
+            frozen: self.frozen,
+            settings,
+        }
+    }
+}
+
+impl<T> Collection<T> {
+    /// 文字の持ち方だけを変える
+    pub fn worded<U>(self, text: impl Fn(T) -> U) -> Collection<U> {
+        let settings = self.settings.try_map(|_, own| Ok(text(own)));
+        let Ok::<_, core::convert::Infallible>(settings) = settings;
+        Collection {
+            id: self.id,
+            version: self.version,
+            repo: self.repo,
+            assigned: self.assigned,
+            active: self.active,
+            frozen: self.frozen,
             settings,
         }
     }
@@ -549,8 +636,24 @@ pub fn restored(
             .cloned()
             .unwrap_or(none)
     };
-    let now_of = |repo: &Repo| current.iter().find(|own| own.repo == *repo);
     let mut out = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut named = |mut own: Settings, active: bool| {
+        if active {
+            own.name = told_apart(own.name, |one| names.contains(one));
+            names.insert(own.name.clone());
+        }
+        own
+    };
+    let current: Vec<Collection> = current
+        .iter()
+        .map(|own| Collection {
+            settings: named(own.settings.clone(), own.active),
+            ..own.clone()
+        })
+        .collect();
+    let current = &*current;
+    let now_of = |repo: &Repo| current.iter().find(|own| own.repo == *repo);
     for was in held {
         let now = now_of(&was.repo);
         let more = match now {
@@ -562,15 +665,20 @@ pub fn restored(
             Some(_) => Scope::OPEN,
         };
         let base = now.unwrap_or(was);
-        let settings = base.settings.clone().tightened(&more);
+        let mut settings = base.settings.clone().tightened(&more);
+        if now.is_none() {
+            settings = named(settings, was.active);
+        }
+        let spread = settings.scopes().ne(base.settings.scopes());
         // 今のDBにないものの名前が、もう使われていれば、外したものとして残す
-        let taken = now.is_none() && active(current, &was.settings.name).is_some();
+        let taken = now.is_none() && active(current, &settings.name).is_some();
         let own = Collection {
             id: was.id,
             version: was.version + 1,
             repo: was.repo.clone(),
             assigned: base.assigned,
             active: base.active && !taken,
+            frozen: base.frozen,
             settings,
         };
         let same = Collection {
@@ -584,7 +692,7 @@ pub fn restored(
                 Some(_) if !old => own.settings.denied_since(&was.settings),
                 _ => own.settings.denied(),
             },
-            spread: own.settings != base.settings,
+            spread,
             new: (same != *was).then_some(own),
         });
     }

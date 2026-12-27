@@ -42,6 +42,11 @@ pub fn file<'a>(path: &'a str, body: &'a str) -> Change<'a> {
 
 /// 枝 `branch` を、`from` に続く新しいコミットにする。`from` が空なら、初めのコミットにする
 pub fn commit(place: &Place, name: &str, branch: &str, from: &str, files: &[Change]) {
+    commit_at(place, name, branch, from, files, 1_900_000_000);
+}
+
+/// [`commit`] で、コミットした日時の秒を `at` にする
+pub fn commit_at(place: &Place, name: &str, branch: &str, from: &str, files: &[Change], at: u64) {
     if !place.dir.join(name).exists() {
         git(place, &["init", "-q", "-b", "main", name]);
     }
@@ -51,7 +56,7 @@ pub fn commit(place: &Place, name: &str, branch: &str, from: &str, files: &[Chan
         own => (String::new(), format!("from {own}^0\n")),
     };
     let own = format!(
-        "{reset}commit refs/heads/{branch}\ncommitter 架空 <a@example.invalid> 1900000000 +0900\n\
+        "{reset}commit refs/heads/{branch}\ncommitter 架空 <a@example.invalid> {at} +0900\n\
          data {}\n{name}\n{from}",
         name.len()
     );
