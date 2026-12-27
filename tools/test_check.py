@@ -94,6 +94,28 @@ class Files(unittest.TestCase):
         self.assertEqual(len(check.changes(before, {"a": "9", "c": "3"})), 3)
 
 
+class Checks(unittest.TestCase):
+    DESIGN = "## 11\n| KBP-9 | 章の外 |\n## 12　守る決まり\n| KBP-1 | 一 |\n| KBP-22 | 前提 |\n## 13\n"
+
+    def problems(self, *rows):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "crates"))
+            with open(os.path.join(root, "crates", "a.rs"), "w", encoding="utf-8") as fh:
+                fh.write("fn kbp_1_named() {}\nmade! {\n    kbp_1_made = 3,\n}\n")
+            return check.checks_problems(self.DESIGN, "\n".join(rows), root)
+
+    def test_a_complete_list_has_no_problem(self):
+        self.assertEqual(self.problems("| KBP-1 | 見る | `a.rs::kbp_1_named`<br>`a.rs::kbp_1_made` | なし |",
+                                       "| KBP-22 | 前提 |  | なし |"), [])
+
+    def test_missing_rows_tests_and_names_are_problems(self):
+        self.assertEqual(self.problems("| KBP-1 | 見る |  | なし |", "| KBP-1 | 見る | `a.rs::kbp_1` | なし |"), [
+            "確かめ方の一覧に、KBP-1 の行が2個ある",
+            "確かめ方の一覧に、KBP-22 の行が0個ある",
+            "確かめ方の一覧の KBP-1 に、試験がない",
+            "確かめ方の一覧の試験がない: a.rs::kbp_1"])
+
+
 class Running(unittest.TestCase):
     def run_steps(self, make, limit=3):
         out = io.StringIO()

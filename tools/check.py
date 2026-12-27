@@ -24,6 +24,11 @@ RULES_CRATE = "kbp-rules"
 RULES_DEPENDENCIES = frozenset()
 RULES_TEST_DEPENDENCIES = frozenset({"proptest", "serde_json"})
 
+# 設計書の確かめ方が試験でない決まり。確かめ方の一覧（docs/checks.md）で、試験の欄を空にしてよいのは、これだけ
+UNTESTED_RULES = frozenset({22, 23, 24})
+# 一覧の中の試験の名前。`crates/` の下のファイルと関数
+NAMED_TEST = re.compile(r"`([\w./-]+\.rs)::(\w+)`")
+
 # 注記（1つ目のまとまり）と、文字列と文字（2つ目）
 COMMENT_OR_TEXT = re.compile(
     r"""(//[^\n]*|/\*.*?\*/)|(\bb?r(\#*)".*?"\3|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')""", re.S)
@@ -72,6 +77,30 @@ def rules_problems(packages):
             out += ["%s で使えない: %s（%s）" % (RULES_CRATE, word, name)
                     for word in banned_in(read(os.path.join(folder, name)).decode("utf-8"))]
     return out
+
+
+def checks_problems(design, checks, root=ROOT):
+    """12章のすべての番号が一覧に一つずつあり、一覧の試験が実際にあるか"""
+    chapter = design.partition("\n## 12")[2].partition("\n## ")[0]
+    rules = [int(n) for n in re.findall(r"^\| KBP-(\d+) \|", chapter, re.M)]
+    rows = re.findall(r"^\| KBP-(\d+) \|[^|]*\|([^|]*)\|", checks, re.M)
+    listed = [int(n) for n, _ in rows]
+    out = [] if rules else ["設計書の12章に、決まりがない"]
+    out += ["確かめ方の一覧に、KBP-%d の行が%d個ある" % (n, listed.count(n))
+            for n in sorted(set(rules) | set(listed)) if listed.count(n) != 1 or n not in rules]
+    out += ["確かめ方の一覧の KBP-%s に、試験がない" % n
+            for n, tests in rows if int(n) not in UNTESTED_RULES and not NAMED_TEST.search(tests)]
+    for path, name in sorted(set(NAMED_TEST.findall(checks))):
+        file = os.path.join(root, "crates", path)
+        # マクロで作る試験は、`名前 = 値,` と並ぶ
+        defined = r"\bfn %s\b|^\s*%s = \w+,$" % (name, name)
+        if not os.path.isfile(file) or not re.search(defined, read(file).decode("utf-8").replace("\r", ""), re.M):
+            out.append("確かめ方の一覧の試験がない: %s::%s" % (path, name))
+    return out
+
+
+def document(name):
+    return read(os.path.join(ROOT, "docs", name)).decode("utf-8").replace("\r", "")
 
 
 def license_ok(expression):
@@ -261,6 +290,7 @@ def steps(guard_flags):
         ("約束の写し", [script("contracts/bundle.py", "verify")]),
         ("ライセンス", [quiet(lambda: license_problems(packages()))]),
         ("判断の規則の部品", [quiet(lambda: rules_problems(packages()))]),
+        ("確かめ方の一覧", [quiet(lambda: checks_problems(document("detail.md"), document("checks.md")))]),
         ("repo-guard tree", [command(guard, "tree", *guard_flags)]),
     ]
 
