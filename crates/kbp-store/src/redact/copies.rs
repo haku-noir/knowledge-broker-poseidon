@@ -173,6 +173,13 @@ impl Found {
     }
 }
 
+type Known<'a> = (
+    &'a [BTreeMap<String, Listed>; 2],
+    i64,
+    &'a [Option<Vec<u8>>; 2],
+    Option<&'a Copied>,
+);
+
 fn unquote(own: &str) -> Option<String> {
     serde_json::from_str(own).ok()
 }
@@ -266,18 +273,24 @@ impl Store {
         what: &What,
         ledger: &Ledger,
         lines: &[Line],
+        op: Ulid,
     ) -> Result<Found, ChangeError> {
         let mut found = Found::default();
+        let (staged, roots) = (self.new_copies()?, self.copy_roots());
         let paths = self.copy_roots().map(|own| own.path);
         let mut lists: [BTreeMap<String, Listed>; 2] = Default::default();
         let (how, only) = match what {
             What::Words { words, .. } => (Erasing::Words(words), None),
             What::Target(own, lines) => {
                 let mut all = ledger.newest.values();
-                let Some(own) = all.find(|row| row.of == *own) else {
+                let own = all.find(|row| row.of == *own);
+                if own.is_none() && staged.is_empty() {
                     return Ok(found);
-                };
-                (Erasing::Bodies(*lines), Some(&own.file))
+                }
+                (
+                    Erasing::Bodies(*lines),
+                    Some(own.map_or("", |own| &own.file)),
+                )
             }
         };
         let mut all = BTreeSet::new();
@@ -292,7 +305,16 @@ impl Store {
             let known = text.lines().filter_map(listed);
             list.extend(known.map(|own| (own.file.clone(), own)));
         }
-        all.retain(|own| only.is_none_or(|only| only == own));
+        // ほかの操作が直したのに、今のDBが覚えていないもの。確定の前に止まったものとは見分けられないので、消す方を選ぶ
+        let others = lines.iter().filter(|own| own.op != Some(op));
+        let others = others.flat_map(|own| &own.copies);
+        let newer = |file: &str| {
+            let known = ledger.newest.get(file).map_or(0, |own| own.erasures);
+            let mut all = others.clone().filter(|own| own.file == file);
+            all.find(|own| i64::from(own.erasures) > known && self.has_copy(file, &own.sha256))
+        };
+        let is_only = |own: &str| only.is_none_or(|only| only == own);
+        all.retain(|own| is_only(own) || newer(own).is_some());
         if only.is_some() && all.is_empty() {
             return Err(Reason::NothingToRedact.into());
         }
@@ -303,8 +325,16 @@ impl Store {
             noted.max(ledger.most.get(file).copied()).unwrap_or(0)
         };
         for file in all {
-            let raw = [read(&paths[0].join(&file))?, read(&paths[1].join(&file))?];
-            self.look_at_copy(&file, raw, how, ledger, (&lists, most(&file)), &mut found)?;
+            let placed = [read(&paths[0].join(&file))?, read(&paths[1].join(&file))?];
+            let (mut raw, newer) = (placed.clone(), newer(&file));
+            for (at, name) in staged.iter().filter(|own| newer.is_some() && own.1 == file) {
+                raw[*at] = read(&roots[*at].fresh.join(name))?;
+            }
+            // 指した写しでなければ、直してあるものを置くだけ
+            let none = Erasing::Bodies(Some((0, 0)));
+            let how = if is_only(&file) { how } else { none };
+            let known = (&lists, most(&file), &placed, newer);
+            self.look_at_copy(&file, raw, how, ledger, known, &mut found)?;
         }
         if matches!(what, What::Target(_, Some(_))) && found.hits.is_empty() {
             return Err(Reason::NothingToRedact.into());
@@ -320,21 +350,22 @@ impl Store {
         Ok(found)
     }
 
-    /// 一つのファイルの、2か所の中身 `raw`。`lists` は一覧、`most` は消した回数の最も大きいもの
+    /// 一つのファイルの、2か所の中身 `raw`。`lists` は一覧、`most` は消した回数の最も大きいもの。`placed` は、今置いてあるもので、
+    /// `newer` は、台帳より新しい記録の行
     fn look_at_copy(
         &self,
         file: &str,
         raw: [Option<Vec<u8>>; 2],
         how: Erasing,
         ledger: &Ledger,
-        (lists, most): (&[BTreeMap<String, Listed>; 2], i64),
+        (lists, most, placed, newer): Known,
         found: &mut Found,
     ) -> Result<(), ChangeError> {
         let new = raw
             .each_ref()
             .map(|own| own.as_ref().map(|own| erased(own, how)));
         found.elsewhere |= new.iter().flatten().any(|own| own.2);
-        let changed = [0, 1].map(|at| match (&raw[at], &new[at]) {
+        let changed = [0, 1].map(|at| match (&placed[at], &new[at]) {
             (Some(was), Some(new)) => new.0 != *was,
             _ => false,
         });
@@ -347,6 +378,7 @@ impl Store {
             .map(|own| own.as_ref().map(|own| hex(Sha256::digest(own))));
         let same = |at: usize| {
             let known = match row {
+                _ if newer.is_some() => newer.map(|own| &own.sha256),
                 Some(own) => Some(&own.sha256),
                 None => lists[at].get(file).map(|own| &own.sha256),
             };

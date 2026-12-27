@@ -438,3 +438,50 @@ fn kbp_34_copies_on_an_older_database_stay_erased() {
         sound(&store, &root, "記録を失って戻した後");
     }
 }
+
+/// 直した写しを置き終える前に止まり、本体が消す前の写しに替わったまま、別の消去をしても、前に消した文字列は写しに残らない。
+/// 別の消去が、その写しに当たっても、当たらなくても、別の対象を消しても同じ
+#[test]
+fn kbp_34_unplaced_copies_survive_an_older_database() {
+    let dir = TempDir::new("copies-unplaced");
+    let (_, base, shots) = prepared(&dir, "base");
+    let points = [
+        "redact:committed",
+        "redact:said",
+        "redact:placed",
+        "redact:copies",
+    ];
+    std::thread::scope(|scope| {
+        for point in points {
+            for how in ["hit", "none", "target"] {
+                let root = dir.join(format!("{how}-{}", point.replace(':', "-")));
+                copy_to(&base, &root);
+                let shots = &shots;
+                scope.spawn(move || {
+                    let (store, why) = (patient(&root), format!("{point} {how}"));
+                    let old = super::restore::body(&root);
+                    assert!(crash_at(point, || drop(redact(&store, SECRET))));
+                    super::restore::put(&root, &old);
+                    match how {
+                        "hit" => drop(redact(&store, "関係のない話")),
+                        "none" => drop(redact(&store, "どこにもない文字列")),
+                        _ => {
+                            let entry = rows(&store, "SELECT 'kbp:entry/' || id FROM entries");
+                            let what = Redacting::Target(Obj::parse(&entry[0]).unwrap(), None);
+                            let own = store.redact(&asked(fresh()), &what, None).unwrap();
+                            assert_eq!(own.remaining, Vec::<String>::new());
+                        }
+                    }
+                    let mut left = left_in(&root, SECRET);
+                    left.retain(|own| own.contains("archive"));
+                    assert_eq!(left, Vec::<String>::new(), "{why}");
+                    again(&store, &shot(&store, &shots[2]));
+                    sound(&store, &root, &why);
+                    ruin(&root, 1);
+                    again(&store, &shot(&store, &shots[1]));
+                    sound(&store, &root, &why);
+                });
+            }
+        }
+    });
+}
