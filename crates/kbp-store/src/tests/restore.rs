@@ -731,6 +731,12 @@ pub fn child(store: &Store, root: &Path, task: &str) {
         println!("finished");
         return;
     }
+    if let Some(path) = task.strip_prefix("file:") {
+        let op = Ulid::from_bits(1);
+        let done = store.restore(&asked(op), fresh(), Which::File(Path::new(path)), false);
+        println!("result={}", done.is_ok());
+        return;
+    }
     if task != "write" {
         let done = store.restore(&asked(id(OP)), fresh(), Which::Id(id(task)), false);
         println!("result={}", done.is_ok());
@@ -3044,6 +3050,8 @@ fn history(
             })
         };
         let late = || !rows(&store, "SELECT op_id FROM unwritten").is_empty();
+        let states = || rows(&store, "SELECT id || ' ' || state FROM proposals");
+        let (had, was, swapped) = (states(), store.position().unwrap(), truth.swapped);
         match if step < 2 { 3 } else { roll(32) } {
             0..3 if roll(2) == 0 => {
                 // 本体が古い間は、番号も戻っているので、改訂しない
@@ -3373,6 +3381,22 @@ fn history(
         }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        // KBP-39。変更案の状態を変えた操作には、その変更案の `state` の件がある。初めて作って `open` のものと、
+        // 戻すことと、本体の差し替えは、除く
+        if !(swapped || truth.swapped) && store.position().unwrap().generation == was.generation {
+            for own in states().iter().filter(|own| !had.contains(own)) {
+                let (of, state) = own.split_once(' ').unwrap();
+                if state == "open" && !had.iter().any(|own| own.starts_with(of)) {
+                    continue;
+                }
+                let sql = format!(
+                    "SELECT obj FROM events WHERE kind = 'state' AND seq > {}
+                     AND obj LIKE 'kbp:proposal/{of}%'",
+                    was.seq
+                );
+                assert!(!rows(&store, &sql).is_empty(), "{why}: {own}");
+            }
+        }
         if let Some(own) = follow.as_deref_mut().and_then(Option::as_mut) {
             match truth.swapped {
                 true => own.forget(&store),

@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use common::copies::put;
 use common::repos::{commit, configure, file, git};
@@ -80,7 +81,7 @@ const RUNS: [&str; 2] = ["x-0000aaaa", "x-0000bbbb"];
 const WORK: &str = "w-1111aaaa";
 
 /// 凍結した取り込み元を足して読み、報告の参照と値を返す。枝にだけある報告は、`codex` に送れない
-fn frozen(place: &Place) -> [(String, Scope); 2] {
+fn frozen(place: &Place, syncing: &Mutex<()>) -> [(String, Scope); 2] {
     let person = place.with(&[]);
     let paths = [("open", RUNS[0]), ("hidden", RUNS[1])];
     let paths = paths.map(|(folder, run)| format!("{folder}/{run}/RESULT.md"));
@@ -98,13 +99,17 @@ fn frozen(place: &Place) -> [(String, Scope); 2] {
     let id = "b".repeat(40);
     let input = json!({"name": "前のもの", "place": place.path("old"), "repo_id": id,
                        "ai": {"all": "allow"}, "external": "public", "rules": rules});
-    person.ok("collection add", &PERSON, Some(&input.to_string()));
-    person.ok(
-        "collection freeze",
-        &[&["前のもの"], &PERSON[..]].concat(),
-        None,
-    );
-    person.ok("sync", &PERSON, None);
+    {
+        // 登録してから読むまでの間に、ほかの手が検索すると、読めていないと知らされる
+        let _alone = syncing.lock().unwrap();
+        person.ok("collection add", &PERSON, Some(&input.to_string()));
+        person.ok(
+            "collection freeze",
+            &[&["前のもの"], &PERSON[..]].concat(),
+            None,
+        );
+        person.ok("sync", &[&["前のもの"], &PERSON[..]].concat(), None);
+    }
     let values = [
         scope(Permit::Allow, &[], External::None),
         scope(Permit::Allow, &[("codex", Permit::Deny)], External::Public),
@@ -217,7 +222,7 @@ fn content(action: &str, topic: &str, more: Value) -> Value {
 }
 
 /// 型ごとに値の違う取り込み元を足し、その文書の参照と値、文書を使った投入、道具の資料を返す
-fn documents(place: &Place) -> (Vec<(String, Scope)>, String, String) {
+fn documents(place: &Place, syncing: &Mutex<()>) -> (Vec<(String, Scope)>, String, String) {
     let claude = agent(place, AGENT, "ai:claude");
     let person = place.with(&[]);
     let bodies = ["a", "b", "c"].map(|own| format!("# {}\n{COMMON}\n", text(own)));
@@ -236,12 +241,18 @@ fn documents(place: &Place) -> (Vec<(String, Scope)>, String, String) {
     let input = json!({"name": "架空", "place": place.path("repo"), "ai": {"all": "allow"},
                        "external": "public", "rules": rules});
     person.ok("collection add", &PERSON, Some(&input.to_string()));
-    person.ok("sync", &PERSON, None);
-    let found = person.ok(
-        "search",
-        &[&[COMMON, "--in", "documents"], &PERSON[..]].concat(),
-        None,
-    );
+    let found = {
+        let _alone = syncing.lock().unwrap();
+        let done = person.ok("sync", &[&["架空"], &PERSON[..]].concat(), None);
+        assert_eq!(done["data"]["items"][0]["result"], "read", "{done}");
+        let found = person.ok(
+            "search",
+            &[&[COMMON, "--in", "documents"], &PERSON[..]].concat(),
+            None,
+        );
+        assert_eq!(found["warnings"], json!([]), "{found}");
+        found
+    };
     let mut files = Vec::new();
     for own in found["data"]["documents"]["items"].as_array().unwrap() {
         let name = own["ref"].as_str().unwrap().to_owned();
@@ -274,11 +285,13 @@ fn world() -> World {
     }
     let claude = agent(&place, AGENT, "ai:claude");
     let person = place.with(&[]);
-    // 写しと凍結した取り込み元は、ほかと関係がないので、同時に作る
+    // 写しと凍結した取り込み元は、ほかと関係がないので、同時に作る。`sync` だけは、順に流す。ほかの `kbp` が読み直して
+    // いる間の `sync` は、待たずに `busy` を返して、何も読まない
+    let syncing = Mutex::new(());
     let (copies, old_reports, mut files, used, source) = std::thread::scope(|scope| {
         let copies = scope.spawn(|| copies(&place));
-        let old_reports = scope.spawn(|| frozen(&place));
-        let (files, used, source) = documents(&place);
+        let old_reports = scope.spawn(|| frozen(&place, &syncing));
+        let (files, used, source) = documents(&place, &syncing);
         let (copies, old_reports) = (copies.join().unwrap(), old_reports.join().unwrap());
         (copies, old_reports, files, used, source)
     });

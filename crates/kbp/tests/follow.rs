@@ -68,6 +68,7 @@ tests! {
     kbp_10_a_denial_learned_while_reading_again_is_not_lost,
     kbp_39_changes_there_are_told_to_everyone,
     kbp_39_what_changes_there_while_waiting_is_told_too,
+    kbp_18_wmh_records_are_found_the_same_in_a_remade_index,
 }
 
 fn main() -> ExitCode {
@@ -1675,4 +1676,20 @@ fn kbp_39_what_changes_there_while_waiting_is_told_too() {
         assert!(refs[0] == e && refs.contains(&k), "{got}");
         assert_eq!(codes(&got), [""; 0]);
     });
+}
+
+/// KBP-18。索引のファイルを消して作り直しても、WMHの記録は、同じ検索の結果になる
+fn kbp_18_wmh_records_are_found_the_same_in_a_remade_index() {
+    let (place, _wmh) = library();
+    synced(&place);
+    let own = agent(&place, "ai:claude");
+    let mut before = found(&own).1["data"].take();
+    assert_eq!(titles(&own).len(), 3);
+    fs::remove_file(place.db().with_file_name("index.sqlite3")).unwrap();
+    assert_eq!(titles(&own), Vec::<String>::new());
+    synced(&place);
+    let mut again = found(&own).1["data"].take();
+    again["indexed_at"] = before["indexed_at"].take();
+    before["indexed_at"] = again["indexed_at"].clone();
+    assert_eq!(again, before);
 }

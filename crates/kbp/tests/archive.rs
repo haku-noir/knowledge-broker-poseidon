@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::copies::{EXAMPLE_TALK, as_copied, example_talk, folder, put, python};
-use common::example::{example, replaced, same_with_file};
+use common::example::{ai_file, example, replaced, same_with_file, write_ai_file};
 use common::repos::{commit, configure, file, git};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, draft, knows, plan, prove, write};
 use common::{Caller, OWNER, Place};
@@ -537,6 +537,11 @@ fn kbp_25_copies_are_found_only_as_past_records() {
     assert_eq!(chosen(&["日付", "--in", "knowledge,documents"]), 0);
     assert_eq!(chosen(&["日付", "--class", "report"]), 0);
     assert_eq!(chosen(&["利用者"]), 0);
+    // 照合には出ない
+    let text = "日付の読み取りの相談。日付は、ファイルの更新日でよいですか。";
+    let matched = asked(&own, "match", &["--text", text]);
+    assert_eq!(matched["data"]["items"], json!([]), "{matched}");
+    assert!(!matched.to_string().contains("kbp:source/"), "{matched}");
     // 続きの位置は、欄の中で数える
     let one = asked(&own, "search", &["日付", "--in", "past", "--limit", "1"]);
     let next = one["data"]["past"]["next"].as_str().unwrap();
@@ -1036,4 +1041,73 @@ fn grounds_take_current_references_and_quotes_match_the_copy() {
     // 指した行にない文は、当たらない
     let got = checked(&format!("{talk}#line=6-8"), line);
     assert_eq!(failed(&got).len(), 2, "{got}");
+}
+
+/// KBP-28。旧い参照に当たる今の参照を示す返事（断り方と `proposal check`）は、返す前に、会話の値のファイルに書く。書けなければ、
+/// 制限のある参照は示さない
+#[test]
+fn kbp_28_the_current_reference_is_written_before_it_is_shown() {
+    let place = Place::new();
+    world::connected(&place);
+    let talk = put(
+        &place,
+        &[(EXAMPLE_TALK, &example_talk())],
+        "allow,codex=deny",
+    )
+    .remove(0);
+    as_admin(&place.with(&[("KBP_FOR", "human")]), "sync", &[]);
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:claude")]);
+    let agent = agent.set("KBP_AI", "@run/thread-K/ai.jsonl");
+    let open = json!({"ai": {"all": "allow", "except": {}}});
+    let now = format!("{talk}#line=12-17");
+    let line = json!({"ref": now, "ai": {"all": "allow", "except": {"codex": "deny"}}});
+    let old = "ad:thread/0a1b2c3d4e5f#seq=11762..11765";
+    let input = json!({"body": "本文", "basis": [old]}).to_string();
+    let proof = json!([{"ref": old, "role": "事例", "depth": "未照合"}]);
+    let proposed = plan("new", "例", json!({"evidence": proof})).to_string();
+    let told = |op: &str, input: &str| {
+        write_ai_file(&agent, std::slice::from_ref(&open));
+        let out = agent.call(op, &[], Some(input)).to_string();
+        let written = ai_file(&agent).contains(&line);
+        (out.contains(&now), written)
+    };
+    assert_eq!(told("capture", &input), (true, true));
+    assert_eq!(told("proposal check", &proposed), (true, true));
+    std::fs::write(place.dir.join("run/thread-K/ai.jsonl"), "{").unwrap();
+    for (op, input) in [("capture", &input), ("proposal check", &proposed)] {
+        let out = agent.call(op, &[], Some(input)).to_string();
+        assert!(!out.contains(&now), "{out}");
+    }
+}
+
+/// KBP-27。登録した報告が読めなければ、実行のIDは写しの記録になる。写しの旧い参照で、箇所の書き方が違えば、理由を示す
+#[test]
+fn kbp_27_the_record_answers_when_the_report_cannot_be_read() {
+    let place = Place::new();
+    place.init();
+    configure(&place, "");
+    commit(&place, "甲", "main", "", &[file("docs/a.md", "# 別\n")]);
+    let own = place.with(&HUMAN);
+    // 見本の実行の印が指す報告の、コミットがないリポジトリ
+    let repo = json!({"name": "甲", "place": place.path("甲"), "repo_id": "7c6b5a49382716055f4e3d2c1b0a99887766554a",
+                      "ai": {"all": "allow"}, "rules": [{"pattern": "**", "class": "report"}]});
+    own.ok("collection add", &["--as", &me()], Some(&repo.to_string()));
+    let done = added(&own, &sample(), "allow");
+    let goal = done["items"][1]["ref"].as_str().unwrap();
+    asked(&own, "sync", &[]);
+    let run = "x-0123456789abcdef";
+    let lines = [
+        "wp:goal/photo/g-0123456789abcdef01234567#line=1",
+        "ad:thread/0a1b2c3d4e5f#line=1",
+    ];
+    let found = asked(&own, "resolve", &[run, lines[0], lines[1]]);
+    let want = [
+        ("ok", &*format!("{goal}#line=26-28")),
+        ("not_found", "箇所の書き方が違う"),
+        ("not_found", "箇所は #seq=<番号>..<番号> で書く"),
+    ];
+    assert_eq!(answered(&found), want, "{found}");
+    let opened = asked(&own, "open", &[run, "--level", "1"]);
+    let to = opened["data"]["heading"]["ref"].as_str().unwrap();
+    assert!(to.starts_with(goal), "{opened}");
 }

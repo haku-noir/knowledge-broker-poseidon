@@ -1083,6 +1083,26 @@ fn kbp_17_an_unreadable_collection_is_answered_from_before() {
     assert_eq!(codes(&find(&own, &["目印", "--collection", "甲"])).len(), 1);
 }
 
+/// KBP-17。読めない取り込み元があるまま索引を作り直すと、その文書は返らず、そのことが示される
+#[test]
+fn kbp_17_a_remade_index_tells_what_it_cannot_read() {
+    let place = place("reread_interval_seconds = 0\n");
+    for (name, body) in [("甲", "# 一\n目印"), ("乙", "# 二\n目印")] {
+        commit(&place, name, "main", "", &[file("docs/a.md", body)]);
+        register(&place, name, json!({}));
+    }
+    let own = agent(&place, "ai:claude");
+    let mut both = titles(&find(&own, &["目印"]), "documents");
+    both.sort_unstable();
+    assert_eq!(both, ["一", "二"]);
+    fs::rename(place.dir.join("乙"), place.dir.join("移した")).unwrap();
+    fs::remove_file(index(&place)).unwrap();
+    own.ok("sync", &[], None);
+    let got = find(&own, &["目印"]);
+    assert_eq!(titles(&got, "documents"), ["一"], "{got}");
+    assert!(codes(&got).contains(&"collection_unreadable"), "{got}");
+}
+
 /// 索引が壊れているか、新しい形なら、原本だけで答え、何も直さない
 #[test]
 fn a_broken_index_is_left_to_sync() {

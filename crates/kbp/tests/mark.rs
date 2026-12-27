@@ -214,3 +214,33 @@ fn kbp_11_a_reason_for_a_mark_is_hidden_with_its_version() {
     });
     assert_eq!(shown[0], shown[1]);
 }
+
+/// KBP-29。印を付ける理由と消す理由、公開範囲を変える理由、取り下げる理由は、会話の値より緩くならない
+#[test]
+fn kbp_29_a_reason_is_no_looser_than_the_conversation() {
+    let place = place();
+    let plain = agent(&place, AGENT, "ai:claude");
+    let [marked, narrowed] = ["元", "別"].map(|mark| known(&place, mark));
+    let plan = propose(&plain, "new", "案", json!({}));
+    let own = plain.set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(
+        &own,
+        &[json!({"ai": {"all": "allow", "except": {"codex": "deny"}}})],
+    );
+    let marked = bare(&marked);
+    #[rustfmt::skip]
+    let cases = [
+        ("mark add", vec![marked], "目印の付ける理由"),
+        ("mark clear", vec![marked], "目印の消す理由"),
+        ("visibility", vec![&*narrowed, "--ai", "allow,antigravity=deny"], "目印の狭める理由"),
+        ("proposal withdraw", vec![&*plan], "目印の取り下げる理由"),
+    ];
+    for (op, args, why) in cases {
+        own.ok(op, &[&args[..], &["--reason", why]].concat(), None);
+        let sql = "SELECT s.ai FROM texts AS t JOIN scopes AS s ON s.key = t.own WHERE t.body = ?1";
+        let db = rusqlite::Connection::open(place.db()).unwrap();
+        let ai: String = db.query_row(sql, [why], |row| row.get(0)).unwrap();
+        let ai: Value = serde_json::from_str(&ai).unwrap();
+        assert_eq!(ai["except"]["codex"], "deny", "{op}: {ai}");
+    }
+}

@@ -1,12 +1,31 @@
 //! 架空のGitのリポジトリと、取り込み元の登録。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
 use super::{Caller, OWNER, Place};
+
+/// `folder` の下の全部の、更新日時と中身
+pub fn state(folder: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
+    let mut all = BTreeMap::new();
+    for own in fs::read_dir(folder).unwrap() {
+        let path = own.unwrap().path();
+        let time = path.metadata().unwrap().modified().unwrap();
+        if path.is_dir() {
+            all.extend(state(&path));
+            all.insert(path, (time, Vec::new()));
+        } else {
+            let body = fs::read(&path).unwrap();
+            all.insert(path, (time, body));
+        }
+    }
+    all
+}
 
 pub fn git(place: &Place, args: &[&str]) -> String {
     let who = ["-c", "user.name=架空", "-c", "user.email=a@example.invalid"];

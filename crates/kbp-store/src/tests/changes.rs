@@ -128,6 +128,7 @@ impl Followers {
             // 戻す前に読んだ分にも、抜けも重なりもない
             self.compare(false, why);
             self.counts[2] += 1;
+            self.reread(store, roll, why);
             return self.start(now);
         }
         self.note(store);
@@ -138,6 +139,39 @@ impl Followers {
         }
         if roll(8) == 0 {
             self.finish(store, roll, why);
+        }
+    }
+
+    /// 戻したDBを初めから読む。戻す操作が書いた件も含めて、小分けに読んでも一度に読むのと同じで、対象そのものの件は、
+    /// 表のとおりに一度ずつ返る。文章の持ち主は後から増えるので、文章の件は、表とは比べない
+    fn reread(&mut self, store: &Store, roll: &mut dyn FnMut(u32) -> u32, why: &str) {
+        let start = Position {
+            seq: 0,
+            ..store.position().unwrap()
+        };
+        self.start(start);
+        for own in &mut self.all {
+            let once = store.changes_for(&own.reader, start, &KINDS, usize::MAX);
+            let once = once.unwrap();
+            while own.page(store, 1 + roll(3) as usize, true, why) > 0 {}
+            assert_eq!(own.read, lines(&once), "{why}");
+            assert_eq!((own.withheld, own.at), (once.withheld, once.position));
+        }
+        let sql = "SELECT kind || ' ' || obj || ' ' || op_id FROM events
+                   WHERE kind IN ('visibility', 'redacted', 'state')";
+        let objects = rows(store, sql);
+        let objects: Vec<Vec<&str>> = objects.iter().map(|own| own.split(' ').collect()).collect();
+        for own in &objects {
+            let kind = Obj::parse(own[1]).unwrap().kind();
+            if matches!(
+                kind,
+                Kind::Knowledge | Kind::Proposal | Kind::Source | Kind::Entry
+            ) {
+                let read = self.all[0].read.iter();
+                let read = read.filter(|read| [&read.0, &read.1, &read.2] == own[..]);
+                let written = objects.iter().filter(|other| *other == own);
+                assert_eq!(read.count(), written.count(), "{why}: {own:?}");
+            }
         }
     }
 
@@ -211,6 +245,15 @@ impl Followers {
     }
 }
 
+/// 返った件の、種類、対象、操作
+fn lines(found: &Tolds) -> Vec<(String, String, String)> {
+    let all = found.items.iter().map(|own| {
+        let (kind, obj) = (own.kind.name().to_owned(), own.obj.to_string());
+        (kind, obj, own.op.to_string())
+    });
+    all.collect()
+}
+
 impl One {
     /// 一度に読み、残りの件数を返す。`still` は、読む間に書く側がいないこと
     fn page(&mut self, store: &Store, limit: usize, still: bool, why: &str) -> usize {
@@ -230,11 +273,7 @@ impl One {
             "{why}"
         );
         assert!(found.items.len() <= limit.max(2), "{why}");
-        let items = found.items.iter().map(|own| {
-            let (kind, obj) = (own.kind.name().to_owned(), own.obj.to_string());
-            (kind, obj, own.op.to_string())
-        });
-        self.read.extend(items);
+        self.read.extend(lines(&found));
         self.withheld += found.withheld;
         self.at = found.position;
         found.limited

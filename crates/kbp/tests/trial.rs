@@ -495,3 +495,43 @@ fn kbp_14_two_adoptions_at_once_do_not_break_an_example_together() {
     let lost = &done[usize::from(done[0]["ok"] == true)]["error"];
     assert_eq!(lost["rule"], "KBP-14", "{lost}");
 }
+
+/// KBP-28、36。`example test` は、会話の今の値より厳しい知識と例を、参照と値だけに分けて、書き足さない。選んで返すときは、
+/// 返す前に書き足す。例が知識より厳しければ、例を足した変更案の参照で知らせる
+#[test]
+fn kbp_28_example_test_writes_what_it_shows() {
+    let place = place();
+    let [closed, k] =
+        ["一", "二"].map(|mark| known(&place, mark, Impact::Normal, Support::Hypothesis));
+    taught(&place, &closed, &["--show", "並び順を直す"]);
+    deny_codex(&place, ADMIN, &closed);
+    let open = json!({"ai": {"all": "allow", "except": {}}});
+    let narrow = json!({"ai": {"all": "allow", "except": {"codex": "deny"}}});
+    let own = agent(&place, AGENT, "ai:claude").set("KBP_AI", AI_FILE);
+    write_ai_file(&own, std::slice::from_ref(&narrow));
+    own.ok("example add", &[&k, "--show", "一覧を直す"], None);
+    write_ai_file(&own, std::slice::from_ref(&open));
+    let got = own.ok("example test", &[], None)["data"].take();
+    assert_eq!(got["items"], json!([]), "{got}");
+    let apart = got["restricted"].clone();
+    let [one, two] = [0, 1].map(|at| apart[at]["ref"].as_str().unwrap().to_owned());
+    let of = |start: &str| {
+        [&one, &two]
+            .iter()
+            .filter(|own| own.starts_with(start))
+            .count()
+    };
+    assert_eq!((of(&closed), of("kbp:proposal/")), (1, 1), "{got}");
+    assert_eq!(ai_file(&own), std::slice::from_ref(&open));
+    let got = own.ok("example test", &["--show-restricted"], None)["data"].take();
+    assert_eq!(got["items"].as_array().unwrap().len(), 2, "{got}");
+    let written: Vec<_> = ai_file(&own)[1..].to_vec();
+    let line = |own: &String| json!({"ref": own, "ai": narrow["ai"]});
+    assert!(
+        [&one, &two].iter().all(|own| written.contains(&line(own))),
+        "{written:?}"
+    );
+    std::fs::write(place.dir.join("run/thread-K/ai.jsonl"), "{").unwrap();
+    let got = own.ok("example test", &["--show-restricted"], None)["data"].take();
+    assert_eq!(got["items"], json!([]), "{got}");
+}

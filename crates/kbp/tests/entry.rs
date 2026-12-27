@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::example::write_ai_file;
+use common::example::{ai_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, deny_codex, plan};
 use common::{Caller, Place};
 use serde_json::{Value, json};
@@ -218,4 +218,25 @@ fn kbp_11_a_reason_and_an_entry_are_hidden_apart() {
         );
     }
     assert_eq!(codex.ok("entry list", &[], None)["more"]["withheld"], 3);
+}
+
+/// KBP-36。一覧は、会話の今の値より厳しい投入を、参照と値だけに分けて、書き足さない。選んで返すときは、書き足す
+#[test]
+fn kbp_36_the_entry_list_sets_apart_what_would_tighten() {
+    let place = place();
+    let narrow = json!({"all": "allow", "except": {"codex": "deny"}});
+    let open = json!({"all": "allow", "except": {}});
+    let writer = agent(&place, AGENT, "ai:claude");
+    let args = ["--body", "目印", "--ai", "allow,codex=deny"];
+    let made = writer.ok("capture", &args, None);
+    let entry = made["data"]["items"][0]["ref"].clone();
+    let own = writer.clone().set(AI_FILE.0, AI_FILE.1);
+    write_ai_file(&own, &[json!({"ai": open})]);
+    let got = own.ok("entry list", &[], None)["data"].take();
+    let apart = json!([{"ref": entry, "ai": narrow}]);
+    assert_eq!((&got["items"], &got["restricted"]), (&json!([]), &apart));
+    assert_eq!(ai_file(&own), [json!({"ai": open})]);
+    let got = own.ok("entry list", &["--show-restricted"], None);
+    assert_eq!(got["data"]["items"][0]["ref"], entry, "{got}");
+    assert_eq!(ai_file(&own)[1..], [json!({"ref": entry, "ai": narrow})]);
 }
