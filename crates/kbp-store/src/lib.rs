@@ -52,7 +52,7 @@ pub use after::Note;
 pub use archive::{CopyError, Differ, ORIGINAL, SECOND, Verified, read_copies};
 pub use backup::{BackedUp, Backup, Problem};
 pub use change::{ChangeError, Done, Reply, Warning};
-pub use changes::{Changes, Position, Recorded};
+pub use changes::{Changes, Position, Recorded, Told, Tolds};
 pub use config::{
     ConfigError, CosmosFile, DataRoot, Places, Settings, Space, claim_data_root, data_root,
     settings,

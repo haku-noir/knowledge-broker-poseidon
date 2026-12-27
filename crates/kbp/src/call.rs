@@ -371,9 +371,12 @@ impl Call {
         Ok((store, actors, reader))
     }
 
-    /// 返事に付ける知らせを足す
+    /// 返事に付ける知らせを足す。待つ間に同じことが続いても、一度だけにする
     pub fn warn(&self, own: Value) {
-        self.stale.borrow_mut().push(own);
+        let mut all = self.stale.borrow_mut();
+        if !all.contains(&own) {
+            all.push(own);
+        }
     }
 
     /// 相手の製品。待つ残りと、届かなかったことを、1回の `kbp` で分け合うので、一度だけ作る
@@ -392,6 +395,12 @@ impl Call {
         let own = all.iter().find(|one| one.0 == own);
         own.map(|own| &own.1)
             .ok_or_else(|| Refusal::new("internal", "知らない製品"))
+    }
+
+    /// 相手の製品を待つ残りと、届かなかったことを、初めに戻す
+    pub fn renew(&self) {
+        let all = self.peers.get().into_iter().flatten();
+        all.for_each(|own| own.1.renew());
     }
 
     /// 引数と `--input` の項目を合わせる

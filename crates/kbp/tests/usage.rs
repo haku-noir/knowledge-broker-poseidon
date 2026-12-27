@@ -187,6 +187,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
             "export",
             "review",
             "inbox",
+            "changes",
             "visibility",
         ]
         .contains(&op)

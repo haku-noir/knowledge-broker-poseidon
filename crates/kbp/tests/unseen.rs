@@ -426,6 +426,9 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
         .collect();
     let all: Vec<&str> = refs.iter().map(|own| &**own).collect();
     let text = json!({"text": TOPICS.join("と")}).to_string();
+    let first = own.rows("SELECT generation || ':0' FROM meta");
+    let limit = (1 + turn % 7).to_string();
+    let changes = vec!["changes", "--after", &first[0], "--limit", &limit];
     let mut asked: Vec<(Vec<&str>, Option<&str>)> = match turn % 3 {
         0 => vec![
             (vec!["match"], Some(&text)),
@@ -445,6 +448,9 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
             (vec!["source", "list"], None),
         ],
     };
+    let kinds = ["visibility,redacted,state", "state", "visibility"][turn % 3];
+    asked.push(([&changes[..], &["--type", kinds]].concat(), None));
+    asked.push((changes, None));
     for part in all.chunks(50) {
         asked.push(([&["show"][..], part].concat(), None));
         match turn % 3 {
@@ -474,13 +480,17 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
     out
 }
 
-/// 比べない所を除く：更新番号、設計で認めた件数、探した日時、一つの操作の中で何番目のIDか
+/// 比べない所を除く：更新番号、変化の位置、設計で認めた件数、探した日時、一つの操作の中で何番目のIDか
 fn plain(args: &[&str], own: &Value) -> String {
     let mut own = own.clone();
     // 絞り込まない一覧と、結び付きの件数は、送れないものも数える
-    let counted = ["links", "open", "entry", "proposal"].contains(&args[0]);
+    let counted = ["links", "open", "entry", "proposal"].contains(&args[0])
+        || args[0] == "changes" && !args.contains(&"--type");
     if counted {
         own["more"]["withheld"] = Value::Null;
+    }
+    if args[0] == "changes" {
+        (own["data"]["position"], own["more"]["next"]) = (Value::Null, Value::Null);
     }
     if args[0] == "search" {
         own["data"]["indexed_at"] = Value::Null;

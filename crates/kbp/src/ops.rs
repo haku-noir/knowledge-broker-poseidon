@@ -3,6 +3,7 @@
 mod archive;
 mod backup;
 mod capture;
+mod changes;
 mod collection;
 mod inbox;
 mod mark;
@@ -309,6 +310,13 @@ pub const OPERATIONS: &[Operation] = &[
         name: "inbox",
         about: "人の番を並べる。人だけが決める変更案と、自分の判断として記録され、確かめていないもの。人だけができる",
         run: Run::Read(inbox::inbox),
+        ..PLAIN
+    },
+    Operation {
+        name: "changes",
+        about: "公開範囲、消去、変更案の状態の変化を、古い順に並べる。--after を省くと、今の位置だけを返す",
+        run: Run::Read(changes::changes),
+        texts: &["after", "type", "limit", "wait"],
         ..PLAIN
     },
     Operation {
