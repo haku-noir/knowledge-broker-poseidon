@@ -290,8 +290,16 @@ impl Store {
         let key = Key::new(request, &caller.named, Some(caller.by), &input);
         seen(&conn, request.op, &key)?;
         // 自動の控えにあるのは、すぐ後の変更の操作IDで、控えを作る操作のものではない
-        let mut made = self.backups_in(&self.backups)?.into_iter();
-        let made = made.find(|own| own.op == request.op && own.by.is_some());
+        let (mut made, mut unread) = (None, None);
+        for own in self.backup_reads().map_err(StoreError::from)? {
+            match own {
+                Ok(own) if own.op == request.op && own.by.is_some() => made = Some(own),
+                Err(error @ (StoreError::Busy | StoreError::Unavailable(_))) => {
+                    unread = Some(error)
+                }
+                _ => {}
+            }
+        }
         match made {
             Some(backup) if to.is_none() && backup.by == Some(caller.by) => {
                 let warnings = Vec::new();
@@ -308,6 +316,10 @@ impl Store {
                 }
                 _ => Err(Reason::OpMismatch.into()),
             };
+        }
+        // 開けない控えが、この操作のものかもしれない。二つ目を作らずに断る（KBP-5）
+        if let Some(error) = unread {
+            return Err(error.into());
         }
         // 始めてよいかは、写さないときも確かめる
         let begun = actors.begin(&caller, request)?;

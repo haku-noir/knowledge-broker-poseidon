@@ -620,6 +620,32 @@ fn cleaning_leaves_what_kbp_did_not_make() {
     assert_eq!(days(), [day(0), day(1)]);
 }
 
+/// KBP-5。開けない控えがある間の再送は、二つ目を作らずに断り、開ければ、最初の控えを返す
+#[test]
+fn kbp_5_no_second_backup_is_made_while_one_cannot_be_opened() {
+    let dir = TempDir::new("backup-held");
+    let root = made(&dir, "root");
+    use_on(&patient(&root), 0);
+    let store = store(&root, Duration::ZERO);
+    let op = fresh();
+    let make = || back_up(&store, 0, op, owner(), None);
+    let own = make().unwrap();
+    let all = names(&backups(&root));
+    let held = shut(&own.backup.path);
+    let again = make().map(drop);
+    assert!(
+        matches!(again, Err(ChangeError::Store(StoreError::Unavailable(_)))),
+        "{again:?}"
+    );
+    drop(held);
+    let held = Connection::open(&own.backup.path).unwrap();
+    held.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert_eq!(make().map(drop), Err(ChangeError::Store(StoreError::Busy)));
+    drop(held);
+    assert_eq!(names(&backups(&root)), all);
+    assert_eq!(make(), Ok(own));
+}
+
 /// 使用中の控えや、権限で読めない控えと記録を、そろっていないとも、ないとも答えない
 #[test]
 fn a_copy_that_cannot_be_read_for_a_while_is_not_called_incomplete() {
