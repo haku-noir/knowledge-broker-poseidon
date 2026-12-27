@@ -1,4 +1,4 @@
-//! A　人だけの案件。WMHもACZもない領域を、架空の写真整理の案件で、一人で使う。
+//! A　人だけの案件。WMHもACZもない領域を、架空の写真整理の案件で、一人で使う。行の「場面」は、`docs/design.md` 12章の番号。
 //!
 //! 前半：投入 → 台帳と取り込み元 → 採用 → 照合と読み出し → 改訂 → 照合例の外れ。
 //! 後半：廃止 → 控え → 消去 → 控えから戻す。時間のために、二つの流れに分ける。
@@ -6,11 +6,12 @@
 use serde_json::{Value, json};
 
 use crate::common::opening::follow;
-use crate::common::repos::{commit, configure, file};
+use crate::common::repos::{commit, configure, file, index};
 use crate::common::{OWNER, Place};
 use crate::who::{Who, fill, made, refs, rows, text};
 
-const DOC: &str = "# 取り込みの設計\n\n## 日付の読み方\n\n撮影日は、写真の中の記録から読む。ファイルの更新日は使わない。\n";
+const DOC: &str = "# 取り込みの設計\n\n## 日付の読み方\n\n撮影日は、写真の中の記録から読む。ファイルの更新日は使わない。\n\
+                   \n## 向きの直し方\n\n回転の印を見て直す。\n\n## 書き出し\n\n元のファイルは変えない。\n";
 /// 作業の題。知識の場面の語を含む
 const WORK: &str = "撮影日の順に並べ替える画面を作る";
 /// 出るべきなのに、語が合わない作業の題
@@ -18,12 +19,18 @@ const MISSED: &str = "アルバムの順番がおかしいのを直す";
 /// 誤って書く文字
 const MISTAKE: &str = "みどりのやかん";
 
-/// 投入、台帳の資料、取り込み元の文書。返事の参照と抜粋
+/// 投入、台帳の論文と動画、取り込み元の文書。返事の参照と抜粋
 struct Gathered {
     entry: String,
-    source: String,
+    paper: String,
+    video: String,
     doc: String,
     excerpt: String,
+}
+
+fn paper() -> Value {
+    json!({"class": "paper", "title": "写真の中の記録の仕様", "summary": "撮影日の項目", "place": "架空の棚の3番",
+           "ai": {"all": "allow"}, "toc": [{"heading": "3 記録の項目", "place": "#page=4"}]})
 }
 
 /// 領域を作り、返事の担当を名乗る人
@@ -60,6 +67,9 @@ pub fn from_retire_to_restore() {
     });
     let added = me.send("proposal add", &["--accept", "--for", "human"], &new);
     let first = made(&added, "knowledge");
+    // 場面1：資料もAIもWMHもないまま、投入、採用、検索まで
+    assert_eq!(searched(&me, "撮影日"), [&*first]);
+    unrelated(&me);
     let other = retired(&me, &entry, &first);
     restored(&me, &first, &other);
 }
@@ -69,9 +79,10 @@ fn gathered(place: &Place, me: &Who) -> Gathered {
     let entry = made(&me.ok("capture", &["--body", body]), "entry");
     assert_eq!(refs(&me.ok("entry list", &[])["data"]["items"]), [&*entry]);
 
-    let spec = json!({"class": "file", "title": "写真の中の記録の仕様メモ", "summary": "撮影日の項目の調べ",
-                      "place": "架空の棚の3番", "ai": {"all": "allow"}});
-    let source = made(&me.send("source add", &[], &spec), "source");
+    let paper = made(&me.send("source add", &[], &paper()), "source");
+    let video = json!({"class": "video", "title": "取り込みの実演", "summary": "日付を直す", "place": "架空の棚の4番",
+                       "ai": {"all": "allow"}, "toc": [{"heading": "日付を直す場面", "place": "#t=509.5-518.7"}]});
+    let video = made(&me.send("source add", &[], &video), "source");
 
     configure(place, "");
     let files = [file("docs/design/import.md", DOC)];
@@ -85,7 +96,8 @@ fn gathered(place: &Place, me: &Who) -> Gathered {
     let hit = &searched["data"]["documents"]["items"][0]["hit"];
     Gathered {
         entry,
-        source,
+        paper,
+        video,
         doc: text(&hit["ref"]),
         excerpt: text(&hit["excerpt"]),
     }
@@ -101,13 +113,15 @@ fn adopted(me: &Who, found: &Gathered) -> String {
         "checked_scope": "架空の写真だけで確かめた", "body": "## やり方\n\n写真の中の記録を先に見る。",
         "show": [WORK], "hide": ["動画の字幕の位置を直す"], "basis": [found.entry],
         "evidence": [
-            {"ref": found.source, "role": "由来", "depth": "要約だけ"},
+            {"ref": format!("{}#page=4", found.paper), "role": "由来", "depth": "要約だけ"},
+            {"ref": format!("{}#t=509.5-518.7", found.video), "role": "事例", "depth": "要約だけ"},
             {"ref": found.doc, "role": "裏付け", "depth": "原文と照合", "excerpt": found.excerpt},
         ],
     });
     let added = me.send("proposal add", &[], &new);
-    // 未採用の案は、照合にも検索にも出ない
+    // 場面9：未採用の案は、照合にも検索にも出ない
     assert_eq!(matched(me, WORK), [""; 0]);
+    assert_eq!(searched(me, "撮影日"), [""; 0]);
     let shown = me.ok("proposal show", &[&made(&added, "proposal")]);
     let checks = rows(&shown["data"]["checks"]);
     assert!(checks.iter().all(|own| own["ok"] == true), "{shown}");
@@ -139,25 +153,61 @@ fn reached(place: &Place, me: &Who, found: &Gathered, first: &str) {
     let opened = follow(&place.with(&[]), &[first]);
     let levels: Vec<u64> = opened.iter().map(|own| own.1).collect();
     assert!([3, 4].iter().all(|own| levels.contains(own)), "{opened:?}");
+    // 場面2：根拠から、文書の原本、論文のページ、動画の時刻まで戻る
     let proofs = me.ok("open", &[first, "--level", "4"]);
     let cited = refs(&proofs["data"]["parts"][0]["items"]);
-    assert_eq!(cited.len(), 2, "{proofs}");
+    assert_eq!(cited.len(), 3, "{proofs}");
     for own in &cited {
-        let original = me.ok("open", &[own, "--level", "5"]);
         let links = me.ok("links", &[own]);
         let using = refs(&links["data"]["results"][0]["items"]);
         assert!(using.iter().any(|own| own == first), "{links}");
-        // 根拠の文書は、抜粋の元の文まで読める。台帳の資料は、場所を示す
-        let read = original["data"].to_string();
-        let expected = match own.starts_with("git:") {
-            true => &found.excerpt,
-            false => "架空の棚の3番",
-        };
-        assert!(read.contains(expected), "{original}");
+        match own.split_once('#') {
+            Some((source, place)) if !own.starts_with("git:") => {
+                let toc = me.ok("open", &[source, "--level", "2"])["data"].to_string();
+                assert!(toc.contains(&format!("#{place}")), "{toc}");
+            }
+            _ => {
+                let original = me.ok("open", &[own, "--level", "5"])["data"].to_string();
+                assert!(original.contains(&found.excerpt), "{original}");
+            }
+        }
     }
     let links = me.ok("links", &[&found.entry]);
     let using = refs(&links["data"]["results"][0]["items"]);
     assert!(using.iter().any(|own| own == first), "{links}");
+    section(me, &found.doc);
+    // 場面7（一覧は後の版）：資料の版を改めると、根拠に出る
+    me.send("source version", &[&found.paper], &paper());
+    let proofs = me.ok("open", &[first, "--level", "4"]);
+    let now = rows(&proofs["data"]["parts"][0]["items"]).iter();
+    let changed: Vec<_> = now.filter(|own| own["now"] == "changed").collect();
+    assert_eq!(changed.len(), 1, "{proofs}");
+    // 場面10：索引を消しても、`sync` で作り直すと、同じ文書に当たる
+    std::fs::remove_file(index(place)).unwrap();
+    me.ok("sync", &[]);
+    let searched = me.ok("search", &["撮影日", "--in", "documents"]);
+    let hit = &searched["data"]["documents"]["items"][0]["hit"];
+    assert_eq!(hit["ref"], *found.doc, "{searched}");
+}
+
+/// 場面2：全文を開かずに、目次から、要る節だけを開く
+fn section(me: &Who, hit: &str) {
+    let whole = hit.split('#').next().unwrap();
+    let outline = me.ok("open", &[whole, "--level", "2"]);
+    assert!(
+        !outline["data"]
+            .to_string()
+            .contains("元のファイルは変えない"),
+        "{outline}"
+    );
+    let next = rows(&outline["data"]["next"]).iter();
+    let mut next = next.filter(|own| own["level"] == 3 && own["label"] == "書き出し");
+    let to = text(&next.next().unwrap_or_else(|| panic!("節がない: {outline}"))["ref"]);
+    let read = me.ok("open", &[&to, "--level", "3"])["data"]["parts"].to_string();
+    assert!(
+        read.contains("元のファイルは変えない") && !read.contains("回転の印"),
+        "{read}"
+    );
 }
 
 /// ひな形を直して出し、採用する
@@ -198,6 +248,7 @@ fn improved(me: &Who, first: &str) -> String {
     // 外れた知識の参照から、場面の語を足して直す
     let target = text(&failed[0]["ref"]);
     let third = rewrite(me, &target, |own| fill(&own, "cues", "[並べ替え, 順番]"));
+    // 場面5：すべての照合例が、期待どおりに出る・出ないに分かれる
     let passing = me.ok("example test", &[]);
     assert_eq!(passing["data"]["items"], json!([]), "{passing}");
     assert_eq!(matched(me, MISSED), [&*third]);
@@ -206,6 +257,26 @@ fn improved(me: &Who, first: &str) -> String {
         &[&third, "--reason", "場面の語を足して直した"],
     );
     third
+}
+
+/// 場面4：無関係な知識を10倍に増やしても、同じ作業への結果は変わらない
+fn unrelated(me: &Who) {
+    let before = me.ok("match", &["--title", WORK]);
+    for no in 0..10 {
+        let new = json!({
+            "action": "new", "kind": "知見", "support": "仮説", "impact": "通常", "reason": "別の話",
+            "title": format!("字幕の覚え{no}"), "summary": "字幕の位置", "checked_scope": "確かめていない",
+            "body": "字幕の話。", "applies_when": "字幕を直すとき", "topics": [format!("字幕{no}")],
+        });
+        me.send("proposal add", &["--accept", "--for", "human"], &new);
+    }
+    let after = me.ok("match", &["--title", WORK]);
+    assert_eq!(after["data"], before["data"]);
+}
+
+fn searched(me: &Who, word: &str) -> Vec<String> {
+    let got = me.ok("search", &[word, "--in", "knowledge"]);
+    refs(&got["data"]["knowledge"]["items"])
 }
 
 /// 置き換え先の知識を作り、元の知識を廃止する
@@ -230,7 +301,9 @@ fn retired(me: &Who, entry: &str, old: &str) -> String {
     let added = me.done("proposal add", &["--file", "-"], Some(&retire));
     assert_eq!(accept(me, &added), old);
 
+    // 場面9：廃止した知識は、照合にも検索にも出ない
     assert_eq!(matched(me, WORK), [&*other]);
+    assert_eq!(searched(me, "撮影日"), [&*other]);
     let shown = me.ok("show", &[old]);
     let item = &shown["data"]["items"][0];
     assert_eq!(item["state"], "retired", "{shown}");
