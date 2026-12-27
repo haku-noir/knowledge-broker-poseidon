@@ -718,6 +718,12 @@ pub fn child(store: &Store, root: &Path, task: &str) {
         println!("finished");
         return;
     }
+    if let Some(path) = task.strip_prefix("file:") {
+        let op = Ulid::from_bits(1);
+        let done = store.restore(&asked(op), fresh(), Which::File(Path::new(path)), false);
+        println!("result={}", done.is_ok());
+        return;
+    }
     if task != "write" {
         let done = store.restore(&asked(id(OP)), fresh(), Which::Id(id(task)), false);
         println!("result={}", done.is_ok());

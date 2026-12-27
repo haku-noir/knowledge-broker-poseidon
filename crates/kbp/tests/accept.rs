@@ -371,6 +371,37 @@ fn kbp_31_a_named_person_can_be_recorded_before_connecting() {
     );
 }
 
+/// KBP-1。確認待ち、差し戻し、却下、取り下げの案の中身は、検索、照合、置き換える知識を開いた返事に出ない
+#[test]
+fn kbp_1_a_plan_is_not_found_by_its_words() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let other = agent(&place, OTHER, "ai:claude");
+    let old = known(&place, "前");
+    let new = plan("new", "新しい", json!({"replaces": [old]}));
+    let plans = [(); 4].map(|()| add(&author, &[], &new));
+    for (op, plan) in ["proposal return", "proposal reject"]
+        .iter()
+        .zip(&plans[1..])
+    {
+        other.ok(op, &[plan, "--expect", "1", "--reason", "理由"], None);
+    }
+    author.ok("proposal withdraw", &[&plans[3]], None);
+    // 文で引く口。案の、題、本文、対象の語で引く
+    let by_words = || {
+        let found = author.ok("search", &["新しいの本文"], None)["data"]["knowledge"].clone();
+        let text = "新しいの題と、新しいの対象と、新しいの語の話";
+        let matched = author.ok("match", &["--text", text], None)["data"]["items"].clone();
+        [found, matched].map(|own| own.to_string().contains("新しいの"))
+    };
+    assert_eq!(by_words(), [false, false]);
+    let opened = author.ok("open", &[&old], None)["data"].to_string();
+    assert!(!opened.contains("新しい"), "{opened}");
+    accept(&other, &plans[0]);
+    // 採用すれば、同じ引き方で出る
+    assert_eq!(by_words(), [true, true]);
+}
+
 /// 種類ごとに、書いたとおりに知識が変わる。KBP-1：採用するまで、案の中身は知識として出ない。KBP-15：置き換えと廃止の後も、
 /// 元のIDから、置き換え先と当時の本文を開ける
 #[test]
@@ -408,20 +439,8 @@ fn kbp_1_knowledge_changes_only_by_adoption() {
         all.map(|own| (text(&own["role"]), own["excerpt_bytes"].as_u64().unwrap()))
             .collect()
     };
-    // 文で引く口。採用していない案の、題、本文、対象の語で引く
-    let by_words = || {
-        let found = author.ok("search", &["新しいの本文"], None)["data"]["knowledge"].clone();
-        let text = "新しいの題と、新しいの対象と、新しいの語の話";
-        let matched = author.ok("match", &["--text", text], None)["data"]["items"].clone();
-        [found, matched].map(|own| own.to_string().contains("新しいの"))
-    };
-    assert_eq!(by_words(), [false, false]);
     let before = [show(&author, &old), show(&author, &near)];
     assert!(!format!("{before:?}{}", similar()).contains("新しい"));
-    for own in [&old, &near] {
-        let opened = author.ok("open", &[own], None)["data"].to_string();
-        assert!(!opened.contains("新しい"), "{opened}");
-    }
     assert_eq!(rows(REPORT).len() + rows(DOC).len(), 0);
 
     let done = items(&accept(&other, &plans[0]));
@@ -456,7 +475,6 @@ fn kbp_1_knowledge_changes_only_by_adoption() {
         (&json!(made), &json!("前の本文"))
     );
     assert!(similar().contains("新しい"));
-    assert_eq!(by_words(), [true, true]);
 
     // 廃止。置き換え先を付ける
     let more = json!({"target": made, "replaced_by": near});
