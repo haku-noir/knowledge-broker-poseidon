@@ -2,6 +2,7 @@
 //! 公開範囲の値は、[`crate::scopes`] が持つ。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use kbp_rules::cause::Cause;
 use kbp_rules::change::{Change, State};
@@ -9,18 +10,21 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::in_git::InGit;
 use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::quote::{Match, Original, Words};
 use kbp_rules::record::{Answer, Condition, Product, Status, Still, Told, Used};
+use kbp_rules::redact::whole;
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use kbp_rules::written::Basis;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 
-use crate::after::Tightened;
-use crate::change::{Work, broken, cited, id, millis, write};
+use crate::after;
+use crate::change::{Work, broken, cited, id, millis, words, write};
 use crate::changes::{self, unsigned};
+use crate::redact;
 use crate::scopes::{self, Values};
-use crate::store::Now;
+use crate::store::{Noted, Now};
 use crate::{
     ChangeError, Position, Reading, Reads, Seen, Store, StoreError, View, Warning, knowledge,
 };
@@ -53,6 +57,39 @@ impl Records {
         let all = self.answers.iter();
         let all = all.filter(|(used, _)| own.contains(used.obj));
         all.filter_map(|(used, answer)| Some((used.obj, answer.value()?)))
+    }
+
+    /// 引用と抜粋を照らす、原本の文。会話の範囲では、すべてのTurnの発言を並べる。文は一つずつ照らすので、二つにまたがるものは合わない
+    pub(crate) fn original(&self, to: &Ref) -> Original {
+        let all = self.of(to);
+        let missing = |(used, answer): &(Used, &Answer)| {
+            let told = answer.told();
+            told.is_some_and(|own| own.condition.still(used.version) == Still::Missing)
+        };
+        if all.iter().any(missing) {
+            return Original::Lost;
+        }
+        let words = all.iter().map(|own| own.1.told()?.words.clone());
+        let words = words.collect::<Option<Vec<Words>>>();
+        let sum = words.and_then(|own| own.into_iter().reduce(Words::and));
+        sum.map_or(Original::Unread, Original::Open)
+    }
+}
+
+/// 元の記録で本文が消されたので、今の原本と照らす抜粋
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quoted {
+    pub text: Ulid,
+    pub to: Ref,
+    body: String,
+}
+
+impl Quoted {
+    /// 今の原本に、そのまま残っているか。確かめられなければ偽
+    pub fn stays(&self, records: &Records) -> bool {
+        let asked = |own: &Used| records.answers.contains_key(own);
+        let whole = Used::all(&self.to).iter().all(asked);
+        whole && records.original(&self.to).matches(&self.to, &self.body) == Match::Same
     }
 }
 
@@ -157,6 +194,8 @@ pub struct Followed {
     pub asked: Vec<Asked>,
     /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる。会話なら、そのTurnから後の全部
     pub erased: Vec<Used>,
+    /// `erased` の版を指す抜粋を照らした結果。真なら残し、偽なら全体を消す
+    pub quoted: BTreeMap<Ulid, bool>,
     /// 索引に入れるので、初めて値を覚える記録。位置が `from` のままのときだけ覚える
     pub begun: Vec<(Obj, Scope)>,
 }
@@ -169,10 +208,11 @@ impl Followed {
 
     fn erases(&self) -> bool {
         let mut used = self.asked.iter().map(|own| &own.own);
-        used.any(|own| {
-            let mut erased = self.erased.iter();
-            !own.conditions.is_empty() && erased.any(|erased| after(erased.obj, own.obj))
-        })
+        self.quoted.values().any(|stays| !stays)
+            || used.any(|own| {
+                let mut erased = self.erased.iter();
+                !own.conditions.is_empty() && erased.any(|erased| after(erased.obj, own.obj))
+            })
     }
 
     /// 値か印が変わり、操作として残すか。ほかは、控えも、控えの後の記録も作らずに書く
@@ -187,7 +227,14 @@ impl Followed {
             })
     }
 
-    fn save(&self, tx: &Transaction, op: Ulid, at: Time) -> Result<((), Tightened), ChangeError> {
+    /// `backups` は、控えの後の記録の場所
+    fn save(
+        &self,
+        tx: &Transaction,
+        op: Ulid,
+        at: Time,
+        backups: &Path,
+    ) -> Result<((), Noted), ChangeError> {
         match position(tx, self.product)? {
             Some(now) if now == self.from => {}
             None if !self.begun.is_empty() && !holds(tx, self.product)? => {}
@@ -237,9 +284,16 @@ impl Followed {
             }
         }
         for own in &self.erased {
-            for own in erased_versions(tx, own)? {
-                erase(tx, &own, at)?;
-                marks.push((own, Mark::SourceChanged));
+            let all = erased_versions(tx, own)?.into_iter();
+            marks.extend(all.map(|own| (own, Mark::SourceChanged)));
+        }
+        let mut gone = Vec::new();
+        for own in quoted(tx, &self.erased)? {
+            match self.quoted.get(&own.text) {
+                Some(true) => {}
+                Some(false) => gone.push(own.text),
+                // 照らした後に増えた
+                None => return Err(ChangeError::Again),
             }
         }
         // 会話の範囲を挙げた知識には、Turnの数だけ重ねず、一つの印にする
@@ -263,8 +317,20 @@ impl Followed {
             })?;
         }
         move_to(tx, self.product, self.to)?;
-        let (_, tightened) = work.reread()?;
-        Ok(((), tightened))
+        let lines = match gone.is_empty() {
+            true => Vec::new(),
+            false => after::lines(backups)?,
+        };
+        let (redacted, told) = redact::erase_excerpts(&mut work, op, &gone, &lines)?;
+        let (_, tightened) = work.reread(&told)?;
+        if !told.is_empty() {
+            redact::finished(tx, op)?;
+        }
+        let noted = Noted {
+            tightened,
+            redacted,
+        };
+        Ok(((), noted))
     }
 }
 
@@ -414,6 +480,32 @@ fn still_one(view: &View, used: Used) -> Result<Still, StoreError> {
     Ok(own.map_or(Still::Unknown, |own| own.still(used.version)))
 }
 
+/// 消された記録と版を指す、今ある抜粋。終わった変更案と、取り消した根拠のものも含む。もう全体を消したものは除く
+fn quoted(conn: &Connection, erased: &[Used]) -> Result<Vec<Quoted>, StoreError> {
+    let sql = "SELECT excerpt, ref FROM evidence WHERE target = ?1 AND excerpt IS NOT NULL
+               UNION SELECT excerpt, ref FROM proposal_evidence
+                 WHERE target = ?1 AND excerpt IS NOT NULL";
+    let mut all = BTreeMap::new();
+    for used in erased {
+        let versions = erased_versions(conn, used)?;
+        let mut found = conn.prepare_cached(sql)?;
+        let mut rows = found.query([target(used.obj)])?;
+        while let Some(row) = rows.next()? {
+            let (text, column) = (id(row, 0)?, row.get::<_, String>(1)?);
+            let body = words(conn, text)?;
+            let mut met = versions.iter().map(|own| meets(conn, own, &column));
+            if body == whole(&body)
+                || !met.try_fold(false, |sum, own| Ok::<_, StoreError>(sum || own?))?
+            {
+                continue;
+            }
+            let to = cited(conn, &column)?.map(|own| own.body);
+            all.insert(text, Quoted { text, to, body });
+        }
+    }
+    Ok(all.into_values().collect())
+}
+
 /// 参照の版かTurnが、`used` に当たるか。`used` にどちらもなければ、どの版でも当たる
 fn meets(conn: &Connection, used: &Used, column: &str) -> Result<bool, StoreError> {
     if (used.version, used.obj.part()) == (None, None) {
@@ -449,55 +541,6 @@ fn citing(conn: &Connection, used: &Used) -> Result<BTreeSet<Ulid>, StoreError> 
     Ok(all)
 }
 
-/// 消された版を指す根拠の、今ある抜粋を、だれにも返さないものにする。これから写すものには付けない
-fn erase(tx: &Transaction, used: &Used, at: Time) -> Result<(), StoreError> {
-    let sql = "SELECT excerpt, ref FROM evidence WHERE target = ?1 AND excerpt IS NOT NULL
-               UNION SELECT excerpt, ref FROM proposal_evidence
-                 WHERE target = ?1 AND excerpt IS NOT NULL";
-    let mut found = tx.prepare_cached(sql)?;
-    let mut rows = found.query([target(used.obj)])?;
-    let mut all = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        if meets(tx, used, &row.get::<_, String>(1)?)? {
-            all.insert(id(row, 0)?);
-        }
-    }
-    for own in all {
-        if !erased(tx, own)? {
-            let sql = "INSERT INTO erased_excerpts(text, at) VALUES (?1, ?2)";
-            write(tx, sql, (own.to_string(), millis(at)?))?;
-        }
-    }
-    Ok(())
-}
-
-/// 元の記録で本文が消されたので、返さない抜粋か
-pub(crate) fn erased(conn: &Connection, text: Ulid) -> Result<bool, StoreError> {
-    let sql = "SELECT 1 FROM erased_excerpts WHERE text = ?1";
-    Ok(conn.prepare_cached(sql)?.exists([text.to_string()])?)
-}
-
-/// 写した抜粋 `to` に、写した元の根拠 `from` の抜粋の印を引き継ぐ
-pub(crate) fn inherit(tx: &Transaction, from: Ulid, to: Ulid) -> Result<(), StoreError> {
-    let sql = "INSERT INTO erased_excerpts(text, at) SELECT ?2, erased_excerpts.at
-               FROM evidence JOIN erased_excerpts ON text = excerpt WHERE id = ?1";
-    tx.prepare_cached(sql)?
-        .execute([from.to_string(), to.to_string()])?;
-    Ok(())
-}
-
-/// 控えから戻すとき、消された抜粋の印を、今のDBから引き継ぐ
-pub(crate) fn carry(from: &Connection, to: &Transaction) -> Result<(), StoreError> {
-    let mut found = from.prepare("SELECT text, at FROM erased_excerpts")?;
-    let mut rows = found.query([])?;
-    while let Some(row) = rows.next()? {
-        let sql = "INSERT INTO erased_excerpts(text, at) SELECT id, ?2 FROM texts
-                   WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM erased_excerpts WHERE text = ?1)";
-        to.execute(sql, (row.get::<_, String>(0)?, row.get::<_, i64>(1)?))?;
-    }
-    Ok(())
-}
-
 impl Store {
     /// `all` のうち、値を覚えていないもの
     pub fn unvalued(&self, all: &BTreeSet<Obj>) -> Result<BTreeSet<Obj>, StoreError> {
@@ -527,6 +570,11 @@ impl Store {
             }
             Ok(first)
         })
+    }
+
+    /// 本文を消したと知らされた記録と版 `erased` を指す抜粋。相手に尋ねる前に読む
+    pub fn quoted(&self, erased: &[Used]) -> Result<Vec<Quoted>, StoreError> {
+        self.read_until(self.deadline(), |tx| quoted(tx, erased))
     }
 
     /// 値を覚えているか。発端に使っただけのTurnは、確かめるまで覚えていない
@@ -688,9 +736,11 @@ impl Store {
     ) -> Result<Option<Vec<Warning>>, ChangeError> {
         let done = match own.is_change() {
             true => self
-                .locked(op, at, false, |tx| own.save(tx, op, at))
+                .locked(op, at, false, |tx| own.save(tx, op, at, &self.backups))
                 .map(|own| own.1),
-            false => self.light(|tx| own.save(tx, op, at)).map(|_| Vec::new()),
+            false => self
+                .light(|tx| own.save(tx, op, at, &self.backups))
+                .map(|_| Vec::new()),
         };
         match done {
             Err(ChangeError::Again) => Ok(None),

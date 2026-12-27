@@ -133,12 +133,22 @@ impl Followers {
         self.note(store);
         if roll(3) > 0 {
             for own in &mut self.all {
-                own.page(store, 1 + roll(3) as usize, why);
+                own.page(store, 1 + roll(3) as usize, true, why);
             }
         }
         if roll(8) == 0 {
             self.finish(store, roll, why);
         }
+    }
+
+    /// 書く側が動いている間に、少しずつ読み、相手のすべてが返した件数を返す。終わりの位置は動くので、比べない
+    pub fn read_beside(&mut self, store: &Store, limit: usize, why: &str) -> usize {
+        let count = |own: &One| own.read.len() + own.withheld;
+        let before: usize = self.all.iter().map(count).sum();
+        for own in &mut self.all {
+            own.page(store, limit, false, why);
+        }
+        self.all.iter().map(count).sum::<usize>() - before
     }
 
     fn note(&mut self, store: &Store) {
@@ -149,7 +159,7 @@ impl Followers {
     /// 残りを読み、どの変化も、一度ずつ返ったかを見る
     pub fn finish(&mut self, store: &Store, roll: &mut dyn FnMut(u32) -> u32, why: &str) {
         for own in &mut self.all {
-            while own.page(store, 1 + roll(5) as usize, why) > 0 {}
+            while own.page(store, 1 + roll(5) as usize, true, why) > 0 {}
         }
         self.note(store);
         self.compare(true, why);
@@ -202,12 +212,15 @@ impl Followers {
 }
 
 impl One {
-    /// 一度に読み、残りの件数を返す
-    fn page(&mut self, store: &Store, limit: usize, why: &str) -> usize {
+    /// 一度に読み、残りの件数を返す。`still` は、読む間に書く側がいないこと
+    fn page(&mut self, store: &Store, limit: usize, still: bool, why: &str) -> usize {
         let found = store.changes_for(&self.reader, self.at, &KINDS, limit);
         let found: Tolds = found.unwrap();
         let now = store.position().unwrap();
-        assert!(found.limited > 0 || found.position == now, "{why}");
+        assert!(
+            !still || found.limited > 0 || found.position == now,
+            "{why}"
+        );
         assert!(
             found.limited == 0 || found.items.len() + 1 >= limit,
             "{why}"

@@ -48,7 +48,8 @@ tests! {
     a_turn_can_be_used_once_it_is_sent,
     quotes_and_excerpts_are_compared_with_what_was_said,
     an_undone_or_lost_turn_marks_what_cites_it,
-    erased_turns_hide_the_excerpts_after_them,
+    an_erased_turn_takes_only_the_excerpts_that_are_gone,
+    an_excerpt_seen_before_the_time_ran_out_is_kept,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -205,6 +206,9 @@ fn answer(world: &Value, args: &[String]) -> Value {
             assert_eq!(args[..2], ["thread", "read"]);
             let to = args.iter().find(|own| own.starts_with("acz:")).unwrap();
             let (talk, from, last) = spot(to);
+            if turns(talk).unwrap()[from - 1]["slow"] == true {
+                std::thread::sleep(Duration::from_secs(30));
+            }
             let from = option("--after").map_or(from, |own| own.parse().unwrap());
             // 一度に、2 Turnまで返す
             let end = last.min(from + 1);
@@ -1002,36 +1006,92 @@ fn an_undone_or_lost_turn_marks_what_cites_it() {
     assert!(proofs(&own, &k).contains("\"missing\""));
 }
 
-/// 消したと読んだTurnから後を指す抜粋は、だれにも返さない。前のTurnのものは返す
-fn erased_turns_hide_the_excerpts_after_them() {
+/// `no` 番目の答えを写した抜粋を、`from` から `to` までのTurnを指す根拠に持つ知識
+fn quoting(place: &Place, from: usize, to: usize, no: usize) -> String {
+    let to = format!("{TALK}#turn={from}-{to}");
+    let text = format!("{no}番目の答え。");
+    known(
+        place,
+        &format!("抜粋{no}"),
+        json!({"evidence": proof(&to, Some(&text))}),
+    )
+}
+
+/// 写した知識の抜粋が、残っているか
+fn stays(own: &Caller, all: &[&String], more: &[&str]) -> Vec<bool> {
+    let all = all.iter().map(|of| {
+        let got = own
+            .ok(
+                "open",
+                &[&[&***of, "--level", "4"][..], more].concat(),
+                None,
+            )
+            .to_string();
+        assert_eq!(
+            got.contains("番目の答え"),
+            !got.contains("［消去］"),
+            "{got}"
+        );
+        got.contains("番目の答え")
+    });
+    all.collect()
+}
+
+/// 消したと読んだTurnから後を指す抜粋は、そのTurnだけを、続いたTurnごとにまとめて読んで照らし、もうないものだけを消す。残ったものにも
+/// 印は付く。伏せられた所は確かめられないので消す
+fn an_erased_turn_takes_only_the_excerpts_that_are_gone() {
     let (place, acz) = place();
-    let excerpt = |from: usize, to: usize, no: usize| {
-        let to = format!("{TALK}#turn={from}-{to}");
-        let text = format!("{no}番目の答え。");
-        known(
-            &place,
-            &format!("抜粋{no}"),
-            json!({"evidence": proof(&to, Some(&text))}),
-        )
-    };
-    let [before, across, after] = [excerpt(1, 3, 2), excerpt(3, 5, 4), excerpt(7, 8, 8)];
-    acz.log(TALK, "redacted", 5);
+    let [before, across, gone, masked] = [(1, 3, 2), (3, 5, 4), (7, 8, 8), (12, 12, 12)]
+        .map(|own| quoting(&place, own.0, own.1, own.2));
+    let all = [&before, &across, &gone, &masked];
     let own = agent(&place, "ai:claude");
+    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+    acz.put(12, "said", json!(["12番目の問い。", "[伏せた値]"]));
+    acz.log(TALK, "redacted", 5);
+    acz.asked();
     assert_eq!(marks(&own, &before), json!([]));
-    assert_eq!(marks(&own, &across), json!(["source_changed"]));
-    assert_eq!(marks(&own, &after), json!(["source_changed"]));
+    // 3〜5、7〜8、12。代役は、一度に2 Turnまで返す
+    let asked = acz.asked();
+    assert_eq!(
+        asked.iter().filter(|own| *own == "thread").count(),
+        4,
+        "{asked:?}"
+    );
+    for of in &all[1..] {
+        assert_eq!(marks(&own, of), json!(["source_changed"]));
+    }
     let person = place.with(&[]);
     for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
-        for (of, text, there) in [
-            (&before, "2番目", true),
-            (&across, "4番目", false),
-            (&after, "8番目", false),
-        ] {
-            let args = [&[&**of, "--level", "4"][..], more].concat();
-            let got = caller.ok("open", &args, None).to_string();
-            assert_eq!(got.contains(&format!("{text}の答え")), there, "{got}");
-        }
+        assert_eq!(stays(caller, &all, more), [true, true, false, false]);
     }
+}
+
+/// 混んで時間が切れても、残っていると確かめた抜粋は消さない。確かめられなかったものだけを消し、位置は進める
+fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
+    let (place, acz) = place();
+    let [seen, late] = [(2, 2, 2), (8, 8, 8)].map(|own| quoting(&place, own.0, own.1, own.2));
+    let config = place.root_of("APPDATA").join("kbp.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("peer_wait_seconds = 20", "peer_wait_seconds = 8"),
+    )
+    .unwrap();
+    acz.put(8, "slow", json!(true));
+    acz.log(TALK, "redacted", 1);
+    let own = agent(&place, "ai:claude");
+    let got = own.ok("show", &[&seen], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    let sql = "SELECT body FROM texts WHERE field = 'excerpt' ORDER BY body";
+    assert_eq!(rows(&place, sql), ["2番目の答え。", "［消去］"]);
+    let position = rows(
+        &place,
+        "SELECT seq || '' FROM positions WHERE product = 'acz'",
+    );
+    assert_eq!(position, ["1"]);
+    // 次に届けば、残りを尋ね直すだけで、もう何も消さない
+    acz.put(8, "slow", json!(false));
+    assert_eq!(stays(&own, &[&seen, &late], &[]), [true, false]);
 }
 
 // ---- 届かないとき ----

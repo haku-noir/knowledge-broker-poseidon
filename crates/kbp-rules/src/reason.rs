@@ -159,6 +159,10 @@ reasons! {
     ProposalReturned,
     /// 出した後に知識が変わり、そのままでは採用できない
     KnowledgeMoved,
+    /// 出した後に原本が変わり、引用か抜粋が、示した箇所にない
+    QuoteMoved,
+    /// 出した後に、知識に入る文章が消去された
+    TextErased,
     /// 自動処理の担当が、採否を決めようとした
     AutomationJudges,
     /// 人が、`--for human` を付けずに、採否を決めようとした
@@ -566,6 +570,16 @@ impl Reason {
                 Conflict,
                 Some(3),
                 "変更案を出した後に、知識が変わっている。今の状態に合わせて直してください",
+            ),
+            Self::QuoteMoved => (
+                Conflict,
+                Some(3),
+                "引用文か抜粋が、今の原本の、示した箇所にない。今の原本に合わせて直してください",
+            ),
+            Self::TextErased => (
+                Conflict,
+                Some(3),
+                "変更案の文章が消去されている。消した所を直してください",
             ),
             Self::AutomationJudges => (NotPermitted, None, "自動処理の担当は、採否を決められない"),
             Self::JudgeAsPerson => (

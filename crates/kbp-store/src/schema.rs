@@ -4,7 +4,7 @@
 //! 種類ごとの計算列に外部キーを付ける。対象は、`Obj` の書き方の文字で持つ。
 
 /// 行を消せず、同じ番号の行を入れ直せない表と、その番号の列
-const KEPT: [(&str, &str); 41] = [
+const KEPT: [(&str, &str); 40] = [
     ("operations", "op_id"),
     ("texts", "id"),
     ("actors", "id"),
@@ -45,7 +45,6 @@ const KEPT: [(&str, &str); 41] = [
     ("documents", "id"),
     ("document_commits", "(document, commit_id)"),
     ("record_versions", "(record, version)"),
-    ("erased_excerpts", "text"),
 ];
 
 /// 版か更新番号を持つ列と、`numbers` の鍵、番号。鍵が空の行には、番号がない。
@@ -80,7 +79,7 @@ const PARTS: [(&str, &str); 9] = [
 ];
 
 /// 書いた後は、まったく変えられない表
-const FIXED: [&str; 25] = [
+const FIXED: [&str; 24] = [
     "entry_results",
     "knowledge_versions",
     "version_works",
@@ -105,7 +104,6 @@ const FIXED: [&str; 25] = [
     "collection_rules",
     "documents",
     "document_commits",
-    "erased_excerpts",
 ];
 
 /// 更新番号のある表、`numbers` の鍵の始まり、番号と一緒にだけ変えられる列
@@ -1044,14 +1042,6 @@ CREATE TABLE record_versions(
   corrected INTEGER NOT NULL CHECK (corrected IN (0, 1)),
   PRIMARY KEY (record, version)
 ) STRICT, WITHOUT ROWID;
-
--- 元の記録で本文が消されたので、だれにも返さない抜粋
-CREATE TABLE erased_excerpts(
-  text TEXT PRIMARY KEY,
-  at   INTEGER NOT NULL CHECK (at >= 0),
-  own  TEXT AS ('kbp:text/' || text),
-  FOREIGN KEY (text, own) REFERENCES texts(id, own) DEFERRABLE INITIALLY DEFERRED
-) STRICT;
 ";
 
 /// あるはずの表の名前

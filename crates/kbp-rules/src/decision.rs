@@ -89,6 +89,8 @@ pub struct Adoption {
     pub used: Vec<Ulid>,
     /// 読む相手に送れない関係も合わせると、循環するか
     pub loops_unseen: bool,
+    /// 知識に入る文章に、消去したものがあるか
+    pub erased: bool,
 }
 
 /// `decisions` の行。`reason` は、文章のID
@@ -520,6 +522,11 @@ impl Adoption {
                 let reason = WordsGone;
                 return Reject { reason, ..own };
             }
+            // 保存のときは合っていたので、書き方の誤りではない
+            QuoteUnlike => {
+                let reason = QuoteMoved;
+                return Reject { reason, ..own };
+            }
             _ => check == Check::Cycle,
         };
         let newest = |own: Obj| {
@@ -588,6 +595,9 @@ pub fn accept<E: From<Reject>>(
         if let Some(reason) = reason {
             return Err(refused(reason, refs).into());
         }
+    }
+    if read.erased {
+        return Err(Reject::from(Reason::TextErased).into());
     }
     if let Some(own) = failed {
         return Err(read.refuse(own).into());

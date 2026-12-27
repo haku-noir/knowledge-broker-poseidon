@@ -16,8 +16,9 @@ use kbp_rules::visibility::{Provider, Reader, Scope};
 
 use super::change::{OP, applied, dump, fresh, id, owner, request};
 use super::knowledge::{adopt, made as knows, prove, write};
+use super::redact::left_in;
 use super::restore::{again, back_up};
-use super::scopes::{deny, new, now, obj};
+use super::scopes::{deny, new, now, obj, rows};
 use super::*;
 use crate::{Asked, ChangeError, Followed, Position, Records};
 use serde_json::json;
@@ -117,8 +118,17 @@ fn read(
         to,
         asked: asked.collect(),
         erased: Vec::new(),
+        quoted: Default::default(),
         begun: Vec::new(),
     }
+}
+
+/// 記録の第1版が消されたと知らされ、照らした結果が `stays` だったもの
+fn erased(store: &Store, mut own: Followed, of: Obj, stays: bool) -> Followed {
+    own.erased = Used::all(&to(of));
+    let quoted = store.quoted(&own.erased).unwrap().into_iter();
+    own.quoted = quoted.map(|own| (own.text, stays)).collect();
+    own
 }
 
 fn follow(store: &Store, own: &Followed) -> bool {
@@ -140,6 +150,10 @@ fn excerpts(store: &Store, known: Obj) -> Vec<Option<String>> {
         .unwrap();
     let all = all.into_iter().filter_map(|own| own.excerpt);
     all.map(|own| own.map(|own| own.0)).collect()
+}
+
+fn gone() -> Option<String> {
+    Some("［消去］".into())
 }
 
 /// 途中の停止の試験でする、一回の読み取り。もう済んでいれば、何もしない
@@ -201,6 +215,7 @@ fn heard(store: &Store) -> Followed {
         to: at(9),
         asked: asked.collect(),
         erased: Vec::new(),
+        quoted: Default::default(),
         begun: Vec::new(),
     }
 }
@@ -261,12 +276,12 @@ fn stopped(store: &Store, task: &str) -> bool {
         &[(doc(1), Some(answer)), (doc(2), None)],
     );
     if !value {
-        own.erased = vec![Used::all(&to(doc(1)))[0]];
+        own = erased(store, own, doc(1), false);
     }
     store.follow(id(OP), Time(50), &own).unwrap().is_some()
 }
 
-/// KBP-4。どこで止めても、値、印、消した抜粋の印、位置は、前のままか、全部ある。もう一度読めば、止めなかったときと同じになる
+/// KBP-4。どこで止めても、値、印、消した抜粋、位置は、前のままか、全部ある。もう一度読めば、止めなかったときと同じになる
 #[test]
 fn kbp_4_following_stopped_midway_loses_no_value() {
     stops("value");
@@ -299,9 +314,12 @@ fn stops(task: &str) {
         root
     };
     let before = dump(&patient(&base));
-    let whole = copy("whole");
-    assert!(stopped(&patient(&whole), task));
-    let whole = dump(&patient(&whole));
+    let whole = patient(&copy("whole"));
+    assert!(stopped(&whole, task));
+    let first = dump(&whole);
+    // 済んだ消去を記録に足すのは、次の操作
+    assert!(!stopped(&whole, task));
+    let whole = dump(&whole);
     let named = ["change:begun", "change:applied", "change:committed"];
     let next = AtomicU32::new(0);
     std::thread::scope(|scope| {
@@ -321,11 +339,12 @@ fn stops(task: &str) {
                     let store = patient(&root);
                     let done = point == "change:committed";
                     assert!(
-                        dump(&store) == *if done { &whole } else { &before },
+                        dump(&store) == *if done { &first } else { &before },
                         "{point}"
                     );
                     // 済んでいれば、位置が進んでいるので、同じ変化は当たらない
                     assert_eq!(stopped(&store, task), !done, "{point}");
+                    assert!(!stopped(&store, task), "{point}");
                     assert!(dump(&store) == whole, "{point}");
                 }
             });
@@ -396,21 +415,21 @@ fn kbp_10_an_unconfirmed_answer_only_tightens() {
     assert!(!store.held(PRODUCT, &[]).unwrap().unwrap().due);
 }
 
-/// 控えから戻すと、位置は消え、次は始め直しになる。消した抜粋の印は残り、控えの後に変わったことには、読み直したときに印が付く
+/// 控えから戻すと、位置は消え、次は始め直しになる。消した抜粋は戻らず、控えの後に変わったことには、読み直したときに印が付く
 #[test]
-fn kbp_34_erased_excerpts_stay_hidden_after_a_restore() {
+fn kbp_34_erased_excerpts_stay_erased_after_a_restore() {
     let dir = TempDir::new("follow-restore");
     let store = patient(&made(&dir, "root"));
     let known = cites(&store, doc(1), at(3)).unwrap();
     let backup = back_up(&store, None);
     assert_eq!(excerpts(&store, known), [Some("写した文".into())]);
-    let mut own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 2)))]);
-    own.erased = vec![Used::all(&to(doc(1)))[0]];
+    let own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 2)))]);
+    let own = erased(&store, own, doc(1), false);
     assert!(follow(&store, &own));
-    assert_eq!(excerpts(&store, known), [None]);
+    assert_eq!(excerpts(&store, known), [gone()]);
     assert_eq!(marks(&store, known), ["source_changed"]);
     again(&store, &backup);
-    assert_eq!(excerpts(&store, known), [None]);
+    assert_eq!(excerpts(&store, known), [gone()]);
     assert_eq!(marks(&store, known), [""; 0]);
     let held = store.held(PRODUCT, &[]).unwrap().unwrap();
     assert_eq!((held.position, held.due), (None, true));
@@ -446,4 +465,86 @@ fn what_stays_the_same_is_not_an_operation() {
         store.held(PRODUCT, &[]).unwrap().unwrap().position,
         Some(at(8))
     );
+}
+
+/// 消した抜粋は、次の変更で、控えとWALからも、バイトとして消える。索引は消さず、間も使える。DBを失って、消す前の控えから戻しても
+/// 戻らず、消したことを一度だけ、読み直した操作の名で知らせる
+#[test]
+fn kbp_21_an_excerpt_erased_there_leaves_every_file_at_the_next_change() {
+    let dir = TempDir::new("follow-erase");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    let backup = back_up(&store, None);
+    drop(store.index().unwrap().unwrap());
+    let revs = "SELECT CAST(rev AS TEXT) FROM knowledge";
+    let before: u64 = rows(&store, revs)[0].parse().unwrap();
+    let own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 1)))]);
+    assert!(follow(&store, &erased(&store, own, doc(1), false)));
+    assert_eq!(excerpts(&store, known), [gone()]);
+    assert_eq!(rows(&store, revs), [(before + 1).to_string()]);
+    assert!(
+        !left_in(&root, "写した文").is_empty(),
+        "道具が見つけられるか"
+    );
+    let indexed = || store.documents().unwrap().is_some();
+    assert!(indexed());
+    super::entry::put(&store, fresh(), "次の話").unwrap();
+    assert_eq!(left_in(&root, "写した文"), Vec::<String>::new());
+    assert!(indexed());
+
+    let told = "SELECT name || ' ' || obj FROM events JOIN operations USING (op_id)
+                WHERE kind = 'redacted' AND obj GLOB 'kbp:text/*'";
+    let first = rows(&store, told);
+    assert!(
+        first.len() == 1 && first[0].starts_with("reread "),
+        "{first:?}"
+    );
+    super::restore::ruin(&root, 1);
+    again(&store, &backup);
+    assert_eq!(excerpts(&store, known), [gone()]);
+    assert_eq!(rows(&store, told), first);
+}
+
+/// 残っていた抜粋は消さず、印だけを付ける。照らした後に増えた抜粋があれば、何も変えずに、尋ね直す
+#[test]
+fn an_excerpt_that_stays_there_is_kept_and_a_new_one_is_asked_again() {
+    let dir = TempDir::new("follow-stays");
+    let store = patient(&made(&dir, "root"));
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    let own = || read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 1)))]);
+    let early = erased(&store, own(), doc(1), true);
+    let late = cites(&store, doc(1), at(3)).unwrap();
+    let before = dump(&store);
+    assert!(!follow(&store, &early));
+    assert!(dump(&store) == before);
+    assert!(follow(&store, &erased(&store, own(), doc(1), true)));
+    for own in [known, late] {
+        assert_eq!(excerpts(&store, own), [Some("写した文".into())]);
+        assert_eq!(marks(&store, own), ["source_changed"]);
+    }
+}
+
+/// KBP-4。値も印も変わらない読み取りの保存と、読み取りの始め直しは、確定の前に止まれば、何も変わらない
+#[test]
+fn kbp_4_a_reading_stopped_before_it_is_kept_changes_nothing() {
+    let dir = TempDir::new("follow-light");
+    let store = patient(&made(&dir, "root"));
+    cites(&store, doc(1), at(3)).unwrap();
+    let before = dump(&store);
+    let own = read(&store, at(3), at(8), &[(doc(1), Some((deny(&[]), 1)))]);
+    assert!(crash_at("light:applied", || {
+        follow(&store, &own);
+    }));
+    assert!(dump(&store) == before);
+    assert!(follow(&store, &own));
+    let after = dump(&store);
+    assert!(after != before);
+    let restart = || store.restart(PRODUCT, Some(at(8)), at(1)).unwrap();
+    assert!(crash_at("light:applied", || {
+        restart();
+    }));
+    assert!(dump(&store) == after);
+    assert!(restart());
+    assert!(dump(&store) != after);
 }

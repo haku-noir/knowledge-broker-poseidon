@@ -6,7 +6,7 @@
 //! ほかの列から決まる計算列は、読み戻すときに書けないので、入れない。
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use kbp_rules::backup::exporter;
@@ -143,10 +143,13 @@ impl Store {
         };
         match begun {
             Err((own, ours)) => {
-                let whole = own
-                    .sha256
-                    .as_ref()
-                    .and_then(|sum| whole(to, sum).ok().flatten());
+                // 使用中や権限で読めないだけのファイルを、そろっていないとはしない
+                let whole = match own.sha256.as_ref().map(|sum| whole(to, sum)) {
+                    Some(Err(error)) if error.kind() != ErrorKind::NotFound => {
+                        return Err(StoreError::from(error).into());
+                    }
+                    read => read.and_then(|own| own.ok().flatten()),
+                };
                 let Some((objects, file)) = whole else {
                     let left = [to.to_owned(), new].into_iter();
                     let left = left.filter(|own| ours && fs::exists(own).unwrap_or(true));

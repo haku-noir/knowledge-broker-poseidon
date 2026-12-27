@@ -116,7 +116,7 @@ pub fn redact(call: &Call) -> Result<Reply, Refusal> {
     })
 }
 
-/// 消した所の1件。抜粋、補足、理由は、持ち主で示す。同じ文章を二度数えないように、持ち主がいくつあっても1件にし、知識があれば知識にする
+/// 消した所の1件。抜粋、補足、理由は、持ち主で示す。発端の中の文字は、その操作で変わったもので、なければ、伏せた発端で示す。同じ文章を二度数えないように、持ち主がいくつあっても1件にし、知識があれば知識にする
 fn shown(own: &Place) -> Value {
     let name = own.name.as_deref().unwrap_or(ERASED);
     let (to, field) = match (own.obj.kind(), own.line) {
@@ -124,9 +124,11 @@ fn shown(own: &Place) -> Value {
         (Kind::Actor, _) => (format!("name:{name}"), own.field.name()),
         (Kind::Document, _) => (format!("collection:{name}"), "path"),
         (Kind::Collection, _) => (format!("collection:{name}"), own.field.name()),
+        (Kind::Operation, _) if own.near.is_empty() => (name.into(), own.field.name()),
         _ => {
-            let known = own.of.iter().find(|own| own.kind() == Kind::Knowledge);
-            let holder = known.or(own.of.first()).unwrap_or(&own.obj);
+            let mut all = own.of.iter().chain(&own.near);
+            let known = all.clone().find(|own| own.kind() == Kind::Knowledge);
+            let holder = known.or(all.next()).unwrap_or(&own.obj);
             (holder.to_string(), own.field.name())
         }
     };

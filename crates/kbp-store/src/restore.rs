@@ -43,7 +43,7 @@ use crate::store::{
     BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
     set_journal_mode, unavailable,
 };
-use crate::{Backup, ChangeError, Position, StoreError, Warning, documents, records};
+use crate::{Backup, ChangeError, Position, StoreError, Warning, documents};
 
 /// 一度に書き戻すページの数。すべて書き終えるまで、読む側には前の内容が見える
 const PAGES: i32 = 64;
@@ -386,7 +386,6 @@ impl Store {
         }
         if let Some(live) = &live {
             keep_copies(live, &tx)?;
-            records::carry(live, &tx)?;
         }
         // 控えの後に、活動を終えたと分かったことも引き継ぐ。時計が戻っていることもあるので、時刻によらない
         for own in own.current.iter().flat_map(|own| own.actors.all.values()) {

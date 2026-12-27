@@ -8,19 +8,21 @@ use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::redact::{ERASED, Words, is_marked, whole};
+use kbp_rules::refs::Ref;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use super::clean::{ERASING, tasks};
 use super::copies::{Found, Ledger};
 use super::original::quoted;
-use super::{Loose, Redacted, Task, What, owners};
+use super::{Loose, Redacted, Task, What, owners, source};
 use crate::after::Line;
 use crate::backup::{backup_files, problems};
 use crate::change::{broken, gather, id};
 use crate::erasures::Place;
 use crate::error::is_damage;
-use crate::{ChangeError, Store, StoreError};
+use crate::visible::current;
+use crate::{ChangeError, Store, StoreError, scopes};
 
 /// `texts` の1行
 #[derive(Clone)]
@@ -41,6 +43,8 @@ pub(super) struct Hit {
     pub(super) obj: Obj,
     /// 別の値を持つ文章なら、それを持つ対象
     pub(super) of: Vec<Obj>,
+    /// 一覧で示すためだけの対象（[`near`]）
+    near: Vec<Obj>,
     pub(super) field: Field,
     pub(super) old: String,
     /// 消した後の本文と、何回目の消去になるか
@@ -77,6 +81,7 @@ struct Latest {
     /// 消すものが残っている控えの、最も大きい回数と、当たった数
     other: Option<(i64, u64)>,
     of: Vec<Obj>,
+    near: Vec<Obj>,
     quoted: Vec<String>,
     fixable: bool,
 }
@@ -91,19 +96,22 @@ impl Looked {
         let (mut sources, mut quoted) = (BTreeSet::new(), BTreeSet::new());
         // 写しの題と要点は、ファイルから作るものなので、ファイルの方だけを数える
         for own in self.hits.iter().filter(|own| own.count > 0) {
-            let key = (own.obj, own.of.clone(), own.field);
+            let key = (own.obj, own.of.clone(), own.near.clone(), own.field);
             *found.entry(key).or_default() += own.count;
             sources.extend(own.source.clone());
             quoted.extend(own.quoted.iter().cloned());
         }
-        let found = found.into_iter().map(|((obj, of, field), count)| Place {
-            obj,
-            of,
-            field,
-            count,
-            line: None,
-            name: None,
-        });
+        let found = found
+            .into_iter()
+            .map(|((obj, of, near, field), count)| Place {
+                obj,
+                of,
+                near,
+                field,
+                count,
+                line: None,
+                name: None,
+            });
         let mut found: Vec<Place> = found.collect();
         let mut loose = Vec::new();
         for own in &self.copies.hits {
@@ -112,6 +120,7 @@ impl Looked {
                 Some(obj) => found.push(Place {
                     obj,
                     of: Vec::new(),
+                    near: Vec::new(),
                     field: Field::Body,
                     count,
                     line: Some(line),
@@ -183,6 +192,7 @@ impl Store {
             live,
             other: None,
             of: Vec::new(),
+            near: Vec::new(),
             quoted: Vec::new(),
             fixable: false,
         };
@@ -219,6 +229,7 @@ impl Store {
                 known.other = known.other.max(Some((erasures, left)));
                 if !known.live {
                     known.of = owners(&conn, id)?;
+                    known.near = near(&conn, known.row.obj)?;
                     known.quoted = quoted(&conn, &id.to_string())?;
                     let good = || Ok::<_, StoreError>(problems(&conn, &own)?.is_empty());
                     let whole = match whole {
@@ -272,14 +283,19 @@ impl Store {
                 changed = body != own.row.body;
             }
             if changed {
-                let (of, quoted) = match own.live {
-                    true => (owners(conn, id)?, quoted(conn, &id.to_string())?),
-                    false => (own.of, own.quoted),
+                let (of, near, quoted) = match own.live {
+                    true => (
+                        owners(conn, id)?,
+                        near(conn, own.row.obj)?,
+                        quoted(conn, &id.to_string())?,
+                    ),
+                    false => (own.of, own.near, own.quoted),
                 };
                 looked.hits.push(Hit {
                     id,
                     obj: own.row.obj,
                     of,
+                    near,
                     field: own.row.field,
                     old: own.row.body,
                     body,
@@ -315,6 +331,31 @@ impl Store {
         }
         Ok(looked)
     }
+}
+
+/// 持ち主を変化に書かない文章 `own` を、一覧で示すための対象の、今の版。公開範囲を変えた理由なら、変えたもの。発端の中の文字なら、
+/// その操作が返したもの。どちらでもないか、返したものがなければ空。ここにない対象は飛ばす。示せないだけで、消すことを断らない
+fn near(conn: &Connection, own: Obj) -> Result<Vec<Obj>, StoreError> {
+    let sql = match own.kind() {
+        Kind::Text => "SELECT ifnull(root, key) FROM scope_changes WHERE reason = ?1",
+        Kind::Operation => {
+            "SELECT value ->> 'obj' FROM operations, json_each(reply, '$.items') WHERE op_id = ?1"
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let all: Vec<Obj> = gather(conn, sql, [own.id().to_string()], |row| {
+        Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)
+    })?;
+    let public = [Kind::Knowledge, Kind::Proposal, Kind::Source, Kind::Entry];
+    let all = all.iter().filter(|own| public.contains(&own.kind()));
+    let mut here = BTreeSet::new();
+    for own in all {
+        if scopes::value(conn, *own)?.is_some() {
+            // 値だけがあって、中身の行のないものには、今の版がない
+            here.insert(current(conn, own.kind(), own.id())?.unwrap_or(*own));
+        }
+    }
+    Ok(here.into_iter().collect())
 }
 
 /// 直したファイルから作り直した、題か要点。長くて跡が切れていれば、変わらない所の後に置く
@@ -353,7 +394,7 @@ fn tell_apart(conn: &Connection, words: &Words, hits: &mut [Hit]) -> Result<(), 
     Ok(())
 }
 
-/// 担当と取り込み元の、今の名前。当たる部分を伏せる。今のDBになければ、跡だけ
+/// 担当と取り込み元の今の名前と、示す対象のない発端。当たる部分を伏せる。今のDBになければ、跡だけ
 pub(super) fn name(
     conn: &Connection,
     words: Option<&Words>,
@@ -370,14 +411,28 @@ pub(super) fn name(
                  WHERE own.id = ifnull((SELECT collection FROM documents WHERE id = ?1), ?1)
                  ORDER BY version DESC LIMIT 1"
             }
+            Kind::Operation if own.near.is_empty() => {
+                "SELECT source FROM operations WHERE op_id = ?1"
+            }
             _ => continue,
         };
         let key = [own.obj.id().to_string()];
-        let body: Option<String> = conn.query_row(sql, key, |row| row.get(0)).optional()?;
-        own.name = Some(match (body, words) {
-            (Some(own), Some(words)) => words.erase(&own).0,
-            (own, _) => own.unwrap_or_else(|| ERASED.into()),
-        });
+        // 控えから戻した操作には、発端がない
+        let body: Option<Option<String>> = conn.query_row(sql, key, |row| row.get(0)).optional()?;
+        let body = body.flatten();
+        let is_source = own.obj.kind() == Kind::Operation;
+        let body = match body {
+            Some(own) if is_source => source(conn, &own),
+            own => own,
+        };
+        let mut body = body.unwrap_or_else(|| ERASED.into());
+        if let Some(words) = words {
+            body = words.erase(&body).0;
+        }
+        if is_source && Ref::parse(&body).is_none() {
+            body.insert_str(0, "erased:");
+        }
+        own.name = Some(body);
     }
     Ok(())
 }

@@ -6,7 +6,8 @@ use crate::actors::{
 use crate::change::{Change, Event, EventKind, Field, NewText, Outcome, Request};
 use crate::ids::Ulid;
 use crate::objects::Obj;
-use crate::reason::{Reason, Reject};
+use crate::reason::{Place, Reason, Reject};
+use crate::secrets;
 
 /// 渡されたWMHのActorと、WMHの答え
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +57,10 @@ pub fn init(
     check_source(request)?;
     let mut outcome = Outcome::default();
     let by = match first {
-        First::Name(name) => add_name(&mut outcome, ids, request, name, ActorKind::Person),
+        First::Name(name) => {
+            check_name(request, name, "admin_name")?;
+            add_name(&mut outcome, ids, request, name, ActorKind::Person)
+        }
         First::Wmh { admin, automation } => {
             let nobody = Actors::default();
             admin.must_be(ActorKind::Person, &nobody)?;
@@ -87,21 +91,24 @@ pub fn add(
     actors: &Actors,
     caller: &Caller,
     new: &NewActor,
-) -> Result<Outcome, Reason> {
+) -> Result<Outcome, Reject> {
     caller.person()?;
     let mut outcome = Outcome::default();
     let id = match new {
-        NewActor::Name(..) if actors.connected() => return Err(Reason::NameAfterConnect),
-        NewActor::Wmh(_) if !actors.connected() => return Err(Reason::NotConnected),
+        NewActor::Name(..) if actors.connected() => return Err(Reason::NameAfterConnect.into()),
+        NewActor::Wmh(_) if !actors.connected() => return Err(Reason::NotConnected.into()),
         NewActor::Name(name, _) if actors.named(name).is_some() => {
-            return Err(Reason::AlreadyAdded);
+            return Err(Reason::AlreadyAdded.into());
         }
         // もう `begin` が足した。この操作で新しく作ったことに変わりはない
         NewActor::Wmh(own) if caller.just_added(own.id) => own.id,
         NewActor::Wmh(own) if actors.all.contains_key(&own.id) => {
-            return Err(Reason::AlreadyAdded);
+            return Err(Reason::AlreadyAdded.into());
         }
-        NewActor::Name(name, kind) => add_name(&mut outcome, ids, request, name, *kind).id(),
+        NewActor::Name(name, kind) => {
+            check_name(request, name, "name")?;
+            add_name(&mut outcome, ids, request, name, *kind).id()
+        }
         NewActor::Wmh(own) => {
             outcome.add_actor(request, Actor::from_wmh(own.id, own.answer?, request));
             own.id
@@ -195,6 +202,14 @@ fn connect(outcome: &mut Outcome, request: &Request, actors: &Actors, automation
         outcome.add_actor(request, Actor::from_wmh(automation, found, request));
     }
     outcome.changes.push(Change::Automation(automation));
+}
+
+/// 新しく保存する名前に、鍵の形の文字列がないか。断る文には、項目だけを示し、名前は出さない
+fn check_name(request: &Request, name: &Name, item: &'static str) -> Result<(), Reject> {
+    match request.secret_checked {
+        true => Ok(()),
+        false => secrets::text(name.as_str(), |_| Place::Named(item)),
+    }
 }
 
 fn add_name(

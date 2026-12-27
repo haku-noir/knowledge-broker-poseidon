@@ -11,7 +11,7 @@ use common::example::{example, replaced, same_given, same_with_both};
 use common::repos::{commit, configure, file, new, with};
 use common::world::{self, ADMIN, AGENT};
 use common::{Caller, OWNER, Place};
-use kbp_rules::knowledge::Proof;
+use kbp_rules::knowledge::{Impact, Proof};
 use kbp_rules::visibility::Ai;
 use serde_json::{Value, json};
 
@@ -398,5 +398,244 @@ fn kbp_21_the_words_are_never_taken_from_arguments_or_shown() {
     assert_eq!(
         words(&place, &["--dry-run"], "架空の合言葉")["data"]["found"][0]["count"],
         1
+    );
+}
+
+// ---- 一覧の参照 ----
+
+/// 持ち主のほかの、理由などを指す列のすべて。文章の持ち主が、文章そのものになる
+fn apart(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let sql = "SELECT t.name, f.\"from\" FROM sqlite_schema AS t JOIN pragma_foreign_key_list(t.name) AS f
+               WHERE t.type = 'table' AND f.\"table\" = 'texts' AND f.seq = 0 ORDER BY 1, 2";
+    let mut found = conn.prepare(sql).unwrap();
+    let all = found.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    all.unwrap().map(Result::unwrap).collect()
+}
+
+/// 文章がどの列にあっても、一覧の `ref` は公開の形で、控えにだけあっても、消した後の送り直しでも同じ。公開範囲の理由は、変えた対象で示す
+#[test]
+fn kbp_21_every_text_is_shown_by_a_public_reference() {
+    const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
+    const WORD: &str = "目印の合言葉";
+    let place = Place::new();
+    world::connected(&place);
+    world::read_from_peer(&place, REPORT, None);
+    let own = place.with(&[]);
+    let first = own.ok("backup create", &["--as", ADMIN], None);
+    let first = first["data"]["backup"]["id"].as_str().unwrap();
+    let why = ["--reason", WORD];
+    let act = |op: &str, args: &[&str], input: Option<&str>| {
+        own.ok(op, &[args, &HUMAN].concat(), input)["data"]["items"][0]["ref"].clone()
+    };
+    let entry = |body: &str, more: &[&str]| {
+        let args = [&["--body", body], more].concat();
+        act("capture", &args, None).as_str().unwrap().to_owned()
+    };
+    let known = world::version(&place, None, WORD, Impact::Normal);
+    world::prove(
+        &place,
+        &known,
+        &[(REPORT, Proof::Support, WORD, Some(WORD))],
+    );
+    let conn = rusqlite::Connection::open(place.db()).unwrap();
+    let held = conn.query_row("SELECT id FROM evidence", [], |row| row.get::<_, String>(0));
+    let held = held.unwrap();
+    let at = "git:photo@0123456789012345678901234567890123456789";
+    let of = entry(WORD, &["--source", &format!("{at}:docs/{WORD}.md")]);
+    let proof =
+        json!([{"ref": of, "role": "事例", "depth": "原文と照合", "excerpt": WORD, "note": WORD}]);
+    let more = json!({"target": known, "evidence": proof, "cancel_evidence": [{"id": held, "reason": WORD}]});
+    let link = world::plan("link", "", more).to_string();
+    let link = act("proposal add", &[], Some(&link));
+    act(
+        "proposal return",
+        &[&[link.as_str().unwrap(), "--expect", "1"], &why[..]].concat(),
+        None,
+    );
+    let more = json!({"target": known, "cancel_evidence": [{"id": held, "reason": WORD}]});
+    let cancel = world::plan("link", "", more).to_string();
+    act("proposal add", &["--accept"], Some(&cancel));
+    let agent = place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", "ai:claude")]);
+    let made = world::propose(&agent, "new", "別", json!({}));
+    let proxy = ["--expect", "1", "--decided-by", ADMIN, "--source", TALK];
+    agent.ok("proposal accept", &[&[&*made][..], &proxy].concat(), None);
+    let made = agent.ok("proposal show", &[&made], None);
+    let record = &made["data"]["decisions"][0]["record"];
+    let review = json!({"items": [{"record": record, "action": "cancel", "reason": WORD}]});
+    act("review", &[], Some(&review.to_string()));
+    let dropped = entry("別の話", &[]);
+    act("entry drop", &[&[&*dropped], &why[..]].concat(), None);
+    act("mark add", &[&[&*known], &why[..]].concat(), None);
+    act("mark clear", &[&[&*known], &why[..]].concat(), None);
+    let hidden = entry("伏せる話", &[]);
+    act(
+        "visibility",
+        &[&[&*hidden, "--ai", "deny"], &why[..]].concat(),
+        None,
+    );
+    let source = format!("x:{WORD}");
+    // 何も消さなければ、返した対象もない
+    let none = ["--reason", "架空", "--source", &source];
+    assert_eq!(words(&place, &none, "ない話")["data"]["erased"], false);
+
+    // どの列も、埋めてある
+    let mut met = Vec::new();
+    for (table, column) in apart(&conn) {
+        let sql = format!(
+            "SELECT count(*) FROM {table} JOIN texts AS t ON t.id = {table}.{column}
+             WHERE t.obj GLOB 'kbp:text/*'"
+        );
+        let count: u64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+        if count > 0 {
+            met.push(format!("{table}.{column}"));
+        }
+    }
+    let all = [
+        "decision_reviews.reason",
+        "decisions.reason",
+        "entry_results.reason",
+        "evidence.excerpt",
+        "evidence.note",
+        "evidence.reason",
+        "proposal_evidence.excerpt",
+        "proposal_evidence.note",
+        "proposal_evidence.reason",
+        "review_marks.cleared_reason",
+        "review_marks.reason",
+        "scope_changes.reason",
+        "scopes.text",
+    ];
+    assert_eq!(met, all);
+    drop(conn);
+    let looked = words(&place, &["--dry-run"], WORD);
+    let public = regex::Regex::new(
+        "^(kbp:entry/[0-9A-Z]{26}|kbp:(knowledge|proposal)/[0-9A-Z]{26}@[1-9]|x:［消去］)$",
+    );
+    let public = public.unwrap();
+    let found = refs(&looked["data"]);
+    assert!(found.iter().all(|own| public.is_match(own.0)), "{found:?}");
+    let count = |to: &str, field: &str| found.iter().filter(|own| **own == (to, field)).count();
+    let shown = [
+        (&*hidden, "reason"),
+        (&of, "reference"),
+        ("x:［消去］", "reference"),
+    ];
+    for (to, field) in shown {
+        assert_eq!(count(to, field), 1, "{to} {field} {found:?}");
+    }
+
+    // 書く前の控えに戻すと、文章は、戻す前に残した控えにだけある。今のDBにない発端は、跡だけになる
+    own.ok("backup restore", &["--as", ADMIN, "--backup", first], None);
+    let last = found.iter().map(|own| match own.0 {
+        "x:［消去］" => ("erased:［消去］", own.1),
+        _ => *own,
+    });
+    let last: Vec<_> = last.collect();
+    let op = "01QAP87FN0Q6P07CZBS9Y0ENJE";
+    for _ in 0..2 {
+        let done = words(&place, &["--reason", "架空", "--op", op], WORD);
+        assert_eq!(done["ok"], true, "{done}");
+        assert_eq!(refs(&done["data"]), last, "{done}");
+    }
+}
+
+/// 知識に入る文章を消した変更案と、原本が消えて引用か抜粋が合わなくなった変更案は、`conflict` で断り、直すように示す。直せば採用でき、
+/// 差し戻しもできる。知識に入らない文章を消したものと、書き手が「［消去］」と書いたものは、採用できる
+#[test]
+fn kbp_21_an_erased_proposal_is_revised_before_it_is_adopted() {
+    let place = Place::new();
+    world::connected(&place);
+    let own = place.with(&[]);
+    let add = |more: Value| world::add(&own, &HUMAN, &world::plan("new", "［消去］と書く", more));
+    let accept = |plan: &str, expect: &str| {
+        let args = ["proposal", "accept", plan, "--expect", expect, "--json"];
+        own.reply("proposal accept", &[&args[..], &HUMAN].concat(), None)
+    };
+    let kept = add(json!({"about": "架空の合言葉のこと"}));
+    let made = own.ok(
+        "capture",
+        &[&["--body", "原本の文"][..], &HUMAN].concat(),
+        None,
+    );
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let proof = json!({"ref": entry, "role": "事例", "depth": "原文と照合"});
+    let with = |key: &str| {
+        let mut own = proof.clone();
+        own[key] = "架空の合言葉".into();
+        json!({"evidence": [own]})
+    };
+    let quote =
+        |of: &str| json!({"basis": [entry], "body": format!("[Quote] 「{of}」（{entry}）")});
+    let mut same = proof.clone();
+    same["excerpt"] = "原本の文".into();
+    // 消した文章か、合わない所
+    let bad = [
+        (add(json!({"topics": ["架空の合言葉"]})), "消去されている"),
+        (add(with("note")), "消去されている"),
+        (
+            add(json!({"evidence": [same]})),
+            "evidence の1番目の excerpt",
+        ),
+        (add(quote("原本の文")), "body の1行目"),
+    ];
+    let wrong = world::plan("new", "別", quote("違う文")).to_string();
+    let args = [&["--accept"][..], &HUMAN].concat();
+    own.refused("proposal add", &args, Some(&wrong), "invalid_input");
+    erased(&place, "架空の合言葉");
+    let target = ["--target", entry, "--reason", "架空"];
+    own.ok("redact", &[&target[..], &HUMAN].concat(), None);
+    for (plan, told) in &bad {
+        let rev = own.ok("proposal show", &[&[&**plan][..], &HUMAN].concat(), None);
+        let rev = rev["data"]["rev"].to_string();
+        let error = accept(plan, &rev)["error"].take();
+        assert_eq!(
+            (&error["code"], &error["next"]),
+            (&json!("conflict"), &json!(["proposal revise"])),
+            "{error}"
+        );
+        assert!(error["message"].as_str().unwrap().contains(told), "{error}");
+        let why = [&**plan, "--expect", &rev, "--reason", "直す"];
+        own.ok("proposal return", &[&why[..], &HUMAN].concat(), None);
+    }
+    let again = world::plan("new", "［消去］と書く", json!({})).to_string();
+    let args = [&[&*bad[0].0][..], &HUMAN].concat();
+    let fixed = own.ok("proposal revise", &args, Some(&again));
+    let fixed = &fixed["data"]["items"][0];
+    let done = accept(fixed["ref"].as_str().unwrap(), &fixed["rev"].to_string());
+    assert_eq!(done["ok"], true, "{done}");
+    let done = accept(&kept, "2");
+    assert_eq!(done["ok"], true, "{done}");
+}
+
+/// 抜粋は索引に入らない。元の記録で消された抜粋だけを消すときに、索引を消さずに済む
+#[test]
+fn kbp_21_an_excerpt_is_never_in_the_index() {
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    let files = [file("docs/a.md", "# 題\n\n探す話\n")];
+    commit(&place, "写真", "main", "", &files);
+    let own = place.with(&[]);
+    let input = with(new("写真", &place.path("写真")), json!({}));
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    world::read_from_peer(&place, DOC, None);
+    let known = world::version(&place, None, "地の文", Impact::Normal);
+    let to = format!("{DOC}@2");
+    world::prove(
+        &place,
+        &known,
+        &[(&to, Proof::Support, "抜粋だけの文", None)],
+    );
+    own.ok("sync", &["写真", "--as", ADMIN, "--for", "human"], None);
+    let got = own.ok(
+        "search",
+        &[&["抜粋だけの文", "探す話"][..1], &HUMAN].concat(),
+        None,
+    );
+    assert_eq!(got["data"]["documents"]["items"], json!([]), "{got}");
+    let left = left(&place.root_of("LOCALAPPDATA"), "抜粋だけの文");
+    assert!(
+        !left.is_empty() && left.iter().all(|own| !own.contains("index.sqlite3")),
+        "{left:?}"
     );
 }

@@ -82,6 +82,24 @@ fn capture(own: &Caller, body: &str, basis: &[&str]) -> Value {
     own.ok("capture", &[], Some(&input))
 }
 
+/// KBP-11。どのパスも送れない取り込み元を指す参照を渡した相手には、`withheld` で断り、中身を出さない
+#[test]
+fn kbp_11_a_reference_into_a_closed_collection_is_withheld() {
+    let place = place();
+    register(&place, open_rules());
+    edit(&place, json!({"ai": codex()}));
+    let own = agent(&place, OTHER, "ai:codex");
+    let to = format!("git:a@{}:{CLOSED}", head(&place));
+    let item = own.ok("resolve", &[&to], None);
+    assert_eq!(item["data"]["items"][0]["status"], "withheld", "{item}");
+    let got = [
+        item,
+        own.refused("open", &[&to], None, "withheld"),
+        own.refused("links", &[&to], None, "withheld"),
+    ];
+    assert!(got.iter().all(|own| !own.to_string().contains("閉じた")));
+}
+
 /// 約束の例。`3333…` のコミットは作れないので、実際の番号に替える
 #[test]
 fn commits_match_the_examples() {
