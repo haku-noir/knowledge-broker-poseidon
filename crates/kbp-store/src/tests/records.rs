@@ -127,7 +127,7 @@ fn read(
 fn erased(store: &Store, mut own: Followed, of: Obj, stays: bool) -> Followed {
     own.erased = Used::all(&to(of));
     let quoted = store.quoted(&own.erased).unwrap().into_iter();
-    own.quoted = quoted.map(|own| (own.text, stays)).collect();
+    own.quoted = quoted.map(|own| (own.text, Some(stays))).collect();
     own
 }
 
@@ -443,6 +443,55 @@ fn kbp_34_erased_excerpts_stay_erased_after_a_restore() {
         &store,
         &read(&store, at(4), at(4), &[(doc(1), Some((deny(&[]), 2)))])
     ));
+    assert_eq!(marks(&store, known), ["source_changed"]);
+}
+
+/// 控えから戻った後に照らした結果は、値と一緒に保存する。照らした後に抜粋が増えていれば、保存しない。照らせなかったものは、変わったと
+/// 知らされるまで待ち、その間に値を読み切れなくても忘れない
+#[test]
+fn kbp_11_what_could_not_be_compared_waits_for_a_change() {
+    let dir = TempDir::new("follow-waits");
+    let store = patient(&made(&dir, "root"));
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    assert!(store.restart(PRODUCT, Some(at(3)), at(3)).unwrap());
+    let sql = "SELECT restored || ' ' || due FROM scopes WHERE key GLOB 'wmh:*'";
+    let due = || rows(&store, sql);
+    let own = |named: &[Obj], answer: Option<u64>, kept: Option<bool>| {
+        let all: Vec<_> = named.iter().map(|own| (*own, None)).collect();
+        let mut own = read(&store, at(3), at(3), &all);
+        let asking: Vec<_> = own.asked.iter().map(|own| own.own.clone()).collect();
+        let back = store.unsettled(&asking).unwrap().into_iter();
+        own.quoted = back.map(|own| (own.text, kept)).collect();
+        for own in &mut own.asked {
+            let told = |used| Some((used, told(deny(&[]), answer?)));
+            own.told = own.own.all().into_iter().filter_map(told).collect();
+        }
+        own
+    };
+    let early = own(&[], Some(1), Some(false));
+    cites(&store, doc(1), at(3)).unwrap();
+    assert!(!follow(&store, &early));
+    // 変化を知らされ、値を読めなければ、抜粋も値も、次に尋ねる
+    for (named, answer, expected) in [
+        (&[][..], Some(1), "0 2"),
+        (&[], None, "0 2"),
+        (&[doc(1)], None, "1 1"),
+        (&[], Some(1), "0 2"),
+    ] {
+        assert!(follow(&store, &own(named, answer, None)));
+        assert_eq!(due(), [expected]);
+    }
+    // 届かないときに、別の版を初めて使っても、抜粋のことを忘れない
+    let next = [Ref::parse(&format!("{}@2", doc(1))).unwrap()];
+    let used = |now: &crate::Now| now.use_records(&next, &Records::default());
+    adopt(&store, |now, _| used(now).map(|()| Vec::new())).unwrap();
+    assert_eq!(due(), ["1 1"]);
+    assert_eq!(excerpts(&store, known), [Some("写した文".into())]);
+    assert!(follow(&store, &own(&[doc(1)], Some(2), Some(false))));
+    assert_eq!(
+        (due(), excerpts(&store, known)),
+        (vec!["0 0".into()], vec![gone()])
+    );
     assert_eq!(marks(&store, known), ["source_changed"]);
 }
 
