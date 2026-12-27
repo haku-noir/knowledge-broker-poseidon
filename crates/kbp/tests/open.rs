@@ -1,6 +1,6 @@
 //! 知識と資料を、段階ごとに開く（`open`）。取り込み元の文書は `open_documents.rs` で確かめる。節の選び方と続きの切り方の一つずつは、`kbp-rules` の試験で確かめる。
 //!
-//! 流さない例：`frozen` は凍結したリポジトリ。`old-ref`、`old-ref-no-talk` は、`archive.rs` で確かめる。
+//! ここで流さない例：`frozen` は `search.rs`、`old-ref`、`old-ref-no-talk` は `archive.rs` で確かめる。
 
 mod common;
 

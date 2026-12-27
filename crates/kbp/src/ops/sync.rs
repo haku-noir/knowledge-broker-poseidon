@@ -1,23 +1,24 @@
 //! 取り込み元、写し、WMHの記録の読み直し（`docs/detail.md` の7章「読み直し」「読む」「WMHの報告と文書」）。
 
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry as Slot;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kbp_rules::collection::{Collection, Difference, Files, Skipped, WMH};
-use kbp_rules::ids::Ulid;
+use kbp_rules::collection::{Class, Collection, Difference, Files, Skipped, WMH};
+use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
 use kbp_rules::record::Product;
 use kbp_rules::refs::{self, Ref};
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
-    Damaged, File, Index, Indexed, Renewed, Settings, Store, StoreError, WmhHeld, indexing, nfc,
-    settings,
+    Damaged, Elsewhere, File, Index, Indexed, Renewed, Settings, Store, StoreError, WmhHeld,
+    indexing, nfc, settings,
 };
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
-use crate::git::{Entry, Git, Unread};
+use crate::git::{Branch, Entry, Git, Kind, Oid, Unread};
 use crate::ops::collection::{NAMED, WAIT};
 use crate::ops::page::valued;
 use crate::place::places;
@@ -32,8 +33,8 @@ const NAMES: usize = 20;
 
 /// 一つの取り込み元を読み直した結果
 enum Done {
-    /// 前と今の違いと、前に読めたコミット
-    Read(Difference, Option<String>),
+    /// 前と今の違いと、前に読めたコミットと、前に本線のほかから読んだ文書のコミット
+    Read(Difference, Option<String>, BTreeMap<String, String>),
     Unchanged,
     /// ほかの `kbp` が読んでいるか、待てる間に終わらない
     Busy,
@@ -44,6 +45,8 @@ enum Done {
 enum Failed {
     /// 今の索引のまま続ける
     Unread(&'static str),
+    /// 読めない枝がある。それぞれの名前と訳
+    Branches(Vec<String>),
     TimedOut,
     Store(StoreError),
 }
@@ -146,7 +149,7 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         .map(|(own, done)| (*own, done, states.get(&own.id)))
         .collect();
     let left = shown.iter().filter_map(|own| match own {
-        (own, Done::Unreadable, Some(state)) => Some(unreadable(own, state)),
+        (own, Done::Unreadable, Some(state)) => Some(unreadable(own, state, &reader)),
         _ => None,
     });
     warnings.extend(left);
@@ -165,7 +168,7 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
     let items = shown.iter().zip(open);
     let items = items.map(|(own, names)| {
         let value = own.0.settings.known();
-        valued(self::shown(*own, names), &reader, &value)
+        valued(self::shown(*own, names, &reader), &reader, &value)
     });
     let mut items: Vec<_> = items.collect();
     if wmh.is_some() {
@@ -334,11 +337,19 @@ fn every(
                 Err(Failed::TimedOut) if until.is_some() => Done::Busy,
                 Err(Failed::TimedOut) => {
                     let why = Reason::GitTimedOut.message();
-                    index.checked(own.id, now(), Some(why))?;
+                    index.checked(own.id, now(), Some(why), None)?;
                     Done::Unreadable
                 }
                 Err(Failed::Unread(why)) => {
-                    index.checked(own.id, now(), Some(why))?;
+                    index.checked(own.id, now(), Some(why), None)?;
+                    Done::Unreadable
+                }
+                Err(Failed::Branches(names)) => {
+                    let why = "読めない枝がある";
+                    let more = if names.len() > NAMES { "ほか" } else { "" };
+                    let names = names[..names.len().min(NAMES)].join("、");
+                    let named = format!("{why}：{names}{more}");
+                    index.checked(own.id, now(), Some(why), Some(&named))?;
                     Done::Unreadable
                 }
                 Err(Failed::Store(error)) => return Err(error),
@@ -348,7 +359,8 @@ fn every(
     Ok(all)
 }
 
-/// 枝の最新のコミットを一度だけ見て、そのコミットだけを読む。読む間に枝が進んでも、混ざらない
+/// 枝の最新のコミットを一度だけ見て、そのコミットだけを読む。読む間に枝が進んでも、混ざらない。凍結したものは、
+/// 手元のすべての枝を読み、一度読めたら、次からは読まない
 fn one(
     index: &mut Index,
     settings: &Settings,
@@ -357,19 +369,25 @@ fn one(
     rebuild: bool,
     wait: Duration,
 ) -> Result<Done, Failed> {
-    let git = Git::open(settings, Path::new(&own.settings.place), wait)?;
-    let (tip, indexing) = (git.tip(&own.settings.branch)?, indexing(&own.settings));
+    let indexing = indexing(own);
     let last = before.and_then(|own| Some(own.commit.as_ref()?.0.clone()));
     let before = before.filter(|_| !rebuild);
     let ruled = before.filter(|own| own.indexing.as_ref() == Some(&indexing));
+    // 前の読み直しに失敗していれば、もう一度読む
+    if own.frozen && ruled.is_some_and(|own| own.commit.is_some() && own.unread.is_none()) {
+        index.checked(own.id, now(), None, None)?;
+        return Ok(Done::Unchanged);
+    }
+    let git = Git::open(settings, Path::new(&own.settings.place), wait)?;
+    let tip = git.tip(&own.settings.branch)?;
     let same = ruled.is_some_and(|own| {
         let commit = own.commit.as_ref().map(|own| own.0.as_str());
         // 手元になかったものは、後から届くことがある
         let lacking = own.skipped.iter().any(|own| own.1 == Skipped::Missing);
         commit == Some(tip.commit.as_str()) && !lacking
     });
-    if same {
-        index.checked(own.id, now(), None)?;
+    if same && !own.frozen {
+        index.checked(own.id, now(), None, None)?;
         return Ok(Done::Unchanged);
     }
     if !own.assigned {
@@ -386,51 +404,62 @@ fn one(
     let at = tip.at.ok_or(Failed::Unread(
         "枝の最新のコミットの日時が、扱える範囲にない",
     ))?;
+    let branches = match own.frozen {
+        false => vec![mainline(&own.settings.branch, &tip.commit, at, None)],
+        true => branches(&git, &own.settings.branch, &tip.commit, at)?,
+    };
     let (mut now_files, mut skipped, mut entries) = (Files::new(), Vec::new(), Vec::new());
-    let mut names = BTreeSet::new();
-    for entry in git.files(&tip.commit)? {
+    let mut elsewhere = BTreeMap::new();
+    for found in picked(&git, own, &branches)? {
+        let Picked {
+            entry,
+            class,
+            branch,
+            others,
+        } = found;
         let name = entry.name().into_owned();
-        let class = match entry.skipped() {
-            // 中のファイルの名前は分からないので、型だけで決める
-            Some(Skipped::Submodule) => own.settings.rule(&name, nfc).map(|own| own.class),
-            _ => own.settings.indexed(&name, nfc),
-        };
-        if class.is_some() && entry.path().is_some() && !names.insert(name.clone()) {
-            let why = "同じ名前が二つある木があり、どちらを読むか決められない";
-            return Err(Failed::Unread(why));
-        }
-        let written = || refs::file(&own.repo, tip.commit.as_str(), &name).is_some();
+        let of = &branches[branch];
+        // 本線は、初めの枝
+        let tip = (branch > 0).then(|| of.commit.as_str().to_owned());
+        let written = || refs::file(&own.repo, of.commit.as_str(), &name).is_some();
         let why = entry.skipped();
-        let why = why.or_else(|| (class.is_some() && !written()).then_some(Skipped::Unwritable));
-        match (class, why) {
-            (None, _) => {}
-            (Some(_), Some(why)) => skipped.push((name, why)),
-            (Some(class), None) => {
-                now_files.insert(name, (entry.id.as_str().into(), class));
+        match why.or_else(|| (!written()).then_some(Skipped::Unwritable)) {
+            Some(why) => skipped.push((name, why, tip)),
+            None => {
+                let from = tip.map(|commit| Elsewhere {
+                    branch: of.name.clone(),
+                    commit: (commit, of.at),
+                });
+                let others = u32::try_from(others.len()).unwrap_or(u32::MAX);
+                now_files.insert(name.clone(), (entry.id.as_str().into(), class));
+                elsewhere.insert(name, (from, others));
                 entries.push(entry);
             }
         }
     }
-    let known = index.files(own.id)?;
-    // 規則が変わったときは、中身が同じでも、題と節が変わり得る
-    let as_before = |own: &Entry| {
-        let path = own.path().unwrap_or_default();
-        ruled.is_some() && known.get(path) == now_files.get(path)
+    let (known, tips) = (index.files(own.id)?, index.tips(own.id)?);
+    // 規則が変わったときは、中身が同じでも、題と節が変わり得る。凍結したものは、読んだ枝も変わり得る
+    let as_before = |found: &Entry| {
+        let path = found.path().unwrap_or_default();
+        ruled.is_some() && !own.frozen && known.get(path) == now_files.get(path)
     };
     entries.retain(|own| !as_before(own));
     let mut files = Vec::new();
     for (entry, text) in entries.iter().zip(git.read(&entries)?) {
         let path = entry.name().into_owned();
+        let (from, others) = elsewhere.remove(&path).unwrap_or_default();
         match (text, now_files.get(&path)) {
             (Ok(text), Some((blob, class))) => files.push(File {
                 blob: blob.clone(),
                 class: *class,
                 path,
                 text,
+                elsewhere: from,
+                others,
             }),
             (Err(why), _) => {
                 now_files.remove(&path);
-                skipped.push((path, why));
+                skipped.push((path, why, from.map(|own| own.commit.0)));
             }
             (Ok(_), None) => {}
         }
@@ -448,12 +477,104 @@ fn one(
     if !index.renew(own.id, &renewed)? {
         return Err(Failed::TimedOut);
     }
-    Ok(Done::Read(changes, last))
+    Ok(Done::Read(changes, last, tips))
 }
 
-/// 前の索引のまま答えることを知らせる（KBP-17）
-pub fn unreadable(own: &Collection, state: &Indexed) -> Value {
-    let why = state.unread.as_deref().unwrap_or_default();
+/// 本線の枝。木の番号が分からなければ、どの枝の木とも同じにならないコミットの番号を置く
+fn mainline(name: &str, commit: &Oid, at: Time, tree: Option<Oid>) -> Branch {
+    Branch {
+        name: name.into(),
+        commit: commit.clone(),
+        tree: tree.unwrap_or_else(|| commit.clone()),
+        at,
+    }
+}
+
+/// 凍結したもので読む枝。本線を初めに、ほかは新しい順、同じ日時なら名前の順
+fn branches(git: &Git, main: &str, tip: &Oid, at: Time) -> Result<Vec<Branch>, Failed> {
+    let found = git.branches()?;
+    let mut all = found.map_err(|broken| {
+        let named = broken
+            .iter()
+            .map(|own| format!("「{}」（{}）", own.0, own.1));
+        Failed::Branches(named.collect())
+    })?;
+    let listed = all.iter().position(|own| own.name == main);
+    let listed = listed.map(|at| all.remove(at));
+    all.sort_by(|one, other| (other.at, &one.name).cmp(&(one.at, &other.name)));
+    let tree = listed.filter(|own| own.commit == *tip).map(|own| own.tree);
+    all.insert(0, mainline(main, tip, at, tree));
+    Ok(all)
+}
+
+/// 型に当たるパスの、使うファイル
+struct Picked {
+    entry: Entry,
+    class: Class,
+    /// 使った枝の番号
+    branch: usize,
+    /// ほかの枝の先頭にある、中身の違う版
+    others: BTreeSet<String>,
+}
+
+/// パスごとに、初めの枝のものを使う。型に当たるものだけを持つ
+fn picked(git: &Git, own: &Collection, branches: &[Branch]) -> Result<Vec<Picked>, Failed> {
+    let mut all: BTreeMap<Vec<u8>, Picked> = BTreeMap::new();
+    let mut trees = BTreeSet::new();
+    for (branch, of) in branches.iter().enumerate() {
+        // 同じ木は、前の枝で見た
+        if !trees.insert(of.tree.as_str()) {
+            continue;
+        }
+        let failed = |why: &str| Failed::Branches(vec![format!("「{}」（{why}）", of.name)]);
+        let files = git.files(&of.commit).map_err(|why| match why {
+            Unread::TimedOut => Failed::TimedOut,
+            why if own.frozen => failed(Reason::from(why).message()),
+            why => why.into(),
+        })?;
+        for entry in files {
+            let name = entry.name().into_owned();
+            let class = match entry.skipped() {
+                // 中のファイルの名前は分からないので、型だけで決める
+                Some(Skipped::Submodule) => own.settings.rule(&name, nfc).map(|own| own.class),
+                _ => own.settings.indexed(&name, nfc),
+            };
+            let Some(class) = class else {
+                continue;
+            };
+            match all.entry(entry.bytes().to_vec()) {
+                Slot::Vacant(slot) => {
+                    slot.insert(Picked {
+                        entry,
+                        class,
+                        branch,
+                        others: BTreeSet::new(),
+                    });
+                }
+                Slot::Occupied(slot) if slot.get().branch == branch => {
+                    if entry.path().is_some() {
+                        let why = "同じ名前が二つある木があり、どちらを読むか決められない";
+                        return Err(match own.frozen {
+                            true => failed(why),
+                            false => Failed::Unread(why),
+                        });
+                    }
+                }
+                Slot::Occupied(mut slot) => {
+                    if entry.kind == Kind::File && entry.id != slot.get().entry.id {
+                        slot.get_mut().others.insert(entry.id.as_str().into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(all.into_values().collect())
+}
+
+/// 前の索引のまま答えることを知らせる（KBP-17）。枝の名前は、全部のパスを送れる相手にだけ示す
+pub fn unreadable(own: &Collection, state: &Indexed, reader: &Reader) -> Value {
+    let why = state.why(own.settings.is_open_to(reader));
+    let why = why.unwrap_or_default();
     let left = match state.read_at {
         Some(at) => format!("{} の索引のまま残した", rfc3339(at)),
         None => "まだ一度も読めていない".into(),
@@ -462,8 +583,8 @@ pub fn unreadable(own: &Collection, state: &Indexed) -> Value {
     json!({"code": "collection_unreadable", "message": message})
 }
 
-/// 最後に読めたコミットと日時、今読めない訳
-pub fn state(own: Option<&Indexed>) -> Map<String, Value> {
+/// 最後に読めたコミットと日時、今読めない訳。`named` は、名前を示してよい相手か
+pub fn state(own: Option<&Indexed>, named: bool) -> Map<String, Value> {
     let commit = own.and_then(|own| own.commit.as_ref());
     let time = |own| Value::from(rfc3339(own));
     let all = [
@@ -473,7 +594,7 @@ pub fn state(own: Option<&Indexed>) -> Map<String, Value> {
         ("checked_at", own.map(|own| time(own.checked_at))),
         (
             "unread",
-            own.and_then(|own| own.unread.clone()).map(Value::from),
+            own.and_then(|own| own.why(named)).map(Value::from),
         ),
     ];
     let all = all.map(|(name, own)| (name.into(), own.unwrap_or(Value::Null)));
@@ -495,16 +616,17 @@ fn listed((own, done, state): Shown) -> Vec<Named> {
         }
     };
     let mut all = Vec::new();
-    if let Done::Read(changes, Some(last)) = done {
+    if let Done::Read(changes, Some(last), tips) = done {
         let names = changes.removed.iter().take(NAMES);
-        all.extend(names.map(|own| named(true, last, own, true, json!(own))));
+        let commit = |own: &str| tips.get(own).unwrap_or(last);
+        all.extend(names.map(|own| named(true, commit(own), own, true, json!(own))));
     }
     if let Some((state, commit)) = state.and_then(|own| Some((own, own.commit.as_ref()?))) {
         let left = state.skipped.iter().take(NAMES);
-        all.extend(left.map(|(name, why)| {
+        all.extend(left.map(|(name, why, tip)| {
             let file = !matches!(why, Skipped::Link | Skipped::Submodule | Skipped::BadName);
             let item = json!({"name": name, "why": explained(*why)});
-            named(false, &commit.0, name, file, item)
+            named(false, tip.as_ref().unwrap_or(&commit.0), name, file, item)
         }));
     }
     all
@@ -512,7 +634,7 @@ fn listed((own, done, state): Shown) -> Vec<Named> {
 
 /// 件数と名前と、読んだか変わりなしかは、送れない文書があり得るときは、あるかどうかによらず伏せる（KBP-11）。`names` は、
 /// 伏せるなら `None`
-fn shown((own, done, state): Shown, names: Option<Vec<Named>>) -> Value {
+fn shown((own, done, state): Shown, names: Option<Vec<Named>>, reader: &Reader) -> Value {
     let open = names.is_some();
     let result = match done {
         // 送れない文書の中身が手元になければ、変わりがなくても読む
@@ -524,7 +646,7 @@ fn shown((own, done, state): Shown, names: Option<Vec<Named>>) -> Value {
     };
     let none = Difference::default();
     let changes = match done {
-        Done::Read(own, _) => own,
+        Done::Read(own, ..) => own,
         _ => &none,
     };
     let count = |all: usize| open.then_some(all);
@@ -541,7 +663,7 @@ fn shown((own, done, state): Shown, names: Option<Vec<Named>>) -> Value {
         "removed": count(changes.removed.len()), "removed_names": names(removed),
         "skipped": count(state.map_or(0, |own| own.skipped.len())), "skipped_names": names(left),
     });
-    let more = self::state(state);
+    let more = self::state(state, own.settings.is_open_to(reader));
     out.as_object_mut()
         .into_iter()
         .for_each(|own| own.extend(more.clone()));

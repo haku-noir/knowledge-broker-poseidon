@@ -165,7 +165,8 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
     let all = all.filter(|own| own.settings.is_known_to(&reader));
     let all = all.map(|own| {
         let mut out = shown(own, &reader);
-        let more = sync::state(indexed.get(&own.id));
+        let named = own.settings.is_open_to(&reader);
+        let more = sync::state(indexed.get(&own.id), named);
         out.as_object_mut()
             .into_iter()
             .for_each(|own| own.extend(more.clone()));

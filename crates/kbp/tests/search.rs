@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::copies::{EXAMPLE_TALK, as_copied, example_talk, put as put_copies};
 use common::example::{ai_file, example, replaced, same, same_with_file, write_ai_file};
-use common::repos::{Change, commit, configure, file, index, new, with};
+use common::repos::{Change, commit, commit_at, configure, file, index, new, with};
 use common::world::{self, ADMIN, AGENT, OTHER};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Draft, Impact, Sort, Support, Work};
@@ -282,12 +282,35 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
         &[file("docs/design/DATES.md", body)],
     );
     register(place, "写真整理アプリ", json!({"repo_id": REPO}));
+    frozen_app(place);
     // 廃止した製品の記録の写し。参照は、[`ours`] が取り出して合わせる
     let talk = put_copies(place, &[(EXAMPLE_TALK, &example_talk())], "allow").remove(0);
     made.push((COPY, talk));
     person(place, "sync", &[], Value::Null);
     wmh_documents(place);
     made
+}
+
+/// 例の、凍結した取り込み元。本線にない文書が、三つの枝で違い、最も新しいのは `try/date`
+fn frozen_app(place: &Place) {
+    let name = "前のアプリ";
+    commit_at(place, name, "main", "", &[], 1_700_000_000);
+    let branches = [
+        ("try/name", 1_700_000_100, "ファイル名の日付を使う。"),
+        ("try/scan", 1_700_000_200, "取り込んだ日を使う。"),
+        (
+            "try/date",
+            1_700_000_300,
+            "撮影日の記録がなければ、更新日を使う。",
+        ),
+    ];
+    for (branch, at, text) in branches {
+        let body = format!("# 日付の決め方\n\n{text}\n");
+        let files = [file("docs/design/OLD_DATES.md", &body)];
+        commit_at(place, name, branch, "main", &files, at);
+    }
+    register(place, name, json!({"repo_id": OLD}));
+    person(place, "collection freeze", &[name], Value::Null);
 }
 
 /// 例の、WMHの文書を2件、索引に入れる
@@ -320,27 +343,13 @@ const COPY: &str = "<copy>";
 
 const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";
 const COMMIT: &str = "3333cccc4444dddd5555eeee6666ffff7777aaaa";
+const OLD: &str = "7c6b5a49382716055f4e3d2c1b0a99887766554a";
+const OLD_COMMIT: &str = "8888aaaa9999bbbb0000cccc1111dddd2222eeee";
 
-/// 例から、凍結したリポジトリの文書を除き、作ったIDとコミットに替えたもの。写しは [`as_copied`] で合わせる
+/// 例の、作ったIDとコミットを替えたもの。写しは [`as_copied`] で合わせる
 fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
-    let mut own = example(name);
-    let kept = |own: &Value| {
-        let text = own["ref"].as_str().unwrap_or_default();
-        !text.contains("OLD_DATES")
-    };
-    for at in [
-        "/stdout/data/documents/items",
-        "/stdout/data/past/items",
-        "/stdout/data/restricted",
-        "/stdout/warnings",
-        "/ai_file/after",
-    ] {
-        if let Some(Value::Array(all)) = own.pointer_mut(at) {
-            all.retain(kept);
-        }
-    }
     let copy = made.iter().find(|own| own.0 == COPY).unwrap();
-    own = as_copied(&own, &copy.1);
+    let own = as_copied(&example(name), &copy.1);
     let text = own.to_string();
     let mut pairs: Vec<(&str, &str)> = made.iter().map(|(id, to)| (*id, &**to)).collect();
     pairs.push((COMMIT, commit));
@@ -352,9 +361,14 @@ fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
 fn examples() -> (Place, Vec<(&'static str, String)>, String) {
     let place = place("");
     let made = example_world(&place);
+    let mut made = made;
+    let tip = common::repos::git(&place, &["-C", "前のアプリ", "rev-parse", "try/date"]);
+    made.push((OLD_COMMIT, tip));
     let commit = common::repos::git(&place, &["-C", "写真整理アプリ", "rev-parse", "main"]);
     (place, made, commit)
 }
+
+const COLUMNS: [&str; 3] = ["knowledge", "documents", "past"];
 
 fn compared(names: &[&str]) {
     let (place, made, commit) = examples();
@@ -366,7 +380,7 @@ fn compared(names: &[&str]) {
         let wanted = ours(&format!("search.{name}"), &made, &commit);
         let got = same_with_file(&place.with(&[]), &wanted);
         let (got, wanted) = (&got["data"], &wanted["stdout"]["data"]);
-        for column in ["knowledge", "documents"] {
+        for column in COLUMNS {
             assert_eq!(sizes(got, column), sizes(wanted, column), "{name}");
         }
     }
@@ -380,6 +394,12 @@ fn searching_matches_the_examples() {
 #[test]
 fn finding_little_matches_the_examples() {
     compared(&["codex", "partial", "none"]);
+}
+
+#[test]
+fn a_frozen_document_matches_the_example() {
+    let (place, made, commit) = examples();
+    same_with_file(&place.with(&[]), &ours("open.frozen", &made, &commit));
 }
 
 #[test]

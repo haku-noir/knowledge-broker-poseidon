@@ -106,7 +106,7 @@ pub(crate) fn still(view: &View, to: &Ref) -> Result<&'static str, StoreError> {
     };
     let read = state
         .commit
-        .filter(|_| state.indexing == Some(indexing(&of.settings)));
+        .filter(|_| state.indexing == Some(indexing(of)));
     let Some((newest, _)) = read else {
         return Ok("unknown");
     };

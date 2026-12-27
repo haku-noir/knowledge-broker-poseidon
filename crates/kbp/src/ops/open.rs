@@ -404,6 +404,9 @@ impl Asked {
             class: Some(search::class_of(found)),
             value: value.clone(),
             at: found.updated_at,
+            frozen: false,
+            branch: None,
+            others: 0,
             title: found.title.clone(),
             summary: found.summary.clone(),
             newer: None,
@@ -435,6 +438,12 @@ impl Asked {
         let of = (&*found.name, value, found.at);
         let place = (&*found.collection, class);
         let mut head = search::in_collection(of, place, &found.title, &found.summary);
+        search::origin(
+            &mut head,
+            found.frozen,
+            found.branch.as_deref(),
+            found.others,
+        );
         if let Some(newer) = &found.newer {
             head["changed"] = true.into();
             head["current"] = newer.clone().into();
