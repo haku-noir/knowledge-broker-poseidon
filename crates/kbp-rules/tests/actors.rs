@@ -121,7 +121,7 @@ impl World {
     fn add(&mut self, given: Given, new: NewActor) -> Result<Outcome, Reason> {
         let (mut ids, request) = (self.ids(), request(Operation::ActorAdd, given));
         self.run(&request, |actors, caller| {
-            add(&mut ids, &request, actors, caller, &new)
+            add(&mut ids, &request, actors, caller, &new).map_err(|own| own.reason)
         })
     }
 
@@ -432,7 +432,7 @@ fn an_unchecked_actor_is_refused_for_the_real_reason() {
     let mut agent = request(Operation::ActorAdd, given(false, "ai"));
     agent.checked = is(Agent);
     let refused = world.run(&agent, |actors, caller| {
-        add(&mut || id(50), &agent, actors, caller, &new)
+        add(&mut || id(50), &agent, actors, caller, &new).map_err(|own| own.reason)
     });
     assert_eq!(refused, Err(Reason::NeedsPerson));
 }
@@ -521,7 +521,7 @@ fn a_newcomer_can_add_or_link_itself() {
     let mut add_self = || {
         world.run(&request, |actors, caller| {
             let own = NewActor::Wmh(checked(7, Person));
-            add(&mut || id(50), &request, actors, caller, &own)
+            add(&mut || id(50), &request, actors, caller, &own).map_err(|own| own.reason)
         })
     };
     assert_eq!(add_self().map(made), Ok(vec![(id(7), true)]));
@@ -708,7 +708,9 @@ fn attempt(
     world.run(&request, |actors, caller| {
         used = Some(caller.named.reader.clone());
         match operation {
-            Operation::ActorAdd => add(&mut ids, &request, actors, caller, &new),
+            Operation::ActorAdd => {
+                add(&mut ids, &request, actors, caller, &new).map_err(|own| own.reason)
+            }
             _ => Ok(Outcome::default()),
         }
     })?;

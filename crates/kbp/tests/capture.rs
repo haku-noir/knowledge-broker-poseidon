@@ -187,6 +187,31 @@ fn kbp_30_a_key_is_never_kept_as_a_provider() {
     reader.refused("actor list", &[], None, "invalid_input");
 }
 
+/// KBP-30。担当の名前も、鍵の形なら、確かめた印がなければ保存しない。断る文に、名前を出さない
+#[test]
+fn kbp_30_a_key_shaped_name_is_not_kept_without_a_check() {
+    let place = Place::new();
+    let key = format!("{}{}", "sk-ant-", "a1B2".repeat(6));
+    let own = place.with(&[]);
+    let refused = |op: &str, args: &[&str]| {
+        let error = own.refused(op, args, None, "blocked");
+        assert!(!error.to_string().contains(&key), "{error}");
+        assert_eq!(error["next"], json!([format!("{op} --secret-checked")]));
+    };
+    refused("init", &["--admin-name", &key]);
+    assert!(!place.db().exists());
+    own.ok("init", &["--admin-name", &key, "--secret-checked"], None);
+    let me = format!("name:{key}");
+    let other = format!("{key}x");
+    let args = ["--name", &other, "--kind", "agent", "--as", &me];
+    refused("actor add", &args);
+    own.ok(
+        "actor add",
+        &[&args[..], &["--secret-checked"]].concat(),
+        None,
+    );
+}
+
 /// KBP-11、KBP-30。断る文は、場所だけを知らせる。発端の中も調べ、確かめた印があれば通す
 #[test]
 fn refusals_name_the_place_and_never_echo_the_words() {

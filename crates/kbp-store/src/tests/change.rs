@@ -261,7 +261,8 @@ fn kbp_4_a_change_that_fails_leaves_nothing() {
     for (what, edit) in edits {
         let new = NewActor::Name(name("担当"), ActorKind::Agent);
         let changed = store.change(&request, &json!({}), |now| {
-            let mut own = add(&mut fresh, &request, &now.actors, &now.caller, &new)?;
+            let made = add(&mut fresh, &request, &now.actors, &now.caller, &new);
+            let mut own = made.map_err(|own| own.reason)?;
             edit(&mut own);
             Ok::<_, Reason>(own)
         });
@@ -284,7 +285,8 @@ fn kbp_40_one_outcome_cannot_hold_the_same_name_twice() {
             let mut both = Outcome::default();
             for (text, swapped) in names.into_iter().zip(swapped) {
                 let new = NewActor::Name(name(text), ActorKind::Agent);
-                let mut one = add(&mut fresh, &own, &now.actors, &now.caller, &new)?;
+                let made = add(&mut fresh, &own, &now.actors, &now.caller, &new);
+                let mut one = made.map_err(|own| own.reason)?;
                 if swapped {
                     // 「文章→担当」を「担当→文章」にする
                     one.changes.swap(0, 1);

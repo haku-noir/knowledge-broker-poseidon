@@ -23,7 +23,7 @@ mod written;
 
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
 use kbp_rules::change::Change;
-use kbp_rules::reason::Reason;
+use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::setup::{self, First, Link, NewActor};
 use kbp_store::{CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root};
 use serde_json::{Value, json};
@@ -600,7 +600,7 @@ fn actor_add(call: &Call) -> Result<Reply, Refusal> {
     let done = store.change(&request, &input, |now| {
         let own = setup::add(&mut || ids.next(), &request, &now.actors, &now.caller, &new)?;
         made.clone_from(&own.changes);
-        Ok::<_, Reason>(own)
+        Ok::<_, Reject>(own)
     })?;
     changed(&store, done, &made)
 }
