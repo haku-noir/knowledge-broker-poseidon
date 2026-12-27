@@ -6,7 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::copies::put;
-use common::repos::{commit, configure, file};
+use common::repos::{commit, configure, file, git};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, adopt, plan};
 use common::{Caller, Place};
 use kbp_rules::knowledge::{Draft, Impact, Proof, Relation, relate};
@@ -75,6 +75,52 @@ struct Copies {
 
 /// 同じIDの記録を持つ写しが二つあるので、二つ以上に当たる旧い参照
 const SHARED: &str = "d-5a3e0000";
+/// 凍結した取り込み元の報告から引く、旧いID。一つ目は本線の報告、二つ目は枝にだけある報告で、作業は同じ
+const RUNS: [&str; 2] = ["x-0000aaaa", "x-0000bbbb"];
+const WORK: &str = "w-1111aaaa";
+
+/// 凍結した取り込み元を足して読み、報告の参照と値を返す。枝にだけある報告は、`codex` に送れない
+fn frozen(place: &Place) -> [(String, Scope); 2] {
+    let person = place.with(&[]);
+    let paths = [("open", RUNS[0]), ("hidden", RUNS[1])];
+    let paths = paths.map(|(folder, run)| format!("{folder}/{run}/RESULT.md"));
+    let bodies = RUNS.map(|run| {
+        let title = text("の報告");
+        format!("# {title}\n作業: {WORK} / 実行: {run}\n\n{COMMON}\n")
+    });
+    commit(place, "old", "main", "", &[file(&paths[0], &bodies[0])]);
+    commit(place, "old", "side", "main", &[file(&paths[1], &bodies[1])]);
+    let denied = json!({"all": "allow", "except": {"codex": "deny"}});
+    let rules = json!([
+        {"pattern": "hidden/**", "class": "report", "ai": denied, "external": "public"},
+        {"pattern": "**", "class": "report", "external": "none"},
+    ]);
+    let id = "b".repeat(40);
+    let input = json!({"name": "前のもの", "place": place.path("old"), "repo_id": id,
+                       "ai": {"all": "allow"}, "external": "public", "rules": rules});
+    person.ok("collection add", &PERSON, Some(&input.to_string()));
+    person.ok(
+        "collection freeze",
+        &[&["前のもの"], &PERSON[..]].concat(),
+        None,
+    );
+    person.ok("sync", &PERSON, None);
+    let values = [
+        scope(Permit::Allow, &[], External::None),
+        scope(Permit::Allow, &[("codex", Permit::Deny)], External::Public),
+    ];
+    let mut all =
+        ["main", "side"]
+            .into_iter()
+            .zip(paths)
+            .zip(values)
+            .map(|((branch, path), value)| {
+                let tip = git(place, &["-C", "old", "rev-parse", branch]);
+                (format!("git:{id}@{tip}:{path}"), value)
+            });
+    [all.next().unwrap(), all.next().unwrap()]
+}
+
 /// 会話の写しの、旧い参照
 const OLD_TALK: &str = "ad:thread/cafe0000";
 
@@ -401,6 +447,10 @@ fn world() -> World {
         .each_ref()
         .map(|[to, title, summary, text]| [to.as_str(), at, title, summary, text]);
     world::indexed(&place, &indexed);
+    for own in frozen(&place) {
+        refs.push(own.0.clone());
+        files.push(own);
+    }
     World {
         place,
         refs,
@@ -749,6 +799,9 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
     let goals = own.copies.goals.iter().map(|own| &**own);
     let old = vec![SHARED, OLD_TALK, "d-aaaaaaaa", "wp:goal/photo/g-bbbbbbbb"];
     jobs.push(job("resolve", old, whole));
+    // 報告から引く旧い参照。二つの報告に当たる作業のIDは、`index` には送れる方だけ
+    let reports = vec![RUNS[0], RUNS[1], WORK, "wp:run/x-0000bbbb"];
+    jobs.push(job("resolve", reports, whole));
     for (to, spot) in [(&*own.copies.talk, "6-8")]
         .into_iter()
         .chain(goals.map(|own| (own, "8-10")))
@@ -797,9 +850,11 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
     }
     // 二つ以上に当たれば断り、一つだけなら開く。どちらの返事も確かめる
     let ambiguous = agent(&own.place, AUTOMATION, "index");
-    let done = ambiguous.call("open", &[SHARED, "--level", "1"], None);
-    for part in [&done["data"], &done["error"]["refs"]] {
-        truth.walk(part, "", None, "open", &mut told);
+    for old in [SHARED, WORK] {
+        let done = ambiguous.call("open", &[old, "--level", "1"], None);
+        for part in [&done["data"], &done["error"]["refs"]] {
+            truth.walk(part, "", None, "open", &mut told);
+        }
     }
     // 件の値で送れる相手は、どれも、その参照を直に開ける
     let mut all: Vec<&str> = told.refs.iter().map(|own| &*own.1).collect();
