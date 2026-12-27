@@ -8,7 +8,7 @@ use std::path::Path;
 
 use common::copies;
 use common::example::{example, replaced, same_given, same_with_both};
-use common::repos::{commit, configure, file, new, with};
+use common::repos::{commit, configure, file, git, new, state, with};
 use common::world::{self, ADMIN, AGENT};
 use common::{Caller, OWNER, Place};
 use kbp_rules::knowledge::Proof;
@@ -270,6 +270,39 @@ fn kbp_21_nothing_is_left_in_any_file() {
         .ok("show", &[&[&*known][..], &HUMAN].concat(), None)
         .to_string();
     assert!(shown.contains("地の文の本文"), "{shown}");
+}
+
+/// 利用者のリポジトリと、写しとして渡したフォルダは、中身も更新日時も変わらない
+#[test]
+fn kbp_38_the_users_material_is_never_rewritten() {
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    let body = format!("# 題\n\n{SECRET}\n");
+    commit(&place, "写真", "main", "", &[file("docs/a.md", &body)]);
+    git(&place, &["-C", "写真", "reset", "-q", "--hard"]);
+    let talk = format!(
+        "---\narchive: ad-thread\nold: \"ad:thread/x\"\ntitle: 相談\n---\n{}",
+        copies::said(1, "user", 0, SECRET)
+    );
+    let given = copies::folder(&place, "写し", &[("ad-thread/x.md", &talk)]);
+    let (repository, given) = (place.path("写真"), Path::new(&given));
+    let both = || [state(Path::new(&repository)), state(given)];
+    let before = both();
+    let own = place.with(&[]);
+    let input = with(new("写真", &repository), json!({}));
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    let folder = given.to_str().unwrap();
+    let args = ["--place", folder, "--ai", "allow", "--as", ADMIN];
+    own.ok("archive add", &args, None);
+    own.ok("sync", &["写真", "--as", ADMIN, "--for", "human"], None);
+    assert!(both() == before, "登録と取り込み");
+    let found = own.ok("search", &[&["乙の話"][..], &HUMAN].concat(), None);
+    let documents = found["data"]["documents"]["items"].as_array().unwrap();
+    assert!(!documents.is_empty(), "{found}");
+    assert!(both() == before, "検索");
+    erased(&place, SECRET);
+    assert!(both() == before, "消去");
 }
 
 /// 名前、取り込み元の型も消える。型が消えても、送れない文書は送れないまま。直すまでは読まず、直せば、型のとおりに戻る

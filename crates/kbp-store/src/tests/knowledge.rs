@@ -229,9 +229,21 @@ fn kbp_2_versions_of_knowledge_never_change() {
     conn.execute_batch("PRAGMA foreign_keys = 1").unwrap();
     let before = dump(&store);
     let op = "(SELECT max(op_id) FROM operations)";
+    // 同じ行の入れ直し。計算列は、一覧に入らない
+    let again = |table: &str| {
+        let columns = "SELECT group_concat(name) FROM pragma_table_info(?1)";
+        let columns: String = conn.query_row(columns, [table], |r| r.get(0)).unwrap();
+        format!("INSERT OR REPLACE INTO {table}({columns}) SELECT {columns} FROM {table}")
+    };
     for (edit, why) in [
         ("UPDATE knowledge_versions SET kind = 'finding'", "足すだけ"),
         ("UPDATE version_words SET n = n + 5", "足すだけ"),
+        ("UPDATE version_works SET work = 'test'", "足すだけ"),
+        ("UPDATE version_exceptions SET n = n + 5", "足すだけ"),
+        ("DELETE FROM knowledge_versions", "消せない"),
+        (&again("knowledge_versions"), "使った番号"),
+        (&again("version_works"), "確定した版"),
+        (&again("version_exceptions"), "確定した版"),
         ("DELETE FROM version_works", "消せない"),
         ("DELETE FROM evidence", "消せない"),
         (

@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use common::Place;
+use common::repos::state;
 use kbp::git::*;
 use kbp_rules::ids::Time;
 use kbp_store::Settings;
@@ -315,22 +316,6 @@ fn what_cannot_be_read_is_told_apart() {
 }
 
 /// フォルダの中のすべてのファイルの、中身と更新日時
-fn state(folder: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
-    let mut all = BTreeMap::new();
-    for own in fs::read_dir(folder).unwrap() {
-        let path = own.unwrap().path();
-        let time = path.metadata().unwrap().modified().unwrap();
-        if path.is_dir() {
-            all.extend(state(&path));
-            all.insert(path, (time, Vec::new()));
-        } else {
-            let body = fs::read(&path).unwrap();
-            all.insert(path, (time, body));
-        }
-    }
-    all
-}
-
 /// 欠けたものを取りに行かない。ほかは読める
 #[test]
 fn missing_objects_are_not_fetched() {

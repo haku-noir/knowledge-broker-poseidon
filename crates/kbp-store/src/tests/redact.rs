@@ -782,6 +782,29 @@ fn kbp_39_an_erased_excerpt_is_told_of_its_holders() {
     }
 }
 
+/// 一つの文章の変化が、二つの持ち主の2件になるとき、上限が1でも、分けずに同じ回に返し、次の回はその後から続ける
+#[test]
+fn kbp_39_one_text_told_as_two_is_not_split_by_the_limit() {
+    let dir = TempDir::new("redact-two");
+    let (store, _, plan, made) = adopted(&dir);
+    let mut at = store.position().unwrap();
+    redact(&store, "新しいの抜粋");
+    redact(&store, "目印の本文");
+    // 初めの件は文章の変化で2件、後の2件は、持ち主ごとに記録されている
+    for (holders, limited) in [(vec![plan, made], 2), (vec![plan], 1), (vec![made], 0)] {
+        let page = store.changes_for(&Reader::Human, at, &super::changes::KINDS, 1);
+        let page = page.unwrap();
+        let found: BTreeSet<Obj> = page.items.iter().map(|own| own.obj).collect();
+        assert_eq!(
+            (page.items.len(), found),
+            (holders.len(), holders.into_iter().collect())
+        );
+        assert_eq!(page.limited, limited);
+        at = page.position;
+    }
+    assert_eq!(at, store.position().unwrap());
+}
+
 /// 索引は、消すまで、だれも読まない。読み直しは、消して作り直すことから始める。ほかの `kbp` が読み直していれば、残って
 /// いると返す
 #[test]
