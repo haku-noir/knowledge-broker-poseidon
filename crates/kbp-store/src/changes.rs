@@ -310,9 +310,13 @@ impl View<'_> {
 
     /// 対象の変化を見せてよいか。今の値で決める。
     ///
-    /// `index` には、どこにも送れない対象のものも、参照だけで見せる。初めからどこにも送れない対象を作った操作のものは除く
+    /// `index` には、どこにも送れない対象のものも、参照だけで見せる。初めからどこにも送れない対象を作った操作のものは除く。
+    ///
+    /// 控えから戻して失われた対象も、消した変化だけは指す。値が分からないので、AIには見せない
     fn tells(&self, obj: Obj, op: Ulid) -> Result<bool, StoreError> {
-        let value = scopes::value(self.tx, obj)?.ok_or_else(broken)?;
+        let Some(value) = scopes::value(self.tx, obj)? else {
+            return Ok(matches!(self.reader, Reader::Index | Reader::Human));
+        };
         if self.readable(&value) || *self.reader != Reader::Index {
             return Ok(self.readable(&value));
         }
@@ -334,9 +338,10 @@ impl View<'_> {
         })
     }
 
-    /// 発端は、どの相手にも送れるときだけ返す。この1件には値を付けず、読んだ会話の値も厳しくしないため
+    /// 発端は、どの相手にも送れるときだけ返す。この1件には値を付けず、読んだ会話の値も厳しくしないため。失われた対象では返さない
     fn told_of(&self, obj: Obj, own: &Recorded) -> Result<Told, StoreError> {
         let from = match own.event.obj.kind() {
+            _ if scopes::value(self.tx, obj)?.is_none() => None,
             Kind::Text => {
                 let sql = "SELECT source FROM scopes JOIN operations USING (op_id) WHERE key = ?1";
                 let mut found = self.tx.prepare_cached(sql)?;

@@ -12,6 +12,7 @@ use kbp_rules::change::{Change, Event, EventKind};
 use kbp_rules::knowledge::{Impact, Proof};
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::Ref;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 const REPORT: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVF";
@@ -262,6 +263,83 @@ fn kbp_39_a_change_of_a_text_is_told_as_its_holder() {
     });
     agent(&place, AGENT, "ai:claude").ok("visibility", &[&[&*known], &DENY[..]].concat(), None);
     assert_eq!(told(&read(&place, "index", &from, &[])), one);
+}
+
+/// 控えから戻して失われた対象と版を消したことは、人と `index` には、発端のない参照で、AIには件数だけで返す
+#[test]
+fn kbp_39_erasing_what_a_restore_lost_is_told_by_reference() {
+    let place = place();
+    let known = version(&place, None, "今もある", Impact::Normal);
+    let entry = capture(&agent(&place, AGENT, "ai:claude"), "今もある投入", &[]);
+    let from = position(&place);
+    let id = "01QAP602G011MTP3EAJV5HZZJR";
+    let lost = [
+        format!("kbp:knowledge/{id}@1"),
+        known.replace("@1", "@9"),
+        format!("kbp:proposal/{id}@2"),
+        format!("kbp:source/{id}@1"),
+        format!("kbp:entry/{id}"),
+    ];
+    // 参照で示せないもの。件数にも入れない
+    let others = [format!("kbp:text/{id}"), format!("kbp:example/{id}")];
+    let db = Connection::open(place.db()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys = 0").unwrap();
+    for own in [&lost[..], &others, std::slice::from_ref(&entry)].concat() {
+        let sql = "INSERT INTO events(kind, obj, source, op_id)
+                   SELECT 'redacted', ?1, ?2, op_id FROM operations ORDER BY rowid DESC LIMIT 1";
+        assert_eq!(db.execute(sql, [&own, OTHER_TURN]).unwrap(), 1);
+    }
+    let all = lost.iter().chain([&entry]);
+    let all: Vec<_> = all.map(|own| line(own, "redacted")).collect();
+    for reader in ["index", "human"] {
+        let (mut at, mut found) = (from.clone(), vec![]);
+        loop {
+            let got = read(&place, reader, &at, &["--limit", "2"]);
+            assert_eq!(got["more"]["withheld"], 0);
+            found.extend(got["data"]["items"].as_array().unwrap().clone());
+            at = text(&got["data"]["position"]);
+            if got["more"]["limited"] == 0 {
+                break;
+            }
+        }
+        let refs = found.iter().map(|own| line(&text(&own["ref"]), "redacted"));
+        let refs: Vec<_> = refs.collect();
+        assert_eq!(refs, all, "{reader}");
+        for (at, own) in found.iter().enumerate() {
+            let source = if at < lost.len() {
+                Value::Null
+            } else {
+                json!(OTHER_TURN)
+            };
+            assert_eq!(
+                (&own["source"], &own["hidden"]),
+                (&source, &Value::Null),
+                "{own}"
+            );
+        }
+    }
+    let one = &all[lost.len()..];
+    for reader in ["ai", "ai:codex"] {
+        let got = read(&place, reader, &from, &["--limit", "1"]);
+        let more = json!({"limited": 0, "withheld": lost.len(), "next": null});
+        assert_eq!(
+            (told(&got), &got["more"]),
+            (one.to_vec(), &more),
+            "{reader}"
+        );
+        let got = read(
+            &place,
+            reader,
+            &from,
+            &["--limit", "1", "--type", "redacted"],
+        );
+        let more = json!({"limited": 0, "withheld": null, "next": null});
+        assert_eq!(
+            (told(&got), &got["more"]),
+            (one.to_vec(), &more),
+            "{reader}"
+        );
+    }
 }
 
 /// 発端は、どの相手にも送れるときだけ返す
