@@ -6,6 +6,10 @@
 #[path = "round/alone.rs"]
 mod alone;
 mod common;
+#[path = "round/peers.rs"]
+mod peers;
+#[path = "round/team.rs"]
+mod team;
 #[path = "round/who.rs"]
 mod who;
 
@@ -22,9 +26,24 @@ const TESTS: &[Test] = &[
         "a_person_alone_from_retire_to_restore",
         alone::from_retire_to_restore,
     ),
+    (
+        "a_team_from_capture_to_judgement",
+        team::from_capture_to_judgement,
+    ),
+    (
+        "a_team_from_restriction_to_catching_up",
+        team::from_restriction_to_catching_up,
+    ),
 ];
 
 fn main() -> ExitCode {
+    let program = std::env::current_exe().unwrap();
+    if ["wmh", "acz"]
+        .iter()
+        .any(|own| program.file_stem().unwrap() == *own)
+    {
+        return peers::answer(&program);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|own| own == "--list") {
         TESTS.iter().for_each(|own| println!("{}: test", own.0));

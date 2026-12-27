@@ -53,6 +53,13 @@ impl<'a> Who<'a> {
         assert_eq!(got["ok"], true, "{op} {args:?}: {got}");
         got
     }
+
+    /// 断られることを確かめ、`error` を返す
+    pub fn refused(&self, op: &str, args: &[&str], code: &str) -> Value {
+        let got = self.call(op, args, None);
+        assert_eq!(got["error"]["code"], code, "{op} {args:?}: {got}");
+        got["error"].clone()
+    }
 }
 
 fn decoded(text: &str) -> String {
