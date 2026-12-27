@@ -14,7 +14,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::copies;
 use super::look::is_damage;
-use super::{Outside, OutsideKind, Task, add_tasks, erase, source};
+use super::{Outside, OutsideKind, Task, add_tasks, erase};
 use crate::after::{AFTER, Line, is_line};
 use crate::backup::{UNFINISHED, backup_files, problems};
 use crate::change::{gather, id};
@@ -239,22 +239,22 @@ impl Store {
         own.to_string_lossy().replace('\\', "/")
     }
 
-    /// KBPから消えない所。場所の名前に、消す文字列があれば伏せる
+    /// ほかの場所に書いた控えと書き出し、壊れていて直せないもの
     pub(super) fn left_outside(
         &self,
         conn: &Connection,
-        words: Option<&Words>,
-        sources: &[(String, i64)],
         lines: &[Line],
     ) -> Result<Vec<Outside>, StoreError> {
         let sql = "SELECT kind, place, name, at FROM copies ORDER BY at, op_id";
         let mut all: Vec<Outside> = gather(conn, sql, [], |row| {
-            let place = Path::new(&row.get::<_, String>(1)?).join(row.get::<_, String>(2)?);
+            let (kind, name): (String, String) = (row.get(0)?, row.get(2)?);
+            let (kind, name) = match &*kind {
+                "backup" => (OutsideKind::BackupCopy, name + ".sqlite3"),
+                _ => (OutsideKind::Export, name),
+            };
+            let place = Path::new(&row.get::<_, String>(1)?).join(name);
             Ok(Outside {
-                kind: match &*row.get::<_, String>(0)? {
-                    "backup" => OutsideKind::BackupCopy,
-                    _ => OutsideKind::Export,
-                },
+                kind,
                 place: place.to_string_lossy().into_owned(),
                 at: row.get::<_, i64>(3)?.try_into().ok(),
             })
@@ -276,18 +276,6 @@ impl Store {
             let name = own.file_name().map(|own| own.to_string_lossy());
             if own.is_dir() && name.is_some_and(|own| own.starts_with("broken-")) {
                 all.push(self.outside_file(OutsideKind::Broken, &own));
-            }
-        }
-        for (own, at) in sources {
-            all.extend(source(conn, own).map(|place| Outside {
-                kind: OutsideKind::Source,
-                place,
-                at: (*at).try_into().ok(),
-            }));
-        }
-        for own in &mut all {
-            if let Some(words) = words {
-                own.place = words.erase(&own.place).0;
             }
         }
         Ok(all)

@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::clean::{ERASING, tasks};
 use super::copies::{Found, Ledger};
+use super::original::quoted;
 use super::{Loose, Redacted, Task, What, owners};
 use crate::after::Line;
 use crate::backup::{backup_files, problems};
@@ -50,6 +51,8 @@ pub(super) struct Hit {
     /// 直せる控えに残っているか
     pub(super) fixable: bool,
     source: Option<(String, i64)>,
+    /// 抜粋なら、参照先
+    quoted: Vec<String>,
 }
 
 /// 今の内容と控えを調べた結果
@@ -73,6 +76,7 @@ struct Latest {
     /// 消すものが残っている控えの、最も大きい回数と、当たった数
     other: Option<(i64, u64)>,
     of: Vec<Obj>,
+    quoted: Vec<String>,
     fixable: bool,
 }
 
@@ -83,12 +87,13 @@ impl Looked {
 
     pub(super) fn result(&self) -> Redacted {
         let mut found: BTreeMap<_, u64> = BTreeMap::new();
-        let mut sources = BTreeSet::new();
+        let (mut sources, mut quoted) = (BTreeSet::new(), BTreeSet::new());
         // 写しの題と要点は、ファイルから作るものなので、ファイルの方だけを数える
         for own in self.hits.iter().filter(|own| own.count > 0) {
             let key = (own.obj, own.of.clone(), own.field);
             *found.entry(key).or_default() += own.count;
             sources.extend(own.source.clone());
+            quoted.extend(own.quoted.iter().cloned());
         }
         let found = found.into_iter().map(|((obj, of, field), count)| Place {
             obj,
@@ -124,6 +129,7 @@ impl Looked {
             backups: self.backups,
             elsewhere: self.elsewhere,
             sources: sources.into_iter().collect(),
+            quoted: quoted.into_iter().collect(),
             ..Redacted::default()
         }
     }
@@ -181,6 +187,7 @@ impl Store {
             live,
             other: None,
             of: Vec::new(),
+            quoted: Vec::new(),
             fixable: false,
         };
         for row in all {
@@ -216,6 +223,7 @@ impl Store {
                 known.other = known.other.max(Some((erasures, left)));
                 if !known.live {
                     known.of = owners(&conn, id)?;
+                    known.quoted = quoted(&conn, &id.to_string())?;
                     let good = || Ok::<_, StoreError>(problems(&conn, &own)?.is_empty());
                     let whole = match whole {
                         Some(own) => own,
@@ -268,9 +276,9 @@ impl Store {
                 changed = body != own.row.body;
             }
             if changed {
-                let of = match own.live {
-                    true => owners(conn, id)?,
-                    false => own.of,
+                let (of, quoted) = match own.live {
+                    true => (owners(conn, id)?, quoted(conn, &id.to_string())?),
+                    false => (own.of, own.quoted),
                 };
                 looked.hits.push(Hit {
                     id,
@@ -283,6 +291,7 @@ impl Store {
                     count,
                     live: own.live,
                     fixable: own.fixable,
+                    quoted,
                     source: own.row.source.map(|source| (source, own.row.at)),
                 });
                 continue;
@@ -359,9 +368,11 @@ pub(super) fn name(
             Kind::Actor => {
                 "SELECT body FROM actors JOIN texts ON texts.id = name_text WHERE actors.id = ?1"
             }
-            Kind::Collection => {
+            // 文書は、取り込み元の名前で示す
+            Kind::Collection | Kind::Document => {
                 "SELECT body FROM collection_versions AS own JOIN texts ON texts.id = name
-                 WHERE own.id = ?1 ORDER BY version DESC LIMIT 1"
+                 WHERE own.id = ifnull((SELECT collection FROM documents WHERE id = ?1), ?1)
+                 ORDER BY version DESC LIMIT 1"
             }
             _ => continue,
         };

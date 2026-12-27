@@ -191,7 +191,18 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         ),
         "show_restricted" => ("", "会話の今の値を厳しくするものも、題を出す"),
         "same_version" => ("", "同じ版に結んだものだけを返す"),
-        "target" => ("知識@版", "対象の知識"),
+        "target" => (
+            "参照@版",
+            "対象の知識。消すときは、投入、資料、知識、変更案の版。写しなら、#line= で記録を絞れる",
+        ),
+        "match" => (
+            "-",
+            "消す文字列を、標準入力から読む。引数に書くと、命令の履歴に残る",
+        ),
+        "count" => (
+            "件数",
+            "--dry-run で見た count の合計。短い文字列を消すときに要る",
+        ),
         "action" => ("種類", "new、revise、link、retire、scope、words のどれか"),
         "state" => ("状態", "この状態のものだけを返す"),
         "file" => (

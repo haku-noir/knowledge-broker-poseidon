@@ -7,12 +7,24 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::change::Request;
+use crate::reason::{Place, Reject};
+use crate::secrets;
+
 /// 消した所に置く文字
 pub const ERASED: &str = "［消去］";
 
 /// 消した跡を含むか。書き手が同じ文字を書いただけのものも含む
 pub fn is_marked(text: &str) -> bool {
     text.contains(ERASED)
+}
+
+/// 消す理由に、鍵の形の文字列がないか
+pub fn check_reason(request: &Request, reason: &str) -> Result<(), Reject> {
+    match request.secret_checked {
+        true => Ok(()),
+        false => secrets::text(reason, |_| Place::Named("reason")),
+    }
 }
 
 /// 置き換えを繰り返す上限。過ぎたら、全部の行を消す

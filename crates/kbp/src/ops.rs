@@ -13,6 +13,7 @@ mod page;
 mod plan;
 mod proposal;
 mod read;
+mod redact;
 mod review;
 mod search;
 mod source;
@@ -439,6 +440,14 @@ pub const OPERATIONS: &[Operation] = &[
         alone: true,
         texts: &["backup", "place"],
         flags: &["accept_loss"],
+        ..PLAIN
+    },
+    Operation {
+        name: "redact",
+        about: "誤って書いた本文を消す。文字列で消すなら --match - を付けて標準入力から渡し、対象の本文をまとめて消すなら --target で指す。控え、索引、写しからも消す。先に --dry-run で、消す所を見る。元に戻せない。人だけができる",
+        run: Run::Restore(redact::redact),
+        alone: true,
+        texts: &["match", "count", "target", "reason"],
         ..PLAIN
     },
     Operation {

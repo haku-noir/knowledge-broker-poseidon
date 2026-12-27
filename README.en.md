@@ -45,6 +45,7 @@ kbp backup create --as "name:<your name>"
 kbp backup list
 kbp backup verify <backup id>
 kbp backup restore --as "name:<your name>" --for human --backup <backup id> --dry-run
+kbp redact --match - --dry-run --as "name:<your name>" --for human < <file with only the text to erase>
 kbp export --as "name:<your name>" --to <absolute path of a new file>
 kbp collection add --name "<collection name>" --place <absolute path of the repository root> --branch main --ai allow,codex=deny --as "name:<your name>" --for human
 kbp collection edit <collection name> --name "<new name>" --as "name:<your name>" --for human
@@ -109,6 +110,8 @@ Reports, documents, artifacts, goals, questions and tasks of WMH can then be use
 Turns of a conversation in Agent Commander Zeus (ACZ, `acz:thread/<id>#turn=12-15`, up to 200 turns) can be used in the same way when `acz` is found through `kbp.toml` or `PATH`. What an agent writes while its origin (`KBP_SOURCE` or `--source`) points at a turn is also tied to that turn: if the turn may later be sent to fewer providers, so may whatever was written in it, even if the turn was not cited. It is not loosened again when the turn is. What a person writes, and decisions recorded for a person, are not affected.
 
 `sync` reads the accepted reports, the records that ended in failure or interruption, and the current documents of WMH into the index; no collection needs to be registered. They appear among the documents of `search` (narrow with `--collection WMH`, `--class report` or `--class document`). `open` reads them down to level 3; level 5 returns the reference to open with `wmh show`. After the first read, `search` and `open` read what has changed before answering, so a withdrawn acceptance, an erased text or a tightened visibility takes effect from the next reply.
+
+`redact` erases text that was written by mistake. Only a person can do it, and it cannot be undone; what is erased becomes `［消去］`. With `--match -`, give the text on standard input (never as an argument, which would stay in the shell history). It is erased however it is spelled (line ends, JSON escapes, percent-encoding) from entries, knowledge, proposals, sources, names, the index, archived copies and every backup. `--target <version of an item>` erases its whole body and keeps the title; for an archived copy, `#line=` selects records. Look first with `--dry-run`: `found` is what would be erased, and `outside` is what KBP cannot reach. Text of up to three characters, or of fewer than eight digits, also needs `--count` with the total of `count`. If `pending` is true, something is still left in the places under `remaining`; send the same operation id again, or make any other change, to continue. What was sent to an AI, the original conversation or file, and backups copied elsewhere are not erased, so revoke the secret itself.
 
 `changes --after <position>` lists, oldest first, what changed in sharing settings, erased text and the state of proposals. It gives references, never titles or text, so that a product holding copies knows what to read again. Without `--after` it returns only the current position; pass the returned `position` next time. `--type` narrows the kinds, and `--wait <seconds>` waits until there is something to tell. After a restore it refuses with `resync`: read everything again, then start from the current position.
 

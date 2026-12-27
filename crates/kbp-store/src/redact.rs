@@ -7,6 +7,7 @@
 mod clean;
 mod copies;
 mod look;
+mod original;
 
 pub(crate) use clean::{hides_index, is_left};
 pub(crate) use copies::copied_since;
@@ -18,7 +19,7 @@ use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::Words;
+use kbp_rules::redact::{Words, check_reason};
 use kbp_rules::restore::Gone;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -62,11 +63,13 @@ impl What<'_> {
 }
 
 /// KBPから消えない所の種類
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutsideKind {
     BackupCopy,
     Export,
     Broken,
+    /// 写した元
+    Original,
     /// 文章が書かれた会話か記録
     Source,
 }
@@ -77,6 +80,7 @@ impl OutsideKind {
             Self::BackupCopy => "backup_copy",
             Self::Export => "export",
             Self::Broken => "broken",
+            Self::Original => "original",
             Self::Source => "source",
         }
     }
@@ -112,12 +116,18 @@ pub struct Redacted {
     pub outside: Vec<Outside>,
     /// 文章でない所（プロバイダの名前、控えを写した場所など）に、同じ文字列がある。消せない
     pub elsewhere: bool,
+    /// 索引を開けないか、まだ読んでいないものがあり、取り込み元とWMHの記録に、同じ文字列があるかを調べきれていない
+    pub unsearched: bool,
     /// 送り直しだが、最初の結果が失われている。空の項目は、なかったという意味ではない
     pub lost: bool,
     /// 控えの場所で起きたこと。残さないので、再送では、その時のもの
     pub warnings: Vec<Warning>,
     /// 消した文章を書いた操作の、発端（`operations` の列の形）と日時
     sources: Vec<(String, i64)>,
+    /// 消した抜粋の参照先。同じく、列の形
+    quoted: Vec<String>,
+    /// 消す前の索引で当たったもの。残さない
+    indexed: Vec<Outside>,
 }
 
 /// 控えの中で直す文章。本文がなければ、全体を消す
@@ -141,11 +151,13 @@ impl Store {
                 &looked,
             )?;
             let mut own = looked.result();
+            own.backups = 0;
             own.masked(tx, what.words())?;
             if clean::is_left(tx)? {
                 own.remaining.push("backups".into());
             }
-            own.outside = self.left_outside(tx, what.words(), &own.sources, &lines)?;
+            self.search_index(tx, what, &mut own)?;
+            self.show_outside(tx, what, &lines, &mut own)?;
             Ok(own)
         })
     }
@@ -163,6 +175,9 @@ impl Store {
         let (_lock, mut conn) = self.hold(false)?;
         // 誰の操作かを、探すより先に確かめる。後にすると、断り方で、あるかどうかが分かる
         person(&conn, request)?;
+        if let Some(reason) = reason {
+            check_reason(request, reason)?;
+        }
         self.keep_going(&mut conn, self.wait)?;
         // 前に直した写しをまだ置けていなければ、混ぜない
         if copies::waits(&conn)? {
@@ -203,6 +218,7 @@ impl Store {
             if left {
                 return Err(Reason::WrittenAgain.into());
             }
+            self.search_index(&tx, what, &mut done)?;
             tx.rollback()?;
             done.warnings = after.warnings;
             return self.finish(&mut conn, what, &lines, done);
@@ -235,6 +251,7 @@ impl Store {
         (done.lost, done.erased) = (lost, gone || !looked.is_empty());
         own_name(&actors, caller.by, &looked)?;
         check(what, reason, &looked, &done)?;
+        self.search_index(&tx, what, &mut done)?;
 
         // 直した写しは、確定する前に、別のフォルダに書いておく
         self.stage_copies(&looked.copies.files)?;
@@ -308,7 +325,7 @@ impl Store {
     ) -> Result<Redacted, ChangeError> {
         let left = self.clean_up(conn, self.wait);
         done.remaining = left.unwrap_or_else(|_| vec!["ocean".into()]);
-        done.outside = self.left_outside(conn, what.words(), &done.sources, lines)?;
+        self.show_outside(conn, what, lines, &mut done)?;
         done.masked(conn, what.words())?;
         if let Some(words) = what.words() {
             let (left, foreign) = self.remains(conn, words)?;
@@ -321,9 +338,66 @@ impl Store {
         }
         #[cfg(test)]
         crate::stop::at("redact:done");
+        done.outside.sort_by_key(|own| own.kind);
         done.remaining.sort();
         done.remaining.dedup();
         Ok(done)
+    }
+}
+
+impl Store {
+    fn search_index(
+        &self,
+        conn: &Connection,
+        what: &What,
+        own: &mut Redacted,
+    ) -> Result<(), StoreError> {
+        if let Some(words) = what.words() {
+            let (found, whole) = self.indexed_originals(conn, words)?;
+            (own.indexed, own.unsearched) = (found, !whole);
+        }
+        Ok(())
+    }
+
+    /// KBPから消えない所を並べる。当たる部分は伏せる
+    fn show_outside(
+        &self,
+        conn: &Connection,
+        what: &What,
+        lines: &[Line],
+        own: &mut Redacted,
+    ) -> Result<(), StoreError> {
+        let mut all = self.left_outside(conn, lines)?;
+        let sources = own
+            .sources
+            .iter()
+            .map(|own| (&own.0, own.1.try_into().ok()));
+        let sources = sources.map(|own| (OutsideKind::Source, own));
+        let quoted = own
+            .quoted
+            .iter()
+            .map(|own| (OutsideKind::Original, (own, None)));
+        for (kind, (column, at)) in sources.chain(quoted) {
+            all.extend(source(conn, column).map(|place| Outside { kind, place, at }));
+        }
+        all.append(&mut own.indexed);
+        if !own.loose.is_empty() || own.found.iter().any(|own| own.line.is_some()) {
+            all.push(Outside {
+                kind: OutsideKind::Original,
+                place: original::RETIRED.into(),
+                at: None,
+            });
+        }
+        if let Some(words) = what.words() {
+            all.iter_mut()
+                .for_each(|own| own.place = words.erase(&own.place).0);
+        }
+        // 一つの会話で、いくつも書くことがある。抜粋の参照先が、索引でも当たることもある。新しい日時の1件にする
+        all.sort_by_key(|own| (own.kind, std::cmp::Reverse(own.at)));
+        let mut once = BTreeSet::new();
+        all.retain(|own| once.insert((own.kind, own.place.clone())));
+        own.outside = all;
+        Ok(())
     }
 }
 
@@ -659,7 +733,8 @@ impl Redacted {
             .map(|own| json!([own.old, own.line, own.count]))
             .collect();
         let own = json!({"found": found, "loose": loose, "erased": self.erased, "backups": self.backups,
-            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources});
+            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources,
+            "quoted": self.quoted});
         json!({"items": [], "settings": null, "redacted": own}).to_string()
     }
 
@@ -668,7 +743,11 @@ impl Redacted {
         let read = || {
             let sources = own["sources"].as_array()?.iter();
             let loose = own["loose"].as_array()?.iter();
+            let quoted = own["quoted"].as_array()?.iter();
             Some(Self {
+                quoted: quoted
+                    .map(|own| Some(own.as_str()?.into()))
+                    .collect::<Option<_>>()?,
                 loose: loose
                     .map(|own| {
                         Some(Loose {
