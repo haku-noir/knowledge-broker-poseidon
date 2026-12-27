@@ -485,3 +485,31 @@ fn kbp_34_unplaced_copies_survive_an_older_database() {
         }
     });
 }
+
+/// 要点は、初めの行のタブを空白に変えて作る。空白で書いた文字列を消すと、その行も消え、後の消去で戻らない
+#[test]
+fn kbp_21_a_summary_made_from_tabs_is_erased() {
+    let dir = TempDir::new("copies-tab");
+    let (store, root, _) = prepared(&dir, "root");
+    let spaced = "あい ことば鍵";
+    let text =
+        talk("ad:thread/c", "別の話").replace("別の話を貼った。", "あい\tことば鍵を\n二つ目の行");
+    let text = text.replace("関係のない話", spaced);
+    let from = dir.join("タブ");
+    fs::create_dir_all(from.join("ad-thread")).unwrap();
+    fs::write(from.join("ad-thread/c.md"), &text).unwrap();
+    let all = list(&[("ad-thread/c.md", "ad:thread/c", &text)]);
+    fs::write(from.join("manifest.jsonl"), all).unwrap();
+    let own = request(Operation::ArchiveAdd, Some(owner()));
+    let (read, value) = (read_copies(&from, false), deny(&[]));
+    store
+        .add_copies(&own, &json!(["タブ"]), &from, read, &mut fresh, &value)
+        .unwrap();
+    for secret in [spaced, "二つ目の行"] {
+        redact(&store, secret);
+        for left in [spaced, "あい\tことば鍵"] {
+            assert_eq!(left_in(&root, left), Vec::<String>::new(), "{secret}");
+        }
+    }
+    assert_eq!(store.verify_copies(&Reader::Human).unwrap().differ, []);
+}

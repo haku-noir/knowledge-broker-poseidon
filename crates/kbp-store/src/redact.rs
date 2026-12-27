@@ -248,6 +248,10 @@ impl Store {
         } else if missing {
             return Err(Reason::NothingToRedact.into());
         }
+        let source = request.source.as_ref().map(ToString::to_string);
+        if source.is_some_and(|own| what.words().is_some_and(|words| words.is_in(&own))) {
+            return Err(Reason::SourceHoldsIt.into());
+        }
         let begin = actors.begin(&caller, request)?;
         let mut done = looked.result();
         (done.lost, done.erased) = (lost, gone || !looked.is_empty());

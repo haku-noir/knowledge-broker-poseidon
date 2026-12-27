@@ -413,10 +413,7 @@ pub fn check(
     // 要点は、初めの記録の、初めの空でない行。なければ題
     let mut lines = read.records.first().into_iter().flat_map(Record::lines);
     let summary = lines.find_map(|line| {
-        let line: String = line
-            .chars()
-            .map(|c| if breaks(c) { ' ' } else { c })
-            .collect();
+        let line = plain(line);
         let line = line.trim();
         (!line.is_empty()).then(|| cut(line, 240))
     });
@@ -425,6 +422,12 @@ pub fn check(
         summary: summary.unwrap_or_else(|| title.clone()),
         title,
     })
+}
+
+/// 要点に使う形の、1行
+fn plain(line: &str) -> String {
+    let own = line.chars();
+    own.map(|c| if breaks(c) { ' ' } else { c }).collect()
 }
 
 /// 台帳にある写し

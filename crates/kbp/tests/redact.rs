@@ -733,3 +733,19 @@ fn kbp_21_a_registered_name_is_not_written_again() {
     place.with(&[]).ok("changes", &HUMAN, None);
 }
 
+/// KBP-21。消す操作の発端に、消す文字列があれば、何も残さずに断る
+#[test]
+fn kbp_21_the_source_of_a_redaction_does_not_hold_the_words() {
+    let place = Place::new();
+    world::connected(&place);
+    for body in ["ない話", SECRET] {
+        capture(&place, body);
+        let secret = "はじまり鍵77";
+        let source = named("ab", &format!("docs/{secret}.md"));
+        let args = ["--reason", "貼り間違えた", "--source", &source];
+        let done = words(&place, &args, secret);
+        assert_eq!(done["error"]["code"], "invalid_input", "{done}");
+        assert!(!done.to_string().contains(secret), "{done}");
+        assert_eq!(left(&place.dir, secret), Vec::<String>::new());
+    }
+}
