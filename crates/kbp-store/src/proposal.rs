@@ -575,6 +575,7 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     let ties = !saved.own.relations.is_empty() || saved.own.replaced_by.is_some();
     let loops = ties && saved.own.loops(&knowledge::edges(view.tx)?);
     Ok(Adoption {
+        erased: is_erased(view.tx, &saved)?,
         loops_unseen: loops && !saved.own.loops(&seen.edges),
         now,
         seen,
@@ -583,6 +584,28 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
         used,
         saved,
     })
+}
+
+/// 知識に入る文章に、消去したものがあるか。「［消去］」と書いただけのものは数えない。題は、書かれていなければ対象のものを写しただけで、
+/// 知識には入らない
+fn is_erased(conn: &Connection, own: &Version) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM texts WHERE id = ?1 AND erasures > 0";
+    let mut found = conn.prepare_cached(sql)?;
+    let titled = matches!(own.own.action, Action::New | Action::Revise);
+    let texts = own.texts.iter().filter(|own| match own.0 {
+        Field::About | Field::Reason => false,
+        Field::Title => titled,
+        _ => true,
+    });
+    let proofs = own.evidence.iter();
+    let proofs = proofs.flat_map(|own| [own.excerpt, own.note]).flatten();
+    let cancelled = own.cancel.iter().map(|own| own.1);
+    for id in texts.map(|own| own.2).chain(proofs).chain(cancelled) {
+        if found.exists([id.to_string()])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 挙げられた、Gitの参照と、ほかの製品の記録。記録には、原本の文も要るかを付ける

@@ -2373,6 +2373,8 @@ fn adopted(store: &Store, own: Obj, proxy: bool) -> bool {
                 Reason::NotCurrent,
                 Reason::RefMissing,
                 Reason::WordsGone,
+                Reason::QuoteMoved,
+                Reason::TextErased,
             ];
             assert!(moved.contains(&own.reason), "{own:?}");
             return false;

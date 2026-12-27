@@ -948,6 +948,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
             kept: vec![],
             used: vec![],
             loops_unseen: false,
+            erased: false,
             saved: Version {
                 obj: Obj::new(Kind::Proposal, id(40), Some(2)).unwrap(),
                 own: Proposal {
@@ -1007,7 +1008,7 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (own.seen.closed, own.now.state) = (vec![closed], State::Accepted);
     };
     #[rustfmt::skip]
-    let cases: [(u128, Reader, Edit, Answer); 18] = [
+    let cases: [(u128, Reader, Edit, Answer); 20] = [
         // 根拠を足すだけなら、作成者も決められる
         (60, ai(), |_| {}, Ok(())),
         (61, ai(), |_| {}, Ok(())),
@@ -1021,6 +1022,9 @@ fn kbp_6_a_judgment_is_refused_in_order() {
         (61, ai(), |own| newest(&mut own.seen, 9, 3, State::Current), Err(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.evidence = vec![proof(REPORT, Proof::Case)], Err(KnowledgeMoved)),
         (61, ai(), |own| own.saved.own.remove = vec![id(99)], Err(KnowledgeMoved)),
+        // 消した文章があることは、送れるかを見てから示す
+        (61, ai(), |own| own.erased = true, Err(TextErased)),
+        (61, ai(), |own| (own.erased, own.seen.closed) = (true, vec![(Place::Named("target"), RefWithheld, None)]), Err(RefWithheld)),
         // 緩めるのは、人が本人として行うときだけ。代わりでも、送れるかを先に見る
         (61, ai(), scope, Err(ScopeNeedsPerson)),
         (70, ai(), scope, Err(JudgeAsPerson)),

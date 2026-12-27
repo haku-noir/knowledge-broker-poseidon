@@ -538,3 +538,71 @@ fn kbp_21_every_text_is_shown_by_a_public_reference() {
         assert_eq!(refs(&done["data"]), last, "{done}");
     }
 }
+
+/// 知識に入る文章を消した変更案と、原本が消えて引用か抜粋が合わなくなった変更案は、`conflict` で断り、直すように示す。直せば採用でき、
+/// 差し戻しもできる。知識に入らない文章を消したものと、書き手が「［消去］」と書いたものは、採用できる
+#[test]
+fn kbp_21_an_erased_proposal_is_revised_before_it_is_adopted() {
+    let place = Place::new();
+    world::connected(&place);
+    let own = place.with(&[]);
+    let add = |more: Value| world::add(&own, &HUMAN, &world::plan("new", "［消去］と書く", more));
+    let accept = |plan: &str, expect: &str| {
+        let args = ["proposal", "accept", plan, "--expect", expect, "--json"];
+        own.reply("proposal accept", &[&args[..], &HUMAN].concat(), None)
+    };
+    let kept = add(json!({"about": "架空の合言葉のこと"}));
+    let made = own.ok(
+        "capture",
+        &[&["--body", "原本の文"][..], &HUMAN].concat(),
+        None,
+    );
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let proof = json!({"ref": entry, "role": "事例", "depth": "原文と照合"});
+    let with = |key: &str| {
+        let mut own = proof.clone();
+        own[key] = "架空の合言葉".into();
+        json!({"evidence": [own]})
+    };
+    let quote =
+        |of: &str| json!({"basis": [entry], "body": format!("[Quote] 「{of}」（{entry}）")});
+    let mut same = proof.clone();
+    same["excerpt"] = "原本の文".into();
+    // 消した文章か、合わない所
+    let bad = [
+        (add(json!({"topics": ["架空の合言葉"]})), "消去されている"),
+        (add(with("note")), "消去されている"),
+        (
+            add(json!({"evidence": [same]})),
+            "evidence の1番目の excerpt",
+        ),
+        (add(quote("原本の文")), "body の1行目"),
+    ];
+    let wrong = world::plan("new", "別", quote("違う文")).to_string();
+    let args = [&["--accept"][..], &HUMAN].concat();
+    own.refused("proposal add", &args, Some(&wrong), "invalid_input");
+    erased(&place, "架空の合言葉");
+    let target = ["--target", entry, "--reason", "架空"];
+    own.ok("redact", &[&target[..], &HUMAN].concat(), None);
+    for (plan, told) in &bad {
+        let rev = own.ok("proposal show", &[&[&**plan][..], &HUMAN].concat(), None);
+        let rev = rev["data"]["rev"].to_string();
+        let error = accept(plan, &rev)["error"].take();
+        assert_eq!(
+            (&error["code"], &error["next"]),
+            (&json!("conflict"), &json!(["proposal revise"])),
+            "{error}"
+        );
+        assert!(error["message"].as_str().unwrap().contains(told), "{error}");
+        let why = [&**plan, "--expect", &rev, "--reason", "直す"];
+        own.ok("proposal return", &[&why[..], &HUMAN].concat(), None);
+    }
+    let again = world::plan("new", "［消去］と書く", json!({})).to_string();
+    let args = [&[&*bad[0].0][..], &HUMAN].concat();
+    let fixed = own.ok("proposal revise", &args, Some(&again));
+    let fixed = &fixed["data"]["items"][0];
+    let done = accept(fixed["ref"].as_str().unwrap(), &fixed["rev"].to_string());
+    assert_eq!(done["ok"], true, "{done}");
+    let done = accept(&kept, "2");
+    assert_eq!(done["ok"], true, "{done}");
+}

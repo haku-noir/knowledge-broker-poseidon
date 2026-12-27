@@ -144,6 +144,8 @@ impl From<Reason> for Refusal {
             Reason::KnowledgeMoved
             | Reason::WordsMoved
             | Reason::WordsGone
+            | Reason::QuoteMoved
+            | Reason::TextErased
             | Reason::ExternalTightened => {
                 vec!["proposal revise".into()]
             }
