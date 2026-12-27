@@ -671,6 +671,28 @@ fn registered(place: &Place) {
     own.ok("collection add", &HUMAN, Some(&input.to_string()));
 }
 
+/// KBP-21。登録していないリポジトリの名前は、発端でも、挙げただけの参照でも消える。初めのコミットの番号は、文字にしない
+#[test]
+fn kbp_21_an_unregistered_repository_name_is_erased() {
+    let place = Place::new();
+    world::connected(&place);
+    let source = named("ab", "docs/a.md");
+    let whole = source.replace(":docs/a.md", "");
+    let made = captured(&place, "ふつうの話", &source, &[&whole]);
+    let root = format!("git:{}@{}:a.md", "0123456789".repeat(4), "ab".repeat(20));
+    let kept = captured(&place, "番号の話", &root, &[]);
+    back_up(&place);
+    let other = named("cd", "docs/a.md");
+    assert_eq!(linked(&place, &source), [&*made]);
+    assert_eq!(linked(&place, &other), [&*made]);
+    assert!(linked(&place, &named("cd", "docs/b.md")).is_empty());
+
+    let data = erased(&place, NAMED);
+    assert!(refs(&data).contains(&(&made, "reference")), "{data}");
+    assert_eq!(left(&place.dir, NAMED), Vec::<String>::new());
+    assert_eq!(linked(&place, &root), [kept]);
+}
+
 /// KBP-21。登録したIDは、消せないので知らせるが、消す操作が残す返事、変化、控えの後の記録には書かない。前に書いた発端は、登録した
 /// 後も引ける
 #[test]
