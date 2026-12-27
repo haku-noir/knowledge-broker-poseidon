@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use kbp_rules::collection::{Collection, Difference, Files, Skipped};
 use kbp_rules::ids::Ulid;
 use kbp_rules::reason::Reason;
-use kbp_rules::refs;
+use kbp_rules::refs::{self, Ref};
 use kbp_rules::visibility::{Ai, Reader};
 use kbp_store::{
     Damaged, File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, nfc, settings,
@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::call::Call;
 use crate::git::{Entry, Git, Unread};
 use crate::ops::collection::{NAMED, WAIT};
+use crate::ops::page::valued;
 use crate::place::places;
 use crate::refusal::Refusal;
 use crate::reply::Reply;
@@ -126,7 +127,7 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
             (done, index.states()?, damaged)
         }
     };
-    tell_damaged(damaged, &reader, &mut warnings);
+    tell_damaged(damaged, &store, &reader, &mut warnings)?;
     let shown = chosen.iter().zip(&done).filter(|own| known(own.0));
     let shown: Vec<_> = shown
         .map(|(own, done)| (*own, done, states.get(&own.id)))
@@ -149,7 +150,11 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         }
     }
     let items = shown.iter().zip(open);
-    let items: Vec<_> = items.map(|(own, names)| self::shown(*own, names)).collect();
+    let items = items.map(|(own, names)| {
+        let value = own.0.settings.known();
+        valued(self::shown(*own, names), &reader, &value)
+    });
+    let items: Vec<_> = items.collect();
     Ok(Reply {
         warnings,
         ..Reply::new(json!({"items": items}))
@@ -157,11 +162,26 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
 }
 
 /// 読めなかった写しを知らせる。送れないものは、あることも示さない
-fn tell_damaged(mut all: Vec<Damaged>, reader: &Reader, warnings: &mut Vec<Value>) {
-    all.retain(|own| own.ai.readable_by(reader));
+fn tell_damaged(
+    damaged: Vec<Damaged>,
+    store: &Store,
+    reader: &Reader,
+    warnings: &mut Vec<Value>,
+) -> Result<(), StoreError> {
+    // 知らせには値がないので、そこに出せるものだけにする
+    let mut all = store.view(reader, |view| {
+        let mut shown = Vec::new();
+        for own in damaged {
+            let to = Ref::parse(&own.obj.to_string());
+            if to.map_or(Ok(false), |to| view.shows_bare(&to))? {
+                shown.push(own);
+            }
+        }
+        Ok(shown)
+    })?;
     all.truncate(NAMES);
     if all.is_empty() {
-        return;
+        return Ok(());
     }
     let names: Vec<_> = all.iter().map(|own| own.obj.to_string()).collect();
     let told = names.iter().zip(&all).map(|(name, own)| (&**name, &own.ai));
@@ -182,6 +202,7 @@ fn tell_damaged(mut all: Vec<Damaged>, reader: &Reader, warnings: &mut Vec<Value
     if !written && all.iter().any(|own| limited(&own.ai)) {
         warnings.push(one(format!("ほかの写し：{why}"), None));
     }
+    Ok(())
 }
 
 /// `search` の前に、最後に確かめてから時間のたったものを、合わせて `reread_wait` まで読み直す。読み直せなかったものを

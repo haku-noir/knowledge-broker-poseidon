@@ -156,7 +156,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
                 "ref": obj.to_string(), "class": own.class.name(), "title": own.title,
                 "summary": own.summary, "terms": own.terms, "ai": ai_json(&value.ai),
             });
-            (*obj, &value.ai, item)
+            (*obj, value, item)
         },
     )
 }

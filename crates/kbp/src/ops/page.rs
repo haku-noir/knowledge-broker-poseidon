@@ -2,7 +2,7 @@
 
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
-use kbp_rules::visibility::Ai;
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{Page, Shown, StoreError, View};
 use serde_json::{Value, json};
 
@@ -61,6 +61,15 @@ impl Hidden {
     }
 }
 
+/// `index` に返す、題か文のある1件に、値を付ける。受け取った側は、`ai` と `external` の両方で絞るため
+pub fn valued(mut item: Value, reader: &Reader, value: &Scope) -> Value {
+    if *reader == Reader::Index {
+        item["ai"] = ai_json(&value.ai);
+        item["external"] = value.external.name().into();
+    }
+    item
+}
+
 /// 分けた後の、返す項目と、参照と値だけのもの
 pub struct Split {
     pub items: Vec<Value>,
@@ -109,7 +118,7 @@ pub fn limit(call: &Call) -> Result<usize, Refusal> {
 pub fn list<T>(
     call: &Call,
     read: impl FnOnce(&View, Option<Ulid>, usize) -> Result<Option<Page<T>>, StoreError>,
-    item: impl Fn(&T) -> (Obj, &Ai, Value),
+    item: impl Fn(&T) -> (Obj, &Scope, Value),
 ) -> Result<Reply, Refusal> {
     let after = call.args.read("after", Ulid::parse)?;
     let limit = limit(call)?;
@@ -119,7 +128,9 @@ pub fn list<T>(
         let message = "--after に渡した続きの位置がない。前の返事の next の値を渡す";
         Refusal::new("not_found", message)
     })?;
-    let all: Vec<_> = page.items.iter().map(item).collect();
+    let all = page.items.iter().map(item);
+    let all = all.map(|(obj, value, item)| (obj, &value.ai, valued(item, &reader, value)));
+    let all: Vec<_> = all.collect();
     let last = all.last().filter(|_| page.limited > 0);
     let next = last.map(|own| own.0.id().to_string());
     let whole = call.args.has("show_restricted");

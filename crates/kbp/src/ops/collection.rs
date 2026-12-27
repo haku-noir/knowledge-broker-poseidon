@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::call::Call;
 use crate::git::{Git, Unread};
 use crate::input::{self, Fields};
+use crate::ops::page::valued;
 use crate::ops::sync;
 use crate::ops::written::written;
 use crate::place::places;
@@ -155,7 +156,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
         out.as_object_mut()
             .into_iter()
             .for_each(|own| own.extend(more.clone()));
-        out
+        valued(out, &reader, &own.settings.known())
     });
     Ok(Reply {
         warnings,

@@ -7,7 +7,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::material::{self, Material};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::refs::{LONGEST, encoded};
+use kbp_rules::refs::{LONGEST, Ref, encoded};
 use kbp_rules::search::{Found, LETTERS, Part, Query, WORDS as MOST, hit, pieces, split, tied};
 use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
@@ -345,14 +345,19 @@ impl Looking<'_> {
         let held = view.copy_texts()?;
         let indexed = index.map(Documents::copies).transpose()?;
         let mut indexed = indexed.unwrap_or_default();
-        let all = held.len();
-        let held = held.into_iter().filter_map(|(own, sha256)| {
-            let read = indexed.remove(&own.obj.id())?;
-            (read.sha256 == sha256).then_some((own, read))
-        });
-        let held: Vec<_> = held.collect();
-        let unread = held.len() < all;
-        Ok((held, unread))
+        let (mut found, mut unread) = (Vec::new(), false);
+        for (own, sha256) in held {
+            let read = indexed.remove(&own.obj.id());
+            match read.filter(|read| read.sha256 == sha256) {
+                Some(read) => found.push((own, read)),
+                // 知らせには値がないので、そこに出せるものだけを数える
+                None => {
+                    let to = Ref::parse(&own.obj.to_string());
+                    unread |= to.map_or(Ok(false), |to| view.shows_bare(&to))?;
+                }
+            }
+        }
+        Ok((found, unread))
     }
 
     /// 読めないもの、読み直せなかったもの、まだ読めていないものを知らせる
@@ -421,7 +426,7 @@ impl Looking<'_> {
         let all = view.dictionary_of(words)?;
         let mut told = BTreeSet::new();
         let words = words.iter().map(|word| {
-            let Some(all) = all else {
+            let Some(all) = &all else {
                 return vec![word.clone()];
             };
             let own = tied(all, word, self.now, self.usable);

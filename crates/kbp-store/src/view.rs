@@ -1,11 +1,15 @@
 //! 読む操作が、DBの中身を読む所。
 //!
 //! 一つの時点の内容を読み、**読む相手で絞ってから返す**（KBP-11）。返すものは、必ず [`View::pass`] を通る。
+//!
+//! 読む相手が `index` のときは、受け取った側が、件の値だけで後から絞る。そこで、件の中に出すものは、件の値で決める
+//! （[`View::within`]）。
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
+use std::rc::Rc;
 
 use kbp_rules::actors::By;
 use kbp_rules::archive::Held;
@@ -14,15 +18,15 @@ use kbp_rules::change::{State, Stricter};
 use kbp_rules::collection::Collection;
 use kbp_rules::entry::title;
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Impact, Knowledge, Proof, Relation};
 use kbp_rules::matching::Dictionary;
 use kbp_rules::material::{Class, Material};
 use kbp_rules::objects::{Kind, Obj};
-use kbp_rules::proposal::{Action, likeness};
+use kbp_rules::proposal::{Action, Proposal, likeness};
 use kbp_rules::quote::Text;
 use kbp_rules::refs::{Match, Ref, Role, Target};
 use kbp_rules::visibility::{Reader, Scope};
+use kbp_rules::written::Basis;
 use rusqlite::{OptionalExtension, Row, Transaction};
 use serde_json::Value;
 
@@ -30,8 +34,8 @@ use crate::change::{broken, cited, id, id_or_none, read_by, words};
 use crate::changes::unsigned;
 use crate::revs::{Counter, last_number};
 use crate::{
-    Apart, ChangeError, Exampled, Noted, Reply, Store, StoreError, documents, entry, knowledge,
-    material, proposal, scopes, visible,
+    Apart, ChangeError, Exampled, Looked, Noted, Reply, Store, StoreError, documents, entry,
+    knowledge, material, proposal, scopes, visible,
 };
 
 /// 一つの対象を読んだ結果
@@ -184,10 +188,12 @@ pub struct Linked {
 pub struct View<'a> {
     pub(crate) tx: &'a Transaction<'a>,
     pub(crate) reader: &'a Reader,
-    /// 読んだ辞書
-    pub(crate) words: OnceCell<Dictionary>,
-    /// 変更の鍵を取る前か、読む前に、Gitで調べた結果
-    pub(crate) looked: InGit,
+    /// 返している1件の値。`index` のときだけ入る
+    item: RefCell<Option<Scope>>,
+    /// 読んだ辞書。返している1件の値ごと
+    pub(crate) words: RefCell<BTreeMap<Option<Scope>, Rc<Dictionary>>>,
+    /// 変更の鍵を取る前か、読む前に、Gitとほかの製品で調べた結果
+    pub(crate) looked: Looked,
     /// 索引を読む所。変更の途中では読まない
     pub(crate) store: Option<&'a Store>,
     /// 読んだ、取り込み元の登録
@@ -203,8 +209,9 @@ impl<'a> View<'a> {
         Self {
             tx,
             reader,
-            words: OnceCell::new(),
-            looked: InGit::default(),
+            item: RefCell::default(),
+            words: RefCell::default(),
+            looked: Looked::default(),
             store: None,
             collections: OnceCell::new(),
             folder: None,
@@ -212,9 +219,9 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Gitで調べた結果を付ける
+    /// Gitとほかの製品で調べた結果を付ける
     #[must_use]
-    pub fn with(self, looked: &InGit) -> Self {
+    pub fn with(self, looked: &Looked) -> Self {
         let looked = looked.clone();
         Self { looked, ..self }
     }
@@ -227,14 +234,14 @@ impl Store {
         reader: &Reader,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.view_with(reader, &InGit::default(), read)
+        self.view_with(reader, &Looked::default(), read)
     }
 
-    /// [`Self::view`] と同じ。変更案に挙げたGitの文書は、`looked` で確かめる
+    /// [`Self::view`] と同じ。変更案に挙げたGitの文書と、ほかの製品の記録は、`looked` で確かめる
     pub fn view_with<T>(
         &self,
         reader: &Reader,
-        looked: &InGit,
+        looked: &Looked,
         read: impl FnOnce(&View) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.read_until(self.deadline(), |tx| {
@@ -262,7 +269,7 @@ fn named(input: &Value, all: &mut BTreeSet<Obj>) {
 }
 
 impl View<'_> {
-    /// 送れなければ、`load` を呼ばない
+    /// 送れなければ、`load` を呼ばない。`load` の中で読むものは、この対象を1件とみて決める
     pub(crate) fn pass<T>(
         &self,
         obj: Obj,
@@ -271,19 +278,41 @@ impl View<'_> {
         match scopes::value(self.tx, obj)? {
             None => Ok(Found::Missing),
             Some(own) if !self.readable(&own) => Ok(Found::Withheld),
-            Some(own) => load(own).map(Found::Shown),
+            Some(own) => self.within(&own.clone(), || load(own)).map(Found::Shown),
         }
     }
 
+    /// 読む相手が `index` なら、`read` の中では、値が `item` の1件を送れるどの相手にも送れるものだけを、送れるとする。
+    /// ほかの1件の中で呼べば、外の1件の値のままにする。ほかの相手では、何も変えない。
+    ///
+    /// 値のない所に出すものは、`item` を [`Scope::OPEN`] にして読む
+    pub fn within<T>(&self, item: &Scope, read: impl FnOnce() -> T) -> T {
+        if *self.reader != Reader::Index || self.item.borrow().is_some() {
+            return read();
+        }
+        self.item.replace(Some(item.clone()));
+        let own = read();
+        self.item.replace(None);
+        own
+    }
+
+    /// 返している1件の値。`index` のほかと、件の外では `None`
+    pub(crate) fn item(&self) -> Option<Scope> {
+        self.item.borrow().clone()
+    }
+
     /// 断る理由に、返事に示してよい対象を入れる：操作する人が `input` で渡したものと、読む相手に送れるもの（KBP-11）。
-    /// ここを通さなければ、件数だけになる
+    /// 断る返事には値がないので、`index` では、どの相手にも送れるものにする。ここを通さなければ、件数だけになる
     pub(crate) fn told(&self, error: ChangeError, input: &Value) -> ChangeError {
         let ChangeError::Refused(mut own) = error else {
             return error;
         };
         let mut given = BTreeSet::new();
         named(input, &mut given);
-        let sent = |obj: &Obj| matches!(self.pass(*obj, |_| Ok(())), Ok(Found::Shown(())));
+        let sent = |obj: &Obj| {
+            let found = self.within(&Scope::OPEN, || self.pass(*obj, |_| Ok(())));
+            matches!(found, Ok(Found::Shown(())))
+        };
         let person = *self.reader == Reader::Human;
         let shown = own.refs.iter().copied();
         let shown = shown.filter(|own| person || given.contains(own) || sent(own));
@@ -291,8 +320,12 @@ impl View<'_> {
         ChangeError::Refused(own)
     }
 
+    /// 読む相手に送れるか。`index` で、件の中なら、`external` も見る
     pub(crate) fn readable(&self, own: &Scope) -> bool {
-        own.ai.readable_by(self.reader)
+        match &*self.item.borrow() {
+            Some(item) => own.covers(item),
+            None => own.ai.readable_by(self.reader),
+        }
     }
 
     /// 台帳にある写しの全部。読む相手に送れないものも入るので、返す前に値で分ける
@@ -316,9 +349,20 @@ impl View<'_> {
         let Some(basis) = to.basis().ok().flatten() else {
             return Ok(None);
         };
-        let known = scopes::known(self.tx, &basis)?;
+        let known = self.known(&basis)?;
         let whole = basis.unknown(&known).is_none();
         Ok(whole.then(|| Scope::combine_all(&Scope::OPEN, known.values())))
+    }
+
+    /// 元の中の、値の分かるものと、値。尋ねたばかりの記録は、覚えている値に、その値も合わせる
+    pub(crate) fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
+        let mut known = scopes::known(self.tx, own)?;
+        let told = own.first().map(|own| (own, self.looked.records.value(own)));
+        if let Some((obj, Some(told))) = told {
+            let now = known.entry(obj).or_insert_with(|| told.clone());
+            *now = now.combine(told);
+        }
+        Ok(known)
     }
 
     /// 根拠の指す先の値。送れないか、値が分からなければ `None`。人には、分からなくても返す
@@ -599,9 +643,24 @@ impl View<'_> {
         })
     }
 
+    /// 似た知識。知識の中身を書かない種類では `None`。`made` は、対象のほかに除く知識
+    pub fn similar(
+        &self,
+        own: &Proposal,
+        made: &[Ulid],
+    ) -> Result<Option<Vec<Similar>>, StoreError> {
+        if !matches!(own.action, Action::New | Action::Revise) {
+            return Ok(None);
+        }
+        let text = format!("{}\n{}", own.draft.title, own.draft.summary);
+        let but = own.target.iter().map(|own| own.id());
+        let but: Vec<Ulid> = but.chain(made.iter().copied()).collect();
+        self.near(&own.draft.topics, &text, &but).map(Some)
+    }
+
     /// 有効な知識のうち、対象の語が同じものと、題と要点が近いものを、似ている順に5件まで。送れないものは、
     /// あることも示さない。`but` は、除く知識
-    pub fn similar(
+    fn near(
         &self,
         topics: &[String],
         text: &str,
@@ -667,29 +726,42 @@ impl View<'_> {
         self.send(Ref::parse(&own.to_string()).ok_or_else(broken)?)
     }
 
-    /// 読めるものの中に出る参照を、返せる形にする。指す先を送れないと分かっていれば `None`（KBP-11）
+    /// 読めるものの中に出る参照を、返せる形にする。指す先を送れないと分かっていれば `None`（KBP-11）。`index` で、件の外なら、
+    /// どの相手にも送れるときだけ返す
     pub(crate) fn send(&self, own: Ref) -> Result<Option<Shown>, StoreError> {
-        Ok(match self.hides(&own)? {
-            true => None,
-            false => Some(self.given(own)?),
+        self.within(&Scope::OPEN, || {
+            Ok(match self.hides(&own)? {
+                true => None,
+                false => Some(self.given(own)?),
+            })
         })
     }
 
-    /// 指す先に、読む相手に送れないと分かっているものがあるか。人と `index` では、いつも偽。KBPのものは、指した版の値で
-    /// 決め、版がないか失われていれば、今の版で見る。Gitのものは今の登録で、ほかの製品のものは、覚えている値で決める
+    /// 値のない所（断る文とその `refs`、`note`、知らせ）に `own` を出せるか。`index` では、どの相手にも送れるときだけ
+    pub fn shows_bare(&self, own: &Ref) -> Result<bool, StoreError> {
+        self.within(&Scope::OPEN, || Ok(!self.hides(own)?))
+    }
+
+    /// 指す先に、読む相手に送れないと分かっているものがあるか。人では、いつも偽
     pub fn hides(&self, own: &Ref) -> Result<bool, StoreError> {
-        if matches!(self.reader, Reader::Human | Reader::Index) {
+        if *self.reader == Reader::Human {
             return Ok(false);
         }
+        Ok(!self.values(own)?.iter().all(|own| self.readable(own)))
+    }
+
+    /// 指す先の、分かっている値。KBPのものは、指した版の値で決め、版がないか失われていれば、今の版で見る。Gitのものは今の登録で、
+    /// ほかの製品のものは、覚えている値で決める
+    fn values(&self, own: &Ref) -> Result<Vec<Scope>, StoreError> {
         if let Some(own) = own.document() {
             let known = documents::scope(self.collections()?, &own);
-            return Ok(known.is_some_and(|own| !self.readable(&own)));
+            return Ok(known.into_iter().collect());
         }
         let Some((target, id, version)) = own.object() else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let kind = Kind::from_name(target.name()).filter(|own| own.is_own());
-        let known: Vec<Scope> = match (kind, own.basis()) {
+        Ok(match (kind, own.basis()) {
             (Some(kind), _) => {
                 let obj = Obj::new(kind, id, None).or_else(|| Obj::new(kind, id, version));
                 let value = |own: Option<Obj>| -> Result<_, StoreError> {
@@ -707,8 +779,7 @@ impl View<'_> {
                 let all = scopes::values_of(self.tx, &format!("{}/{id}", target.name()))?;
                 all.into_iter().map(|own| own.1).collect()
             }
-        };
-        Ok(!known.iter().all(|own| self.readable(own)))
+        })
     }
 
     /// 呼ぶ側が渡した参照を、返せる形にする。伏せないが、箇所とパスの文字は、送れないと分かっていれば除く。見出しから、
@@ -832,9 +903,22 @@ impl View<'_> {
                 true => self.evidence(&raw)?,
                 false => Some(Scope::OPEN),
             };
-            let to = self.reference(&column)?.filter(|_| pointed.is_some());
-            let shown = self.pass(obj, |_| Ok(()))?;
-            let (Some(to), Found::Shown(())) = (to, shown) else {
+            let shown = self.pass(obj, Ok)?;
+            let sent = match (pointed, shown) {
+                (Some(pointed), Found::Shown(value)) => Some((pointed, value)),
+                _ => None,
+            };
+            let sent = sent.map(|(pointed, value)| {
+                let mut both = value.combine(&pointed);
+                if *self.reader == Reader::Index {
+                    // 行には、指す先の参照も出る。指す先の値も合わせ、受け取った側が、行の値だけで絞れるようにする
+                    both = Scope::combine_all(&both, &self.values(&raw)?);
+                }
+                let to = self.within(&both, || self.reference(&column))?;
+                let to = to.filter(|_| both.ai.readable_by(self.reader));
+                Ok::<_, StoreError>(to.map(|to| (to, both, pointed)))
+            });
+            let Some((to, both, pointed)) = sent.transpose()?.flatten() else {
                 // 箇所で比べると、件数の変わり方から、送れないものが使った見出しを言い当てられる
                 // 版で比べても、どの版のものかを言い当てられる
                 let found = asked.whole().finds(&raw.whole());
@@ -852,7 +936,7 @@ impl View<'_> {
             let role = proof.or(Role::from_name(&role).map(Role::name));
             let role = role.ok_or_else(broken)?;
             let excerpt = id_or_none(row, 3)?;
-            let own = self.pass(obj, |value| {
+            let read = |value: Scope| {
                 let (title, state, impact) = match obj.kind() {
                     Kind::Proposal => {
                         let own = proposal::load(self, obj, value.clone())?;
@@ -870,20 +954,12 @@ impl View<'_> {
                         (title(&body), state, None)
                     }
                 };
-                let excerpt = excerpt.and_then(|id| Some((Obj::new(Kind::Text, id, None)?, id)));
-                let excerpt = match excerpt {
-                    None => 0,
-                    Some((obj, id)) => match self.pass(obj, |_| Ok(words(self.tx, id)?.len()))? {
-                        Found::Shown(size) => size,
-                        _ => 0,
-                    },
-                };
-                let both = pointed.as_ref().map(|own| value.combine(own));
-                let both = both.unwrap_or_else(|| value.clone());
+                let excerpt = self.apart(excerpt)?.flatten();
+                let excerpt = excerpt.map_or(0, |own| own.0.len());
                 Ok(Linked {
                     obj,
-                    stricter: pointed.filter(|_| both.ai != value.ai),
-                    value: both,
+                    stricter: (both.ai != value.ai).then_some(pointed),
+                    value: both.clone(),
                     title,
                     state,
                     impact,
@@ -893,8 +969,8 @@ impl View<'_> {
                     how,
                     other_version,
                 })
-            })?;
-            match own {
+            };
+            match self.within(&both, || self.pass(obj, read))? {
                 Found::Shown(own) => all.push(own),
                 _ => return Err(broken()),
             }

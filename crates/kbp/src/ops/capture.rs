@@ -7,7 +7,7 @@ use kbp_rules::entry::{self, Capture};
 use kbp_rules::objects::Obj;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, External, Permit, Provider, Scope};
-use kbp_store::{ChangeError, StoreError};
+use kbp_store::{ChangeError, Looked, StoreError};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -42,29 +42,38 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
     let store = call.store()?;
     let request = call.request(Some(&store.actors()?))?;
     old::refuse(&store, &request.given.named()?.reader, own.basis.iter())?;
-    let looked = look(
+    let git = look(
         call,
         &store,
         &request.given.named()?.reader,
         &own.basis,
         false,
     )?;
-    let basis = own.basis.iter().map(|own| looked.full(own)).collect();
+    let basis = own.basis.iter().map(|own| git.full(own)).collect();
     let own = Capture { basis, ..own };
+    let records: Vec<_> = own.basis.iter().map(|own| (own.clone(), false)).collect();
+    let mut looked = Looked {
+        git,
+        ..Looked::default()
+    };
     let (mut ids, mut unread) = (NewIds::new(request.at)?, Vec::new());
-    let done = store.change(&request, &input, |now| {
-        // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-        let file = ValueFile::read(&now.caller.named.reader);
-        unread = now.view().with(&looked).unread_basis(&own.basis)??;
-        now.use_documents(&own.basis, &looked)?;
-        let mut next = || ids.next();
-        entry::capture(&mut next, &request, &own, file.conversation, |own| {
-            now.known(own).map_err(ChangeError::from)
+    let done = call.asking(&store, &records, |answers| {
+        looked.records = answers;
+        store.change(&request, &input, |now| {
+            // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
+            let file = ValueFile::read(&now.caller.named.reader);
+            unread = now.view().with(&looked).unread_basis(&own.basis)??;
+            now.use_documents(&own.basis, &looked.git)?;
+            now.use_records(&own.basis, &looked.records)?;
+            let mut next = || ids.next();
+            entry::capture(&mut next, &request, &own, file.conversation, |own| {
+                now.known(own).map_err(ChangeError::from)
+            })
         })
-    })?;
+    })??;
     let before = |_: &Ai, _: &Ai, name: &Provider| own.own.ai.of(name) == Permit::Deny;
     let mut reply = written(done, before);
-    let told = documents::unread(&looked, &own.basis, &unread);
+    let told = documents::unread(&looked.git, &own.basis, &unread);
     reply.warnings.extend(told);
     Ok(reply)
 }
@@ -136,7 +145,7 @@ pub fn list(call: &Call) -> Result<Reply, Refusal> {
                 "ref": obj.to_string(), "title": entry::title(&own.body), "state": own.state.name(),
                 "rev": own.rev, "created_at": rfc3339(own.at), "ai": ai_json(&own.value.ai),
             });
-            (*obj, &own.value.ai, item)
+            (*obj, &own.value, item)
         },
     )
 }

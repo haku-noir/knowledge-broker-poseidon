@@ -15,6 +15,7 @@ mod peer;
 mod place;
 mod proposal_file;
 mod reading;
+mod records;
 mod refusal;
 mod reply;
 mod stamp;

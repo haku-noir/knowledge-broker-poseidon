@@ -28,6 +28,7 @@ mod matching;
 mod material;
 mod proposal;
 mod reading;
+mod records;
 mod restore;
 mod review;
 mod revs;
@@ -65,8 +66,9 @@ pub use index::{
 };
 pub use mark::Noted;
 pub use matching::{even, nfc, word};
-pub use proposal::{Apart, Cancelled, Decided, Plan, Proved, Reviewed};
+pub use proposal::{Apart, Cancelled, Decided, Outside, Plan, Proved, Reviewed};
 pub use reading::Citing;
+pub use records::{Asked, Asking, Followed, Held, Looked, Records};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use search::{Texts, evened, mark, mark_text};

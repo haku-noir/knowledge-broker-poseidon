@@ -222,19 +222,20 @@ impl Asked {
             };
             let own = own.map_err(|own| self.closed(own))?;
             let value = view.pointed(&self.to)?;
-            return self.document(view, own, value.as_ref().unwrap_or(&own.value));
+            let value = value.as_ref().unwrap_or(&own.value);
+            return view.within(value, || self.document(view, own, value));
         };
         match kind {
             Target::KbpKnowledge => {
                 let own = self.shown(view.knowledge(*id, *version)?)?;
-                self.knowledge(view, &own, papers)
+                view.within(&own.value, || self.knowledge(view, &own, papers))
             }
             _ => {
                 let own = self.shown(view.source(*id, *version)?)?;
-                match own.own.class {
+                view.within(&own.value, || match own.own.class {
                     Class::Archive => self.copy(store, view, &own),
                     _ => self.source(view, &own),
-                }
+                })
             }
         }
     }
@@ -750,8 +751,7 @@ fn redirect(
         }
         Old::Ambiguous(mut all) => {
             let told = all.iter().map(|(name, ai)| (&**name, ai));
-            // 索引を作る相手には、値を付けずに返す参照を、どの相手にも送れるものだけにする
-            if !file.tell(told, &mut Vec::new()) || *reader == Reader::Index {
+            if !file.tell(told, &mut Vec::new()) {
                 all.retain(|own| !limited(&own.1));
             }
             return Err(Refusal {

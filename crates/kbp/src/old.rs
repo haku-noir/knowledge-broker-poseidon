@@ -16,7 +16,7 @@ pub enum Old {
     /// 写しにない。訳を添える
     Missing(&'static str),
     Withheld,
-    /// 二つ以上に当たる。当たった今の参照と値のうち、送れるもの
+    /// 二つ以上に当たる。当たった今の参照と値のうち、`note` と `refs` に並べられるもの
     Ambiguous(Vec<(String, Ai)>),
     /// 写しをまだ読んでいないので、引けない
     Unread,
@@ -113,7 +113,7 @@ impl<'a> Table<'a> {
             let found = indexed.get(&own.id);
             found.filter(|found| found.sha256 == own.listed.sha256)
         };
-        let sent = |own: &Held| own.ai.readable_by(reader);
+        let sent = |own: &Held| own.value.ai.readable_by(reader);
         let bare = !body.contains(':');
         let talk = body.starts_with("ad:thread/");
         let mut hits: Vec<Hit> = Vec::new();
@@ -145,10 +145,10 @@ impl<'a> Table<'a> {
         if hits.len() > 1 {
             let mut all: Vec<_> = hits
                 .iter()
-                .map(|own| (current(own.0.id), own.0.ai.clone()))
+                .map(|own| (current(own.0.id), own.0.value.ai.clone()))
                 .collect();
             all.sort_by(|one, other| one.0.cmp(&other.0));
-            return Ok(Old::Ambiguous(all));
+            return Ok(Old::Ambiguous(listable(store, reader, all)?));
         }
         let Some((own, mark)) = hits.pop() else {
             return Ok(match () {
@@ -241,32 +241,51 @@ fn mapped(
     })))
 }
 
+/// 値のない所に並べられるものだけを残す
+fn listable(
+    store: &Store,
+    reader: &Reader,
+    all: Vec<(String, Ai)>,
+) -> Result<Vec<(String, Ai)>, StoreError> {
+    store.view(reader, |view| {
+        let mut shown = Vec::new();
+        for own in all {
+            if Ref::parse(&own.0).map_or(Ok(false), |to| view.shows_bare(&to))? {
+                shown.push(own);
+            }
+        }
+        Ok(shown)
+    })
+}
+
 /// 旧い参照は、根拠、`basis`、`[Quote]` に使えない。写しにあるものは、直して書くように、今の参照を示す。写しにないものは、
-/// 値を確かめられない参照として、後で断る
+/// 値を確かめられない参照として、後で断る。写しに当たるものがなければ `None`
 pub fn current_of<'a>(
     store: &Store,
     reader: &Reader,
     refs: impl Iterator<Item = &'a Ref>,
-) -> Result<Vec<String>, Refusal> {
-    let mut all: BTreeMap<String, Ai> = BTreeMap::new();
+) -> Result<Option<Vec<String>>, Refusal> {
     let mut old = refs.filter(|own| own.is_old()).peekable();
     if old.peek().is_none() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let table = Table::load(store, reader)?;
+    let (mut hit, mut found, mut all) = (false, Vec::new(), BTreeMap::new());
     for own in old {
         match table.find(own)? {
-            Old::Found(own) => _ = all.insert(own.to.to_string(), own.found.value.ai.clone()),
+            Old::Found(own) => found.push((own.to.to_string(), own.found.value.ai.clone())),
             Old::Ambiguous(own) => all.extend(own),
-            _ => {}
+            _ => continue,
         }
+        hit = true;
     }
+    all.extend(listable(store, reader, found)?);
     // 対応も中身なので、返す前に値を知らせる
     let told = all.iter().map(|(name, ai)| (&**name, ai));
     if !ValueFile::read(reader).tell(told, &mut Vec::new()) {
         all.retain(|_, ai| !limited(ai));
     }
-    Ok(all.into_keys().collect())
+    Ok(hit.then(|| all.into_keys().collect()))
 }
 
 pub const UNUSABLE: &str = "旧い参照は、根拠、basis、[Quote] に使えない。今の参照に直して書く";
@@ -277,10 +296,9 @@ pub fn refuse<'a>(
     reader: &Reader,
     refs: impl Iterator<Item = &'a Ref>,
 ) -> Result<(), Refusal> {
-    let refs = current_of(store, reader, refs)?;
-    match refs.is_empty() {
-        true => Ok(()),
-        false => Err(Refusal {
+    match current_of(store, reader, refs)? {
+        None => Ok(()),
+        Some(refs) => Err(Refusal {
             refs,
             next: vec!["resolve".into()],
             ..Refusal::invalid(UNUSABLE)

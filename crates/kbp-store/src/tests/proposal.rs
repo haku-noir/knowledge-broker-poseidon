@@ -6,7 +6,6 @@ use kbp_rules::actors::Claim;
 use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::decision;
 use kbp_rules::ids::Ulid;
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge::{Draft, NewEvidence, Proof, Relation, Work};
 use kbp_rules::matching::Axis;
 use kbp_rules::objects::{Kind, Obj};
@@ -20,7 +19,7 @@ use super::change::{OP, applied, dump, fresh, id, owner, request};
 use super::knowledge::{draft, evidence, made, prove, revs, talk, to, write};
 use super::scopes::{deny, now, obj, reread, rows};
 use super::*;
-use crate::{ChangeError, Done, Now};
+use crate::{ChangeError, Done, Looked, Now};
 
 /// `target` がなければ新規、あれば改訂。どの文章にも `mark` が入る
 pub fn draft_of(
@@ -158,7 +157,7 @@ pub fn decide(
             let done = decision::turn_down(ids, asked, actors, caller, &last, rev, to, why, talk());
             return Ok(done?);
         }
-        let read = now.adoption(own.id(), &InGit::default())?;
+        let read = now.adoption(own.id(), &Looked::default())?;
         let saved = read.as_ref().unwrap();
         let expect = (own.id(), own.part().unwrap(), saved.now.rev);
         // 改訂でだけ使われる
@@ -198,7 +197,7 @@ pub fn once(store: &Store, k: Obj, op: Ulid) -> Result<Done, ChangeError> {
         let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
         let made = proposal::write(ids, asked, caller, &own, None, &seen, talk(), known)?;
         let (state, saved) = decision::unsaved(&made, asked, caller).unwrap();
-        let (read, actors) = (now.adopting(state, saved, &InGit::default())?, &now.actors);
+        let (read, actors) = (now.adopting(state, saved, &Looked::default())?, &now.actors);
         decision::accept_new(ids, asked, actors, caller, made, &read, None, known)
     })
 }

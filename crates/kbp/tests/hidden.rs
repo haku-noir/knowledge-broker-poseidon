@@ -232,19 +232,22 @@ impl Scene {
     }
 }
 
-/// KBP-11。指す先を送れなくすれば伏せ、終わらせても伏せたままで、緩めれば、また出る。人、`index`、送れる相手には、いつも出る
+/// KBP-11。指す先を送れなくすれば伏せ、終わらせても伏せたままで、緩めれば、また出る。人と送れる相手には、いつも出る。`index` では、件を
+/// 送れるどれかの相手に送れなければ伏せる
 #[test]
 fn kbp_11_references_to_what_cannot_be_sent_are_hidden() {
     let own = scene();
     own.check("ai:codex", false, "初め");
+    own.check("index", false, "初め");
     own.close();
     own.check("ai:codex", true, "送れない");
+    own.check("index", true, "送れない");
     let closed = own.shown("ai:codex");
     // 値を覚えていないものと、送れるものは、そのまま出る
     let mut all = closed.as_array().unwrap().iter();
     let holder = all.find(|own| own["title"] == "広い投入").unwrap();
     assert_eq!(holder["detail"]["refs"], json!([OPEN, "wp:a"]));
-    for reader in ["ai:claude", "human", "index"] {
+    for reader in ["ai:claude", "human"] {
         own.check(reader, false, reader);
     }
 

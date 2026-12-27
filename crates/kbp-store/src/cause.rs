@@ -37,18 +37,20 @@ pub(crate) fn read(column: &str) -> Result<Cause, StoreError> {
 impl View<'_> {
     /// 読む相手に見せてよいきっかけか。`of` は、きっかけの付いた対象と、その値。
     ///
-    /// `index` では、受け取った側が、対象の値だけを見て絞るので、対象を送れるどの相手にも送れるときだけにする
+    /// `index` では、件の外で決めるときも、対象の値で決める（[`View::within`]）
     pub(crate) fn sends(&self, own: &Cause, of: (Obj, &Scope)) -> Result<bool, StoreError> {
         if *self.reader == Reader::Human {
             return Ok(true);
         }
+        let item = self.item();
+        let item = item.as_ref().unwrap_or(of.1);
         for basis in own.all() {
             if basis == Basis::one(of.0) {
                 continue;
             }
             let known = scopes::known(self.tx, &basis)?;
             let sent = |own: &Scope| match self.reader {
-                Reader::Index => of.1.ai.combine(&own.ai) == of.1.ai,
+                Reader::Index => own.covers(item),
                 _ => self.readable(own),
             };
             if basis.unknown(&known).is_some() || !known.values().all(sent) {

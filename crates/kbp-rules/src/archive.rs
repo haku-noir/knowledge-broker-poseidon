@@ -11,7 +11,7 @@ use crate::ids::Ulid;
 use crate::material::{self, Archived, Class, File, Material};
 use crate::objects::{Kind, Obj};
 use crate::secrets;
-use crate::visibility::{Ai, Conversation, Scope};
+use crate::visibility::{Conversation, Scope};
 
 mod sections;
 
@@ -430,7 +430,7 @@ pub fn check(
 pub struct Held {
     pub id: Ulid,
     pub listed: Listed,
-    pub ai: Ai,
+    pub value: Scope,
 }
 
 /// 置くファイル。`from` は渡されたフォルダの中の、`to` は `archive/` の中の名前
@@ -482,7 +482,7 @@ pub fn add(
                     state: Some(State::Available),
                     rev: None,
                     made: false,
-                    ai: Some(found.ai.clone()),
+                    ai: Some(found.value.ai.clone()),
                     restored_from: None,
                 });
             }

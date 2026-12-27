@@ -9,8 +9,8 @@ use kbp_rules::material::Class;
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
-use kbp_rules::visibility::{Ai, Reader, Scope};
-use kbp_store::{Entry, Found, Known, Linked, Proposed, Shown, Sourced, StoreError, View};
+use kbp_rules::visibility::{Ai, Scope};
+use kbp_store::{Entry, Found, Known, Linked, Looked, Proposed, Shown, Sourced, StoreError, View};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -247,10 +247,14 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
         _ => None,
     });
     let cited = store.view(&reader, |view| {
-        let all = proposals.map(|own| view.git_refs(own.0, own.1));
+        let all = proposals.map(|own| view.outside(own.0, own.1));
         all.collect::<Result<Vec<_>, _>>()
     })?;
-    let looked = look(call, &store, &reader, &cited.concat(), true)?;
+    let (cited, records): (Vec<_>, Vec<_>) = cited.into_iter().unzip();
+    let looked = Looked {
+        git: look(call, &store, &reader, &cited.concat(), true)?,
+        records: call.records(&store, &records.concat())?,
+    };
     let asked = refs.iter().filter(|own| own.is_git());
     let asked: Vec<_> = asked.map(|own| (own.clone(), true)).collect();
     // 旧い参照と、写しの日時を引くのに要るときだけ読む
@@ -348,11 +352,11 @@ fn items(call: &Call, whole: bool) -> Result<Reply, Refusal> {
         .map(|(given, answer)| match answer {
             Answer::Open(own) => own.item,
             Answer::Apart(all) => {
-                // 索引を作る相手には、項目の値より厳しい参照を入れない
-                let all = all.iter();
-                let all = all.filter(|own| reader != Reader::Index || !limited(&own.1));
-                let names: Vec<&str> = all.map(|own| &*own.0).collect();
-                let note = format!("二つ以上に当たるので、選べない：{}", names.join("、"));
+                let names: Vec<&str> = all.iter().map(|own| &*own.0).collect();
+                let mut note = "二つ以上に当たるので、選べない".to_string();
+                if !names.is_empty() {
+                    note = format!("{note}：{}", names.join("、"));
+                }
                 json!({"ref": given, "status": "unavailable", "note": note})
             }
             Answer::Closed(status, None) => json!({"ref": given, "status": status}),
@@ -435,7 +439,7 @@ fn knowledge(given: &str, told: &Ref, found: &Known, whole: Option<&Actors>, bar
         for own in &found.examples {
             let text = own
                 .as_ref()
-                .map(|own| (own.own.text.clone(), own.ai.clone()));
+                .map(|own| (own.own.text.clone(), own.value.ai.clone()));
             let text = hiding.text("examples".into(), &Some(text));
             if let (Some(own), false) = (own, text.is_null()) {
                 let id = own.own.id.to_string();
@@ -615,7 +619,7 @@ pub fn links(call: &Call) -> Result<Reply, Refusal> {
                    "state": own.state.name(), "to": own.to.to_string(), "match": own.how.name(),
                    "other_version": own.other_version, "impact": own.impact.map(|own| own.name()),
                    "excerpt_bytes": own.excerpt,
-                   "ai": ai_json(&own.value.ai)})
+                   "ai": ai_json(&own.value.ai), "external": own.value.external.name()})
         });
         let mut apart: Vec<_> = apart.iter().map(|own| (own.obj, &own.value.ai)).collect();
         apart.sort();

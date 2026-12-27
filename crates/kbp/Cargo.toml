@@ -22,3 +22,7 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 [[test]]
 name = "stand_in"
 harness = false
+
+[[test]]
+name = "follow"
+harness = false

@@ -1,6 +1,7 @@
 //! 語で探すときに、原本から読む所。文書は [`crate::Documents`] から読む。
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use kbp_rules::change::{Field, State};
 use kbp_rules::ids::Time;
@@ -108,7 +109,7 @@ pub fn evened(text: &str) -> String {
 
 impl View<'_> {
     /// `words`（文字をそろえたもの）のどれかが、同義語で結ばれていれば、辞書。大きいので、要るときだけ読む
-    pub fn dictionary_of(&self, words: &[String]) -> Result<Option<&Dictionary>, StoreError> {
+    pub fn dictionary_of(&self, words: &[String]) -> Result<Option<Rc<Dictionary>>, StoreError> {
         let near = self.synonyms()?.into_iter();
         let mut near = near.filter(|own| {
             [&own.topic, &own.word.even]

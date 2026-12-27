@@ -206,6 +206,12 @@ impl Scope {
         }
     }
 
+    /// 値が `item` のものを送れるどの相手にも、この値のものを送れるか。`external` も、`item` より厳しくないこと
+    #[must_use]
+    pub fn covers(&self, item: &Self) -> bool {
+        item.combine(self) == *item
+    }
+
     /// 一つ以上の値を合わせる。0件では「すべて可」になってしまうので、先頭を必ず受け取る
     #[must_use]
     pub fn combine_all<'a>(first: &Self, rest: impl IntoIterator<Item = &'a Self>) -> Self {

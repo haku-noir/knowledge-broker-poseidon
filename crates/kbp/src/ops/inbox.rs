@@ -55,7 +55,7 @@ fn proposal(own: Awaited, actors: &Actors) -> Value {
     };
     let why = format!("{why}{more}");
     let impact = own.plan.base.as_ref().map(|own| own.0.impact.name());
-    let data = plan::whole(own.plan, actors, false, Vec::new()).data;
+    let data = plan::whole(own.plan, actors, false).data;
     let changes = data["changes"].as_array().map_or(&[][..], Vec::as_slice);
     let (heads, changes) = Heads::split(changes);
     let named = heads.named;

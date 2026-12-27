@@ -123,6 +123,7 @@ fn spot((from, to): (u64, u64)) -> String {
 
 /// 開く文書か、知識の本文
 pub struct Body<'a> {
+    /// 初めのBOMを除いたもの
     text: Cow<'a, str>,
     /// `text` の初めの行の番号
     first: u64,
@@ -137,7 +138,13 @@ impl<'a> Body<'a> {
     /// `name` は、箇所を除いた参照
     pub fn new(name: &str, text: impl Into<Cow<'a, str>>) -> Self {
         let text = text.into();
-        Self::made(name, 1, Part::all(&text), text)
+        let parts = Part::all(&text);
+        // 除くのは、文書の初めの一つだけ。途中の行のものは、書かれた文字なので残す
+        let text = match text.strip_prefix('\u{feff}') {
+            Some(rest) => String::from(rest).into(),
+            None => text,
+        };
+        Self::made(name, 1, parts, text)
     }
 
     /// 索引にある節から。設定の部分は持たない
@@ -228,12 +235,11 @@ impl<'a> Body<'a> {
     }
 
     fn lines(&self, (from, to): (u64, u64)) -> Result<Cut, Miss> {
-        let text = self.text.strip_prefix('\u{feff}').unwrap_or(&self.text);
-        let last = self.first - 1 + text.split_inclusive('\n').count() as u64;
+        let last = self.first - 1 + self.text.split_inclusive('\n').count() as u64;
         if to > last {
             return Err(Miss::NoLine(last));
         }
-        let all = text.split_inclusive('\n').zip(self.first..);
+        let all = self.text.split_inclusive('\n').zip(self.first..);
         let all = all.filter(|(_, at)| (from..=to).contains(at));
         Ok(Cut {
             heading: None,

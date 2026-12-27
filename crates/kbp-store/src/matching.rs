@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use kbp_rules::change::State;
 use kbp_rules::ids::Ulid;
@@ -10,7 +11,7 @@ use kbp_rules::knowledge::{Impact, Support, Work};
 use kbp_rules::matching::{Axis, Condition, Dictionary, KINDS, Synonym, Word};
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::review::Left;
-use kbp_rules::visibility::{Ai, Reader};
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use rusqlite::{Connection, Transaction};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
@@ -244,22 +245,26 @@ pub(crate) fn left(view: &View, of: Obj, op: &str) -> Result<Vec<Left>, StoreErr
 }
 
 impl View<'_> {
-    /// 照らす相手のすべて。読む相手に送れないものは、入れない。一度だけ読む
-    pub fn dictionary(&self) -> Result<&Dictionary, StoreError> {
-        if let Some(own) = self.words.get() {
-            return Ok(own);
+    /// 照らす相手のすべて。読む相手に送れないものは、入れない。返している1件の値ごとに、一度だけ読む
+    pub fn dictionary(&self) -> Result<Rc<Dictionary>, StoreError> {
+        let item = self.item();
+        if let Some(own) = self.words.borrow().get(&item) {
+            return Ok(own.clone());
         }
-        let own = self.whole_dictionary(None)?;
-        Ok(self.words.get_or_init(|| own))
+        let own = Rc::new(self.whole_dictionary(None)?);
+        self.words.borrow_mut().insert(item, own.clone());
+        Ok(own)
     }
 
-    /// 変更案で足した、同義語と、作業の種類を拾う語を、語の文字の順に
+    /// 変更案で足した、同義語と、作業の種類を拾う語を、語の文字の順に。`index` で、件の外なら、どの相手にも送れるものだけにする。
+    /// 当たったことから、語の結び付きが分かるため
     fn taught(&self) -> Result<[Vec<Synonym>; 2], StoreError> {
         let mut values = BTreeMap::new();
         let [mut topics, mut works] = [Vec::new(), Vec::new()];
         for own in taught(self.tx, "removed IS NULL", &[])? {
             if let Entry::Vacant(to) = values.entry(own.of) {
-                to.insert(match self.pass(own.of, |value| Ok(value.ai))? {
+                let found = self.within(&Scope::OPEN, || self.pass(own.of, |value| Ok(value.ai)));
+                to.insert(match found? {
                     Found::Shown(ai) => Some(ai),
                     _ => None,
                 });

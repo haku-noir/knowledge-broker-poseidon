@@ -32,7 +32,7 @@ names! {
         Message = "acz:message",
         /// 会話の、Turn一つ
         Turn = "acz:thread",
-        /// Gitかフォルダの文書。IDは、取り込み元の側で付ける
+        /// Gitの文書。IDは、取り込み元の側で付ける
         Document = "document",
         /// 取り込み元。値は、登録の行が持つ
         Collection = "collection",
@@ -60,7 +60,7 @@ impl Kind {
         !matches!(self, Self::Actor | Self::Operation | Self::Collection)
     }
 
-    /// 相手の製品の記録で、控えから戻ると世代が変わるか。Gitとフォルダの文書には、世代がない
+    /// 相手の製品の記録で、控えから戻ると世代が変わるか。Gitの文書には、世代がない
     pub fn has_generation(self) -> bool {
         self.name().starts_with("wmh:") || self.name().starts_with("acz:")
     }

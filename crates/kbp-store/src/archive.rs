@@ -51,7 +51,7 @@ pub struct Damaged {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Differ {
     pub obj: Obj,
-    pub ai: Ai,
+    pub value: Scope,
     pub file: String,
     /// [`ORIGINAL`] か [`SECOND`]
     pub place: &'static str,
@@ -282,7 +282,7 @@ pub(crate) fn held(conn: &Connection) -> Result<Vec<Held>, StoreError> {
                 bytes: unsigned(row, 4)?,
                 sha256: row.get(3)?,
             },
-            ai: scopes::value(conn, obj)?.ok_or_else(broken)?.ai,
+            value: scopes::value(conn, obj)?.ok_or_else(broken)?,
         });
     }
     Ok(all)
@@ -497,7 +497,7 @@ impl Store {
                 Some(sections) => index.put_copy(own.id, sha256, &sections)?,
                 None => damaged.push(Damaged {
                     obj: Obj::new(Kind::Source, own.id, Some(1)).ok_or_else(broken)?,
-                    ai: own.ai.clone(),
+                    ai: own.value.ai.clone(),
                     file: own.listed.file.clone(),
                 }),
             }
@@ -508,7 +508,7 @@ impl Store {
     /// 台帳にある写しを、2か所のファイルと比べる。送れない写しは、読まない（かかる時間から分からないように）
     pub fn verify_copies(&self, reader: &Reader) -> Result<Verified, StoreError> {
         let mut all = self.read_until(self.deadline(), |tx| held(tx))?;
-        all.retain(|own| own.ai.readable_by(reader));
+        all.retain(|own| own.value.ai.readable_by(reader));
         let roots = self.copy_roots();
         let mut found = Verified {
             checked: all.len(),
@@ -523,7 +523,7 @@ impl Store {
                 if states[at] != State::Same {
                     found.differ.push(Differ {
                         obj: Obj::new(Kind::Source, own.id, Some(1)).ok_or_else(broken)?,
-                        ai: own.ai.clone(),
+                        value: own.value.clone(),
                         file: file.clone(),
                         place: root.name,
                         changed: states[at] == State::Differs,

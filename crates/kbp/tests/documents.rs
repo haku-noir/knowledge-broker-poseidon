@@ -107,13 +107,10 @@ fn commits_match_the_examples() {
     let made = add(&author, &[], &plan("new", "例", more));
     let id = made.split(['/', '@']).nth(1).unwrap();
     person(&place, "sync", &[], &Value::Null);
-    let mut whole = run(
+    let whole = run(
         "proposal-show.commit-evidence",
         &[("01QAP8M9T00ZJDWYXAWA6G201J", id)],
     );
-    // 例の `basis` の値は、同じ参照を指す `evidence` の値と食い違っている。`evidence` の方に合わせて比べる
-    let data = &mut whole["stdout"]["data"];
-    data["basis"][0]["ai"] = data["evidence"][0]["ai"].clone();
     // 例にない検査の結果と、本文の見出し
     same_with_file(&place.with(&[]), &whole);
     same(

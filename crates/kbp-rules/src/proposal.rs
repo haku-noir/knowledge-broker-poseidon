@@ -19,6 +19,7 @@ use crate::names::names;
 use crate::objects::{Kind, Obj};
 use crate::quote::{Match, Original, Quote, quotes};
 use crate::reason::{Overlap, Place, Reason, Reject};
+use crate::record::Used;
 use crate::refs::{Ref, Role};
 use crate::scope::{Loosening, Wanted};
 use crate::secrets;
@@ -398,6 +399,19 @@ impl Proposal {
         all.filter(Ref::is_git).collect()
     }
 
+    /// 挙げたか引用した、ほかの製品の記録と、原本の文も要るか。要るのは、引用か、抜粋か、箇所の指定があるとき
+    pub fn records(&self) -> Vec<(Ref, bool)> {
+        let basis = self.basis.iter().map(|own| (own.clone(), false));
+        let evidence = self.evidence.iter().map(|own| {
+            let text = own.excerpt.is_some() || own.to.to_string().contains('#');
+            (own.to.clone(), text)
+        });
+        let quotes = quotes(&self.draft.body).into_iter().flatten();
+        let quotes = quotes.map(|own| (own.to, true));
+        let all = basis.chain(evidence).chain(quotes);
+        all.filter(|own| Used::of(&own.0).is_some()).collect()
+    }
+
     /// 今の版でなければならない知識と、場所
     pub fn current(&self) -> impl Iterator<Item = (Place, Obj)> {
         let target = self.target.map(|own| (Place::Named("target"), own));
@@ -508,6 +522,7 @@ impl Proposal {
                 (to, _) if !to.is_covered(&cited) => Err(Reason::QuoteNotCited),
                 (_, Match::Unlike) => Err(Reason::QuoteUnlike),
                 (_, Match::Withheld) => Err(Reason::RefWithheld),
+                (_, Match::Lost) => Err(Reason::RecordLost),
                 (_, own) => Ok(own),
             }
         };
@@ -518,8 +533,8 @@ impl Proposal {
         let excerpts = self.evidence.iter().zip(1..).filter_map(|(own, at)| {
             let found = match look(&own.to, &own.excerpt.as_ref()?.body) {
                 Match::Unlike => Err(Reason::QuoteUnlike),
-                // 送れない根拠は、その参照で断る
-                Match::Withheld => Ok(Match::Unread),
+                // 送れないか、失われた根拠は、その参照で断る
+                Match::Withheld | Match::Lost => Ok(Match::Unread),
                 own => Ok(own),
             };
             Some((Place::Part(Field::Excerpt, at), found))

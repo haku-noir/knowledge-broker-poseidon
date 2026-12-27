@@ -31,7 +31,7 @@ use crate::scopes::{self, Values};
 use crate::store::{damaged, hashed_id};
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
 use crate::{
-    CosmosFile, Shown, StoreError, documents, examples, knowledge, mark, proposal, visible,
+    CosmosFile, Shown, StoreError, documents, examples, knowledge, mark, proposal, records, visible,
 };
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
@@ -86,6 +86,8 @@ pub enum ChangeError {
     /// 前の写しがそろっていないので、断った（[`Reason::CopyIncomplete`]）。何にも触れていない。
     /// 人が確かめて消せるように、残した名前を返す
     CopyIncomplete(Vec<PathBuf>),
+    /// ほかの製品に尋ねてから保存するまでの間に、別の `kbp` が、その製品の変化を読んだ。尋ね直せば通る（`busy`）
+    Again,
     Store(StoreError),
 }
 
@@ -94,6 +96,7 @@ impl fmt::Display for ChangeError {
         match self {
             Self::Refused(own) => f.write_str(own.reason.message()),
             Self::CopyIncomplete(_) => f.write_str(Reason::CopyIncomplete.message()),
+            Self::Again => f.write_str("ほかの操作が、ほかの製品の変化を続けて読んでいる"),
             Self::Store(error) => error.fmt(f),
         }
     }
@@ -361,6 +364,9 @@ impl<'a> Work<'a> {
             Change::Evidence(own) => {
                 proven.insert(own.knowledge);
                 knowledge::save_evidence(tx, own, op)?;
+                if let Some((from, to)) = own.copied_from.zip(own.excerpt) {
+                    records::inherit(tx, from, to)?;
+                }
                 let cause = knowledge::pointing(tx, own.id)?;
                 if own.role == Proof::Counter {
                     let causes = std::slice::from_ref(&cause);
@@ -518,6 +524,29 @@ impl<'a> Work<'a> {
             ),
         }?;
         Ok(())
+    }
+
+    /// 相手の記録を読み直した操作を終える。値も印も変わらなければ、操作としては残さない。変わったKBPのものと、伝えた分を返す
+    pub(crate) fn reread(mut self) -> Result<(Vec<Obj>, Tightened), ChangeError> {
+        if self.values.changed() || !self.marked.is_empty() {
+            let automation = read_actors(self.tx)?.automation.map(By::Wmh);
+            let who = Who {
+                author: automation,
+                ..Who::default()
+            };
+            self.settle(&[], &[], who)?;
+            let entry = Entry {
+                op: self.id,
+                operation: "reread",
+                key: None,
+                by: automation,
+                channel: None,
+                source: None,
+                at: millis(self.at)?,
+            };
+            entry.write(self.tx, &Reply::default())?;
+        }
+        Ok(self.values.record()?)
     }
 
     /// すべてを当てた後に、変わった知識の、人が認めた範囲と「元に戻す」変更案をそろえ、更新番号を上げる。作ったか、直したか、取り下げた変更案と、

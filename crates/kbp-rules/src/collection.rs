@@ -211,7 +211,18 @@ impl<T> Settings<T> {
     /// どのファイルも、`reader` に送れるか。ファイルでなく登録の値で決めるので、送れないファイルが
     /// あるかは、答えからは分からない（KBP-11）
     pub fn is_open_to(&self, reader: &Reader) -> bool {
-        self.scopes().all(|own| own.ai.readable_by(reader))
+        // `index` では、取り込み元を1件とみるので、その値で決める
+        let item = self.known();
+        self.scopes().all(|own| match reader {
+            Reader::Index => own.covers(&item),
+            _ => own.ai.readable_by(reader),
+        })
+    }
+
+    /// 取り込み元があることと、名前の値。送れるパスのあり得る相手には、送れる
+    pub fn known(&self) -> Scope {
+        let rest = self.scopes();
+        rest.fold(self.scope.clone(), |sum, own| sum.loosest(&own))
     }
 
     /// `reader` に、取り込み元があることを示してよいか。送れるパスがあり得なければ、示さない（KBP-11）

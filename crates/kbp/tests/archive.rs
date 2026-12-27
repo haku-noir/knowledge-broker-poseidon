@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::copies::{EXAMPLE_TALK, as_copied, example_talk, folder, put, python};
 use common::example::{example, replaced, same_with_file};
 use common::repos::{commit, configure, file, git};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, draft, knows, plan, prove, write};
@@ -28,22 +29,6 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// `tools/check.py` からは、それを動かしているPythonを使う
-fn python(args: &[&str]) -> String {
-    let python = std::env::var_os("PYTHON");
-    let python = python.unwrap_or(if cfg!(windows) { "python" } else { "python3" }.into());
-    let out = Command::new(python)
-        .args(["-I", "-B"])
-        .arg(here("tests/archive.py"))
-        .arg(here("../../archive"))
-        .args(args)
-        .output()
-        .expect("Python が要る");
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{said}");
-    String::from_utf8(out.stdout).unwrap()
-}
-
 fn sample() -> String {
     text(&here("../../archive/sample")).into()
 }
@@ -51,19 +36,6 @@ fn sample() -> String {
 /// 見本の一覧と全部のファイルを、`to` に写す
 fn sample_to(to: &Path) {
     common::copy_folder(Path::new(&sample()), to);
-}
-
-/// 渡した名前と中身のファイルと、その一覧を作る
-fn folder(place: &Place, name: &str, files: &[(&str, &str)]) -> String {
-    let folder = place.dir.join(name);
-    for (name, body) in files {
-        let path = folder.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-    }
-    let folder: String = text(&folder).into();
-    python(&["relist", &folder]);
-    folder
 }
 
 /// 架空の会話の写し
@@ -361,6 +333,15 @@ fn kbp_11_an_agent_learns_only_of_copies_it_may_read() {
     let found = blind.ok("archive verify", &[], None);
     assert_eq!(found["data"]["items"], json!([]), "{found}");
 
+    // `index` では、受け取った側が絞れるように、`external` も付ける
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    let found = index.ok("archive verify", &[], None);
+    let all = found["data"]["items"].as_array().unwrap();
+    assert!(
+        all.len() == 2 && all.iter().all(|own| own["external"] == "none"),
+        "{found}"
+    );
+
     // 入れるのは人だけ。断るときは、示された場所を読まない
     let args = ["--place", &place.path("ない"), "--ai", "allow"];
     agent.refused("archive add", &args, None, "needs_person");
@@ -650,52 +631,6 @@ fn kbp_11_copies_that_cannot_be_sent_leave_no_trace_in_search() {
     assert_eq!(found["more"]["withheld"], Value::Null, "{found}");
 }
 
-/// 人が `files` を入れて、写しの参照を順に返す
-fn put(place: &Place, files: &[(&str, &str)], ai: &str) -> Vec<String> {
-    let first = files[0].0.replace(['/', '.'], "-");
-    let given = folder(place, &first, files);
-    let done = add(&place.with(&[]), &given, ai, &["--as", ADMIN]);
-    assert_eq!(done["ok"], true, "{done}");
-    let all = done["data"]["items"].as_array().unwrap().iter();
-    all.map(|own| own["ref"].as_str().unwrap().into()).collect()
-}
-
-/// 架空の会話の記録。`at` は、9時の何分か
-fn said(seq: u64, from: &str, at: u64, body: &str) -> String {
-    format!("<!-- ad seq={seq} from={from} at=2030-04-01T09:{at:02}:00.000Z -->\n{body}\n\n")
-}
-
-/// 約束の例の会話。節は、6～11行と12～17行。例の行番号（41～47行）は、実際の形では作れない
-fn example_talk() -> String {
-    let records = [
-        said(100, "user", 0, "前のアプリで、日付の読み方を相談した会話"),
-        said(101, "assistant", 1, "はい。"),
-        said(11762, "user", 7, "日付は、ファイルの更新日でよいですか。"),
-        said(
-            11765,
-            "assistant",
-            8,
-            "写しを作ると変わるので、写真の中の記録を先に見ます。",
-        ),
-    ];
-    let head = "---\narchive: ad-thread\nold: \"ad:thread/0a1b2c3d4e5f\"\ntitle: 日付の読み取りの相談\n---\n";
-    format!("{head}{}", records.concat())
-}
-
-const EXAMPLE_TALK: &str = "ad-thread/0a1b2c3d4e5f.md";
-
-/// 例の中の写しの参照を、`talk` のものにする
-fn real(name: &str, talk: &str) -> Value {
-    let ids = [
-        (
-            "kbp:source/01QAP3FGC06M7H1FGQYFKAETK5",
-            talk.split('@').next().unwrap(),
-        ),
-        ("#line=41-47", "#line=12-17"),
-    ];
-    replaced(&example(name), &ids)
-}
-
 fn as_admin(own: &Caller, op: &str, args: &[&str]) -> Value {
     own.ok(op, &[args, &["--as", ADMIN]].concat(), None)
 }
@@ -709,8 +644,8 @@ fn old_references_open_as_the_examples() {
     let person = place.with(&[("KBP_FOR", "human")]);
     as_admin(&person, "sync", &[]);
     let own = place.with(&[]);
-    same_with_file(&own, &real("open.old-ref", &talk));
-    same_with_file(&own, &real("open.old-ref-no-talk", &talk));
+    same_with_file(&own, &as_copied(&example("open.old-ref"), &talk));
+    same_with_file(&own, &as_copied(&example("open.old-ref-no-talk"), &talk));
 }
 
 /// 約束の例の `resolve.old-refs`。実行のIDは、読める報告があれば報告に、なければ写しの記録になる
@@ -744,15 +679,8 @@ fn old_references_resolve_as_the_example() {
     let talk = put(&place, &files, "allow").remove(0);
     as_admin(&person, "sync", &[]);
 
-    let want = format!("{talk}#line=12-17");
-    let ids = [
-        ("kbp:source/01QAP3FGC06M7H1FGQYFKAETK5@1#line=41-47", &*want),
-        (THERE, &*head),
-    ];
-    same_with_file(
-        &place.with(&[]),
-        &replaced(&example("resolve.old-refs"), &ids),
-    );
+    let wanted = as_copied(&example("resolve.old-refs"), &talk);
+    same_with_file(&place.with(&[]), &replaced(&wanted, &[(THERE, &head)]));
     let found = as_admin(&person, "open", &["x-0123456789abcdef", "--level", "1"]);
     let data = &found["data"];
     assert_eq!(
@@ -885,19 +813,34 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
     assert_eq!(refused["refs"], json!([refs[0]]), "{refused}");
     agent.refused("open", &[refs[1], "--level", "1"], None, "not_found");
 
-    // 索引を作る相手には、二つ以上に当たっても、制限のある写しの参照を並べない
+    // 索引を作る相手には、どの相手にも送れる写しだけを候補に並べる。写しの external は、初めは none
     let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
-    let found = index.ok("resolve", &["d-5a3e0000"], None);
-    let (status, note) = answered(&found)[0];
-    assert_eq!(status, "unavailable", "{found}");
-    assert!(note.ends_with(&*open), "{found}");
-    let refused = index.refused(
-        "open",
-        &["d-5a3e0000", "--level", "1"],
-        None,
-        "invalid_input",
-    );
-    assert_eq!(refused["refs"], json!([open]), "{refused}");
+    let told = |listed: &[&str]| {
+        let found = index.ok("resolve", &["d-5a3e0000"], None);
+        let (status, note) = answered(&found)[0];
+        assert_eq!(status, "unavailable", "{found}");
+        let names = listed.iter().map(|own| format!("：{own}"));
+        let want = format!(
+            "二つ以上に当たるので、選べない{}",
+            names.collect::<String>()
+        );
+        assert_eq!(note, want, "{found}");
+        let args = ["d-5a3e0000", "--level", "1"];
+        let refused = index.refused("open", &args, None, "invalid_input");
+        assert_eq!(refused["refs"], json!(listed), "{refused}");
+    };
+    told(&[]);
+    let args = [
+        &*open,
+        "--external",
+        "public",
+        "--reason",
+        "架空",
+        "--for",
+        "human",
+    ];
+    as_admin(&place.with(&[]), "visibility", &args);
+    told(&[&open]);
 }
 
 fn part(found: &Value, n: usize) -> (&str, &str) {
@@ -991,14 +934,18 @@ fn long_copies_are_paged_and_citing_knowledge_is_counted_over_the_whole() {
     let empty = json!({"ai": {"all": "allow", "except": {}}});
     fs::write(&values, format!("{empty}\n")).unwrap();
     let agent = agent.set("KBP_AI", &format!("@{values}"));
-    for to in [copy.clone(), format!("{copy}#line=6-8")] {
-        let found = agent.ok("open", &[&to, "--level", "4"], None);
-        assert_eq!(
-            found["data"]["parts"][0]["items"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(found["more"]["withheld"], 1, "{found}");
-        assert!(!found.to_string().contains("乙"), "{found}");
+    // 索引を作る相手にも、写しの値より厳しくない知識は返し、厳しいものは数える
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    for reader in [&agent, &index] {
+        for to in [copy.clone(), format!("{copy}#line=6-8")] {
+            let found = reader.ok("open", &[&to, "--level", "4"], None);
+            assert_eq!(
+                found["data"]["parts"][0]["items"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(found["more"]["withheld"], 1, "{found}");
+            assert!(!found.to_string().contains("乙"), "{found}");
+        }
     }
 }
 

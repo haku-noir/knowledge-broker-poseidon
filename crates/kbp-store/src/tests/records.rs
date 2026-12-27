@@ -1,0 +1,335 @@
+//! ほかの製品の変化を、値、様子、印、位置とも、まとめて保存する所の試験。尋ねる所は、`kbp` の `tests/follow.rs` で確かめる。
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use kbp_rules::ids::{Time, Ulid};
+use kbp_rules::knowledge::{Depth, Excerpt, NewEvidence, Proof};
+use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
+use kbp_rules::refs::Ref;
+use kbp_rules::visibility::{Reader, Scope};
+
+use super::change::{OP, applied, dump, fresh, id};
+use super::knowledge::{adopt, made as knows, prove, write};
+use super::restore::{again, back_up};
+use super::scopes::{deny, now, obj};
+use super::*;
+use crate::{Asked, ChangeError, Followed, Position, Records};
+
+const PRODUCT: Product = Product::Wmh;
+
+fn at(seq: u64) -> Position {
+    let generation = Ulid::from_bits(1);
+    Position { generation, seq }
+}
+
+fn doc(number: u128) -> Obj {
+    obj(Kind::WmhDoc, number)
+}
+
+fn told(value: Scope, newest: u64) -> Told {
+    let condition = Condition {
+        status: Status::Ok,
+        state: Some("current".into()),
+        newest: Some(newest),
+        corrected: false,
+    };
+    Told {
+        condition,
+        value: Some(value),
+        words: None,
+    }
+}
+
+fn to(own: Obj) -> Ref {
+    Ref::parse(&format!("{own}@1")).unwrap()
+}
+
+/// `position` で尋ねた値で、初めて使う
+fn answers(all: &[Obj], position: Position) -> Records {
+    let answers = all.iter().map(|own| {
+        let used = Used::of(&to(*own)).unwrap();
+        (used, Answer::Told(told(deny(&[]), 1)))
+    });
+    Records {
+        positions: [(PRODUCT, position)].into(),
+        answers: answers.collect(),
+    }
+}
+
+/// 文書を元と根拠に挙げ、抜粋も写した知識
+fn cites(store: &Store, own: Obj, position: Position) -> Result<Obj, ChangeError> {
+    let refs = [to(own)];
+    let used = |now: &crate::Now| now.use_records(&refs, &answers(&[own], position));
+    adopt(store, |now, _| used(now).map(|()| Vec::new()))?;
+    let known = knows(store, &write("元のある", deny(&[]), &[own]));
+    let excerpt = Excerpt {
+        body: "写した文".into(),
+        copied: true,
+    };
+    let proof = NewEvidence {
+        to: to(own),
+        role: Proof::Support,
+        depth: Depth::Checked,
+        excerpt: Some(excerpt),
+        note: None,
+    };
+    applied(prove(store, known, &[proof]));
+    Ok(known)
+}
+
+/// 読んだ変化。`all` は、記録と、答えの値と今の版
+fn read(
+    store: &Store,
+    from: Position,
+    to: Position,
+    all: &[(Obj, Option<(Scope, u64)>)],
+) -> Followed {
+    let named: BTreeSet<Obj> = all.iter().map(|own| own.0).collect();
+    let asked = store
+        .asking(PRODUCT, &named)
+        .unwrap()
+        .into_iter()
+        .map(|own| {
+            let answer = all.iter().find(|one| one.0 == own.obj);
+            let answer = answer.and_then(|own| own.1.clone());
+            let told = answer.map(|(value, newest)| {
+                let every = own.all().into_iter();
+                every
+                    .map(|used| (used, told(value.clone(), newest)))
+                    .collect()
+            });
+            Asked {
+                told: told.unwrap_or_default(),
+                own,
+                sure: true,
+            }
+        });
+    Followed {
+        product: PRODUCT,
+        from,
+        to,
+        asked: asked.collect(),
+        erased: Vec::new(),
+    }
+}
+
+fn follow(store: &Store, own: &Followed) -> bool {
+    store.follow(fresh(), Time(50), own).unwrap().is_some()
+}
+
+fn marks(store: &Store, known: Obj) -> Vec<&'static str> {
+    let found = store.view(&Reader::Human, |view| view.knowledge(known.id(), None));
+    let crate::Found::Shown(own) = found.unwrap() else {
+        panic!("{known}")
+    };
+    own.marks.iter().map(|own| own.kind.name()).collect()
+}
+
+/// 抜粋の、返る文
+fn excerpts(store: &Store, known: Obj) -> Vec<Option<String>> {
+    let (all, _) = store
+        .view(&Reader::Human, |view| view.evidence_of(known.id()))
+        .unwrap();
+    let all = all.into_iter().filter_map(|own| own.excerpt);
+    all.map(|own| own.map(|own| own.0)).collect()
+}
+
+/// 途中の停止の試験でする、一回の読み取り。もう済んでいれば、何もしない
+pub fn child(store: &Store, task: &str) {
+    println!("result={}", stopped(store, task));
+    println!("finished");
+}
+
+/// 値だけが変わるか、値のほかが変わる
+fn stopped(store: &Store, task: &str) -> bool {
+    let value = task == "value";
+    let answer = if value {
+        (deny(&["codex"]), 1)
+    } else {
+        (deny(&[]), 2)
+    };
+    let mut own = read(
+        store,
+        at(3),
+        at(9),
+        &[(doc(1), Some(answer)), (doc(2), None)],
+    );
+    if !value {
+        own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+    }
+    store.follow(id(OP), Time(50), &own).unwrap().is_some()
+}
+
+/// KBP-4。どこで止めても、値、印、消した抜粋の印、位置は、前のままか、全部ある。もう一度読めば、止めなかったときと同じになる
+#[test]
+fn kbp_4_following_stopped_midway_loses_no_value() {
+    stops("value");
+}
+
+/// 同じことを、新しい版と消去で確かめる
+#[test]
+fn kbp_4_following_stopped_midway_loses_no_mark() {
+    stops("mark");
+}
+
+fn stops(task: &str) {
+    let dir = TempDir::new(&format!("follow-stop-{task}"));
+    let base = made(&dir, "base");
+    // 尋ね切れなかった記録も入れるのは、片方だけにする
+    let both = if task == "value" { 1 } else { 2 };
+    for own in 1..=both {
+        cites(&patient(&base), doc(own), at(3)).unwrap();
+    }
+    let copy = |name: &str| {
+        let root = dir.join(name);
+        copy_to(&base, &root);
+        root
+    };
+    let before = dump(&patient(&base));
+    let whole = copy("whole");
+    assert!(stopped(&patient(&whole), task));
+    let whole = dump(&patient(&whole));
+    let named = ["change:begun", "change:applied", "change:committed"];
+    let next = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    let part = || format!("change:part:{}", n - named.len() + 1);
+                    let point = named.get(n).map_or_else(part, |own| own.to_string());
+                    let root = copy(&point.replace(':', "-"));
+                    let mut child = Process::start(&root, Some(&point), Some(("records", task)));
+                    if !child.reaches(REACHED) {
+                        assert!(n > 8, "{point}");
+                        break;
+                    }
+                    child.kill();
+                    let store = patient(&root);
+                    let done = point == "change:committed";
+                    assert!(
+                        dump(&store) == *if done { &whole } else { &before },
+                        "{point}"
+                    );
+                    // 済んでいれば、位置が進んでいるので、同じ変化は当たらない
+                    assert_eq!(stopped(&store, task), !done, "{point}");
+                    assert!(dump(&store) == whole, "{point}");
+                }
+            });
+        }
+    });
+}
+
+/// 二つの `kbp` が同時に読んでも、先に保存された方が残り、古い答えで値が緩まない。尋ねる前の位置から進んでいれば、初めて使う記録も断る
+#[test]
+fn kbp_10_an_old_answer_never_loosens_what_another_has_read() {
+    let dir = TempDir::new("follow-race");
+    let store = patient(&made(&dir, "root"));
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    let old = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 1)))]);
+    let same = read(&store, at(3), at(3), &[(doc(1), Some((deny(&[]), 1)))]);
+    let new = read(
+        &store,
+        at(3),
+        at(5),
+        &[(doc(1), Some((deny(&["codex"]), 1)))],
+    );
+    assert!(new.is_urgent() && !old.is_urgent());
+    assert!(follow(&store, &new));
+    let after = dump(&store);
+    // 位置が違うものも、位置が同じで、値を読んだ回数だけが違うものも、入らない
+    for own in [&old, &same, &new] {
+        assert!(!follow(&store, own));
+    }
+    let late = Followed {
+        from: at(5),
+        to: at(5),
+        ..same
+    };
+    assert!(!follow(&store, &late));
+    let error = cites(&store, doc(2), at(3)).unwrap_err();
+    assert_eq!(error, ChangeError::Again);
+    assert!(dump(&store) == after);
+    assert_eq!(now(&store, known), Some(deny(&["codex"])));
+    cites(&store, doc(2), at(5)).unwrap();
+    // 尋ね切れなかったものは、位置が進んでも残り、変化がなくても、次に尋ねる
+    let left = read(&store, at(5), at(6), &[(doc(1), None), (doc(2), None)]);
+    assert!(follow(&store, &left));
+    let held = store.held(PRODUCT).unwrap().unwrap();
+    assert_eq!((held.position, held.due), (Some(at(6)), true));
+    let asked = store.asking(PRODUCT, &BTreeSet::new()).unwrap();
+    assert_eq!(asked.len(), 2);
+}
+
+/// 尋ねている間に相手が戻っていないかを確かめられなければ、厳しくなった所だけを取り込み、まだ尋ね直していないものとして残す
+#[test]
+fn kbp_10_an_unconfirmed_answer_only_tightens() {
+    let dir = TempDir::new("follow-unsure");
+    let store = patient(&made(&dir, "root"));
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    let first = read(&store, at(3), at(4), &[(doc(1), Some((deny(&["agy"]), 1)))]);
+    assert!(follow(&store, &first));
+    let answer = [(doc(1), Some((deny(&["codex"]), 2)))];
+    let mut unsure = read(&store, at(4), at(5), &answer);
+    unsure.asked[0].sure = false;
+    assert!(follow(&store, &unsure));
+    assert_eq!(now(&store, doc(1)), Some(deny(&["agy", "codex"])));
+    assert_eq!(marks(&store, known), ["scope"]);
+    assert!(store.held(PRODUCT).unwrap().unwrap().due);
+    // 確かめられれば、緩んだ所も、新しい版も分かる
+    assert!(follow(&store, &read(&store, at(5), at(5), &answer)));
+    assert_eq!(now(&store, doc(1)), Some(deny(&["codex"])));
+    assert_eq!(marks(&store, known), ["scope", "source_changed"]);
+    assert!(!store.held(PRODUCT).unwrap().unwrap().due);
+}
+
+/// 控えから戻すと、位置は消え、次は始め直しになる。消した抜粋の印は残り、控えの後に変わったことには、読み直したときに印が付く
+#[test]
+fn kbp_34_erased_excerpts_stay_hidden_after_a_restore() {
+    let dir = TempDir::new("follow-restore");
+    let store = patient(&made(&dir, "root"));
+    let known = cites(&store, doc(1), at(3)).unwrap();
+    let backup = back_up(&store, None);
+    assert_eq!(excerpts(&store, known), [Some("写した文".into())]);
+    let mut own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 2)))]);
+    own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+    assert!(follow(&store, &own));
+    assert_eq!(excerpts(&store, known), [None]);
+    assert_eq!(marks(&store, known), ["source_changed"]);
+    again(&store, &backup);
+    assert_eq!(excerpts(&store, known), [None]);
+    assert_eq!(marks(&store, known), [""; 0]);
+    let held = store.held(PRODUCT).unwrap().unwrap();
+    assert_eq!((held.position, held.due), (None, true));
+
+    // 間に別のものが始め直していれば、何もしない
+    assert!(store.restart(PRODUCT, None, at(4)).unwrap());
+    let after = dump(&store);
+    assert!(!store.restart(PRODUCT, None, at(2)).unwrap());
+    assert!(dump(&store) == after);
+    assert!(follow(
+        &store,
+        &read(&store, at(4), at(4), &[(doc(1), Some((deny(&[]), 2)))])
+    ));
+    assert_eq!(marks(&store, known), ["source_changed"]);
+}
+
+/// 値も印も変わらなければ、操作も変化も残さず、控えの後の記録も書かない
+#[test]
+fn what_stays_the_same_is_not_an_operation() {
+    let dir = TempDir::new("follow-same");
+    let store = patient(&made(&dir, "root"));
+    cites(&store, doc(1), at(3)).unwrap();
+    let operations = |store: &Store| {
+        let of = |own: &&String| own.starts_with("operations") || own.starts_with("events");
+        dump(store).iter().filter(of).cloned().collect::<Vec<_>>()
+    };
+    let (before, first) = (operations(&store), dump(&store));
+    let own = read(&store, at(3), at(8), &[(doc(1), Some((deny(&[]), 1)))]);
+    assert!(follow(&store, &own));
+    assert_eq!(operations(&store), before);
+    assert!(dump(&store) != first);
+    assert_eq!(store.held(PRODUCT).unwrap().unwrap().position, Some(at(8)));
+}

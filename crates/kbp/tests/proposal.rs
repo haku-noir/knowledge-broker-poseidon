@@ -293,7 +293,7 @@ fn check_and_add_agree_on_a_conversation_known_in_part() {
     // 根拠でも、値を読めない相手のものは、同じに断る
     let mut far = finding();
     for (to, code) in [
-        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", "unsupported"),
+        ("wmh:report/01QAP30VM0NM418HTA2QJPQM4A", "unavailable"),
         ("git:1111aaaa@2222bbbb:a.md", "not_found"),
     ] {
         far["evidence"] = json!([{"ref": to, "role": "case", "depth": "unchecked"}]);

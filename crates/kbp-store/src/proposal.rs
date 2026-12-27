@@ -23,6 +23,7 @@ use kbp_rules::proposal::{
 };
 use kbp_rules::quote::{Original, Text, Words};
 use kbp_rules::reason::{Place, Reason, Reject};
+use kbp_rules::record::{Answer, Still, Used};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::review::{Act, Review};
 use kbp_rules::scope::{Loosening, Wanted};
@@ -36,8 +37,8 @@ use crate::change::{
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
 use crate::{
-    Found, Proposed, Shown, StoreError, View, cause, documents, entry, examples, knowledge,
-    material, scopes,
+    Found, Proposed, Shown, Similar, StoreError, View, cause, documents, entry, examples,
+    knowledge, material, records, scopes,
 };
 
 fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
@@ -584,6 +585,9 @@ pub(crate) fn adopting(view: &View, now: Current, saved: Version) -> Result<Adop
     })
 }
 
+/// 挙げられた、Gitの参照と、ほかの製品の記録。記録には、原本の文も要るかを付ける
+pub type Outside = (Vec<Ref>, Vec<(Ref, bool)>);
+
 /// 別の値を持つ文章と、その値。書かれていなければ `None`、送れなければ `Some(None)`
 pub type Apart = Option<Option<(String, Ai)>>;
 
@@ -623,6 +627,8 @@ pub struct Plan {
     pub behind: bool,
     /// 検査の結果。終わった変更案では検査しない
     pub examined: Option<Examined>,
+    /// 似た知識。採用でできた知識そのものが似たものになるので、終わった変更案では探さない
+    pub near: Vec<Similar>,
     /// すべての版への判断を、した順に
     pub decisions: Vec<Decided>,
 }
@@ -713,8 +719,8 @@ impl View<'_> {
             return Ok(Vec::new());
         }
         let whole = View::new(self.tx, &Reader::Human);
-        let view = if shown { self } else { &whole };
-        let known = view.dictionary()?.known.iter().filter(|own| {
+        let all = if shown { self } else { &whole }.dictionary()?;
+        let known = all.known.iter().filter(|own| {
             let mut all = own.topics.iter();
             own.impact == Impact::High && all.any(|own| topics.contains(&own.even))
         });
@@ -725,7 +731,7 @@ impl View<'_> {
         sent.collect()
     }
 
-    /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試す
+    /// 変更案の全体。`version` を省けば、今の版。`tries` なら、照合例も試し、似た知識も探す
     pub fn plan(
         &self,
         id: Ulid,
@@ -758,6 +764,10 @@ impl View<'_> {
         let behind = seen.as_ref().is_some_and(|seen| own.is_behind(seen));
         let examined = seen.map(|seen| own.examined(true, &seen));
 
+        let near = match examined.is_some() && tries {
+            true => self.similar(&own, &[])?,
+            false => None,
+        };
         let mut basis = Vec::new();
         for to in self.refs(obj, Role::Basis)? {
             let ai = |to: Shown| -> Result<_, StoreError> {
@@ -857,6 +867,7 @@ impl View<'_> {
             masked: masked && adopted.is_none(),
             behind,
             examined,
+            near: near.unwrap_or_default(),
             decisions,
         })
     }
@@ -883,21 +894,30 @@ impl View<'_> {
         Ok(narrower.then_some((before, after)))
     }
 
+    /// 元の記録で本文が消された抜粋は、だれにも送れないものとする
     pub(crate) fn apart(&self, own: Option<Ulid>) -> Result<Apart, StoreError> {
         let Some(id) = own else {
             return Ok(None);
         };
-        let found = self.pass(Obj::text(id), |value| Ok((words(self.tx, id)?, value.ai)))?;
+        if records::erased(self.tx, id)? {
+            return Ok(Some(None));
+        }
+        let read = |value: Scope| Ok((words(self.tx, id)?, value.ai));
+        // `index` で、件の外なら、どの相手にも送れるときだけ返す
+        let found = self.within(&Scope::OPEN, || self.pass(Obj::text(id), read))?;
         Ok(Some(match found {
             Found::Shown(own) => Some(own),
             _ => None,
         }))
     }
 
-    /// KBPのものは、今の版と、Gitのものは、索引と比べる。ほかは、読み直しがまだないので、分からない
+    /// KBPのものは、今の版と、Gitのものは、索引と、ほかの製品の記録は、最後に確かめた様子と比べる
     pub(crate) fn still(&self, to: &Ref) -> Result<&'static str, StoreError> {
         if to.is_git() {
             return documents::still(self, to);
+        }
+        if let Some(own) = records::still(self, to)? {
+            return Ok(own);
         }
         let Some((target, id, version)) = to.object() else {
             return Ok("unknown");
@@ -1062,6 +1082,10 @@ impl View<'_> {
                 }
                 continue;
             }
+            if let Some(own) = self.gone(basis, &held, false)? {
+                seen.closed.push((Place::Basis(at), own, None));
+                continue;
+            }
             // 送れないものを元に挙げても、断らずに、値を厳しくする
             let closed = match self.closed(basis)? {
                 (_, None) => continue,
@@ -1073,7 +1097,11 @@ impl View<'_> {
         for (own, at) in own.evidence.iter().zip(1..) {
             let place = Place::Part(Field::Reference, at);
             let closed = match own.to.is_git() {
-                false => self.unusable(&own.to)?,
+                // 送れないことを、失われたことより先に示す
+                false => match self.unusable(&own.to)? {
+                    Some(Reason::RefWithheld) => Some(Reason::RefWithheld),
+                    closed => self.gone(&own.to, &held, true)?.or(closed),
+                },
                 true if self.evidence(&own.to)?.is_none() && self.pointed(&own.to)?.is_some() => {
                     Some(Reason::RefWithheld)
                 }
@@ -1191,7 +1219,7 @@ impl View<'_> {
         Ok(seen)
     }
 
-    /// 対象の知識の今の版が、もう挙げているGitの参照
+    /// 対象の知識の今の版が、もう挙げている、Gitの参照と、ほかの製品の記録
     fn held(&self, own: &Proposal) -> Result<Vec<Ref>, StoreError> {
         let target = own.target.map(|own| own.id());
         let newest = target.map(|own| Ok::<_, StoreError>((own, knowledge::newest(self.tx, own)?)));
@@ -1204,7 +1232,7 @@ impl View<'_> {
         }
         let evidence = knowledge::evidence(self.tx, id)?.into_iter();
         all.extend(evidence.map(|own| own.1));
-        all.retain(Ref::is_git);
+        all.retain(|own| own.is_git() || Used::of(own).is_some());
         // 送れないものは、挙げてあることも分からないようにする
         let mut shown = Vec::new();
         for own in all {
@@ -1224,34 +1252,48 @@ impl View<'_> {
         Ok(match self.closed(to)? {
             (_, Some(reason)) => Err(reason),
             (true, None) => InGit::default().verify(to),
-            (false, None) => self.looked.verify(to),
+            (false, None) => self.looked.git.verify(to),
         })
     }
 
-    /// 変更案の一つの版が挙げ、引用したGitの参照。終わったものと、送れないものでは空
-    pub fn git_refs(&self, id: Ulid, version: Option<u64>) -> Result<Vec<Ref>, StoreError> {
+    /// 挙げた記録が、元の製品にないか、失われたか、尋ねられなかったので、使えない理由。もう挙げているものは、後で失われてもよい
+    fn gone(&self, to: &Ref, held: &[Ref], proof: bool) -> Result<Option<Reason>, StoreError> {
+        if held.iter().any(|own| own.same_source(to)) {
+            return Ok(None);
+        }
+        let Some((used, answer)) = self.looked.records.of(to) else {
+            return Ok(None);
+        };
+        let known = scopes::value(self.tx, used.obj)?.is_some();
+        Ok(answer.refused(used.version, known, proof))
+    }
+
+    /// 変更案の一つの版が挙げ、引用した、Gitの参照と、ほかの製品の記録。記録には、原本の文も要るかを付ける。終わったものと、送れない
+    /// ものでは空
+    pub fn outside(&self, id: Ulid, version: Option<u64>) -> Result<Outside, StoreError> {
         let state = state(self.tx, id)?;
         if !matches!(state, Some(State::Open | State::Returned)) {
-            return Ok(Vec::new());
+            return Ok(Outside::default());
         }
         let newest = newest(self.tx, id)?;
         let found = self.version(Kind::Proposal, id, version, newest, |obj, _, _| {
-            Ok(self::version(self.tx, obj)?.own.git_refs())
+            let own = self::version(self.tx, obj)?.own;
+            Ok((own.git_refs(), own.records()))
         })?;
         Ok(match found {
             Found::Shown(own) => own,
-            _ => Vec::new(),
+            _ => Outside::default(),
         })
     }
 
-    /// 引用と抜粋を照らす、原本の文字。WMHとACZを読めるようにするときは、ここに足す。別の値を持つ文章
+    /// 引用と抜粋を照らす、原本の文字。ACZを読めるようにするときは、ここに足す。別の値を持つ文章
     /// （抜粋、補足、理由）は入れない
     fn original(&self, to: &Ref) -> Result<Original, StoreError> {
         if to.is_git() {
             return Ok(match self.pointed(to)? {
                 None => Original::Unread,
                 Some(own) if !self.readable(&own) => Original::Withheld,
-                Some(_) => match self.looked.of(to) {
+                Some(_) => match self.looked.git.of(to) {
                     Some(Sought::Found {
                         text: Some(body), ..
                     }) => Original::Open(Words {
@@ -1260,6 +1302,18 @@ impl View<'_> {
                     }),
                     _ => Original::Unread,
                 },
+            });
+        }
+        if let Some((used, answer)) = self.looked.records.of(to) {
+            let own = self.pointed(to)?;
+            return Ok(match (own, answer) {
+                (Some(own), _) if !self.readable(&own) => Original::Withheld,
+                (_, Answer::Told(own)) => match &own.words {
+                    _ if own.condition.still(used.version) == Still::Missing => Original::Lost,
+                    Some(own) => Original::Open(own.clone()),
+                    None => Original::Unread,
+                },
+                _ => Original::Unread,
             });
         }
         let Ref::Object {
@@ -1326,12 +1380,17 @@ impl View<'_> {
         })
     }
 
-    /// 投入の元に挙げたGitの文書の、確かめられなかった場所。使えないものがあれば、断る理由。送れないだけなら、断らない
+    /// 投入の元に挙げたGitの文書の、確かめられなかった場所。使えないGitの文書か、ほかの製品の記録があれば、断る理由。送れないだけなら、
+    /// 断らない
     pub fn unread_basis(&self, basis: &[Ref]) -> Result<Result<Vec<Place>, Reject>, StoreError> {
         let mut unread = Vec::new();
-        for (own, at) in basis.iter().zip(1..).filter(|own| own.0.is_git()) {
+        for (own, at) in basis.iter().zip(1..) {
             let place = Place::Basis(at);
-            match self.verified(own, &[])? {
+            let verified = match own.is_git() {
+                true => self.verified(own, &[])?,
+                false => self.gone(own, &[], false)?.map_or(Ok(true), Err),
+            };
+            match verified {
                 Ok(true) => {}
                 Ok(false) => unread.push(place),
                 Err(reason) => {
@@ -1386,7 +1445,7 @@ impl View<'_> {
             let active = all.iter().any(|one| one.active && one.repo == own.repo);
             return Ok((closed, (!active).then_some(Reason::NotCollected)));
         }
-        let known = scopes::known(self.tx, &basis)?;
+        let known = self.known(&basis)?;
         let own = |own: Obj| own.kind().is_own();
         let reason = basis
             .unknown(&known)

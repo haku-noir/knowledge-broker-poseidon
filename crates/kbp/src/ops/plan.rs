@@ -8,7 +8,7 @@ use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::review::Act;
 use kbp_rules::visibility::Ai;
-use kbp_store::{Apart, Found, Plan, Proposed, Shown, Similar, StoreError, View};
+use kbp_store::{Apart, Found, Looked, Plan, Proposed, Shown, Similar, StoreError, View};
 use serde_json::{Map, Value, json};
 
 use crate::call::Call;
@@ -16,7 +16,7 @@ use crate::diff::unified;
 use crate::documents::look;
 use crate::input;
 use crate::ops::page::Hidden;
-use crate::ops::proposal::{checks, fill, similar, told, with_similar};
+use crate::ops::proposal::{checks, fill, told, with_similar};
 use crate::ops::read::{relation, writer};
 use crate::proposal_file;
 use crate::refusal::Refusal;
@@ -51,8 +51,11 @@ pub fn show(call: &Call) -> Result<Reply, Refusal> {
     };
     let (store, actors, reader) = call.opened()?;
     let file = ValueFile::read(&reader);
-    let refs = store.view(&reader, |view| view.git_refs(id, version))?;
-    let looked = look(call, &store, &reader, &refs, true)?;
+    let (refs, records) = store.view(&reader, |view| view.outside(id, version))?;
+    let looked = Looked {
+        git: look(call, &store, &reader, &refs, true)?,
+        records: call.records(&store, &records)?,
+    };
     let found = store.view_with(&reader, &looked, |view| {
         read(view, &actors, &file, id, version)
     })?;
@@ -85,13 +88,7 @@ pub fn read(
     version: Option<u64>,
 ) -> Result<Found<Whole>, StoreError> {
     let found = view.plan(id, version, true)?;
-    let near = match &found {
-        // 終わった変更案では探さない。採用でできた知識そのものが、似たものになる
-        Found::Shown(own) if own.examined.is_some() => similar(view, &own.own, &[])?,
-        _ => None,
-    };
-    let near = near.unwrap_or_default();
-    Ok(found.map(|own| whole(own, actors, file.is_missing(), near)))
+    Ok(found.map(|own| whole(own, actors, file.is_missing())))
 }
 
 /// 送れない文章を伏せて、項目の名前を残す
@@ -134,7 +131,7 @@ impl Hiding {
 }
 
 /// `bare` は、[`Hiding`] と同じ
-pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whole {
+pub fn whole(own: Plan, actors: &Actors, bare: bool) -> Whole {
     let masked = ["needed", "why"].into_iter().filter(|_| own.masked);
     let mut hiding = Hiding::new(&own.head.value.ai, bare);
     masked.for_each(|name| hiding.hidden.add(name));
@@ -218,7 +215,7 @@ pub fn whole(own: Plan, actors: &Actors, bare: bool, near: Vec<Similar>) -> Whol
         data,
         told: told.chain(hiding.told).collect(),
         withheld: own.withheld,
-        near,
+        near: own.near,
         head,
     }
 }

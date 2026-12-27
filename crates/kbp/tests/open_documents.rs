@@ -13,7 +13,7 @@ use kbp_rules::visibility::{Ai, Permit, Provider};
 use serde_json::{Value, json};
 
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
-const DATES: &str = "# 撮影日の扱い\n\n撮影日を読む順と、日付のない写真の出し方\n\n# 読み取りの順\n\n写真の中の記録を読む。なければ日付なしとする。\n\n# 元の写真\n\n元の写真ファイルには書き込まない。直した結果は別に持つ。\n";
+const DATES: &str = "# 撮影日の扱い\n\n撮影日を読む順と、日付のない写真の出し方を決める。\n\n# 読み取りの順\n\n写真の中の記録を読む。なければ日付なしとする。\n\n# 元の写真\n\n元の写真ファイルには書き込まない。直した結果は別に持つ。\n";
 
 fn place() -> Place {
     let place = Place::new();
@@ -96,11 +96,29 @@ fn item(got: &Value) -> &Value {
     &got["data"]["items"][0]
 }
 
+/// `git` を待つ上限は、設定で決まる
+#[test]
+fn the_time_to_read_documents_is_a_setting() {
+    let place = place();
+    let head = next(&place, &[file("docs/a.md", DATES)]);
+    register(&place, "甲", "a");
+    let to = format!("git:a@{head}:docs/a.md");
+    let own = agent(&place, "ai:claude");
+    assert_eq!(item(&own.ok("resolve", &[&to], None))["status"], "ok");
+    configure(&place, "git_wait_seconds = 0\n");
+    let got = own.ok("resolve", &[&to], None);
+    assert_eq!(item(&got)["status"], "unavailable");
+    let note = item(&got)["note"].as_str().unwrap();
+    assert!(note.contains("時間の上限"), "{note}");
+}
+
 #[test]
 fn documents_match_the_examples() {
     const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";
     let place = place();
-    let old = next(&place, &[file("docs/design/DATES.md", "# 前\n")]);
+    // 例では、前の版も、今の版と同じ題と要点を持つ
+    let before = DATES.replace("書き込まない", "書かない");
+    let old = next(&place, &[file("docs/design/DATES.md", &before)]);
     let head = next(&place, &[file("docs/design/DATES.md", DATES)]);
     register(&place, "写真整理アプリ", REPO);
     let ours = |name: &str| {
@@ -121,13 +139,15 @@ fn documents_match_the_examples() {
         replaced(&own, &pairs)
     };
     let own = place.with(&[]);
-    // 例は、節の文に終わりの改行を残し、全体の大きさに見出しの行を数えていない
-    let mut wanted = ours("open.level5-git");
-    for part in wanted["stdout"]["data"]["parts"].as_array_mut().unwrap() {
-        part["text"] = text(&part["text"]).trim_end().into();
-    }
+    let wanted = ours("open.level5-git");
     let got = same_with_file(&own, &wanted);
-    assert_eq!(got["data"]["next"][0]["bytes"], DATES.len());
+    for at in ["parts", "next"] {
+        let sizes = |own: &Value| -> Vec<Value> {
+            let all = own["data"][at].as_array().unwrap().iter();
+            all.map(|own| own["bytes"].clone()).collect()
+        };
+        assert_eq!(sizes(&got), sizes(&wanted["stdout"]), "{at}");
+    }
     same_with_file(&own, &ours("resolve.commit"));
     same_with_file(&own, &ours("resolve.commit-codex"));
 
@@ -146,9 +166,6 @@ fn documents_match_the_examples() {
         rows.retain(|own| ours_only(name.map_or(own, |name| &own[name])));
     }
     wanted["stdout"]["more"]["withheld"] = json!(0);
-    // 例では、前の版も、今の版と同じ題と要点を持つ
-    let row = &mut wanted["stdout"]["data"]["items"][0];
-    (row["title"], row["summary"]) = (json!("前"), Value::Null);
     same_with_file(&own, &wanted);
 
     lose(&place);

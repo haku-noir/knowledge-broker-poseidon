@@ -13,7 +13,6 @@ use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
 use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::in_git::InGit;
 use kbp_rules::knowledge;
 use kbp_rules::mark::Marked;
 use kbp_rules::material::Current;
@@ -32,11 +31,12 @@ use sha2::{Digest, Sha256};
 
 use crate::after::{After, Entry, Tightened};
 use crate::asked::Who;
-use crate::change::{self, Key, Work, apply, millis, read_actors, seen};
+use crate::change::{Key, Work, apply, millis, read_actors, seen};
 use crate::changes::{Changes, Position, changes, position};
 use crate::config::{CosmosFile, DataRoot, MAX_WAIT, Space, sync_folder};
 use crate::lock::Lock;
 use crate::material;
+use crate::records::Looked;
 use crate::revs::{Counter, next_number};
 use crate::schema::schema;
 use crate::scopes::{self, Reading, Reads, Reread};
@@ -130,7 +130,7 @@ impl Now<'_> {
     }
 
     /// 採用を決めるときに読むもの。変更案がなければ `None`
-    pub fn adoption(&self, id: Ulid, looked: &InGit) -> Result<Option<Adoption>, StoreError> {
+    pub fn adoption(&self, id: Ulid, looked: &Looked) -> Result<Option<Adoption>, StoreError> {
         crate::proposal::adoption(&self.view().with(looked), id)
     }
 
@@ -139,7 +139,7 @@ impl Now<'_> {
         &self,
         now: proposal::Current,
         saved: proposal::Version,
-        looked: &InGit,
+        looked: &Looked,
     ) -> Result<Adoption, StoreError> {
         crate::proposal::adopting(&self.view().with(looked), now, saved)
     }
@@ -156,10 +156,9 @@ impl Now<'_> {
 
     /// 操作する人が読む相手として、同じ取引の中を読む
     pub fn view(&self) -> View<'_> {
-        View {
-            folder: Some(self.folder),
-            ..View::new(self.tx, &self.caller.named.reader)
-        }
+        let mut view = View::new(self.tx, &self.caller.named.reader);
+        view.folder = Some(self.folder);
+        view
     }
 
     /// `roots` が変わったときに、値が変わり得るもの全部の台帳。何が変わるかを、先に調べるのに使う
@@ -340,29 +339,10 @@ impl Store {
     /// 相手が控えから戻ったかは、対象ごとに、覚えている世代と [`Reading::seen`] から決める。
     /// 戻っていれば、厳しくなる向きだけを取り込む
     pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
-        let millis = millis(at)?;
         let ((changed, again), warnings) = self.locked(op, at, |tx| {
             let mut work = Work::new(tx, op, at)?;
             let again = work.values.reread(read)?;
-            if work.values.changed() {
-                let automation = read_actors(tx)?.automation.map(By::Wmh);
-                let who = Who {
-                    author: automation,
-                    ..Who::default()
-                };
-                work.settle(&[], &[], who)?;
-                let entry = change::Entry {
-                    op,
-                    operation: "reread",
-                    key: None,
-                    by: automation,
-                    channel: None,
-                    source: None,
-                    at: millis,
-                };
-                entry.write(tx, &Reply::default())?;
-            }
-            let (changed, tightened) = work.values.record()?;
+            let (changed, tightened) = work.reread()?;
             Ok(((changed, again), tightened))
         })?;
         Ok(Reread {
@@ -427,6 +407,30 @@ impl Store {
         #[cfg(test)]
         crate::stop::at("change:committed");
         Ok((done, warnings))
+    }
+
+    /// 鍵と書き込みの権利を取って `work` を行い、確定する。控えも、控えの後の記録も作らないので、KBPのものの値と、番号を変えない
+    /// ことだけに使う
+    pub(crate) fn light<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> Result<T, ChangeError>,
+    ) -> Result<T, ChangeError> {
+        let (_lock, mut conn) = self.hold(false)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = work(&tx)?;
+        #[cfg(test)]
+        crate::stop::at("light:applied");
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// 鍵とDBを待つ上限を、`wait` までに縮めたもの
+    #[must_use]
+    pub fn within(&self, wait: Duration) -> Self {
+        Self {
+            wait: self.wait.min(wait),
+            ..self.clone()
+        }
     }
 
     /// 担当の一覧

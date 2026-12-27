@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::input;
+use crate::ops::page::valued;
 use crate::ops::written::written;
 use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, ai_json};
@@ -100,14 +101,19 @@ pub fn verify(call: &Call) -> Result<Reply, Refusal> {
     let person = reader == Reader::Human;
     let names: Vec<String> = found.differ.iter().map(|own| own.obj.to_string()).collect();
     let shown = names.iter().zip(&found.differ);
-    let shown = shown.map(|(name, own)| (&**name, &own.ai));
+    let shown = shown.map(|(name, own)| (&**name, &own.value.ai));
     let mut warnings = Vec::new();
     // 名前を返す前に、参照と値を知らせる。書き足せなければ、制限のあるものは返さない
     let told = ValueFile::read(&reader).tell(shown, &mut warnings);
-    let items = found.differ.iter().filter(|own| told || !limited(&own.ai));
+    let items = found
+        .differ
+        .iter()
+        .filter(|own| told || !limited(&own.value.ai));
     // 読める写しに違いのある置き場所は、そこから入れ直せない
     let dirty: BTreeSet<&str> = found.differ.iter().map(|own| own.place).collect();
-    let items: Vec<Value> = items.map(|own| differ(own, &dirty)).collect();
+    let items: Vec<Value> = items
+        .map(|own| valued(differ(own, &dirty), &reader, &own.value))
+        .collect();
     let mut data = json!({"checked": found.checked, "items": items});
     if person {
         let unlisted = found.unlisted.iter();
@@ -136,7 +142,7 @@ fn differ(own: &Differ, dirty: &BTreeSet<&str>) -> Value {
     let mut item = json!({
         "ref": own.obj.to_string(), "file": own.file, "place": own.place,
         "problem": if own.changed { "changed" } else { "missing" },
-        "ai": ai_json(&own.ai),
+        "ai": ai_json(&own.value.ai),
         "next": [format!("archive add --place <{from}> --ai <値>")],
     });
     if own.changed {

@@ -15,7 +15,7 @@ use kbp_rules::matching::{Axis, Condition, Dictionary, Example, Index, Side, Syn
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{Action, Proposal, Seen};
 use kbp_rules::trial::{Case, Fallen, Tried, refusal, trial};
-use kbp_rules::visibility::{Ai, Reader};
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::change::{Work, broken, id, words, write};
@@ -310,14 +310,19 @@ pub struct Tested {
     /// 知識の今の版と、題、値
     pub obj: Obj,
     pub title: String,
-    pub ai: Ai,
+    pub value: Scope,
     pub own: Exampled,
     pub ok: bool,
 }
 
 impl View<'_> {
-    /// 外れた例を示すのに要るもの。知識か文を送れなければ `None`。`ours` は、変更案の対象か、作る知識
+    /// 外れた例を示すのに要るもの。知識か文を送れなければ `None`。`ours` は、変更案の対象か、作る知識。断る文と検査の結果には値がない
+    /// ので、`index` では、どの相手にも送れるものか、返している変更案の値で決める
     fn fallen(&self, own: &Kept, ours: Option<Ulid>) -> Result<Option<Fallen>, StoreError> {
+        self.within(&Scope::OPEN, || self.shown_fallen(own, ours))
+    }
+
+    fn shown_fallen(&self, own: &Kept, ours: Option<Ulid>) -> Result<Option<Fallen>, StoreError> {
         let mut told = Vec::new();
         if let Some(of) = own.of {
             let Found::Shown(ai) = self.pass(of, |value| Ok(value.ai))? else {
@@ -397,6 +402,7 @@ impl View<'_> {
             }));
         }
         let before = self.dictionary()?;
+        let before = &*before;
         let after = match own.action {
             Action::Words => &reworded(before, own, knowledge::object(id, 1)?),
             _ if writes => &supposed(before, own, id)?,
@@ -419,13 +425,9 @@ impl View<'_> {
     /// 今の状態で、例を試した結果。`only` があれば、その知識の全部、なければ、外れているものだけ。[`Self::tried`] と同じに、読む相手に
     /// 送れるものだけを使う
     pub fn tested(&self, only: Option<Ulid>) -> Result<Vec<Tested>, StoreError> {
-        let index = Index::new(self.dictionary()?);
-        let live: BTreeSet<Ulid> = self
-            .dictionary()?
-            .known
-            .iter()
-            .map(|own| own.obj.id())
-            .collect();
+        let all = self.dictionary()?;
+        let index = Index::new(&all);
+        let live: BTreeSet<Ulid> = all.known.iter().map(|own| own.obj.id()).collect();
         let mut all = Vec::new();
         for one in self.readable_examples()? {
             let known = one.case.knowledge;
@@ -437,21 +439,20 @@ impl View<'_> {
                 continue;
             }
             let of = one.of.ok_or_else(broken)?;
-            let (Found::Shown(found), Found::Shown(ai)) = (
-                self.knowledge(known, None)?,
-                self.pass(of, |value| Ok(value.ai))?,
-            ) else {
+            let (Found::Shown(found), Found::Shown(value)) =
+                (self.knowledge(known, None)?, self.pass(of, Ok)?)
+            else {
                 return Err(broken());
             };
             let (id, side, text) = (one.id, one.case.side, one.text);
             all.push(Tested {
                 obj: found.obj,
                 title: found.own.title,
-                ai: found.value.ai,
+                value: found.value,
                 own: Exampled {
                     own: Example { id, side, text },
                     of,
-                    ai,
+                    value,
                 },
                 ok,
             });
@@ -463,11 +464,11 @@ impl View<'_> {
     pub(crate) fn examples(&self, own: Ulid) -> Result<Vec<(Ulid, Option<Exampled>)>, StoreError> {
         let all = rows(self.tx, own)?.into_iter().map(|(own, of)| {
             let id = own.id;
-            let found = self.pass(of, |value| Ok(value.ai))?;
+            let found = self.pass(of, Ok)?;
             Ok((
                 id,
                 match found {
-                    Found::Shown(ai) => Some(Exampled { own, of, ai }),
+                    Found::Shown(value) => Some(Exampled { own, of, value }),
                     _ => None,
                 },
             ))
@@ -497,5 +498,5 @@ pub struct Exampled {
     pub own: Example,
     /// 足した変更案の版と、その値。文の値になる
     pub of: Obj,
-    pub ai: Ai,
+    pub value: Scope,
 }
