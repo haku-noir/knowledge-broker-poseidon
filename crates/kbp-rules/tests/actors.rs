@@ -236,15 +236,32 @@ fn kbp_7_only_a_person_sets_up_actors() {
         ..Given::default()
     };
     let new = NewActor::Name(name("次"), Agent);
+    let narrowed = |given: Given| Given {
+        reader_arg: Some(Reader::AnyAi),
+        ..given
+    };
     for given in [
         by(&named("係")),
         by_env(&named("係")),
         from_agent(by(&named("人"))),
+        narrowed(from_agent(by(&named("人")))),
     ] {
         let to = checked(1, Person);
         let refused = world.link(given.clone(), "人", to, Some(checked(2, Automation)));
         assert_eq!(refused, Err(Reason::NeedsPerson));
         assert_eq!(world.add(given, new.clone()), Err(Reason::NeedsPerson));
+    }
+    // プロバイダを示さない `ai` は、人が読む相手を省いたときと同じ
+    for (at, reader_env) in [Some(Reader::AnyAi), Some(Reader::Human)]
+        .into_iter()
+        .enumerate()
+    {
+        let person = Given {
+            reader_env,
+            ..by(&named("人"))
+        };
+        let new = NewActor::Name(name(["三", "四"][at]), Agent);
+        assert!(world.add(person, new).is_ok());
     }
     let thread = by(&Claim::Thread(id(7)));
     assert_eq!(
@@ -256,6 +273,7 @@ fn kbp_7_only_a_person_sets_up_actors() {
 
     for (given, expected) in [
         (from_agent(Given::default()), Reason::NeedsPerson),
+        (narrowed(from_agent(Given::default())), Reason::NeedsPerson),
         (by_env(&wmh(1)), Reason::NeedsPerson),
         (by(&named("人")), Reason::InitTakesNoActor),
     ] {
@@ -769,7 +787,11 @@ fn permitted(
     };
     let usable = usable && !(matches!(who, Claim::Wmh(_)) && refused);
     // 担当を足せるのは、人が本人として行うときだけ
-    let from_agent = by_env || matches!(reader, Reader::Provider(_));
+    let told = [&given.reader_env, &given.reader_arg];
+    let from_agent = by_env
+        || told
+            .iter()
+            .any(|own| matches!(own, Some(Reader::Provider(_))));
     let may_act = operation == Operation::Capture || (person && !from_agent);
     let fits = same_actor && same_reader && usable && !(person && by_env) && may_read && may_act;
     fits.then_some(reader)

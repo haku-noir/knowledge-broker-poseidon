@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::thread;
 use std::time::Duration;
 
@@ -485,6 +486,78 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
     person.refused("export", &PERSON, Some(&decided), "needs_person");
     person.ok("visibility", &loosen, None);
     assert!(!place.dir.join("新しい").exists());
+}
+
+/// 人だけが行うことのある操作の名前。`--decided-by` を断るためだけに受けるもの（`--help` に出ない）と、使い方にそうあるもの
+fn for_people_only(place: &Place) -> BTreeSet<String> {
+    let whole = place.run(&["--help"]).stdout;
+    let lines: Vec<&str> = whole.lines().collect();
+    let people = lines.windows(2).filter_map(|own| {
+        let all = own[0].strip_prefix("  kbp ")?.split(' ');
+        let name: Vec<&str> = all.filter(|own| !own.contains('<')).collect();
+        let out = |more| place.run(&[&name[..], more].concat());
+        let hidden = || !out(&["--help"]).stdout.contains("--decided-by");
+        let taken = || {
+            !out(&["--decided-by", ADMIN])
+                .stderr
+                .contains("合わない: --decided-by")
+        };
+        let only = own[1].contains("人だけができる") || hidden() && taken();
+        only.then(|| name.join(" "))
+    });
+    people.collect()
+}
+
+/// KBP-7、19、35、37。`KBP_FOR` で `ai:<プロバイダ>` を渡されたら、`--for ai` で狭めても、人だけの操作はできない。人だけの操作を足したら、
+/// ここにも足す
+#[test]
+fn kbp_35_a_narrowed_reader_does_not_become_a_person() {
+    let place = place();
+    let (person, k) = (place.with(&[]), known(&place, "元"));
+    let made = person.ok("capture", &[&["--body", "話"], &PERSON[..]].concat(), None);
+    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let kept = person.ok("backup create", &PERSON, None);
+    let kept = kept["data"]["backup"]["id"].as_str().unwrap();
+    let new = place.path("新しい");
+    #[rustfmt::skip]
+    let tool = ["--class", "tool", "--title", "道具", "--summary", "用途", "--place", "tool"];
+    let made = person.ok("source add", &[&tool[..], &PERSON].concat(), None);
+    let source = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let loose = [&[source], &tool[..], &["--external", "public"]].concat();
+    let confirm = asked(&["01QAP89A800HNWAYHQNJND7EWF"], "confirm");
+    #[rustfmt::skip]
+    let cases = [
+        ("init", vec!["--admin-name", "甲"]),
+        ("actor add", vec!["--actor", OTHER]),
+        ("actor link", vec!["--name", "甲", "--actor", OTHER]),
+        ("archive add", vec!["--place", &new, "--ai", "deny"]),
+        ("backup create", vec!["--to", &new]),
+        ("backup restore", vec!["--backup", kept]),
+        ("collection add", vec!["--name", "甲", "--place", &new, "--ai", "deny"]),
+        ("collection edit", vec!["甲", "--ai", "allow"]),
+        ("collection freeze", vec!["甲"]),
+        ("collection remove", vec!["甲"]),
+        ("export", vec!["--to", &new]),
+        ("inbox", vec![]),
+        ("redact", vec!["--target", &k, "--reason", "訳"]),
+        ("review", vec![]),
+        ("source version", loose.clone()),
+        ("visibility", vec![entry, "--external", "public"]),
+    ];
+    let all: BTreeSet<String> = cases.iter().map(|own| own.0.into()).collect();
+    assert_eq!(for_people_only(&place), all);
+    let claude = place.with(&[("KBP_FOR", "ai:claude")]);
+    for (op, args) in &cases {
+        let input = (*op == "review").then_some(&*confirm);
+        for more in [&[][..], &["--for", "ai"]] {
+            let args = [&args[..], &PERSON[..2], more].concat();
+            claude.refused(op, &args, input, "needs_person");
+        }
+    }
+    assert!(!place.dir.join("新しい").exists());
+    // プロバイダを示していなければ、今までどおり
+    let any = place.with(&[("KBP_FOR", "ai")]);
+    any.ok("source version", &[&loose[..], &PERSON[..2]].concat(), None);
 }
 
 /// KBP-31。確かめられるのは、本人だけ。一つでも断れば、どれも行わない。本人が決めた判断は、確かめる記録ではない

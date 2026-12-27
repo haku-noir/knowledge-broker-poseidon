@@ -69,6 +69,8 @@ pub struct Given {
 pub struct Named {
     claim: Option<Claim>,
     by_env: bool,
+    /// 環境変数か引数で、`ai:<プロバイダ>` が渡されたか。引数で `ai` に狭めても、忘れない
+    by_provider: bool,
     pub reader: Reader,
 }
 
@@ -87,7 +89,11 @@ impl Given {
             return Err(Reason::OtherReader);
         }
         let reader = self.reader_arg.as_ref().or(self.reader_env.as_ref());
+        let given = [&self.reader_env, &self.reader_arg];
         Ok(Named {
+            by_provider: given
+                .iter()
+                .any(|own| matches!(own, Some(Reader::Provider(_)))),
             claim: self.actor_env.as_ref().or(self.actor_arg.as_ref()).cloned(),
             by_env: self.actor_env.is_some(),
             reader: reader.unwrap_or(&Reader::AnyAi).clone(),
@@ -98,7 +104,7 @@ impl Given {
 impl Named {
     /// 人が本人として行う操作とみなせるか。エージェントが動かしたと分かるものは、みなさない
     pub(crate) fn may_be_person(&self) -> Result<(), Reason> {
-        match self.by_env || matches!(self.reader, Reader::Provider(_)) {
+        match self.by_env || self.by_provider {
             true => Err(Reason::NeedsPerson),
             false => Ok(()),
         }
