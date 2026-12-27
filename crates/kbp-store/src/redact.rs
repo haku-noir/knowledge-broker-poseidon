@@ -19,7 +19,8 @@ use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::{Words, check_reason, whole};
+use kbp_rules::redact::{Words, check_reason, is_marked, whole};
+use kbp_rules::refs::Ref;
 use kbp_rules::restore::{Gone, Later};
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -247,6 +248,10 @@ impl Store {
         } else if missing {
             return Err(Reason::NothingToRedact.into());
         }
+        let source = request.source.as_ref().map(ToString::to_string);
+        if source.is_some_and(|own| what.words().is_some_and(|words| words.is_in(&own))) {
+            return Err(Reason::SourceHoldsIt.into());
+        }
         let begin = actors.begin(&caller, request)?;
         let mut done = looked.result();
         (done.lost, done.erased) = (lost, gone || !looked.is_empty());
@@ -280,8 +285,8 @@ impl Store {
             itself: true,
             origin: None,
         };
-        let (redacted, tightened) = erase_all(work, request, &looked, reason, who)?;
-        entry.write_text(&tx, &done.text())?;
+        let (redacted, tightened) = erase_all(work, request, &looked, (reason, what.words()), who)?;
+        entry.write_text(&tx, &done.text(what.words()))?;
         add_tasks(&tx, &looked.stale)?;
         copies::add_tasks(&tx, &looked.copies.tasks)?;
         copies::add_tasks(&tx, &looked.copies.stale)?;
@@ -474,7 +479,7 @@ fn erase_all(
     mut work: Work,
     request: &Request,
     looked: &Looked,
-    reason: Option<&str>,
+    (reason, words): (Option<&str>, Option<&Words>),
     who: Who,
 ) -> Result<(after::Redacted, after::Tightened), ChangeError> {
     let tx = work.tx;
@@ -493,10 +498,10 @@ fn erase_all(
         gone.insert(own.id, Gone { erasures, of });
         // 控えの中にだけあるものも、写しを持つ相手に知らせる
         match own.live || own.of.is_empty() {
-            true => _ = tell(tx, request.op, own.obj)?,
+            true => _ = tell(tx, request.op, own.obj, words)?,
             false => {
                 for own in &own.of {
-                    tell(tx, request.op, *own)?;
+                    tell(tx, request.op, *own, words)?;
                 }
             }
         }
@@ -514,7 +519,7 @@ fn erase_all(
     );
     let here: BTreeSet<Obj> = copies::rows(tx)?.iter().map(|own| own.of).collect();
     for own in of.collect::<BTreeSet<_>>() {
-        tell(tx, request.op, own)?;
+        tell(tx, request.op, own, words)?;
         *objs.entry(own).or_default() |= here.contains(&own);
     }
     for (n, (obj, _)) in objs.iter().filter(|own| *own.1).enumerate() {
@@ -580,7 +585,7 @@ pub(crate) fn erase_excerpts(
         let (body, erasures) = (whole(&body), now.max(most) + 1);
         let (obj, of) = (Obj::text(*id), owners(tx, *id)?);
         erase(tx, *id, &body, erasures)?;
-        tell(tx, op, obj)?;
+        tell(tx, op, obj, None)?;
         let own = Gone {
             erasures: erasures.try_into().map_err(|_| broken())?,
             of: of.clone(),
@@ -803,15 +808,18 @@ impl Redacted {
     }
 
     /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列も、場所も残さない
-    fn text(&self) -> String {
+    fn text(&self, words: Option<&Words>) -> String {
+        let kept = |own: &String| words.map_or_else(|| own.clone(), |words| kept(words, own));
+        let sources = self.sources.iter().map(|own| (kept(&own.0), own.1));
         let found: Vec<_> = self.found.iter().map(Place::json).collect();
         let loose = self.loose.iter();
         let loose: Vec<_> = loose
             .map(|own| json!([own.old, own.line, own.count]))
             .collect();
         let own = json!({"found": found, "loose": loose, "erased": self.erased, "backups": self.backups,
-            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources,
-            "quoted": self.quoted});
+            "elsewhere": self.elsewhere, "lost": self.lost,
+            "sources": sources.collect::<Vec<_>>(),
+            "quoted": self.quoted.iter().map(kept).collect::<Vec<_>>()});
         json!({"items": [], "settings": null, "redacted": own}).to_string()
     }
 
@@ -852,7 +860,18 @@ impl Redacted {
     }
 }
 
-/// 発端の、今の書き方。文字の所が、もうなければ `None`
+/// 残してよい形にした、列の形の参照。文章のIDは、そのまま
+pub(crate) fn kept(words: &Words, column: &str) -> String {
+    match Ulid::parse(column) {
+        Some(_) => column.into(),
+        None => words.erase(column).0,
+    }
+}
+
+/// 発端の、今の書き方。文字の所が、もうなければ `None`。伏せて残したものでは、箇所とパスを除く
 fn source(conn: &Connection, column: &str) -> Option<String> {
+    if is_marked(column) {
+        return Some(Ref::parse(column)?.whole().to_string());
+    }
     Some(cited(conn, column).ok()?.map(|own| own.body).to_string())
 }

@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::{Record, Unquote, looks_like_mark, mark, read};
+use super::{Record, Unquote, looks_like_mark, mark, plain, read};
 use crate::redact::{ERASED, Words, whole};
 
 /// 変えると、区切れなくなるか、写しの全体が読めなくなる値
@@ -83,7 +83,7 @@ pub fn erase(
             }
         }
     }
-    for own in &file.records {
+    for (n, own) in file.records.iter().enumerate() {
         let body = own.body();
         let new = match what {
             Erasing::Words(words) => {
@@ -92,7 +92,20 @@ pub fn erase(
                 for (at, count) in hits {
                     add(own.start + at, count, None);
                 }
-                let new = words.erase(&body).0;
+                let mut new = words.erase(&body).0;
+                // 要点は、タブなどを空白に変えて作る。その形で当たれば、初めの空でない行も、その形で消す
+                let first = new
+                    .split('\n')
+                    .position(|line| !plain(line).trim().is_empty());
+                if let Some(at) = first.filter(|_| n == 0) {
+                    let mut lines: Vec<_> = new.split('\n').map(ToString::to_string).collect();
+                    let (line, count) = words.erase(&plain(&lines[at]));
+                    if count > 0 {
+                        add(own.start + at, count, None);
+                        lines[at] = line;
+                        new = lines.join("\n");
+                    }
+                }
                 // 印に似た行の前の `\` まで含めて当たることがある
                 match words.is_in(&written(&new)) {
                     true => {

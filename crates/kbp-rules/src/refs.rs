@@ -68,7 +68,7 @@ pub const MOST_TURNS: u64 = 200;
 /// 参照一つの長さの上限。文字の数
 pub const LONGEST: usize = 2000;
 
-/// 設定で割り当てた名前か、最初のコミットの番号。鍵の形のものは、後で消せるように、文字として扱う
+/// 設定で割り当てた名前か、最初のコミットの番号。鍵の形のものと、登録にない名前は、後で消せるように、文字として扱う
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repo(String);
 
@@ -170,6 +170,19 @@ impl Ref {
             Self::Git { .. } => "",
         };
         whose.starts_with("wmh:") || whose.starts_with("acz:")
+    }
+
+    /// 保存する形。登録にないリポジトリの名前は、企画の名前などのことがあるので、参照の全体を文字にする。最初のコミットの番号は、
+    /// 人が決めた文字ではないので、そのまま
+    #[must_use]
+    pub fn kept(self, is_registered: impl Fn(&Repo) -> bool) -> Self {
+        let is_root = |own: &Repo| matches!(own.0.len(), 40 | 64) && Hex::parse(&own.0).is_some();
+        match &self {
+            Self::Git { repo, .. } if !is_root(repo) && !is_registered(repo) => {
+                Self::Unknown(self.to_string())
+            }
+            _ => self,
+        }
     }
 
     pub fn is_git(&self) -> bool {
@@ -451,6 +464,18 @@ impl Ref {
 
     /// 対象、版、箇所。対象は、パーセント符号を解いた後のバイト列で比べる
     fn parts(&self) -> (Vec<u8>, Option<String>, Option<Spot<String>>) {
+        // 名前を文字として持つものも、形が読めれば、ほかと同じに比べる
+        if let Self::Unknown(all) = self
+            && let Some((name, rest)) = all.strip_prefix("git:").and_then(|own| own.split_once('@'))
+            && let Some(own @ Self::Git { .. }) = known(&format!("git:x@{rest}"))
+        {
+            let (own, version, spot) = own.parts();
+            return (
+                [b"git:", name.as_bytes(), &own[5..]].concat(),
+                version,
+                spot,
+            );
+        }
         match self {
             Self::Object {
                 kind,

@@ -289,7 +289,7 @@ impl Store {
             }
         }
 
-        let copies = self.look_at_copies(what, &ledger, lines)?;
+        let copies = self.look_at_copies(what, &ledger, lines, op)?;
         let mut looked = Looked {
             elsewhere: match what.words() {
                 Some(words) => copies.elsewhere || elsewhere(conn, words)?,

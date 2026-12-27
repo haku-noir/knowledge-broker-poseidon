@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kbp_rules::change::{EventKind, Field};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::Obj;
+use kbp_rules::redact::Words;
 use rusqlite::types::Value as Cell;
 use rusqlite::{Connection, OptionalExtension, Transaction, params_from_iter};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use crate::StoreError;
 use crate::after::Line;
 use crate::change::{broken, gather, id, write};
+use crate::redact::kept;
 
 /// 消した所の1件
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,16 +177,25 @@ pub(crate) fn known(
     Ok(all)
 }
 
-/// 「消した」という変化を、まだなければ足し、足したかを返す
-pub(crate) fn tell(tx: &Transaction, op: Ulid, obj: Obj) -> Result<bool, StoreError> {
+/// 「消した」という変化を、まだなければ足し、足したかを返す。対象の発端に `words` があれば、発端は書かない。登録した
+/// リポジトリIDは、文字でなく入っているので、消えないため
+pub(crate) fn tell(
+    tx: &Transaction,
+    op: Ulid,
+    obj: Obj,
+    words: Option<&Words>,
+) -> Result<bool, StoreError> {
     let (op, obj, kind) = (op.to_string(), obj.to_string(), EventKind::Redacted.name());
     let sql = "SELECT 1 FROM events WHERE op_id = ?1 AND kind = ?2 AND obj = ?3";
     if tx.prepare_cached(sql)?.exists((&op, kind, &obj))? {
         return Ok(false);
     }
-    let sql = "INSERT INTO events(kind, obj, source, op_id) VALUES (?1, ?2,
-                 (SELECT source FROM scopes JOIN operations USING (op_id) WHERE key = ?2), ?3)";
-    write(tx, sql, (kind, obj, op))?;
+    let sql = "SELECT source FROM scopes JOIN operations USING (op_id) WHERE key = ?1";
+    let source: Option<Option<String>> = tx.query_row(sql, [&obj], |row| row.get(0)).optional()?;
+    let shown = |own: &String| words.is_none_or(|words| kept(words, own) == *own);
+    let source = source.flatten().filter(shown);
+    let sql = "INSERT INTO events(kind, obj, source, op_id) VALUES (?1, ?2, ?3, ?4)";
+    write(tx, sql, (kind, obj, source, op))?;
     Ok(true)
 }
 
@@ -220,7 +231,7 @@ pub(crate) fn carry(
         }
         for (obj, of) in own.marks()? {
             for obj in shown(tx, obj, &of)? {
-                if tell(tx, *op, obj)? {
+                if tell(tx, *op, obj, None)? {
                     told.insert(obj);
                 }
             }

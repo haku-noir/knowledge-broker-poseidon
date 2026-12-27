@@ -836,7 +836,7 @@ fn tell_erased(
     for (obj, of) in &rest {
         for own in erasures::shown(tx, *obj, of)? {
             if !told.contains(&own) {
-                erasures::tell(tx, op, own)?;
+                erasures::tell(tx, op, own, None)?;
             }
         }
     }

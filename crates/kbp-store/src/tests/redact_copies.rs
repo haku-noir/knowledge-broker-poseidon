@@ -438,3 +438,78 @@ fn kbp_34_copies_on_an_older_database_stay_erased() {
         sound(&store, &root, "記録を失って戻した後");
     }
 }
+
+/// 直した写しを置き終える前に止まり、本体が消す前の写しに替わったまま、別の消去をしても、前に消した文字列は写しに残らない。
+/// 別の消去が、その写しに当たっても、当たらなくても、別の対象を消しても同じ
+#[test]
+fn kbp_34_unplaced_copies_survive_an_older_database() {
+    let dir = TempDir::new("copies-unplaced");
+    let (_, base, shots) = prepared(&dir, "base");
+    let points = [
+        "redact:committed",
+        "redact:said",
+        "redact:placed",
+        "redact:copies",
+    ];
+    std::thread::scope(|scope| {
+        for point in points {
+            for how in ["hit", "none", "target"] {
+                let root = dir.join(format!("{how}-{}", point.replace(':', "-")));
+                copy_to(&base, &root);
+                let shots = &shots;
+                scope.spawn(move || {
+                    let (store, why) = (patient(&root), format!("{point} {how}"));
+                    let old = super::restore::body(&root);
+                    assert!(crash_at(point, || drop(redact(&store, SECRET))));
+                    super::restore::put(&root, &old);
+                    match how {
+                        "hit" => drop(redact(&store, "関係のない話")),
+                        "none" => drop(redact(&store, "どこにもない文字列")),
+                        _ => {
+                            let entry = rows(&store, "SELECT 'kbp:entry/' || id FROM entries");
+                            let what = Redacting::Target(Obj::parse(&entry[0]).unwrap(), None);
+                            let own = store.redact(&asked(fresh()), &what, None).unwrap();
+                            assert_eq!(own.remaining, Vec::<String>::new());
+                        }
+                    }
+                    let mut left = left_in(&root, SECRET);
+                    left.retain(|own| own.contains("archive"));
+                    assert_eq!(left, Vec::<String>::new(), "{why}");
+                    again(&store, &shot(&store, &shots[2]));
+                    sound(&store, &root, &why);
+                    ruin(&root, 1);
+                    again(&store, &shot(&store, &shots[1]));
+                    sound(&store, &root, &why);
+                });
+            }
+        }
+    });
+}
+
+/// 要点は、初めの行のタブを空白に変えて作る。空白で書いた文字列を消すと、その行も消え、後の消去で戻らない
+#[test]
+fn kbp_21_a_summary_made_from_tabs_is_erased() {
+    let dir = TempDir::new("copies-tab");
+    let (store, root, _) = prepared(&dir, "root");
+    let spaced = "あい ことば鍵";
+    let text =
+        talk("ad:thread/c", "別の話").replace("別の話を貼った。", "あい\tことば鍵を\n二つ目の行");
+    let text = text.replace("関係のない話", spaced);
+    let from = dir.join("タブ");
+    fs::create_dir_all(from.join("ad-thread")).unwrap();
+    fs::write(from.join("ad-thread/c.md"), &text).unwrap();
+    let all = list(&[("ad-thread/c.md", "ad:thread/c", &text)]);
+    fs::write(from.join("manifest.jsonl"), all).unwrap();
+    let own = request(Operation::ArchiveAdd, Some(owner()));
+    let (read, value) = (read_copies(&from, false), deny(&[]));
+    store
+        .add_copies(&own, &json!(["タブ"]), &from, read, &mut fresh, &value)
+        .unwrap();
+    for secret in [spaced, "二つ目の行"] {
+        redact(&store, secret);
+        for left in [spaced, "あい\tことば鍵"] {
+            assert_eq!(left_in(&root, left), Vec::<String>::new(), "{secret}");
+        }
+    }
+    assert_eq!(store.verify_copies(&Reader::Human).unwrap().differ, []);
+}

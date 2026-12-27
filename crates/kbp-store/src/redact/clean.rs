@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -343,7 +344,15 @@ impl Store {
                 if name.starts_with(INDEX) || name == "kbp.sqlite3-shm" || name.ends_with("lock") {
                     continue;
                 }
-                let bytes = fs::read(&path)?;
+                // もう消し終えているので、読めなくても断らず、残りとして示す
+                let bytes = match fs::read(&path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        left.push(self.named(&path));
+                        continue;
+                    }
+                    Ok(own) => own,
+                };
                 if let Some(there) = self.remains_in_copy(&path, &bytes, words) {
                     if there {
                         left.push(self.named(&path));
@@ -411,7 +420,7 @@ impl Store {
 /// フォルダの中のもの。フォルダがなければ空
 pub(super) fn entries(folder: &Path) -> Result<Vec<std::path::PathBuf>, StoreError> {
     match fs::read_dir(folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         own => Ok(own?
             .map(|own| own.map(|own| own.path()))
             .collect::<Result<_, _>>()?),
