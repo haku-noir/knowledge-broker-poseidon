@@ -979,6 +979,8 @@ CREATE TABLE collection_versions(
   branch   TEXT NOT NULL,
   scope    TEXT NOT NULL CHECK (json_valid(scope)),
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- 開発を終えたものとして、すべての枝を読むか
+  frozen   INTEGER NOT NULL CHECK (frozen IN (0, 1)),
   PRIMARY KEY (id, version),
   FOREIGN KEY (name, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY (place, id) REFERENCES texts(id, collection) DEFERRABLE INITIALLY DEFERRED,

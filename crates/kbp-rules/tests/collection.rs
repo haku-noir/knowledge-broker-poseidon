@@ -119,6 +119,7 @@ fn collection(id: u128, repo: &str, name: &str, whole: &[&str], rules: Vec<Rule>
         repo,
         assigned: false,
         active: true,
+        frozen: false,
         settings,
     }
 }
@@ -272,4 +273,20 @@ fn kbp_34_restoring_keeps_the_registration_or_errs_on_the_strict_side() {
         .map(|own| own.new.as_ref().unwrap().active)
         .collect();
     assert_eq!(active, [false, true]);
+}
+
+#[test]
+fn report_ids_are_8_to_32_hex_digits() {
+    let ids = |path: &str, text: &str| Vec::from_iter(report_ids(path, text));
+    let long = "a".repeat(32);
+    let path = format!("docs/ai-context/x-{long}/RESULT.md");
+    assert_eq!(ids(&path, ""), [format!("x-{long}")]);
+    for bad in ["x-1234567", "x-1234567A", "x-1234567g", "w-12345678"] {
+        assert!(ids(&format!("{bad}/RESULT.md"), "").is_empty(), "{bad}");
+    }
+    assert!(ids("x-12345678", "").is_empty());
+    let line = "# 題\n作業: w-12345678 / 実行: x-87654321 \n";
+    assert_eq!(ids("a.md", line), ["w-12345678", "x-87654321"]);
+    let half = "作業: w-12345678 / 実行: なし\n";
+    assert!(ids("a.md", half).is_empty());
 }

@@ -404,6 +404,9 @@ impl Asked {
             class: Some(search::class_of(found)),
             value: value.clone(),
             at: found.updated_at,
+            frozen: false,
+            branch: None,
+            others: 0,
             title: found.title.clone(),
             summary: found.summary.clone(),
             newer: None,
@@ -435,6 +438,12 @@ impl Asked {
         let of = (&*found.name, value, found.at);
         let place = (&*found.collection, class);
         let mut head = search::in_collection(of, place, &found.title, &found.summary);
+        search::origin(
+            &mut head,
+            found.frozen,
+            found.branch.as_deref(),
+            found.others,
+        );
         if let Some(newer) = &found.newer {
             head["changed"] = true.into();
             head["current"] = newer.clone().into();
@@ -830,6 +839,15 @@ fn redirect(
     let refs = vec![asked.to.clone().without_words().to_string()];
     let found = match Table::load(store, reader)?.find(&asked.to)? {
         Old::Found(own) => own,
+        // 読めない訳は、今の参照を開くのと同じ
+        Old::Report(to, _) => {
+            asked.to = to;
+            return Ok(Moved {
+                given,
+                passed: None,
+                copy: None,
+            });
+        }
         Old::Missing(note) => return Err(Refusal::new("not_found", note)),
         Old::Withheld => {
             return Err(Refusal {
@@ -855,8 +873,8 @@ fn redirect(
             });
         }
     };
-    let mut copy = None;
-    if let Some(to) = &found.report {
+    let (mut copy, mut report) = (None, None);
+    for to in &found.reports {
         let papers = reading::read(
             call,
             store,
@@ -869,12 +887,11 @@ fn redirect(
             matches!(papers.of(to), Some(Ok(own)) if own.class.is_some() && own.body.is_some());
         if readable && !hidden {
             copy = Some((found.name.clone(), found.found.value.ai.clone()));
+            report = Some(to.clone());
+            break;
         }
     }
-    asked.to = match (&copy, found.report) {
-        (Some(_), Some(report)) => report,
-        _ => found.to,
-    };
+    asked.to = report.unwrap_or(found.to);
     asked.passed = found.passed.is_some();
     Ok(Moved {
         given,

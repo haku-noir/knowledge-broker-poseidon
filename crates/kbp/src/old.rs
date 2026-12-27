@@ -1,18 +1,22 @@
-//! 旧い参照を、今の参照に直す（`docs/detail.md` の7章「旧い参照」）。対応表は、台帳の写しの `old` と、索引の印。
+//! 旧い参照を、今の参照に直す（`docs/detail.md` の7章「旧い参照」）。対応表は、台帳の写しの `old` と、索引の印と、索引の報告の
+//! 旧いID。
 
 use std::collections::BTreeMap;
 
 use kbp_rules::archive::Held;
+use kbp_rules::collection::{Class, Collection};
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::refs::Ref;
+use kbp_rules::refs::{Ref, encoded};
 use kbp_rules::visibility::{Ai, Reader};
-use kbp_store::{Copied, Documents, Found, OldRef, Sourced, Store, StoreError};
+use kbp_store::{Copied, Documents, Found, Indexed, OldRef, Sourced, Store, StoreError, nfc};
 
 use crate::refusal::Refusal;
 use crate::value_file::{ValueFile, limited};
 
 pub enum Old {
     Found(Box<Mapped>),
+    /// 写しに当たらず、報告が一つ当たる。今の参照と値
+    Report(Ref, Ai),
     /// 写しにない。訳を添える
     Missing(&'static str),
     Withheld,
@@ -31,8 +35,8 @@ pub struct Mapped {
     pub found: Sourced,
     /// 最後の記録の日時
     pub at: Time,
-    /// 実行のIDなら、その報告。読めれば、写しより先に返す
-    pub report: Option<Ref>,
+    /// 実行のIDなら、その報告の候補。初めに読めたものを、写しより先に返す
+    pub reports: Vec<Ref>,
     /// 番号が発言でなく、近くの発言を返すときの文
     pub passed: Option<String>,
 }
@@ -70,6 +74,8 @@ pub struct Table<'a> {
     held: Vec<Held>,
     index: Option<Documents>,
     indexed: BTreeMap<Ulid, Copied>,
+    collections: Vec<Collection>,
+    states: BTreeMap<Ulid, Indexed>,
 }
 
 impl<'a> Table<'a> {
@@ -81,18 +87,55 @@ impl<'a> Table<'a> {
             own => own?,
         };
         let indexed = index.as_ref().map(Documents::copies).transpose()?;
+        let states = index.as_ref().map(Documents::states).transpose()?;
         Ok(Self {
             store,
             reader,
             held,
             indexed: indexed.unwrap_or_default(),
+            states: states.unwrap_or_default(),
             index,
+            collections: store.collections()?,
         })
     }
 
     /// 索引に入っている写し
     pub fn copied(&self, id: Ulid) -> Option<&Copied> {
         self.indexed.get(&id)
+    }
+
+    /// 旧いID `key` の報告のうち、読む相手に送れるものの、参照と値。同じ中身は、凍結していない方の一つにする。
+    /// 二つ目は、送れないものも含めて、当たるものがあるか
+    fn reports(&self, key: &str) -> Result<(Vec<(String, Ai)>, bool), StoreError> {
+        let Some(index) = &self.index else {
+            return Ok((Vec::new(), false));
+        };
+        let (mut found, mut any) = (Vec::new(), false);
+        for own in index.reports(key)? {
+            let mut all = self.collections.iter();
+            let of = all.find(|one| one.active && one.id == own.collection);
+            // 凍結を外した後は、本線にないものは、ないものとする
+            let Some(of) = of.filter(|of| of.frozen || own.tip.is_none()) else {
+                continue;
+            };
+            if of.settings.indexed(&own.path, nfc) != Some(Class::Report) {
+                continue;
+            }
+            any = true;
+            let mainline = self.states.get(&of.id).and_then(|own| own.commit.as_ref());
+            let commit = own.tip.as_ref().or(mainline.map(|own| &own.0));
+            let value = of.settings.scope_of(&own.path, nfc).ai;
+            if let Some(commit) = commit.filter(|_| value.readable_by(self.reader)) {
+                let (repo, path) = (of.repo.as_str(), encoded(&own.path));
+                let name = format!("git:{repo}@{commit}:{path}");
+                found.push((own.blob, of.frozen, name, value));
+            }
+        }
+        found.sort_by(|one, other| (&one.0, one.1, &one.2).cmp(&(&other.0, other.1, &other.2)));
+        found.dedup_by(|one, first| one.0 == first.0);
+        let mut found: Vec<_> = found.into_iter().map(|own| (own.2, own.3)).collect();
+        found.sort_by(|one, other| one.0.cmp(&other.0));
+        Ok((found, any))
     }
 
     /// `given` は、旧い参照
@@ -103,6 +146,7 @@ impl<'a> Table<'a> {
             held,
             index,
             indexed,
+            ..
         } = self;
         let text = given.to_string();
         let (body, spot) = text.split_once('#').map_or((&*text, None), |own| {
@@ -140,7 +184,14 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        let any = !hits.is_empty();
+        let key = tail(body);
+        let run = key.starts_with("x-");
+        let reported = (bare || body.starts_with("wp:")) && (run || key.starts_with("w-"));
+        let (mut reports, more) = match reported {
+            true => self.reports(key)?,
+            false => (Vec::new(), false),
+        };
+        let any = !hits.is_empty() || more;
         hits.retain(|own| sent(own.0));
         if hits.len() > 1 {
             let mut all: Vec<_> = hits
@@ -151,6 +202,16 @@ impl<'a> Table<'a> {
             return Ok(Old::Ambiguous(listable(store, reader, all)?));
         }
         let Some((own, mark)) = hits.pop() else {
+            if reports.len() > 1 {
+                return Ok(Old::Ambiguous(listable(store, reader, reports)?));
+            }
+            if let Some((to, ai)) = reports.pop() {
+                return Ok(match (spot, Ref::parse(&to)) {
+                    (Some(_), _) => Old::Missing("箇所の書き方が違う"),
+                    (None, Some(to)) => Old::Report(to, ai),
+                    (None, None) => Old::Missing(NOT_COPIED),
+                });
+            }
             return Ok(match () {
                 () if unread => Old::Unread,
                 // 短いIDを並べて試し、送れないものがあるかを言い当てられないようにする
@@ -166,7 +227,22 @@ impl<'a> Table<'a> {
         let Found::Shown(found) = found else {
             return Ok(Old::Missing(NOT_COPIED));
         };
-        mapped(index, copied, own, found, mark, spot)
+        let marked = mark.as_ref().is_some_and(|own| own.report.is_some());
+        let found = mapped(index, copied, own, found, mark, spot)?;
+        let Old::Found(mut found) = found else {
+            return Ok(found);
+        };
+        if run && spot.is_none() {
+            // 印の報告がなければ、二つ以上の報告からは選べない
+            if !marked && reports.len() > 1 {
+                return Ok(Old::Ambiguous(listable(store, reader, reports)?));
+            }
+            if reports.len() == 1 {
+                let more = reports.iter().filter_map(|own| Ref::parse(&own.0));
+                found.reports.extend(more);
+            }
+        }
+        Ok(Old::Found(found))
     }
 }
 
@@ -236,7 +312,7 @@ fn mapped(
         to,
         found,
         at: copied.last_at,
-        report,
+        reports: report.into_iter().collect(),
         passed,
     })))
 }
@@ -274,6 +350,7 @@ pub fn current_of<'a>(
     for own in old {
         match table.find(own)? {
             Old::Found(own) => found.push((own.to.to_string(), own.found.value.ai.clone())),
+            Old::Report(to, ai) => found.push((to.to_string(), ai)),
             Old::Ambiguous(own) => all.extend(own),
             _ => continue,
         }

@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kbp_rules::collection::{Class, Files, Settings, Skipped};
+use kbp_rules::collection::{Class, Collection, Files, Skipped, report_ids};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::markdown::Document;
 use kbp_rules::search::{Found, Kinds, Part, Query};
@@ -35,19 +35,20 @@ const DB: &str = "index.sqlite3";
 /// 索引のファイルの先頭に書く印（`KBPi`）
 const APPLICATION_ID: i32 = 0x4b42_5069;
 /// 索引の表の形の版。変わったら、消して作り直す
-const INDEX_VERSION: i32 = 3;
+pub(crate) const INDEX_VERSION: i32 = 5;
 
 /// `evened` は、探すために、文字をそろえた本文。`sections` の行に入れると、端から読む量が増えて遅くなる
 const TABLES: &str = "
 CREATE TABLE index_state(
     collection TEXT PRIMARY KEY,
     commit_id TEXT, commit_at INTEGER, read_at INTEGER, indexing TEXT,
-    checked_at INTEGER NOT NULL, unread TEXT
+    checked_at INTEGER NOT NULL, unread TEXT, unread_named TEXT
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE documents(
     id INTEGER PRIMARY KEY,
     collection TEXT NOT NULL, path TEXT NOT NULL, blob TEXT NOT NULL, class TEXT NOT NULL,
     title TEXT NOT NULL, summary TEXT NOT NULL, size INTEGER NOT NULL,
+    branch TEXT, tip TEXT, tip_at INTEGER, others INTEGER NOT NULL,
     UNIQUE (collection, path)
 ) STRICT;
 CREATE TABLE sections(
@@ -59,7 +60,13 @@ CREATE TABLE sections(
 CREATE TABLE evened(
     section INTEGER PRIMARY KEY REFERENCES sections ON DELETE CASCADE, body TEXT NOT NULL
 ) STRICT;
-CREATE TABLE skipped(collection TEXT NOT NULL, path TEXT NOT NULL, why TEXT NOT NULL) STRICT;
+CREATE TABLE report_ids(
+    document INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE, key TEXT NOT NULL,
+    PRIMARY KEY (document, key)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE skipped(
+    collection TEXT NOT NULL, path TEXT NOT NULL, why TEXT NOT NULL, tip TEXT
+) STRICT;
 CREATE TABLE copies(
     id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL,
     last_at INTEGER NOT NULL
@@ -112,8 +119,26 @@ pub struct Indexed {
     pub indexing: Option<String>,
     /// 今読めない訳
     pub unread: Option<String>,
-    /// 入れなかったファイルの、人に示す名前と訳
-    pub skipped: Vec<(String, Skipped)>,
+    /// 同じく、読めないものの名前を添えた訳
+    pub unread_named: Option<String>,
+    /// 入れなかったファイルの、人に示す名前と訳と、本線のほかで見つけたなら、そのコミット
+    pub skipped: Vec<(String, Skipped, Option<String>)>,
+}
+
+impl Indexed {
+    /// 今読めない訳。`named` は、名前を示してよい相手か
+    pub fn why(&self, named: bool) -> Option<&str> {
+        let own = self.unread_named.as_ref().filter(|_| named);
+        own.or(self.unread.as_ref()).map(String::as_str)
+    }
+}
+
+/// 凍結した取り込み元で、本線にないパスの文書を読んだ枝
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub branch: String,
+    /// その枝の先頭のコミットと、その日時
+    pub commit: (String, Time),
 }
 
 /// 索引に入れる文書
@@ -124,6 +149,10 @@ pub struct File {
     pub blob: String,
     pub class: Class,
     pub text: String,
+    /// 本線にないパスなら、読んだ枝
+    pub elsewhere: Option<Elsewhere>,
+    /// ほかの枝の先頭にある、中身の違う版の種類の数
+    pub others: u32,
 }
 
 /// 取り込み元一つを読み直した結果
@@ -135,7 +164,7 @@ pub struct Renewed<'a> {
     pub removed: &'a [String],
     /// 入れるか、入れ替える文書
     pub files: &'a [File],
-    pub skipped: &'a [(String, Skipped)],
+    pub skipped: &'a [(String, Skipped, Option<String>)],
     /// 当て終える期限
     pub until: Instant,
 }
@@ -147,14 +176,52 @@ pub struct Listed {
     pub path: String,
     pub title: String,
     pub summary: String,
+    pub elsewhere: Option<Elsewhere>,
+    pub others: u32,
+}
+
+/// [`Listed`] の、`id`、`title`、`summary` の後に読む列
+const FOUND: &str = "id, title, summary, branch, tip, tip_at, others";
+
+fn listed(row: &rusqlite::Row, collection: Ulid, path: String) -> rusqlite::Result<Listed> {
+    let branch: Option<String> = row.get(3)?;
+    let tip: Option<String> = row.get(4)?;
+    let at: Option<i64> = row.get(5)?;
+    let at = at.map(|own| Time(own.unsigned_abs()));
+    let elsewhere = branch.zip(tip.zip(at));
+    Ok(Listed {
+        id: row.get(0)?,
+        collection,
+        path,
+        title: row.get(1)?,
+        summary: row.get(2)?,
+        elsewhere: elsewhere.map(|(branch, commit)| Elsewhere { branch, commit }),
+        others: row.get(6)?,
+    })
+}
+
+/// 旧いIDの報告
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported {
+    pub collection: Ulid,
+    pub path: String,
+    /// 中身の照合値
+    pub blob: String,
+    /// 本線にないパスなら、読んだ枝のコミット
+    pub tip: Option<String>,
 }
 
 /// 読むために開いた索引。開いた時点の中身だけを読む
 pub struct Documents(Connection);
 
 /// 登録と規則から決まる照合値。同じなら、同じコミットから同じ索引ができる
-pub fn indexing(own: &Settings) -> String {
-    let hash = Sha256::digest(own.indexing());
+pub fn indexing(of: &Collection) -> String {
+    let mut own = of.settings.indexing();
+    // 読む枝が変わる
+    if of.frozen {
+        own += "frozen\n";
+    }
+    let hash = Sha256::digest(own);
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -347,31 +414,20 @@ impl Documents {
 
     /// 一つの文書。索引になければ `None`
     pub fn file(&self, of: Ulid, path: &str) -> Result<Option<Listed>, StoreError> {
-        let sql = "SELECT id, title, summary FROM documents WHERE collection = ?1 AND path = ?2";
-        let row = self.0.query_row(sql, [&*of.to_string(), path], |row| {
-            Ok(Listed {
-                id: row.get(0)?,
-                collection: of,
-                path: path.into(),
-                title: row.get(1)?,
-                summary: row.get(2)?,
-            })
+        let sql = format!("SELECT {FOUND} FROM documents WHERE collection = ?1 AND path = ?2");
+        let row = self.0.query_row(&sql, [&*of.to_string(), path], |row| {
+            listed(row, of, path.into())
         });
         left(told(row.optional()))
     }
 
     pub fn listed(&self) -> Result<Vec<Listed>, StoreError> {
         left(told((|| {
-            let sql = "SELECT id, collection, path, title, summary FROM documents ORDER BY id";
-            let mut found = self.0.prepare(sql)?;
+            let sql = format!("SELECT {FOUND}, collection, path FROM documents ORDER BY id");
+            let mut found = self.0.prepare(&sql)?;
             let all = found.query_map([], |row| {
-                Ok(Listed {
-                    id: row.get(0)?,
-                    collection: named(row.get::<_, String>(1)?, Ulid::parse)?,
-                    path: row.get(2)?,
-                    title: row.get(3)?,
-                    summary: row.get(4)?,
-                })
+                let collection = named(row.get::<_, String>(7)?, Ulid::parse)?;
+                listed(row, collection, row.get(8)?)
             })?;
             all.collect()
         })()))
@@ -432,6 +488,24 @@ impl Documents {
             }
         }
         Ok(found)
+    }
+
+    /// 旧いID `key` の報告のすべて。今の登録で送れるかは、呼ぶ側が決める
+    pub fn reports(&self, key: &str) -> Result<Vec<Reported>, StoreError> {
+        left(told((|| {
+            let sql = "SELECT collection, path, blob, tip FROM report_ids
+                       JOIN documents ON id = document WHERE key = ?1";
+            let mut found = self.0.prepare(sql)?;
+            let all = found.query_map([key], |row| {
+                Ok(Reported {
+                    collection: named(row.get::<_, String>(0)?, Ulid::parse)?,
+                    path: row.get(1)?,
+                    blob: row.get(2)?,
+                    tip: row.get(3)?,
+                })
+            })?;
+            all.collect()
+        })()))
     }
 
     /// 文書の節のすべて
@@ -509,6 +583,18 @@ impl Index {
         })())
     }
 
+    /// 本線のほかの枝から読んだ文書の、パスとコミット
+    pub fn tips(&self, collection: Ulid) -> Result<BTreeMap<String, String>, StoreError> {
+        told((|| {
+            let sql = "SELECT path, tip FROM documents WHERE collection = ?1 AND tip IS NOT NULL";
+            let mut found = self.conn.prepare(sql)?;
+            let all = found.query_map([collection.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            all.collect()
+        })())
+    }
+
     /// 一つの取り込み元の読み直しを、全部当てるか、何も当てない。期限までに終わらなければ、当てずに偽を返す
     pub fn renew(&mut self, collection: Ulid, own: &Renewed) -> Result<bool, StoreError> {
         let id = collection.to_string();
@@ -527,9 +613,10 @@ impl Index {
                 }
             }
             tx.execute("DELETE FROM skipped WHERE collection = ?1", [&id])?;
-            for (path, why) in own.skipped {
-                let sql = "INSERT INTO skipped(collection, path, why) VALUES (?1, ?2, ?3)";
-                tx.prepare_cached(sql)?.execute((&id, path, why.name()))?;
+            for (path, why, tip) in own.skipped {
+                let sql = "INSERT INTO skipped(collection, path, why, tip) VALUES (?1, ?2, ?3, ?4)";
+                tx.prepare_cached(sql)?
+                    .execute((&id, path, why.name(), tip))?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO index_state(collection, commit_id, commit_at, read_at,
@@ -542,20 +629,23 @@ impl Index {
         if late { Ok(false) } else { done.map(|()| true) }
     }
 
-    /// 変わっていないか、読めないと確かめたことだけを書く。文書には触れない（KBP-17）
+    /// 変わっていないか、読めないと確かめたことだけを書く。文書には触れない（KBP-17）。`unread_named` は、名前を
+    /// 添えた訳
     pub fn checked(
         &mut self,
         collection: Ulid,
         at: Time,
         unread: Option<&str>,
+        unread_named: Option<&str>,
     ) -> Result<(), StoreError> {
         let at = millis(at)?;
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO index_state(collection, checked_at, unread) VALUES (?1, ?2, ?3)
-                 ON CONFLICT DO UPDATE SET checked_at = ?2, unread = ?3,
+                "INSERT INTO index_state(collection, checked_at, unread, unread_named)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO UPDATE SET checked_at = ?2, unread = ?3, unread_named = ?4,
                                            read_at = iif(?3 IS NULL, ?2, read_at)",
-                (collection.to_string(), at, unread),
+                (collection.to_string(), at, unread, unread_named),
             )?;
             Ok(())
         })
@@ -589,8 +679,9 @@ fn put(tx: &Transaction, collection: &str, file: &File, until: Instant) -> rusql
     let own = Document::parse(&file.text);
     let name = file.path.rsplit('/').next();
     tx.prepare_cached(
-        "INSERT INTO documents(collection, path, blob, class, title, summary, size)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO documents(collection, path, blob, class, title, summary, size,
+                               branch, tip, tip_at, others)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         collection,
@@ -600,8 +691,21 @@ fn put(tx: &Transaction, collection: &str, file: &File, until: Instant) -> rusql
         own.title.as_deref().or(name),
         own.summary,
         file.text.len(),
+        file.elsewhere.as_ref().map(|own| &own.branch),
+        file.elsewhere.as_ref().map(|own| &own.commit.0),
+        // 日時は、呼ぶ側が扱える範囲のものだけを渡す
+        file.elsewhere
+            .as_ref()
+            .map(|own| own.commit.1.0.cast_signed()),
+        file.others,
     ])?;
     let document = tx.last_insert_rowid();
+    if file.class == Class::Report {
+        for key in report_ids(&file.path, &file.text) {
+            tx.prepare_cached("INSERT INTO report_ids(document, key) VALUES (?1, ?2)")?
+                .execute((document, key))?;
+        }
+    }
     for (n, section) in own.sections.iter().enumerate() {
         if Instant::now() >= until {
             return Ok(false);
@@ -629,7 +733,8 @@ fn put(tx: &Transaction, collection: &str, file: &File, until: Instant) -> rusql
 fn states(conn: &Connection) -> rusqlite::Result<BTreeMap<Ulid, Indexed>> {
     let mut all = BTreeMap::new();
     let mut found = conn.prepare(
-        "SELECT collection, commit_id, commit_at, read_at, checked_at, indexing, unread
+        "SELECT collection, commit_id, commit_at, read_at, checked_at, indexing, unread,
+                unread_named
          FROM index_state",
     )?;
     let mut rows = found.query([])?;
@@ -642,17 +747,19 @@ fn states(conn: &Connection) -> rusqlite::Result<BTreeMap<Ulid, Indexed>> {
             checked_at: Time(row.get::<_, i64>(4)?.unsigned_abs()),
             indexing: row.get(5)?,
             unread: row.get(6)?,
+            unread_named: row.get(7)?,
             skipped: Vec::new(),
         };
         all.insert(named(row.get::<_, String>(0)?, Ulid::parse)?, own);
     }
-    let mut found = conn.prepare("SELECT collection, path, why FROM skipped ORDER BY path, why")?;
+    let sql = "SELECT collection, path, why, tip FROM skipped ORDER BY path, why";
+    let mut found = conn.prepare(sql)?;
     let mut rows = found.query([])?;
     while let Some(row) = rows.next()? {
         let own: Option<&mut Indexed> = all.get_mut(&named(row.get(0)?, Ulid::parse)?);
         if let Some(own) = own {
             let why = named(row.get::<_, String>(2)?, Skipped::from_name)?;
-            own.skipped.push((row.get(1)?, why));
+            own.skipped.push((row.get(1)?, why, row.get(3)?));
         }
     }
     Ok(all)

@@ -22,7 +22,7 @@ fn kbp_11_only_a_person_sees_the_place_and_the_rules() {
     let expected = json!({
         "ref": "collection:甲の記録", "state": "active", "version": null, "rev": null, "made": true,
         "name": "甲の記録", "form": "git", "branch": "main", "classes": ["design", "report", "document"],
-        "place": folder, "repo_id": root, "repo_id_assigned": false,
+        "frozen": false, "place": folder, "repo_id": root, "repo_id_assigned": false,
         "ai": {"all": "allow", "except": {}}, "external": "none", "first_rules": true,
         "rules": [
             {"pattern": "docs/design/**", "class": "design", "ai": null, "external": null},
@@ -44,7 +44,7 @@ fn kbp_11_only_a_person_sees_the_place_and_the_rules() {
     };
     #[rustfmt::skip]
     let seen = |classes: Value| json!({
-        "name": "甲の記録", "form": "git", "branch": "main", "classes": classes,
+        "name": "甲の記録", "form": "git", "branch": "main", "classes": classes, "frozen": false,
         "commit": null, "commit_at": null, "read_at": null, "checked_at": null, "unread": null,
     });
     assert_eq!(list("human")["place"], json!(folder));
@@ -75,6 +75,41 @@ fn kbp_11_only_a_person_sees_the_place_and_the_rules() {
         (&removed["state"], &removed["place"]),
         (&json!("removed"), &Value::Null)
     );
+}
+
+/// 凍結の印は、人だけが付けて外す。値と型は変えず、もうその状態なら断る
+#[test]
+fn only_a_person_freezes_and_thaws_a_collection() {
+    let place = place();
+    let folder = repository(&place, "甲");
+    let own = person(&place);
+    let added = run(&own, "collection add", &[], new("一", &folder));
+    let freeze = "collection freeze";
+    refused(&own, freeze, &["一", "--undo"], json!({}), "blocked");
+    refused(&own, freeze, &["二"], json!({}), "not_found");
+    let me = me();
+    let args = ["--as", &me, "--name", "係", "--kind", "agent"];
+    own.ok("actor add", &args, None);
+    let agent = place.with(&[("KBP_ACTOR", "name:係"), ("KBP_FOR", "ai:claude")]);
+    agent.refused(freeze, &["一"], None, "needs_person");
+    let first = run(&own, freeze, &["一", "--op", OP], Value::Null);
+    let mut expected = added.clone();
+    expected["frozen"] = true.into();
+    expected["made"] = false.into();
+    expected.as_object_mut().unwrap().remove("first_rules");
+    assert_eq!(first, expected);
+    // 送り直しは、最初の結果
+    assert_eq!(run(&own, freeze, &["一", "--op", OP], Value::Null), first);
+    refused(&own, freeze, &["一"], json!({}), "blocked");
+    // 登録を変えても、印は残る。登録し直すと、外れる
+    let renamed = run(&own, "collection edit", &["一"], json!({"name": "二"}));
+    assert_eq!(renamed["frozen"], json!(true));
+    let thawed = run(&own, freeze, &["二", "--undo"], Value::Null);
+    assert_eq!(thawed["frozen"], json!(false));
+    run(&own, freeze, &["二"], Value::Null);
+    run(&own, "collection remove", &["二"], Value::Null);
+    let again = run(&own, "collection add", &[], new("一", &folder));
+    assert_eq!(again["frozen"], json!(false));
 }
 
 /// KBP-19、KBP-41

@@ -177,6 +177,7 @@ mod tests {
             repo: Repo::parse("a").unwrap(),
             assigned: true,
             active: true,
+            frozen: false,
             settings: Registered {
                 name: "架空".into(),
                 place: std::env::current_dir().unwrap().to_str().unwrap().into(),

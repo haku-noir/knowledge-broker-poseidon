@@ -84,6 +84,8 @@ pub struct Collection<T = String> {
     pub assigned: bool,
     /// 取り外していないか
     pub active: bool,
+    /// 開発を終えたものとして、すべての枝を読み、「過去の記録」に分けるか
+    pub frozen: bool,
     pub settings: Settings<T>,
 }
 
@@ -119,6 +121,26 @@ pub fn is_markdown(path: &str) -> bool {
             .iter()
             .any(|it| own.eq_ignore_ascii_case(it))
     })
+}
+
+/// 廃止した製品の報告の、旧いID。置いたフォルダの名前の実行のIDと、始めの10行にある
+/// `作業: <作業のID> / 実行: <実行のID>` の行のID
+pub fn report_ids(path: &str, text: &str) -> BTreeSet<String> {
+    let id = |own: &str, head: &str| {
+        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let fits = own
+            .strip_prefix(head)
+            .is_some_and(|own| (8..=32).contains(&own.len()) && own.bytes().all(hex));
+        fits.then(|| String::from(own))
+    };
+    let folder = path.rsplit('/').nth(1);
+    let mut all: BTreeSet<String> = folder.and_then(|own| id(own, "x-")).into_iter().collect();
+    let line = text.lines().take(10).find_map(|own| {
+        let (work, run) = own.strip_prefix("作業: ")?.split_once(" / 実行: ")?;
+        Some([id(work, "w-")?, id(run.trim_end(), "x-")?])
+    });
+    all.extend(line.into_iter().flatten());
+    all
 }
 
 /// `star` は0個以上に、ほかは一つに当たる型の照合。長さの積より多くは調べない
@@ -406,6 +428,7 @@ pub fn add(
         repo,
         assigned: looked.assigned,
         active: true,
+        frozen: false,
         settings: new.clone(),
     };
     Ok(written(ids, before, own))
@@ -489,6 +512,31 @@ pub fn remove(
     Ok(written(ids, Some(now), own))
 }
 
+/// 凍結の印を付けるか、`undo` で外す。値と型は変わらない
+pub fn freeze(
+    ids: &mut dyn FnMut() -> Ulid,
+    caller: &Caller,
+    all: &[Collection],
+    name: &str,
+    undo: bool,
+) -> Result<(Collection, Outcome), Reject> {
+    caller.person()?;
+    let now = active(all, name).ok_or(Reason::NoCollection)?;
+    if now.frozen != undo {
+        let why = match undo {
+            true => Reason::NotFrozen,
+            false => Reason::AlreadyFrozen,
+        };
+        return Err(why.into());
+    }
+    let own = Collection {
+        version: now.version + 1,
+        frozen: !undo,
+        ..now.clone()
+    };
+    Ok(written(ids, Some(now), own))
+}
+
 /// 文章を置いてから、行を書く
 fn written(
     ids: &mut dyn FnMut() -> Ulid,
@@ -533,6 +581,7 @@ impl Collection {
             repo: self.repo,
             assigned: self.assigned,
             active: self.active,
+            frozen: self.frozen,
             settings,
         }
     }
@@ -549,6 +598,7 @@ impl<T> Collection<T> {
             repo: self.repo,
             assigned: self.assigned,
             active: self.active,
+            frozen: self.frozen,
             settings,
         }
     }
@@ -628,6 +678,7 @@ pub fn restored(
             repo: was.repo.clone(),
             assigned: base.assigned,
             active: base.active && !taken,
+            frozen: base.frozen,
             settings,
         };
         let same = Collection {

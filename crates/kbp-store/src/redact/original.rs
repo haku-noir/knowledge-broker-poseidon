@@ -43,15 +43,17 @@ impl Store {
             let commit = |of| states.get(&of).and_then(|own| own.commit.clone());
             for own in index.listed()? {
                 let of = all.iter().find(|one| one.id == own.collection);
-                let (Some(of), Some((commit, at))) = (of, commit(own.collection)) else {
+                let (Some(of), Some(mainline)) = (of, commit(own.collection)) else {
                     continue;
                 };
+                // 凍結したものには、ほかの枝だけにある文書もある
+                let (commit, at) = own.elsewhere.as_ref().map_or(&mainline, |own| &own.commit);
                 if is_in(
                     words,
                     [&own.title, &own.summary, &own.path],
                     &index.parts(&own)?,
                 ) {
-                    let place = file(&of.repo, &commit, &own.path);
+                    let place = file(&of.repo, commit, &own.path);
                     let place = place.unwrap_or_else(|| format!("collection:{}", of.settings.name));
                     found.push(outside(place, Some(at.0)));
                 }

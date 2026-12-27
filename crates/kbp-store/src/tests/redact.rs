@@ -252,8 +252,8 @@ fn prepared(dir: &TempDir) -> PathBuf {
 fn fake_index(store: &Store, secret: &str) {
     drop(store.index().unwrap().unwrap());
     let conn = Connection::open(store.backups.with_file_name("index.sqlite3")).unwrap();
-    let sql = "INSERT INTO documents(collection, path, blob, class, title, summary, size)
-               VALUES ('a', 'b', 'c', 'd', ?1, 'e', 1)";
+    let sql = "INSERT INTO documents(collection, path, blob, class, title, summary, size, others)
+               VALUES ('a', 'b', 'c', 'd', ?1, 'e', 1, 0)";
     conn.execute(sql, [secret]).unwrap();
 }
 

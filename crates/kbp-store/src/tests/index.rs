@@ -21,6 +21,8 @@ fn renew(index: &mut Index, commit: &str, removed: &[&str], files: &[(&str, &str
         blob: format!("{:x}", Sha256::digest(text)),
         class: Class::Design,
         text: (*text).into(),
+        elsewhere: None,
+        others: 0,
     });
     let files: Vec<_> = files.collect();
     let removed: Vec<String> = removed.iter().map(|own| (*own).into()).collect();
@@ -30,7 +32,7 @@ fn renew(index: &mut Index, commit: &str, removed: &[&str], files: &[(&str, &str
         indexing: "印",
         removed: &removed,
         files: &files,
-        skipped: &[("大きい.md".into(), Skipped::TooLarge)],
+        skipped: &[("大きい.md".into(), Skipped::TooLarge, None)],
         until: Instant::now() + Duration::from_secs(60),
     };
     assert!(index.renew(collection(), &own).unwrap());
@@ -108,12 +110,12 @@ fn a_document_is_kept_by_its_sections() {
         (own.read_at, own.checked_at),
         (Some(Time(2_000)), Time(2_000))
     );
-    assert_eq!(own.skipped, [("大きい.md".into(), Skipped::TooLarge)]);
+    assert_eq!(own.skipped, [("大きい.md".into(), Skipped::TooLarge, None)]);
 
     // KBP-17。読めなくても、確かめた日時と訳のほかは変わらない
     let mut index = store.index().unwrap().unwrap();
     index
-        .checked(collection(), Time(3_000), Some("訳"))
+        .checked(collection(), Time(3_000), Some("訳"), None)
         .unwrap();
     let after = &index.states().unwrap()[&collection()];
     assert_eq!(
@@ -124,7 +126,9 @@ fn a_document_is_kept_by_its_sections() {
         (&after.commit, after.unread.as_deref()),
         (&own.commit, Some("訳"))
     );
-    index.checked(collection(), Time(4_000), None).unwrap();
+    index
+        .checked(collection(), Time(4_000), None, None)
+        .unwrap();
     let after = &index.states().unwrap()[&collection()];
     assert_eq!((after.read_at, &after.unread), (Some(Time(4_000)), &None));
     assert_eq!(rows(&root), expected);
@@ -220,7 +224,7 @@ fn only_a_broken_or_older_index_is_made_again() {
     }
 
     let (root, store) = indexed(&dir, "newer");
-    version(&root, 4);
+    version(&root, crate::index::INDEX_VERSION + 1);
     let before = fs::read(index_of(&root)).unwrap();
     for error in [store.index().err(), store.indexed().err()] {
         let error = error.unwrap();
@@ -292,6 +296,8 @@ fn a_deadline_is_kept_within_one_file() {
         blob: "二".into(),
         class: Class::Design,
         text: "#\n".repeat(200_000),
+        elsewhere: None,
+        others: 0,
     };
     let own = Renewed {
         commit: ("二", Time(1_000)),
