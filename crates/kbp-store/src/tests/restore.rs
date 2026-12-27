@@ -2362,6 +2362,20 @@ fn merged(store: &Store, made: Obj, own: Obj) {
     assert_eq!(rows(store, &differ), [""; 0]);
 }
 
+/// `of` のどれかの版を元にしたものに、値の行だけで、中身のない知識があるか
+fn reaches_bare(store: &Store, of: Obj) -> bool {
+    let sql = format!(
+        "WITH RECURSIVE r(key) AS (
+             SELECT key FROM scopes WHERE key LIKE '{}/{}%'
+             UNION SELECT item FROM basis JOIN r ON source = key)
+         SELECT key FROM r WHERE key LIKE 'kbp:knowledge/%'
+             AND substr(key, 15, 26) NOT IN (SELECT id FROM knowledge)",
+        of.kind().name(),
+        of.id()
+    );
+    !rows(store, &sql).is_empty()
+}
+
 /// 知識を作るか、版、根拠、関係、有効性を変える。`old` は、本体が古く、番号も戻っているか
 fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool) {
     let mark = "甲の話、乙の話";
@@ -2593,7 +2607,8 @@ fn history(
                 let obj = pick(roll, if whole { &real } else { &own });
                 let (to, op) = (scope(roll), fresh());
                 let more = denied(&values[&obj], &levels(&to));
-                let whole = whole && more != OPEN;
+                // 値の行だけの知識は、製品では作れない。それに伝わるなら、実際の操作では返事を作れない
+                let whole = whole && more != OPEN && !reaches_bare(&store, obj);
                 truth.counts[18] += usize::from(whole);
                 // 今の版は、版を省いて指すので、すべての版に効く
                 let same = |one: &&Obj| (one.kind(), one.id()) == (obj.kind(), obj.id());
