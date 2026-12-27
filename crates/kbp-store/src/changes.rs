@@ -338,7 +338,8 @@ impl View<'_> {
         })
     }
 
-    /// 発端は、どの相手にも送れるときだけ返す。この1件には値を付けず、読んだ会話の値も厳しくしないため。失われた対象では返さない
+    /// 発端は、どのAIにも送れるときだけ返す。この1件には値を付けず、読んだ会話の値も厳しくしないため。失われた対象では返さない。
+    /// `index` でも `external` は見ない。会話の `external` はいつも `none` で、他製品が変化を追うための参照は、外への公開でないため
     fn told_of(&self, obj: Obj, own: &Recorded) -> Result<Told, StoreError> {
         let from = match own.event.obj.kind() {
             _ if scopes::value(self.tx, obj)?.is_none() => None,
@@ -351,7 +352,7 @@ impl View<'_> {
         };
         let from = from.map(|own| own.map(|own| own.body));
         let reader = match self.reader {
-            Reader::Provider(_) => &Reader::AnyAi,
+            Reader::Provider(_) | Reader::Index => &Reader::AnyAi,
             own => own,
         };
         let source = from.map(|own| View::new(self.tx, reader).send(own));
