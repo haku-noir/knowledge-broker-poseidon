@@ -835,8 +835,13 @@ fn documented(place: &Place, id: &str, path: &str, secret: &str) {
 
 /// 同じ操作IDで消す。返事の `data`
 fn sent(place: &Place, secret: &str) -> Value {
+    sent_from(place, &[], secret)
+}
+
+fn sent_from(place: &Place, more: &[&str], secret: &str) -> Value {
     let op = "01QAP87FN0Q6P07CZBS9Y0ENJE";
-    let done = words(place, &["--reason", "貼り間違えた", "--op", op], secret);
+    let args = [&["--reason", "貼り間違えた", "--op", op], more].concat();
+    let done = words(place, &args, secret);
     assert_eq!(done["ok"], true, "{done}");
     done["data"].clone()
 }
@@ -872,19 +877,42 @@ fn kbp_21_places_found_only_in_the_index_are_shown_on_resend() {
     );
 }
 
-/// KBP-21。`pending` の続きでも、控えから戻した後でも、DBを失って戻した後でも、同じ場所を返す
+/// 場所のうち、Gitのもの
+fn in_git(own: &Value) -> Vec<&str> {
+    let all = outside(own, "original").into_iter();
+    all.filter(|own| own.starts_with("git:")).collect()
+}
+
+fn noted(place: &Place) -> String {
+    let backups = place.db().with_file_name("backups");
+    fs::read_to_string(backups.join("after.jsonl")).unwrap()
+}
+
+/// DBのファイル
+fn files(place: &Place) -> [String; 3] {
+    ["", "-wal", "-shm"].map(|end| format!("{}{end}", place.db().display()))
+}
+
+/// 控えを作り、そこから戻す引数を返す
+fn made(place: &Place) -> Vec<String> {
+    let made = place.with(&[]).ok("backup create", &["--as", ADMIN], None);
+    let id = made["data"]["backup"]["id"].as_str().unwrap();
+    ["--as", ADMIN, "--backup", id].map(String::from).into()
+}
+
+fn restored(place: &Place, from: &[String]) {
+    let from: Vec<&str> = from.iter().map(|own| &**own).collect();
+    place.with(&[]).ok("backup restore", &from, None);
+}
+
+/// KBP-21。`pending` の続きでも、控えから戻した後でも、同じ場所を返す。DBを失って戻した後は、Gitの場所はコミットまでになる。索引でまた
+/// 当たれば、パスのある方だけを返す
 #[test]
 fn kbp_21_places_found_in_the_index_survive_pending_and_restore() {
     let place = Place::new();
     documented(&place, "photo", "docs/a.md", SECRET);
     capture(&place, SECRET);
-    let made = place.with(&[]).ok("backup create", &["--as", ADMIN], None);
-    let restore = ["--as", ADMIN, "--backup"];
-    let restore = [
-        &restore[..],
-        &[made["data"]["backup"]["id"].as_str().unwrap()],
-    ]
-    .concat();
+    let restore = made(&place);
     let held = rusqlite::Connection::open(place.db()).unwrap();
     held.execute_batch("BEGIN; SELECT * FROM texts;").unwrap();
     let first = sent(&place, SECRET);
@@ -900,13 +928,71 @@ fn kbp_21_places_found_in_the_index_survive_pending_and_restore() {
     assert_eq!(done["pending"], false, "{done}");
     assert_eq!(originals(&done), originals(&first));
 
-    place.with(&[]).ok("backup restore", &restore, None);
+    restored(&place, &restore);
     assert_eq!(originals(&sent(&place, SECRET)), originals(&first));
-    for end in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(format!("{}{end}", place.db().display()));
+    for own in files(&place) {
+        let _ = fs::remove_file(own);
     }
-    place.with(&[]).ok("backup restore", &restore, None);
+    restored(&place, &restore);
+    let rough = sent(&place, SECRET);
+    let whole = in_git(&first)[0];
+    assert!(whole.ends_with(":docs/a.md"), "{first}");
+    assert_eq!(in_git(&rough), [whole.replace(":docs/a.md", "")]);
+    let wmh = |own: &Value| outside(own, "original").concat().contains(DOC);
+    assert!(wmh(&rough) && wmh(&first), "{rough}");
+    let sync = [&["写真"][..], &HUMAN].concat();
+    place.with(&[]).ok("sync", &sync, None);
+    assert_eq!(in_git(&sent(&place, SECRET)), [whole]);
+}
+
+/// KBP-21。前の消去が残した場所に入っている、別の文字列も、後の消去で見つかり、どのファイルからも消える。控えの後の記録には、初めから
+/// 書かない。前の消去の送り直しには、伏せた場所を返す
+#[test]
+fn kbp_21_words_in_a_place_left_by_an_erasure_are_erased_later() {
+    const PLAN: &str = "架空の企画名";
+    let place = Place::new();
+    let root = place.root_of("LOCALAPPDATA");
+    documented(&place, "photo", &format!("docs/{PLAN}/a.md"), SECRET);
+    capture(&place, "ふつうの話");
+    let early = made(&place);
+    let first = sent_from(&place, &["--source", TALK], SECRET);
+    let shown = in_git(&first)[0].to_owned();
+    let hidden = shown.split_once(":docs/").unwrap().0.to_owned() + ":docs/［消去］/a.md";
+    assert!(spellings(PLAN).iter().any(|own| shown.contains(own)));
     assert_eq!(originals(&sent(&place, SECRET)), originals(&first));
+    assert!(!left(&root, PLAN).is_empty(), "道具が見つけられるか");
+    let clean = |own: String| spellings(PLAN).iter().all(|word| !own.contains(word));
+    assert!(clean(noted(&place)));
+    let conn = rusqlite::Connection::open(place.db()).unwrap();
+    let sql = "SELECT group_concat(reply) FROM operations";
+    assert!(clean(conn.query_row(sql, [], |row| row.get(0)).unwrap()));
+    drop(conn);
+    let late = made(&place);
+    let old = files(&place).map(|own| (fs::read(&own).ok(), own));
+
+    // 一覧の形は、発端の中の文字と同じ
+    let one = json!([{"ref": hidden, "field": "reference", "count": 1}]);
+    let look = words(&place, &["--dry-run"], PLAN);
+    assert_eq!(look["data"]["found"], one);
+    assert_eq!(erased(&place, PLAN)["found"], one);
+    assert_eq!(left(&root, PLAN), Vec::<String>::new());
+    assert_eq!(in_git(&sent(&place, SECRET)), [&*hidden]);
+
+    // どの控えから戻しても、DBが消す前の写しに替わっていても、戻らない
+    for from in [&late, &early] {
+        restored(&place, from);
+        assert_eq!(in_git(&sent(&place, SECRET)), [&*hidden]);
+        assert_eq!(left(&root, PLAN), Vec::<String>::new());
+    }
+    for (bytes, name) in &old {
+        let _ = fs::remove_file(name);
+        bytes.iter().for_each(|own| fs::write(name, own).unwrap());
+    }
+    restored(&place, &early);
+    capture(&place, "次の変更");
+    assert_eq!(left(&root, PLAN), Vec::<String>::new());
+    let rough = hidden.replace(":docs/［消去］/a.md", "");
+    assert_eq!(in_git(&sent(&place, SECRET)), [rough]);
 }
 
 /// KBP-21。場所の名前に当たる部分は、伏せて残す。返事にも、操作の記録にも、控えの後の記録にも、控えにも書かない

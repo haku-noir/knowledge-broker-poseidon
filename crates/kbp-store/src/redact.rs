@@ -15,7 +15,7 @@ pub(crate) use copies::copied_since;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kbp_rules::actors::{Actors, By, Origin};
-use kbp_rules::change::{Field, Operation, Request};
+use kbp_rules::change::{Field, NewText, Operation, Request};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
@@ -29,7 +29,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::after::{self, After, Line};
 use crate::asked::Who;
-use crate::change::{Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write};
+use crate::change::{
+    Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write, write_words,
+};
 use crate::erasures::{Erasure, Mark, Place, known, places, tell};
 use crate::error::is_damage;
 use crate::revs::holders;
@@ -216,7 +218,7 @@ impl Store {
             },
         };
         if let Some(first) = first {
-            let mut done = Redacted::read(&first)?;
+            let mut done = Redacted::read(&tx, &first)?;
             if left {
                 return Err(Reason::WrittenAgain.into());
             }
@@ -286,7 +288,11 @@ impl Store {
             origin: None,
         };
         let (redacted, tightened) = erase_all(work, request, &looked, (reason, what.words()), who)?;
-        entry.write_text(&tx, &done.text(what.words()))?;
+        let (reply, texts) = done.text(request, what.words());
+        entry.write_text(&tx, &reply)?;
+        for own in &texts {
+            write_words(&tx, own, request.op)?;
+        }
         add_tasks(&tx, &looked.stale)?;
         copies::add_tasks(&tx, &looked.copies.tasks)?;
         copies::add_tasks(&tx, &looked.copies.stale)?;
@@ -406,6 +412,13 @@ impl Store {
         all.sort_by_key(|own| (own.kind, std::cmp::Reverse(own.at)));
         let mut once = BTreeSet::new();
         all.retain(|own| once.insert((own.kind, own.place.clone())));
+        // DBを失った後に、コミットまでしか分からなくなった場所は、パスのあるものがあれば要らない
+        all.retain(|own| {
+            let more = (OutsideKind::Original, format!("{}:", own.place));
+            let next = once.range(more.clone()..).next();
+            !own.place.starts_with("git:")
+                || next.is_none_or(|own| own.0 != more.0 || !own.1.starts_with(&more.1))
+        });
         own.outside = all;
         Ok(())
     }
@@ -809,8 +822,10 @@ impl Redacted {
         look::name(conn, words, &mut self.found)
     }
 
-    /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列は残さない。参照は、当たる部分を伏せて残す
-    fn text(&self, words: Option<&Words>) -> String {
+    /// `operations` に残す形と、`texts` に置く文字。ほかの操作の返事としても読める。消した文字列は残さない。参照は、当たる部分を伏せて
+    /// 残す。索引で当たったGitの場所の文字は、発端と同じにIDで指し、後の消去で見つかるようにする。控えの後の記録に書く、コミットまでの
+    /// 場所も並べる
+    fn text(&self, request: &Request, words: Option<&Words>) -> (String, Vec<NewText>) {
         let kept = |own: &String| words.map_or_else(|| own.clone(), |words| kept(words, own));
         let sources = self.sources.iter().map(|own| (kept(&own.0), own.1));
         let found: Vec<_> = self.found.iter().map(Place::json).collect();
@@ -818,18 +833,38 @@ impl Redacted {
         let loose: Vec<_> = loose
             .map(|own| json!([own.old, own.line, own.count]))
             .collect();
-        let indexed = self.indexed.iter();
-        let indexed: Vec<_> = indexed
-            .map(|own| json!([kept(&own.place), own.at]))
-            .collect();
+        let mut texts = Vec::new();
+        let mut word = |body| {
+            let id = format!("redact place {} {}", request.op, texts.len());
+            let (id, obj) = (hashed_id(request.at, &id), Obj::operation(request.op));
+            let field = Field::Reference;
+            texts.push(NewText {
+                id,
+                obj,
+                field,
+                body,
+            });
+            id
+        };
+        let indexed = self.indexed.iter().map(|own| {
+            let place = kept(&own.place);
+            let Some(to @ Ref::Git { .. }) = Ref::parse(&own.place) else {
+                return json!([place, own.at, place]);
+            };
+            let place = Ref::parse(&place).unwrap_or(Ref::Unknown(place));
+            let whole = kept(&to.whole().to_string());
+            json!([place.map(&mut word).to_string(), own.at, whole])
+        });
+        let indexed: Vec<_> = indexed.collect();
         let own = json!({"found": found, "loose": loose, "erased": self.erased, "backups": self.backups,
             "elsewhere": self.elsewhere, "lost": self.lost,
             "sources": sources.collect::<Vec<_>>(),
             "quoted": self.quoted.iter().map(kept).collect::<Vec<_>>(), "indexed": indexed});
-        json!({"items": [], "settings": null, "redacted": own}).to_string()
+        let own = json!({"items": [], "settings": null, "redacted": own});
+        (own.to_string(), texts)
     }
 
-    fn read(own: &Value) -> Result<Self, StoreError> {
+    fn read(conn: &Connection, own: &Value) -> Result<Self, StoreError> {
         let own = &own["redacted"];
         let read = || {
             let sources = own["sources"].as_array()?.iter();
@@ -839,9 +874,12 @@ impl Redacted {
             Some(Self {
                 indexed: indexed
                     .map(|own| {
+                        let place = own[0].as_str()?;
+                        // 控えから戻して、文字を失っていれば、コミットまで
+                        let whole = || Some(own[2].as_str().unwrap_or(place).into());
                         Some(Outside {
                             kind: OutsideKind::Original,
-                            place: own[0].as_str()?.into(),
+                            place: source(conn, place).or_else(whole)?,
                             at: own[1].as_u64(),
                         })
                     })
