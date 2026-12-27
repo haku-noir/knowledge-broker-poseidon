@@ -197,8 +197,8 @@ impl Caller<'_> {
 
     /// `--json` で呼び、返事の全体を、約束の形、終了コード、標準エラーの操作IDと照らして返す。
     ///
-    /// ふつうの試験にはWMHがないので、覚えている状態で決めたという知らせが付く。例と比べられるように、ここで
-    /// 除く。代役のWMHに尋ねる呼び出し（`stand_in.rs`）では、除かない
+    /// ふつうの試験にはWMHがないので、覚えている状態で決めた、WMHの報告と文書をまだ読んでいないか読めない、という知らせが
+    /// 付く。例と比べられるように、ここで除く。代役のWMHに尋ねる呼び出し（`stand_in.rs`）では、除かない
     pub fn call(&self, op: &str, args: &[&str], input: Option<&str>) -> Value {
         let mut all: Vec<&str> = op.split(' ').chain(args.iter().copied()).collect();
         if input.is_some() {
@@ -224,7 +224,11 @@ impl Caller<'_> {
         if let Some(all) = own.get_mut("warnings").and_then(Value::as_array_mut)
             && !asks
         {
-            all.retain(|own| own["code"] != "stale_source");
+            let unread = ["WMHの報告と文書は、まだ", "「WMH」を読めない"];
+            all.retain(|own| {
+                let message = own["message"].as_str().unwrap_or_default();
+                own["code"] != "stale_source" && !unread.iter().any(|one| message.starts_with(one))
+            });
         }
         own
     }

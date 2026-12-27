@@ -132,9 +132,20 @@ pub fn prove(store: &Store, of: Obj, all: &[NewEvidence]) -> Result<Done, Change
 
 /// 更新番号のあるものの、番号と、番号が上がるはずの中身
 pub fn revs(conn: &Connection) -> BTreeMap<String, (u64, String)> {
+    revs_but(conn, "")
+}
+
+/// 控えの、作ったときの中身。後から直した文章の回数は、除く
+pub fn revs_in_backup(conn: &Connection) -> BTreeMap<String, (u64, String)> {
+    revs_but(conn, "AND id NOT IN (SELECT text FROM erasing)")
+}
+
+fn revs_but(conn: &Connection, but: &str) -> BTreeMap<String, (u64, String)> {
     let values = |keys: &str| {
         format!(
-            "(SELECT group_concat(key || ai || external, ' ' ORDER BY key) FROM scopes WHERE {keys})"
+            "(SELECT group_concat(key || ai || external ||
+                (SELECT ifnull(sum(erasures), '') FROM texts WHERE obj = key {but}), ' ' ORDER BY key)
+              FROM scopes WHERE {keys})"
         )
     };
     let own = values("key > 'kbp:knowledge/' || k.id AND key < 'kbp:knowledge/' || k.id || 'A'");

@@ -3,7 +3,7 @@
 //! 今のDBにある対象は今のDBで、ほかは控えの後の記録で補う。今のDBが読めても、記録は要る。古い控えに
 //! 戻した後で新しい控えに戻すと、今のDBにない対象が、控えから戻ってくるため。
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -37,6 +37,13 @@ pub struct Contents {
     pub numbers: BTreeMap<String, u64>,
 }
 
+/// 消した文章の、消した回数と、持ち主。戻すと、持ち主がDBに残らないことがある
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gone {
+    pub erasures: u32,
+    pub of: Vec<Obj>,
+}
+
 /// 控えが指す行より後の行の全部。どれも合わせるだけなので、順番は要らない
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Later {
@@ -44,7 +51,7 @@ pub struct Later {
     pub tightened: BTreeMap<Obj, Scope>,
     /// その対象だけに効く
     pub alone: BTreeMap<Obj, Scope>,
-    pub redacted: BTreeSet<Ulid>,
+    pub redacted: BTreeMap<Ulid, Gone>,
 }
 
 impl Later {
@@ -52,7 +59,7 @@ impl Later {
         &mut self,
         tightened: &BTreeMap<Obj, Scope>,
         alone: &BTreeMap<Obj, Scope>,
-        redacted: impl IntoIterator<Item = Ulid>,
+        redacted: &BTreeMap<Ulid, Gone>,
     ) {
         for (all, more) in [(&mut self.tightened, tightened), (&mut self.alone, alone)] {
             for (obj, own) in more {
@@ -60,7 +67,12 @@ impl Later {
                 *sum = sum.combine(own);
             }
         }
-        self.redacted.extend(redacted);
+        for (id, own) in redacted {
+            let known = self.redacted.entry(*id).or_default();
+            if known.erasures < own.erasures {
+                *known = own.clone();
+            }
+        }
     }
 }
 
@@ -72,6 +84,8 @@ pub struct Given {
     pub current: Option<Contents>,
     /// 控えが指す行が、使い続けている記録になければ `None`
     pub later: Option<Later>,
+    /// 記録の読める行にある、消した文章。記録がそろっていなくても当てる。戻るより、消しすぎる方を選ぶ
+    pub redacted: BTreeMap<Ulid, Gone>,
     /// 控えが、古いと分かった後のDBから作られ、`later` の前にも、当てていない行があるかもしれないか
     pub partial: bool,
     /// 今のDBが古い写しに替わっていれば、今のDBが指す行より後の行の全部。確定の前に落ちた行でも、
@@ -186,21 +200,24 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         if (now.is_none() || given.doubtful) && !whole {
             unknown_texts.push(*id);
         }
+        let erasures = |all: &BTreeMap<Ulid, Gone>| all.get(id).map_or(0, |own| own.erasures);
         let unseen = given.unseen.as_ref();
-        match (now, &given.later) {
-            (Some(_), _) if unseen.is_some_and(|own| own.redacted.contains(id)) => {
-                texts.insert(*id, Fix::Erase);
-            }
-            (Some(now), _) if now == held => {}
-            (Some(now), _) if now.erasures > held.erasures => {
-                texts.insert(*id, Fix::Current);
-            }
+        let unseen = unseen.map_or(0, |own| erasures(&own.redacted));
+        let noted = erasures(&given.redacted);
+        let fix = match now {
+            Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
+            Some(now) if now == held => None,
+            Some(now) if now.erasures > held.erasures => Some(Fix::Current),
+            // 控えのファイルは、消した後に直してある。まだ消していない今のDBより、多く消してある
+            Some(now) if now.erasures == 0 && held.erasures > 0 => None,
             // 別々に消した。どちらで消した所も残さない
-            (Some(_), _) => drop(texts.insert(*id, Fix::Erase)),
-            (None, Some(later)) if later.redacted.contains(id) => {
-                texts.insert(*id, Fix::Erase);
-            }
-            (None, _) => {}
+            Some(_) => Some(Fix::Erase),
+            // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
+            None if noted > held.erasures => Some(Fix::Erase),
+            None => None,
+        };
+        if let Some(fix) = fix {
+            texts.insert(*id, fix);
         }
     }
 

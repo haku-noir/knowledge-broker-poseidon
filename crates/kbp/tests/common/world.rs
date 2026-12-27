@@ -4,6 +4,7 @@ use std::fs;
 use std::num::NonZeroU32;
 
 use kbp_rules::actors::{ActorKind, By, Claim, Found, Given};
+use kbp_rules::archive::time;
 use kbp_rules::backup::Local;
 use kbp_rules::change::{Change, Channel, EventKind, Operation, Outcome, Request, State};
 use kbp_rules::ids::{Time, Ulid};
@@ -17,7 +18,10 @@ use kbp_rules::refs::Ref;
 use kbp_rules::setup::{self, Checked, First, NewActor};
 use kbp_rules::visibility::{Ai, Conversation, External, Permit, Provider, Scope};
 use kbp_rules::written::New;
-use kbp_store::{ChangeError, CosmosFile, DataRoot, Now, Reading, Seen, Settings, Space, Store};
+use kbp_store::{
+    ChangeError, CosmosFile, DataRoot, Now, Position, Reading, Seen, Settings, Space, Store,
+    WmhFile,
+};
 use serde_json::{Value, json};
 
 use super::{Caller, Place};
@@ -273,6 +277,37 @@ pub fn read_from_peer(place: &Place, obj: &str, denied: Option<&str>) {
         },
     };
     store.reread(fresh(), now(), &[read]).unwrap();
+}
+
+/// 索引に、WMHの報告と文書を直に入れる：参照、直した日時、題、要点、本文。値は、呼ぶ側が先に覚える。WMHの実行ファイルのない場所では、
+/// 届かないので、入れたままのもので答える
+pub fn indexed(place: &Place, all: &[[&str; 5]]) {
+    let files: Vec<WmhFile> = all
+        .iter()
+        .map(|[name, at, title, summary, text]| {
+            let (target, id, version) = Ref::parse(name).unwrap().object().unwrap();
+            let kind = Kind::from_name(target.name()).unwrap();
+            WmhFile {
+                obj: Obj::new(kind, id, None).unwrap(),
+                version,
+                title: (*title).into(),
+                summary: (*summary).into(),
+                updated_at: time(at).unwrap(),
+                task: None,
+                text: (*text).into(),
+            }
+        })
+        .collect();
+    let mut index = store(place).index().unwrap().unwrap();
+    let position = Position {
+        generation: fresh(),
+        seq: 1,
+    };
+    let listed = files.iter().map(|own| own.obj).collect();
+    // 読んだ日時は、二つの領域を比べられるように、決まったもの
+    let at = time("2030-04-02T00:00:00.000Z").unwrap();
+    index.wmh_reload(position, at, &listed).unwrap();
+    index.wmh_apply(&files, &[]).unwrap();
 }
 
 /// `act` の間に残った、公開範囲の変化の記録の対象

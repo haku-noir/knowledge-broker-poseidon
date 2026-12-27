@@ -155,7 +155,21 @@ CREATE TABLE numbers(
 -- 控えの後の記録に、まだ書けていないもの
 CREATE TABLE unwritten(
   op_id     TEXT PRIMARY KEY REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
-  tightened TEXT NOT NULL CHECK (json_valid(tightened))
+  tightened TEXT NOT NULL CHECK (json_valid(tightened)),
+  redacted  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(redacted)),
+  -- 済んだ消去。確定した後に、それだけの行として足す
+  erased    TEXT CHECK (json_valid(erased))
+) STRICT;
+
+-- 控えの中で、まだ直していない文章と、直した後の本文、何回目の消去か。本文がなければ、全体を消す
+CREATE TABLE erasing(
+  text     TEXT PRIMARY KEY CHECK (length(text) = 26),
+  erasures INTEGER NOT NULL CHECK (erasures >= 1),
+  body     TEXT
+) STRICT;
+-- まだ済んでいない、消去の片付け。DBを詰め直してWALを空にする、索引のファイルを消す
+CREATE TABLE unpacked(
+  what TEXT PRIMARY KEY CHECK (what IN ('db', 'index'))
 ) STRICT;
 
 -- 控えの中だけに、1行ある。原本では空
@@ -254,12 +268,13 @@ CREATE TABLE events(
   kind   TEXT NOT NULL,
   obj    TEXT NOT NULL
          CHECK (obj GLOB 'actor/*' OR obj GLOB 'kbp:*' OR obj GLOB 'operation/*'
-                OR obj GLOB 'collection/*'),
+                OR obj GLOB 'collection/*' OR (kind = 'redacted' AND obj GLOB 'document/*')),
   source TEXT CHECK (source NOT GLOB '*[^a-zA-Z0-9:/#=@._-]*'),
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
          REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
-  own    TEXT AS (CASE WHEN obj GLOB 'kbp:*' THEN obj END)
+  -- 「消した」だけは、控えから戻して失われた対象も指せる
+  own    TEXT AS (CASE WHEN obj GLOB 'kbp:*' AND kind <> 'redacted' THEN obj END)
          REFERENCES scopes DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
@@ -891,7 +906,7 @@ BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER texts_fixed BEFORE UPDATE OF id, obj, field, op_id ON texts
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;
 CREATE TRIGGER texts_erased BEFORE UPDATE OF body, erasures ON texts
-WHEN NEW.erasures <= OLD.erasures OR instr(NEW.body, '［消去］') = 0 OR NEW.body = OLD.body
+WHEN NEW.erasures <= OLD.erasures OR instr(NEW.body, '［消去］') = 0
 BEGIN SELECT RAISE(ABORT, '消去のほかは書き換えられない'); END;
 CREATE TRIGGER actors_fixed BEFORE UPDATE OF id, home, kind, name_text, op_id ON actors
 BEGIN SELECT RAISE(ABORT, '書き換えられない列'); END;

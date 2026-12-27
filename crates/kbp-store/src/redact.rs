@@ -1,0 +1,530 @@
+//! 本文を消す（docs/detail.md 9章「消去」）。
+//!
+//! DBの文章を書き換えて確定した後、控え、索引、DBの空き領域、WALを片付ける。控えの中で直す文章は、確定と同時に
+//! 表（`erasing`）に残し、片付けはこの表だけを見る。消したい文字列は、直す文章を決めることと、最後の確かめにだけ
+//! 使うので、途中で止まり、次に別の文字列を消す操作が来ても、混ざらない。
+
+mod clean;
+mod look;
+
+pub(crate) use clean::{hides_index, is_left};
+
+use std::collections::BTreeMap;
+
+use kbp_rules::change::{Field, Operation, Request};
+use kbp_rules::ids::Ulid;
+use kbp_rules::objects::Obj;
+use kbp_rules::reason::Reason;
+use kbp_rules::redact::Words;
+use kbp_rules::restore::Gone;
+use kbp_rules::visibility::Reader;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::after::{self, After, Line};
+use crate::change::{Entry, Key, Work, broken, cited, millis, read_actors, seen_text, write};
+use crate::erasures::{Erasure, Place, known, places, tell};
+use crate::revs::{Revised, holders};
+use crate::store::{Store, hashed_id};
+use crate::visible::current;
+use crate::{ChangeError, StoreError, Warning};
+
+use look::Looked;
+
+/// 渡された文字列を、探せる形にする。消せないものなら `None`
+pub fn words(given: &str) -> Option<Words> {
+    Words::new(given, |own| [own.nfc().collect(), own.nfd().collect()])
+}
+
+/// 何を消すか
+pub enum What<'a> {
+    /// 同じ文字列のすべて。短いものは、一覧で見た件数も要る
+    Words {
+        words: &'a Words,
+        count: Option<u64>,
+    },
+    /// その版の、本文の全体
+    Target(Obj),
+}
+
+impl What<'_> {
+    fn words(&self) -> Option<&Words> {
+        match self {
+            Self::Words { words, .. } => Some(words),
+            Self::Target(_) => None,
+        }
+    }
+}
+
+/// KBPから消えない所の種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideKind {
+    BackupCopy,
+    Export,
+    Broken,
+    /// 文章が書かれた会話か記録
+    Source,
+}
+
+impl OutsideKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BackupCopy => "backup_copy",
+            Self::Export => "export",
+            Self::Broken => "broken",
+            Self::Source => "source",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outside {
+    pub kind: OutsideKind,
+    pub place: String,
+    /// ミリ秒。分からなければ `None`
+    pub at: Option<u64>,
+}
+
+/// 消した結果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Redacted {
+    pub found: Vec<Place>,
+    pub erased: bool,
+    /// まだ残っている場所。空でなければ、済んでいない。次の操作で続ける
+    pub remaining: Vec<String>,
+    /// 書き換えた控えの数
+    pub backups: u64,
+    pub outside: Vec<Outside>,
+    /// 文章でない所（プロバイダの名前、控えを写した場所など）に、同じ文字列がある。消せない
+    pub elsewhere: bool,
+    /// 送り直しだが、最初の結果が失われている。空の項目は、なかったという意味ではない
+    pub lost: bool,
+    /// 控えの場所で起きたこと。残さないので、再送では、その時のもの
+    pub warnings: Vec<Warning>,
+    /// 消した文章を書いた操作の、発端（`operations` の列の形）と日時
+    sources: Vec<(String, i64)>,
+}
+
+/// 控えの中で直す文章。本文がなければ、全体を消す
+struct Task {
+    text: Ulid,
+    erasures: i64,
+    body: Option<String>,
+}
+
+impl Store {
+    /// 消す所の一覧だけを見る。何も変えない。空き領域は、ファイルを変えないと確かめきれない
+    pub fn look_to_redact(&self, request: &Request, what: &What) -> Result<Redacted, ChangeError> {
+        self.read_until(self.deadline(), |tx| {
+            person(tx, request)?;
+            let lines = after::lines(&self.backups)?;
+            let looked = self.look(tx, what, &lines)?;
+            let mut own = looked.result();
+            if clean::is_left(tx)? {
+                own.remaining.push("backups".into());
+            }
+            own.outside = self.left_outside(tx, what.words(), &own.sources, &lines)?;
+            Ok(own)
+        })
+    }
+
+    /// 本文を消す。人が本人として、読む相手を人にして行う（KBP-2、KBP-21）。
+    ///
+    /// 同じ操作の再送では、残った片付けを進めてから、最初の返事を返す。渡されたものがまだ見つかれば断る。消すもの
+    /// がなくても、空き領域とWALを片付けて確かめ、操作IDを残す。送り直しで、後から書いた文章を消さないため
+    pub fn redact(
+        &self,
+        request: &Request,
+        what: &What,
+        reason: Option<&str>,
+    ) -> Result<Redacted, ChangeError> {
+        let (_lock, mut conn) = self.hold(false)?;
+        // 誰の操作かを、探すより先に確かめる。後にすると、断り方で、あるかどうかが分かる
+        person(&conn, request)?;
+        self.keep_going(&mut conn, self.wait)?;
+        let mut after = After::ready(&mut conn, self, request.op, request.at, true)?;
+        let lines = after.lines();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut actors = read_actors(&tx)?;
+        let caller = actors.caller(request.given.named()?, request.checked)?;
+        let input = json!({"target": match what {
+            What::Words { .. } => None,
+            What::Target(own) => Some(own.to_string()),
+        }, "reason": reason});
+        let key = Key::new(request, &caller.named, Some(caller.by), &input);
+        let looked = match self.look(&tx, what, &lines) {
+            // 済んだ後に、対象ごと失われていることがある
+            Err(ChangeError::Refused(own)) if own.reason == Reason::NothingToRedact => None,
+            looked => Some(looked?),
+        };
+        let missing = looked.is_none();
+        let mut looked = looked.unwrap_or_default();
+        let left = looked.hits.iter().any(|own| own.live || own.fixable);
+
+        let first = match seen_text(&tx, request.op, &key)? {
+            Some(own) => Some(serde_json::from_str(&own).map_err(|_| broken())?),
+            // DBが読めなくなったか、古い写しに替わって、操作の記録を失った
+            None => match known(None, &lines)?.remove(&request.op) {
+                Some(own) if own.is_by(&key.who) => Some(own.reply().clone()),
+                Some(_) => return Err(Reason::OpMismatch.into()),
+                None => None,
+            },
+        };
+        if let Some(first) = first {
+            let mut done = Redacted::read(&first)?;
+            if left {
+                return Err(Reason::WrittenAgain.into());
+            }
+            tx.rollback()?;
+            done.warnings = after.warnings;
+            return self.finish(&mut conn, what, &lines, done);
+        }
+
+        // 済んだ記録はないのに、消し始めた行があれば、確定する前に止まったか、確定した記録を失ったか
+        let begun = begun(&lines, request.op);
+        let (mut lost, mut gone) = (false, false);
+        if !begun.is_empty() {
+            match left {
+                // 消し始めた文章に残っていれば、確定していないので、いつもどおり消す。ほかの所だけにあれば、後から
+                // 書いたものか、違う文字列
+                true if !looked.hits.iter().any(|own| begun.contains_key(&own.id)) => {
+                    return Err(Reason::WrittenAgain.into());
+                }
+                true => {}
+                false => {
+                    let all = reached(&tx, &begun)?;
+                    lost = !all.iter().all(|own| *own == Some(false));
+                    gone = lost && all.contains(&Some(true));
+                    looked.hits.clear();
+                }
+            }
+        } else if missing {
+            return Err(Reason::NothingToRedact.into());
+        }
+        let begin = actors.begin(&caller, request)?;
+        let mut done = looked.result();
+        (done.lost, done.erased) = (lost, gone || !looked.hits.is_empty());
+        check(what, reason, &looked, &done)?;
+
+        let mut work = Work::new(&tx, request.op, request.at)?;
+        for change in &begin.changes {
+            work.put(change)?;
+        }
+        let entry = Entry {
+            op: request.op,
+            operation: Operation::Redact.name(),
+            key: Some(&key),
+            by: Some(caller.by),
+            channel: Some(request.channel),
+            source: request.source.as_ref(),
+            at: millis(request.at)?,
+        };
+        let redacted = erase_all(&tx, request, &looked, reason)?;
+        entry.write_text(&tx, &done.text())?;
+        add_tasks(&tx, &looked.stale)?;
+        clean::begin(&tx)?;
+        // 消したことは、確定する前に記録する。後にすると、止まるのとDBが壊れるのが重なったときに、元に戻る
+        let own = after::Entry {
+            op: request.op,
+            tightened: after::Tightened::new(),
+            redacted,
+        };
+        after.settle(&tx, Some(own))?;
+        #[cfg(test)]
+        crate::stop::at("redact:noted");
+        finished(&tx, request.op)?;
+        if looked.hits.is_empty() {
+            // 何も消さないので、確定する前に書いてよい。確定した後に止まっても、失われない
+            after.say_erased(&tx)?;
+        }
+        after.told(&tx)?;
+        tx.commit()?;
+        #[cfg(test)]
+        crate::stop::at("redact:committed");
+
+        // もう確定したので、この後の失敗は、消せなかったことにしない。表が残り、次の操作が続ける
+        let _ = say(&mut conn, &mut after);
+        #[cfg(test)]
+        crate::stop::at("redact:said");
+        let lines = after.lines();
+        done.warnings = after.warnings;
+        self.finish(&mut conn, what, &lines, done)
+    }
+
+    /// 片付けて、渡された文字列で確かめ直し、残りと、消えない所を示す
+    fn finish(
+        &self,
+        conn: &mut Connection,
+        what: &What,
+        lines: &[Line],
+        mut done: Redacted,
+    ) -> Result<Redacted, ChangeError> {
+        let left = self.clean_up(conn, self.wait);
+        done.remaining = left.unwrap_or_else(|_| vec!["ocean".into()]);
+        done.outside = self.left_outside(conn, what.words(), &done.sources, lines)?;
+        if let Some(words) = what.words() {
+            let (left, foreign) = self.remains(conn, words)?;
+            done.remaining.extend(left);
+            for own in foreign {
+                if !done.outside.contains(&own) {
+                    done.outside.push(own);
+                }
+            }
+        }
+        #[cfg(test)]
+        crate::stop::at("redact:done");
+        done.remaining.sort();
+        done.remaining.dedup();
+        Ok(done)
+    }
+}
+
+/// 人が本人として、読む相手を人にして行っているか。一覧には、公開範囲によらず、すべての所が出るため
+fn person(conn: &Connection, request: &Request) -> Result<(), ChangeError> {
+    let caller = read_actors(conn)?.caller(request.given.named()?, request.checked)?;
+    caller.person().map_err(|own| match own {
+        Reason::NeedsPerson => Reason::RedactNeedsPerson,
+        other => other,
+    })?;
+    match caller.named.reader {
+        Reader::Human => Ok(()),
+        _ => Err(Reason::RedactNeedsPerson.into()),
+    }
+}
+
+fn check(
+    what: &What,
+    reason: Option<&str>,
+    looked: &Looked,
+    done: &Redacted,
+) -> Result<(), ChangeError> {
+    if looked.hits.is_empty() {
+        return Ok(());
+    }
+    let count: u64 = done.found.iter().map(|own| own.count).sum();
+    if let What::Words { words, count: seen } = what
+        && *seen != Some(count)
+        && (words.is_short() || seen.is_some())
+    {
+        return Err(ChangeError::Unconfirmed(count));
+    }
+    let held = |reason: &str| match what.words() {
+        Some(words) => words.is_in(reason),
+        None => {
+            let mut old = looked.hits.iter().map(|own| own.old.trim());
+            old.any(|own| !own.is_empty() && reason.contains(own))
+        }
+    };
+    match reason.is_some_and(held) {
+        true => Err(Reason::ReasonHoldsIt.into()),
+        false => Ok(()),
+    }
+}
+
+/// 文章、更新番号、変化、理由、控えの中で直す文章を書く。控えの後の記録に書く分を返す
+fn erase_all(
+    tx: &Transaction,
+    request: &Request,
+    looked: &Looked,
+    reason: Option<&str>,
+) -> Result<after::Redacted, ChangeError> {
+    let (op, mut gone) = (request.op.to_string(), after::Redacted::new());
+    let mut objs: BTreeMap<Obj, bool> = BTreeMap::new();
+    for own in &looked.hits {
+        if own.live {
+            erase(tx, own.id, &own.body, own.erasures)?;
+        }
+        *objs.entry(own.obj).or_default() |= own.live;
+        let of = match own.of.is_empty() {
+            true => vec![own.obj],
+            false => own.of.clone(),
+        };
+        let erasures = own.erasures.try_into().map_err(|_| broken())?;
+        gone.insert(own.id, Gone { erasures, of });
+        // 控えの中にだけあるものも、写しを持つ相手に知らせる
+        match own.live || own.of.is_empty() {
+            true => _ = tell(tx, request.op, own.obj)?,
+            false => {
+                for own in &own.of {
+                    tell(tx, request.op, *own)?;
+                }
+            }
+        }
+    }
+    for (n, (obj, _)) in objs.iter().filter(|own| *own.1).enumerate() {
+        if let Some(reason) = reason.filter(|_| obj.kind().is_own()) {
+            let id = hashed_id(request.at, &format!("redact {op} {n}"));
+            let sql = "INSERT INTO texts(id, obj, field, body, op_id) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let field = Field::Reason.name();
+            write(
+                tx,
+                sql,
+                (id.to_string(), obj.to_string(), field, reason, &op),
+            )?;
+        }
+    }
+    // 消す前に読んだ番号のまま、消した本文を書き戻せないようにする
+    let live = objs.into_iter().filter(|own| own.1).map(|own| own.0);
+    Revised::default().settle(tx, &op, live.collect())?;
+    let tasks = looked.hits.iter().map(|own| Task {
+        text: own.id,
+        erasures: own.erasures,
+        body: Some(own.body.clone()),
+    });
+    add_tasks(tx, &tasks.collect::<Vec<_>>())?;
+    Ok(gone)
+}
+
+/// 一つの文章を書き換え、その対象に変化を残したか、返事に挙げた操作の、入力の照合値を消す。文章を足さなかった
+/// 操作の入力にも、同じ文章が入っていることがあるため
+pub(crate) fn erase(
+    conn: &Connection,
+    id: Ulid,
+    body: &str,
+    erasures: i64,
+) -> Result<(), StoreError> {
+    let text = id.to_string();
+    let sql = "UPDATE texts SET body = ?2, erasures = ?3 WHERE id = ?1";
+    conn.execute(sql, (&text, body, erasures))?;
+    let sql = "SELECT obj FROM texts WHERE id = ?1";
+    let obj: String = conn.query_row(sql, [&text], |row| row.get(0))?;
+    let obj = Obj::parse(&obj).ok_or_else(broken)?;
+    let of = owners(conn, id)?;
+    for own in [obj].iter().chain(&of) {
+        let sql = "UPDATE operations SET input = NULL WHERE input IS NOT NULL AND (
+                     op_id = (SELECT op_id FROM texts WHERE id = ?1)
+                     OR op_id IN (SELECT op_id FROM events WHERE instr(obj, ?2) > 0)
+                     OR instr(reply, ?2) > 0)";
+        conn.execute(sql, [&text, &own.id().to_string()])?;
+    }
+    Ok(())
+}
+
+/// 別の値を持つ文章を持つ対象の、今の版
+pub(crate) fn owners(conn: &Connection, text: Ulid) -> Result<Vec<Obj>, StoreError> {
+    let all = holders(conn, text, None)?.into_iter();
+    let mut all = all
+        .map(|(kind, id, _)| current(conn, kind, id)?.ok_or_else(broken))
+        .collect::<Result<Vec<_>, _>>()?;
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+/// 控えの中で直す文章を足す。もうあれば、多く消した方を残す
+fn add_tasks(tx: &Connection, all: &[Task]) -> Result<(), StoreError> {
+    for own in all {
+        let sql = "INSERT INTO erasing(text, erasures, body) VALUES (?1, ?2, ?3)
+                   ON CONFLICT(text) DO UPDATE SET erasures = ?2, body = ?3 WHERE erasures < ?2";
+        tx.execute(sql, (own.text.to_string(), own.erasures, &own.body))?;
+    }
+    Ok(())
+}
+
+/// 済んだ消去を、控えの後の記録に足す分に入れる。確定と同じ取引なので、足す前に止まっても、次の操作が足す
+pub(crate) fn finished(tx: &Transaction, op: Ulid) -> Result<(), StoreError> {
+    let own = Erasure::of(tx, op)?;
+    let sql = "INSERT INTO unwritten(op_id, tightened, erased) VALUES (?1, '[]', ?2)
+               ON CONFLICT(op_id) DO UPDATE SET erased = ?2";
+    write(tx, sql, (op.to_string(), own.json().to_string()))
+}
+
+fn say(conn: &mut Connection, after: &mut After) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    after.say_erased(&tx)?;
+    Ok(tx.commit()?)
+}
+
+/// 控え `conn` を作った後に、控えのファイルの中で消した文章と、別の値を持つ文章なら、その持ち主
+pub(crate) fn erased_since(conn: &Connection) -> Result<Vec<(Ulid, Vec<Obj>)>, StoreError> {
+    let all = clean::tasks(conn, clean::ERASING)?.into_iter();
+    all.map(|own| Ok((own.text, owners(conn, own.text)?)))
+        .collect()
+}
+
+/// `op` が消し始めたと記録にある文章と、何回目の消去になるか
+fn begun(lines: &[Line], op: Ulid) -> BTreeMap<Ulid, i64> {
+    let own = lines.iter().filter(|own| own.op == Some(op));
+    let own = own.flat_map(|own| &own.redacted);
+    own.map(|(id, own)| (*id, own.erasures.into())).collect()
+}
+
+/// 消し始めた文章のそれぞれの、今のDBでの回数が、足りているか。今のDBになければ `None`
+fn reached(
+    conn: &Connection,
+    begun: &BTreeMap<Ulid, i64>,
+) -> Result<Vec<Option<bool>>, StoreError> {
+    let sql = "SELECT erasures >= ?2 FROM texts WHERE id = ?1";
+    let all = begun.iter().map(|(id, to)| {
+        let own = conn.query_row(sql, (id.to_string(), to), |row| row.get(0));
+        Ok(own.optional()?)
+    });
+    all.collect()
+}
+
+/// 控えから戻した写しに、直した後も続ける片付けを入れる。`lines` は、使い続けている記録の行
+pub(crate) fn after_restore(
+    tx: &Transaction,
+    live: Option<&Connection>,
+    lines: &[Line],
+) -> Result<(), StoreError> {
+    let sql = "SELECT id, erasures, body FROM texts WHERE erasures > 0";
+    let mut all = clean::tasks(tx, sql)?;
+    if let Some(live) = live {
+        all.extend(clean::tasks(live, clean::ERASING)?);
+    }
+    // 戻した内容にない文章は、消した後の本文が分からないので、全体を消す
+    let known = "SELECT 1 FROM texts WHERE id = ?1";
+    for (id, own) in lines.iter().flat_map(|own| &own.redacted) {
+        if live.is_none() && !tx.prepare_cached(known)?.exists([id.to_string()])? {
+            all.push(Task {
+                text: *id,
+                erasures: own.erasures.into(),
+                body: None,
+            });
+        }
+    }
+    if all.is_empty() {
+        return Ok(());
+    }
+    add_tasks(tx, &all)?;
+    clean::begin(tx)
+}
+
+impl Redacted {
+    /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列も、場所も残さない
+    fn text(&self) -> String {
+        let found: Vec<_> = self.found.iter().map(Place::json).collect();
+        let own = json!({"found": found, "erased": self.erased, "backups": self.backups,
+            "elsewhere": self.elsewhere, "lost": self.lost, "sources": self.sources});
+        json!({"items": [], "settings": null, "redacted": own}).to_string()
+    }
+
+    fn read(own: &Value) -> Result<Self, StoreError> {
+        let own = &own["redacted"];
+        let read = || {
+            let sources = own["sources"].as_array()?.iter();
+            Some(Self {
+                erased: own["erased"].as_bool()?,
+                backups: own["backups"].as_u64()?,
+                elsewhere: own["elsewhere"].as_bool()?,
+                lost: own["lost"].as_bool()?,
+                sources: sources
+                    .map(|own| Some((own[0].as_str()?.into(), own[1].as_i64()?)))
+                    .collect::<Option<_>>()?,
+                ..Self::default()
+            })
+        };
+        let read = read().ok_or_else(broken)?;
+        Ok(Self {
+            found: places(&own["found"])?,
+            ..read
+        })
+    }
+}
+
+/// 発端の、今の書き方。文字の所が、もうなければ `None`
+fn source(conn: &Connection, column: &str) -> Option<String> {
+    Some(cited(conn, column).ok()?.map(|own| own.body).to_string())
+}

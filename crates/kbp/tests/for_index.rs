@@ -389,6 +389,20 @@ fn world() -> World {
                        "show": [text("の例")], "remove_examples": [example]}),
     );
     refs.extend(docs.iter().map(|own| (*own).to_owned()));
+    // 索引に入れた、WMHの報告と文書
+    let mut copies = copies;
+    let indexed = [REPORT, DOC].map(|to| {
+        let [title, summary, body] = [(); 3].map(|()| text(COMMON));
+        let of = to.trim_end_matches("@1");
+        let marked = [&title, &summary, &body].map(|own| (own[..7].into(), of.into()));
+        copies.marks.extend(marked);
+        [to.into(), title, summary, format!("# 本文\n{body}\n")]
+    });
+    let at = "2030-04-01T09:00:00.000Z";
+    let indexed = indexed
+        .each_ref()
+        .map(|[to, title, summary, text]| [to.as_str(), at, title, summary, text]);
+    world::indexed(&place, &indexed);
     World {
         place,
         refs,
@@ -714,6 +728,22 @@ fn read(own: &World, truth: &Truth, random: &mut Random, why: &str) -> usize {
             own["data"]["words"].take();
             own["data"].take()
         }));
+    }
+    // 索引のWMHの記録
+    jobs.push(job(
+        "search",
+        vec![COMMON, "--collection", "WMH"],
+        |_, mut own| {
+            own["data"]["words"].take();
+            own["data"].take()
+        },
+    ));
+    for to in [REPORT, DOC] {
+        let value = truth.pointed(to, "").unwrap();
+        if value.ai.readable_by(&Reader::Index) {
+            let level = ["1", "2", "3", "5"][random.roll(4)];
+            jobs.push(job("open", vec![to, "--level", level], whole));
+        }
     }
     // 写しと、旧い参照
     jobs.push(job("source list", vec!["--class", "archive"], whole));

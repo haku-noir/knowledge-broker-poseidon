@@ -117,6 +117,7 @@ fn read(
         to,
         asked: asked.collect(),
         erased: Vec::new(),
+        begun: Vec::new(),
     }
 }
 
@@ -200,6 +201,7 @@ fn heard(store: &Store) -> Followed {
         to: at(9),
         asked: asked.collect(),
         erased: Vec::new(),
+        begun: Vec::new(),
     }
 }
 

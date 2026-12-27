@@ -15,7 +15,7 @@ use crate::visibility::{Conversation, Scope};
 
 mod sections;
 
-pub use sections::{Mark, Section, Sections, bodies_by_line, opening, records_at, sections};
+pub use sections::{Mark, Section, Sections, bodies_by_line, opening, records_at, sections, time};
 
 /// 一覧のファイルの名前
 pub const MANIFEST: &str = "manifest.jsonl";

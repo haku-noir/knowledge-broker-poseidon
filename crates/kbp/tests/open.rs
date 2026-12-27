@@ -1,7 +1,6 @@
 //! 知識と資料を、段階ごとに開く（`open`）。取り込み元の文書は `open_documents.rs` で確かめる。節の選び方と続きの切り方の一つずつは、`kbp-rules` の試験で確かめる。
 //!
-//! 流さない例：`frozen` は凍結したリポジトリ、`level5-wmh`、`wmh-copy` はWMHの写し。`old-ref`、`old-ref-no-talk` は、
-//! `archive.rs` で確かめる。
+//! 流さない例：`frozen` は凍結したリポジトリ。`old-ref`、`old-ref-no-talk` は、`archive.rs` で確かめる。
 
 mod common;
 
@@ -94,6 +93,35 @@ fn sizes(own: &Value, to: &mut Vec<Value>) {
             true => to.push(own.clone()),
             false => sizes(own, to),
         }
+    }
+}
+
+/// 段1〜4は索引の写しから返し、段5は、原本を開く先だけを返す
+#[test]
+fn a_wmh_report_and_document_match_the_examples() {
+    let place = place();
+    world::read_from_peer(&place, "wmh:report/01QAP71160XHZ012TZ9M2W8EJK", None);
+    world::indexed(
+        &place,
+        &[
+            [
+                N1,
+                "2030-04-01T10:01:00.000Z",
+                "撮影日の読み取り方の検討",
+                "写真の中の記録を先に見て、なければ日付なしとする",
+                "# 撮影日の読み取り方の検討\n\n写真の中の記録を先に見る。なければ、日付なしとする。ファイルの更新日は使わない。\n",
+            ],
+            [
+                "wmh:report/01QAP71160XHZ012TZ9M2W8EJK",
+                "2030-04-01T10:10:00.000Z",
+                "取り込み中の表示を付ける（1回目）",
+                "取り込みの途中でも、一覧が2秒で開く",
+                "# 本文\n\n架空の本文。\n",
+            ],
+        ],
+    );
+    for name in ["open.wmh-copy", "open.level5-wmh"] {
+        same_with_file(&place.with(&[]), &example(name));
     }
 }
 
@@ -628,7 +656,13 @@ fn what_cannot_be_opened_is_refused() {
             "invalid_input",
             json!(["show"]),
         ),
-        (R2, "unsupported", json!([])),
+        // 報告と文書は索引から開くので、索引になければ見つからない。WMHのほかの記録は開けない
+        (R2, "not_found", json!([])),
+        (
+            "wmh:task/01QAP4EMF01XGQQACED87M4S8Q",
+            "unsupported",
+            json!([]),
+        ),
         ("wmh:new/目印", "unsupported", json!([])),
         (
             "acz:thread/01QAP30VM0NM418HTA2QJPQM4A",

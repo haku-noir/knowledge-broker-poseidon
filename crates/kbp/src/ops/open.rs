@@ -1,15 +1,17 @@
-//! 段階ごとに開く（`docs/detail.md` の6章）。知識、台帳の資料（写しを含む）、取り込み元の文書、旧い参照。
+//! 段階ごとに開く（`docs/detail.md` の6章）。知識、台帳の資料（写しを含む）、取り込み元の文書、WMHの報告と文書、旧い参照。
 
 use std::fmt::Write;
 use std::ops::Range;
 
 use kbp_rules::archive::{Section, Sections, opening, records_at, sections};
+use kbp_rules::collection::WMH;
 use kbp_rules::material::Class;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reading::{Body, Cut, MOST, Miss, end, line_range};
 use kbp_rules::reason::Reason;
 use kbp_rules::refs::{Ref, Target};
 use kbp_rules::visibility::{Ai, Reader, Scope};
-use kbp_store::{Citing, Found, Known, Proved, Sourced, Store, View, mark, mark_text};
+use kbp_store::{Citing, Documents, Found, Known, Proved, Sourced, Store, View, mark, mark_text};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -20,6 +22,7 @@ use crate::ops::page;
 use crate::ops::plan::Hiding;
 use crate::ops::search;
 use crate::reading::{self, Closed, Paper, Papers};
+use crate::records::{Refreshed, unfinished};
 use crate::refusal::Refusal;
 use crate::reply::{Reply, ai_json, lines};
 use crate::value_file::{ValueFile, limited};
@@ -69,6 +72,8 @@ struct Opened {
     after: Option<String>,
     /// 箇所を選べずに、断る訳
     missed: Option<Refusal>,
+    /// 原本のある製品。呼んだ側が開く
+    owner: Option<Value>,
 }
 
 /// 文章ならUTF-8で、項目なら空白を入れないJSONでの大きさ
@@ -189,6 +194,10 @@ impl Asked {
                 kind: Target::AczThread | Target::AczMessage,
                 ..
             } => unsupported("ACZの記録は、この版では開けない。acz thread read <参照> で見る"),
+            Ref::Object {
+                kind: Target::WmhReport | Target::WmhDoc,
+                ..
+            } => Ok(()),
             own if own.is_foreign() && own.to_string().starts_with("acz:") => {
                 unsupported("ACZの記録は、この版では開けない。acz resolve <参照> で見る")
             }
@@ -329,6 +338,91 @@ impl Asked {
             own.leads(&rows, "根拠");
         }
         Ok(own)
+    }
+
+    /// 指すのがWMHの報告か文書なら、その記録
+    fn wmh(&self) -> Option<Obj> {
+        let (target, id, _) = self.to.object()?;
+        let kind = matches!(target, Target::WmhReport | Target::WmhDoc);
+        let kind = Kind::from_name(target.name()).filter(|_| kind)?;
+        Obj::new(kind, id, None)
+    }
+
+    /// WMHの報告と文書。索引の写しから返し、段5は、原本を開く先だけを返す
+    fn record(
+        &self,
+        call: &Call,
+        (store, view, reader): (&Store, &View, &Reader),
+        obj: Obj,
+        done: Option<&Refreshed>,
+    ) -> Result<Opened, Refusal> {
+        // 索引にあるかによらず、値で先に決める
+        let value = match view.record(obj)? {
+            Found::Withheld => return Err(self.closed(&Closed::Withheld)),
+            Found::Shown(own) => Some(own),
+            _ => None,
+        };
+        let documents = store.documents()?;
+        let held = documents.as_ref().map(Documents::wmh).transpose()?;
+        let held = held.unwrap_or_default();
+        if let Some(done) = done.filter(|own| own.unread.is_some()) {
+            let told = unfinished(view, reader, &held, done)?;
+            told.into_iter().for_each(|own| call.warn(own));
+        }
+        let found = done.and_then(|done| {
+            let mut all = search::answerable(&held, done);
+            all.find(|own| own.obj == obj)
+        });
+        let (Some(value), Some(found), Some(documents)) = (value, found, &documents) else {
+            let to = self.to.clone().without_words();
+            let message = format!("索引にないか、読み直し終えていない。wmh show {to} で開ける");
+            return Err(Refusal::new("not_found", message));
+        };
+        let name = search::record_name(found);
+        let version = self.to.object().and_then(|own| own.2);
+        if let Some(now) = found.version.filter(|_| version.is_some())
+            && version != found.version
+        {
+            let shown = Ref::parse(&name).map(|own| view.shows_bare(&own));
+            return Err(Refusal {
+                refs: shown
+                    .transpose()?
+                    .filter(|own| *own)
+                    .map(|_| name)
+                    .into_iter()
+                    .collect(),
+                next: vec!["open".into()],
+                ..Refusal::new(
+                    "not_found",
+                    format!("索引にあるのは、今の版だけ。今の版は第{now}版"),
+                )
+            });
+        }
+        let parts = documents.wmh_parts(found)?;
+        let paper = Paper {
+            collection: WMH.into(),
+            class: Some(search::class_of(found)),
+            value: value.clone(),
+            at: found.updated_at,
+            title: found.title.clone(),
+            summary: found.summary.clone(),
+            newer: None,
+            body: Some(Body::from_parts(&name, parts)),
+            name,
+        };
+        view.within(&value, || {
+            if self.level == 5 {
+                let head = search::recorded((&paper.name, &value, paper.at), found);
+                let mut own = Opened::new(paper.name.clone(), &value.ai, head);
+                own.owner = Some(json!({"product": "wmh", "ref": own.name, "command": "show"}));
+                return Ok(own);
+            }
+            let mut own = self.document(view, &paper, &value)?;
+            if self.level == 3 && own.missed.is_none() {
+                own.next.push(step(5, &own.name, "原本（WMH）", None));
+            }
+            Ok(own)
+        })
     }
 
     /// `value` は、今の登録で決まる値
@@ -831,6 +925,7 @@ impl Opened {
             withheld: 0,
             after: None,
             missed: None,
+            owner: None,
         }
     }
 
@@ -847,7 +942,7 @@ impl Opened {
 
 pub fn open(call: &Call) -> Result<Reply, Refusal> {
     let mut asked = Asked::read(call)?;
-    let (store, _, reader) = call.opened()?;
+    let (store, actors, reader) = call.opened()?;
     let mut file = ValueFile::read(&reader);
     asked.bare = file.is_missing();
     let moved = match asked.to.is_old() {
@@ -859,9 +954,17 @@ pub fn open(call: &Call) -> Result<Reply, Refusal> {
         let read = |view: &View| Ok(asked.look(&store, view, papers));
         store.view(&reader, read)?
     };
-    let mut own = match asked.to {
-        Ref::Git { .. } => look(&fetch(&[(asked.to.clone(), asked.level == 5)])?)?,
-        _ => look(&Papers::default())?,
+    let mut own = match (asked.wmh(), &asked.to) {
+        (Some(obj), _) => {
+            let done = call.freshen_index(&store, &actors)?;
+            let record = |view: &View| {
+                let of = (&store, view, &reader);
+                Ok(asked.record(call, of, obj, done.as_ref()))
+            };
+            store.view(&reader, record)??
+        }
+        (None, Ref::Git { .. }) => look(&fetch(&[(asked.to.clone(), asked.level == 5)])?)?,
+        (None, _) => look(&Papers::default())?,
     };
     // 返す根拠のうち、Gitの文書を読んで、大きさを付ける
     let refs = own.rows.iter().filter_map(|own| Ref::parse(&own.name));
@@ -922,6 +1025,9 @@ pub fn open(call: &Call) -> Result<Reply, Refusal> {
         data["restricted"] = shown.restricted.into();
     }
     (data["parts"], data["next"]) = (parts.into(), next.into());
+    if let Some(owner) = own.owner {
+        data["owner"] = owner;
+    }
     if let Some(moved) = moved {
         if let Some(message) = moved.passed {
             let warning = json!({"code": "not_in_archive", "message": message, "ref": moved.given});
@@ -959,6 +1065,9 @@ fn written(data: &Value) -> String {
     if apart.peek().is_some() {
         out += "\n〔restricted〕会話の今の値を厳しくするので、中身を示していない\n";
         lines(&data["restricted"], 0, &mut out);
+    }
+    if let Some(to) = data["owner"]["ref"].as_str() {
+        let _ = writeln!(out, "\n原本は、wmh show {to} で開く");
     }
     out += "\n";
     for own in all("next") {

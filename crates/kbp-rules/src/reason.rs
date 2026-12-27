@@ -265,6 +265,17 @@ reasons! {
     CopyNeedsPerson,
     /// 全部を書き出すのは、人だけ
     ExportNeedsPerson,
+    RedactNeedsPerson,
+    /// 短い文字列を、件数を確かめずに消そうとしたか、件数が違う
+    CountNeeded,
+    /// 消す理由に、消すものが入っている
+    ReasonHoldsIt,
+    /// 済んだ消去の送り直しなのに、同じものが今もある
+    WrittenAgain,
+    /// 消すことをまだ扱えない所に当たった
+    CannotRedact,
+    /// 指された版に、消す本文がない
+    NothingToRedact,
     /// 書き出す先に使えない
     BadFile,
     /// 書き出す先に、もうファイルがある
@@ -779,6 +790,28 @@ impl Reason {
                 Some(37),
                 "控えをほかの場所へ書けるのは、人が本人として行うときだけ",
             ),
+            Self::RedactNeedsPerson => (
+                NeedsPerson,
+                Some(2),
+                "本文を消せるのは、人が本人として行うときだけ",
+            ),
+            Self::CountNeeded => (Blocked, Some(21), "消す前に件数を確かめる"),
+            Self::ReasonHoldsIt => (
+                InvalidInput,
+                None,
+                "理由に、消すものが入っている。中身を書かずに説明してください",
+            ),
+            Self::WrittenAgain => (
+                OpMismatch,
+                Some(5),
+                "この操作IDの消去は終わっている。同じ文字列が、その後にまた書かれている。消すなら、新しい操作IDで行う",
+            ),
+            Self::CannotRedact => (
+                Unsupported,
+                None,
+                "写し、取り込み元の登録、担当の名前にも当たる。この版では消せないので、何も消していない",
+            ),
+            Self::NothingToRedact => (NotFound, None, "その版はないか、消す本文を持たない"),
             Self::ExportNeedsPerson => (
                 NeedsPerson,
                 Some(37),

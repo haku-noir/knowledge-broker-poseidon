@@ -19,6 +19,9 @@ use crate::scope::Wanted;
 use crate::secrets;
 use crate::visibility::{Reader, Scope};
 
+/// WMHの報告と文書をまとめて呼ぶ名前。取り込み元の名前にはできない
+pub const WMH: &str = "WMH";
+
 names! {
     /// 文書の分類
     Class {
@@ -264,8 +267,7 @@ impl Settings {
 
     /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする
     pub fn scope_at(&self, path: Option<&str>, nfc: Nfc) -> Scope {
-        let whole = || Scope::combine_all(&Scope::OPEN, &self.scopes().collect::<Vec<_>>());
-        path.map_or_else(whole, |own| self.scope_of(own, nfc))
+        path.map_or_else(|| self.denied(), |own| self.scope_of(own, nfc))
     }
 
     /// 索引に入れるなら、その分類
@@ -291,12 +293,16 @@ impl Settings {
             all.collect::<Vec<_>>()
         };
         if patterns(self) != patterns(before) {
-            let all: Vec<_> = self.scopes().collect();
-            return Scope::combine_all(&Scope::OPEN, &all);
+            return self.denied();
         }
         let pairs = self.scopes().zip(before.scopes());
         let all: Vec<_> = pairs.map(|(now, was)| now.denied_since(&was)).collect();
         Scope::combine_all(&Scope::OPEN, &all)
+    }
+
+    /// 全体と型にある不可のすべて
+    fn denied(&self) -> Scope {
+        Scope::combine_all(&Scope::OPEN, &self.scopes().collect::<Vec<_>>())
     }
 
     /// 書き方が正しく、秘密らしい文字列がないか
@@ -310,6 +316,9 @@ impl Settings {
             ("place", &self.place, 1000),
             ("branch", &self.branch, 200),
         ];
+        if self.name.eq_ignore_ascii_case(WMH) {
+            return Err(bad(Reason::BadCollection, Place::Named("name")));
+        }
         for (name, text, most) in own {
             let place = Place::Named(name);
             if !is_line(text, most) {
@@ -515,7 +524,8 @@ pub struct Back {
     pub new: Option<Collection>,
     pub id: Ulid,
     pub name: String,
-    /// 控えの行から、新しく不可になる分
+    /// 控えの後の記録に書く不可。控えの行から新しく不可になる分。今のDBが読めないか古ければ、戻す前にどこまで緩めて
+    /// あったか分からないので、残る不可のすべて
     pub denied: Scope,
     /// どの型の分か分からない不可を、全体と、すべての型に当てたか。厳しすぎることがある
     pub spread: bool,
@@ -570,7 +580,10 @@ pub fn restored(
         out.push(Back {
             id: was.id,
             name: own.settings.name.clone(),
-            denied: own.settings.denied_since(&was.settings),
+            denied: match now {
+                Some(_) if !old => own.settings.denied_since(&was.settings),
+                _ => own.settings.denied(),
+            },
             spread: own.settings != base.settings,
             new: (same != *was).then_some(own),
         });
@@ -584,7 +597,7 @@ pub fn restored(
         out.push(Back {
             id: now.id,
             name: settings.name.clone(),
-            denied: Scope::OPEN,
+            denied: if old { settings.denied() } else { Scope::OPEN },
             spread: settings != now.settings,
             new: Some(Collection {
                 version: 1,

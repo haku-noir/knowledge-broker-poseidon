@@ -220,7 +220,7 @@ fn only_a_broken_or_older_index_is_made_again() {
     }
 
     let (root, store) = indexed(&dir, "newer");
-    version(&root, 3);
+    version(&root, 4);
     let before = fs::read(index_of(&root)).unwrap();
     for error in [store.index().err(), store.indexed().err()] {
         let error = error.unwrap();

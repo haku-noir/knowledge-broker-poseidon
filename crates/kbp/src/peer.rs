@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use kbp_rules::archive::time;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{self, Kind, Obj};
 use kbp_rules::quote::Words;
 use kbp_rules::reason::Reason;
 use kbp_rules::record::{Condition, Product, Status, Told, UNDONE, Used};
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::{Ai, External, Permit, Scope};
-use kbp_store::{Places, Position, Settings, data_root};
+use kbp_rules::visibility::{Ai, External, Permit, Reader, Scope};
+use kbp_store::{Places, Position, Settings, WmhFile, data_root};
 use serde_json::Value;
 
 use crate::child::{self, find};
@@ -151,6 +152,12 @@ impl Peer {
         self.left.get()
     }
 
+    /// 待つ残りを、決め直す。`sync` は、答える前の読み直しより長く待つ
+    pub fn allow(&self, wait: Duration) {
+        self.left.set(wait);
+        self.gone.set(None);
+    }
+
     /// `work` の間に過ぎた時間を、待つ残りから引く
     pub fn spend<T>(&self, work: impl FnOnce() -> T) -> T {
         let start = Instant::now();
@@ -232,21 +239,14 @@ pub fn page(own: &Value) -> Result<Page, Unread> {
         let position = Position::parse(own["data"]["position"].as_str()?)?;
         let (mut changed, mut erased) = (Vec::new(), Vec::new());
         for item in own["data"]["items"].as_array()? {
-            let to = Ref::parse(item["ref"].as_str()?)?;
             let kind = item["type"].as_str()?;
             // 値を持たないものと、知らない種類の対象は、覚えていることがない
-            let Some((target, id, version)) = to.object() else {
-                continue;
+            // 会話の件で、最初のTurnの番号がなければ、会話の全部
+            let first = match item.get("first_turn") {
+                None | Some(Value::Null) => 1,
+                Some(own) => own.as_u64().filter(|own| *own > 0)?,
             };
-            let kind_of = Kind::from_name(target.name());
-            // 最初のTurnの番号がなければ、会話の全部
-            let first = match (kind_of, item.get("first_turn")) {
-                (Some(Kind::Turn), None | Some(Value::Null)) => Some(1),
-                (Some(Kind::Turn), Some(own)) => Some(own.as_u64().filter(|own| *own > 0)?),
-                _ => None,
-            };
-            let obj = kind_of.and_then(|kind| Obj::new(kind, id, first));
-            let Some(obj) = obj.filter(|own| Product::of(*own).is_some()) else {
+            let Some((obj, version)) = record(item["ref"].as_str()?, first)? else {
                 continue;
             };
             changed.push(obj);
@@ -264,6 +264,104 @@ pub fn page(own: &Value) -> Result<Page, Unread> {
         })
     };
     read().ok_or(Unread::Unreachable)
+}
+
+/// 参照の指す記録と版。会話なら、Turn `turn` とする。値を持たない種類は `None`。参照の形でなければ、外側が `None`
+fn record(text: &str, turn: u64) -> Option<Option<(Obj, Option<u64>)>> {
+    let to = Ref::parse(text)?;
+    let own = to.object().and_then(|(target, id, version)| {
+        let kind = Kind::from_name(target.name())?;
+        let turn = (kind == Kind::Turn).then_some(turn);
+        let obj = Obj::new(kind, id, turn)?;
+        Product::of(obj).map(|_| (obj, version))
+    });
+    Some(own)
+}
+
+/// `list` の返事の、記録と、続きの位置
+pub fn listed(own: &Value) -> Result<(Vec<Obj>, Option<String>), Unread> {
+    let read = || {
+        let items = own["data"]["items"].as_array()?.iter();
+        let all = items.map(|item| Some(record(item["ref"].as_str()?, 1)??.0));
+        let next = own["more"]["next"].as_str().map(String::from);
+        Some((all.collect::<Option<_>>()?, next))
+    };
+    read().ok_or(Unread::Unreachable)
+}
+
+/// 索引のために `show` した1件。中身は、索引に入れないものなら `None`
+pub type Shown = (Used, Option<(Told, Option<WmhFile>)>);
+
+/// [`answers`] に、索引に入れる中身を足して読む
+pub fn entries(own: &Value, asked: &[Used]) -> Result<Vec<Shown>, Unread> {
+    let items = own["data"]["items"].as_array();
+    let all = answers(own, asked)?
+        .into_iter()
+        .zip(items.into_iter().flatten());
+    all.map(|((used, told), item)| {
+        let entry = told.map(|told| Some((entry(item, used.obj, &told)?, told)));
+        let entry = entry
+            .map(|own| own.ok_or(Unread::Unreachable))
+            .transpose()?;
+        Ok((used, entry.map(|(file, told)| (told, file))))
+    })
+    .collect()
+}
+
+/// 索引に入れるのは、受け入れた報告、失敗か中断で終わった記録、今の版が有効な文書のうち、どれかのプロバイダに送れるもの。
+/// 外側の `None` は、形が違うこと
+fn entry(item: &Value, obj: Obj, told: &Told) -> Option<Option<WmhFile>> {
+    let sent = told.value.as_ref();
+    let sent = sent.is_some_and(|own| own.ai.readable_by(&Reader::Index));
+    if told.condition.status != Status::Ok || !sent {
+        return Some(None);
+    }
+    let detail = item.get("detail")?;
+    let state = told.condition.state.as_deref();
+    let report = obj.kind() == Kind::WmhReport;
+    let kept = match report {
+        true => match state {
+            Some("accepted") => true,
+            Some("recorded") => matches!(detail["result"].as_str(), Some("failed" | "interrupted")),
+            _ => false,
+        },
+        false => state == Some("current"),
+    };
+    if !kept {
+        return Some(None);
+    }
+    let plain = |own: &Value| {
+        let own = own.as_str().unwrap_or_default();
+        String::from(own.strip_prefix('\u{feff}').unwrap_or(own))
+    };
+    let text = match report {
+        true => {
+            let all = [
+                ("本文", "body"),
+                ("確かめたこと", "checked"),
+                ("確かめていないこと", "unchecked"),
+            ];
+            let all = all.into_iter().filter_map(|(heading, name)| {
+                let own = plain(&detail[name]);
+                (!own.is_empty()).then(|| format!("# {heading}\n\n{}\n", own.trim_end()))
+            });
+            all.collect::<Vec<_>>().join("\n")
+        }
+        false => plain(&detail["body"]),
+    };
+    let task = match detail["task"].as_str() {
+        None => None,
+        Some(own) => Some(record(own, 1)??.0),
+    };
+    Some(Some(WmhFile {
+        obj,
+        version: item["version"].as_u64(),
+        title: item["title"].as_str()?.into(),
+        summary: plain(&item["summary"]),
+        updated_at: time(item["updated_at"].as_str()?)?,
+        task,
+        text,
+    }))
 }
 
 /// 尋ねるのに、`show` が要るか。報告が訂正されたかは、`resolve` には出ない

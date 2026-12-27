@@ -286,7 +286,33 @@ fn example_world(place: &Place) -> Vec<(&'static str, String)> {
     let talk = put_copies(place, &[(EXAMPLE_TALK, &example_talk())], "allow").remove(0);
     made.push((COPY, talk));
     person(place, "sync", &[], Value::Null);
+    wmh_documents(place);
     made
+}
+
+/// 例の、WMHの文書を2件、索引に入れる
+fn wmh_documents(place: &Place) {
+    world::read_from_peer(place, "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV", None);
+    world::read_from_peer(place, "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE", Some("codex"));
+    world::indexed(
+        place,
+        &[
+            [
+                "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV@2",
+                "2020-04-01T10:01:00.000Z",
+                "撮影日の読み取り方の検討",
+                "写真の中の記録を先に見て、なければ日付なしとする",
+                "# 撮影日の読み取り方の検討\n\n写真の中の記録を先に見る。なければ、日付なしとする。ファイルの更新日は使わない。\n",
+            ],
+            [
+                "wmh:doc/01QAP54KK05PG9W7XCE7RJAZGE@1",
+                "2020-04-01T09:37:00.000Z",
+                "預かった写真の一覧",
+                "試すために預かった写真の一覧",
+                "# 預かった写真\n\n撮影日の分かる写真だけを預かった。架空の一覧。\n",
+            ],
+        ],
+    );
 }
 
 /// `made` の中の、写しの参照の印。例の文にない文字にする
@@ -295,12 +321,12 @@ const COPY: &str = "<copy>";
 const REPO: &str = "9f1c2d3e4b5a69788796a5b4c3d2e1f00f1e2d3c";
 const COMMIT: &str = "3333cccc4444dddd5555eeee6666ffff7777aaaa";
 
-/// 例から、WMHの文書と、凍結したリポジトリの文書を除き、作ったIDとコミットに替えたもの。写しは [`as_copied`] で合わせる
+/// 例から、凍結したリポジトリの文書を除き、作ったIDとコミットに替えたもの。写しは [`as_copied`] で合わせる
 fn ours(name: &str, made: &[(&'static str, String)], commit: &str) -> Value {
     let mut own = example(name);
     let kept = |own: &Value| {
         let text = own["ref"].as_str().unwrap_or_default();
-        !text.starts_with("wmh:") && !text.contains("OLD_DATES")
+        !text.contains("OLD_DATES")
     };
     for at in [
         "/stdout/data/documents/items",

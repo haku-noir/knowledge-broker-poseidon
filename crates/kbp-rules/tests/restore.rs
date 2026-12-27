@@ -55,7 +55,7 @@ fn contents(report_is: Scope, items: &[(Obj, Scope, Obj)], number: u64) -> Conte
 fn later(all: &[(Obj, Scope)]) -> Later {
     let mut own = Later::default();
     for one in all {
-        own.add(&[one.clone()].into(), &BTreeMap::new(), []);
+        own.add(&[one.clone()].into(), &BTreeMap::new(), &BTreeMap::new());
     }
     own
 }
@@ -84,6 +84,7 @@ fn kbp_34_an_old_backup_and_then_a_newer_one() {
             (knowledge(2), deny(&["claude"])),
             (report(), deny(&["codex"])),
         ])),
+        redacted: BTreeMap::new(),
         partial: false,
         unseen: None,
         doubtful: false,
@@ -159,6 +160,7 @@ fn nothing_left(limit: u64, made: u64, now: u64) -> Given {
         backup: contents(deny(&[]), &items, 2),
         current: None,
         later: None,
+        redacted: BTreeMap::new(),
         partial: false,
         unseen: None,
         doubtful: false,
@@ -278,18 +280,26 @@ fn kbp_34_erased_text_stays_erased() {
     let id = |at| Ulid::from_bits(at);
     let mut backup = contents(deny(&[]), &[], 0);
     let mut current = backup.clone();
-    backup.texts = [1, 2, 3, 4, 5].map(|at| (id(at), text(1, 1))).into();
+    // 6は、控えのファイルを直した後で、今のDBが、消す前の写しに替わった
+    backup.texts = [1, 2, 3, 4, 5, 6].map(|at| (id(at), text(1, 1))).into();
     current.texts = [
         (id(1), text(1, 1)),
         (id(2), text(2, 2)),
         (id(3), text(1, 3)),
+        (id(6), text(0, 6)),
     ]
     .into();
     let mut later = Later::default();
-    later.add(&BTreeMap::new(), &BTreeMap::new(), [id(1), id(4), id(9)]);
+    // 5は、控えの回数が足りているので、もう一度は消さない
+    let gone = [(1, 2), (4, 2), (5, 1), (9, 1)].map(|(at, erasures)| {
+        let of = Vec::new();
+        (id(at), Gone { erasures, of })
+    });
+    later.add(&BTreeMap::new(), &BTreeMap::new(), &gone.into());
     let mut given = Given {
         backup,
         current: Some(current),
+        redacted: later.redacted.clone(),
         later: Some(later),
         partial: false,
         unseen: None,
@@ -340,6 +350,7 @@ fn kbp_33_numbers_are_carried_for_each_object() {
         backup,
         current: Some(current),
         later: Some(Later::default()),
+        redacted: BTreeMap::new(),
         partial: false,
         unseen: None,
         doubtful: false,
@@ -384,7 +395,7 @@ proptest! {
         for (at, names) in &steps {
             let names: Vec<_> = (0..3).filter(|bit| names >> bit & 1 == 1).map(|bit| NAMES[bit]).collect();
             let update = after.apply([Event::Tighten(key(*at), deny(&names))]).unwrap();
-            notes.add(&update.spread, &BTreeMap::new(), []);
+            notes.add(&update.spread, &BTreeMap::new(), &BTreeMap::new());
             after = update.after;
         }
         let mut replayed = start.clone();

@@ -1,16 +1,18 @@
-//! 取り込み元と写しの読み直し（`docs/detail.md` の7章「読み直し」「読む」）。
+//! 取り込み元、写し、WMHの記録の読み直し（`docs/detail.md` の7章「読み直し」「読む」「WMHの報告と文書」）。
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kbp_rules::collection::{Collection, Difference, Files, Skipped};
+use kbp_rules::collection::{Collection, Difference, Files, Skipped, WMH};
 use kbp_rules::ids::Ulid;
 use kbp_rules::reason::Reason;
+use kbp_rules::record::Product;
 use kbp_rules::refs::{self, Ref};
-use kbp_rules::visibility::{Ai, Reader};
+use kbp_rules::visibility::{Ai, Reader, Scope};
 use kbp_store::{
-    Damaged, File, Index, Indexed, Renewed, Settings, Store, StoreError, indexing, nfc, settings,
+    Damaged, File, Index, Indexed, Renewed, Settings, Store, StoreError, WmhHeld, indexing, nfc,
+    settings,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,6 +21,7 @@ use crate::git::{Entry, Git, Unread};
 use crate::ops::collection::{NAMED, WAIT};
 use crate::ops::page::valued;
 use crate::place::places;
+use crate::records::{Refreshed, Reread, unfinished};
 use crate::refusal::Refusal;
 use crate::reply::Reply;
 use crate::stamp::{now, rfc3339};
@@ -73,7 +76,7 @@ struct Named {
 }
 
 pub fn sync(call: &Call) -> Result<Reply, Refusal> {
-    let (store, _, reader) = call.opened()?;
+    let (store, actors, reader) = call.opened()?;
     let settings = settings(&places(call.args.value("data"))?.config_dir)?;
     let active = || {
         let all = store.collections()?.into_iter().filter(|own| own.active);
@@ -86,9 +89,14 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         let mut all = all.iter();
         all.any(|own| known(own) && own.settings.name == *name)
     };
-    if !names.iter().all(named) {
+    // WMHにつないだ領域では、`WMH` も挙げられる
+    let automation = actors.automation;
+    let is_wmh = |name: &String| automation.is_some() && name == WMH;
+    if !names.iter().all(|own| named(own) || is_wmh(own)) {
         return Err(Reason::NoCollection.into());
     }
+    let wmh = automation.filter(|_| names.is_empty() || names.iter().any(is_wmh));
+    let mut refreshed = None;
     let index = store.index()?;
     // 鍵を取った後に読み直す。前に読んだ古い登録で、ほかの `kbp` が作った新しい索引を戻さないため
     let all = active()?;
@@ -119,6 +127,11 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
                 }
                 own => own?,
             };
+            if let Some(by) = wmh {
+                call.peer(Product::Wmh)?.allow(WAIT);
+                let how = Reread::All(rebuild);
+                refreshed = Some(call.reread_index(&store, Some(&mut index), by, how)?);
+            }
             if index.remade {
                 let message = "索引が壊れていたか、前の形だったので、消して作り直した。読めない取り込み元と、指さなかった取り込み元の文書は、次に読めるまで探せない";
                 warnings
@@ -154,10 +167,56 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
         let value = own.0.settings.known();
         valued(self::shown(*own, names), &reader, &value)
     });
-    let items: Vec<_> = items.collect();
+    let mut items: Vec<_> = items.collect();
+    if wmh.is_some() {
+        let held = store.documents()?.map(|own| own.wmh()).transpose()?;
+        let held = held.unwrap_or_default();
+        match &refreshed {
+            Some(Refreshed {
+                unread: Some(why), ..
+            }) => {
+                let why = why.about_records(Product::Wmh).1;
+                let message = format!("「{WMH}」を読めない：{why}");
+                warnings.push(json!({"code": "collection_unreadable", "message": message}));
+            }
+            Some(done) => {
+                let told = store.view(&reader, |view| unfinished(view, &reader, &held, done))?;
+                warnings.extend(told);
+            }
+            None => {}
+        }
+        let row = wmh_row(&reader, &held, refreshed.as_ref());
+        items.push(valued(row, &reader, &Scope::OPEN));
+    }
     Ok(Reply {
         warnings,
         ..Reply::new(json!({"items": items}))
+    })
+}
+
+/// WMHの行。送れない記録はいつもあり得るので、件数と名前と、読んだか変わりなしかは、人にだけ返す（KBP-11）。`done` は、
+/// ほかが読んでいれば `None`
+fn wmh_row(reader: &Reader, held: &WmhHeld, done: Option<&Refreshed>) -> Value {
+    let open = *reader == Reader::Human;
+    let applied = done.map(|own| own.done.clone()).unwrap_or_default();
+    let changed = applied.added + applied.changed + applied.removed.len() > 0;
+    let result = match done {
+        None => Some("busy"),
+        Some(own) if own.unread.is_some() => Some("unreadable"),
+        Some(_) => open.then_some(if changed { "read" } else { "unchanged" }),
+    };
+    let count = |own: usize| open.then_some(own);
+    let removed: Vec<_> = applied.removed.iter().map(ToString::to_string).collect();
+    let state = held.state.as_ref();
+    let time = |own| rfc3339(own);
+    json!({
+        "name": WMH, "result": result,
+        "added": count(applied.added), "changed": count(applied.changed),
+        "removed": count(removed.len()), "removed_names": open.then_some(removed),
+        "skipped": count(0), "skipped_names": open.then(Vec::<Value>::new),
+        "commit": null, "commit_at": null, "read_at": state.map(|own| time(own.read_at)),
+        "checked_at": state.map(|own| time(own.checked_at)),
+        "unread": state.and_then(|own| own.unread.clone()),
     })
 }
 

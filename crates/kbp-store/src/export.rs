@@ -132,7 +132,7 @@ impl Store {
         };
         let (begun, warnings) = match request.dry_run {
             true => (self.tried(begin)?, Vec::new()),
-            false => self.locked(request.op, request.at, begin)?,
+            false => self.locked(request.op, request.at, true, begin)?,
         };
         let mut done = Exported {
             path: to.to_owned(),

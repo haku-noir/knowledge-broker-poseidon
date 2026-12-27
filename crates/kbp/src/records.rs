@@ -1,5 +1,9 @@
 //! ほかの製品の記録の、変化と値を読む所（`docs/detail.md` の8章「変化の読み方」「元と根拠に使う」）。どれも、変更の鍵を取る前に行う。
-//! 製品ごとの違いは [`crate::peer`] にあり、ここは、どの製品でも同じ。
+//! 製品ごとの違いは [`crate::peer`] にあり、ここは、どの製品でも同じ。索引に入れる記録の読み直しは、[`indexed`]。
+
+mod indexed;
+
+pub use indexed::{Refreshed, Reread, unfinished};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -292,24 +296,10 @@ impl Asker<'_> {
         let Some(from) = held.position else {
             return Err(self.restart(None)?);
         };
-        let (mut to, mut named, mut erased) = (from, BTreeSet::new(), BTreeSet::new());
-        let mut after = from.to_string();
-        loop {
-            let page = match self.changes_after(Some(&after), 200) {
-                Err(Unread::Resync) => return Err(self.restart(Some(from))?),
-                page => page?,
-            };
-            if page.more && page.position == to {
-                // 進まない続きを、いつまでも読まない
-                return Err(Unread::Unreachable.into());
-            }
-            named.extend(page.changed);
-            erased.extend(page.erased);
-            (to, after) = (page.position, page.next);
-            if !page.more {
-                break;
-            }
-        }
+        let (to, named, erased) = match self.pages(from) {
+            Err(Unread::Resync) => return Err(self.restart(Some(from))?),
+            pages => pages?,
+        };
         let asking = match named.is_empty() && !held.due {
             true => Vec::new(),
             false => self.store.asking(self.product, &named, self.but)?,
@@ -345,6 +335,7 @@ impl Asker<'_> {
             to,
             asked: asked.collect(),
             erased: erased.into_iter().collect(),
+            begun: Vec::new(),
         };
         *urgent |= own.is_urgent();
         let at = now();
@@ -383,6 +374,25 @@ impl Asker<'_> {
     fn within<T>(&self, work: impl FnOnce(&Store) -> T) -> T {
         let store = self.store.within(self.peer.left());
         self.peer.spend(|| work(&store))
+    }
+
+    /// `from` の後の変化を、続きがなくなるまで読む。読んだ所、変わった記録、本文を消した記録と版
+    fn pages(&self, from: Position) -> Result<(Position, BTreeSet<Obj>, BTreeSet<Used>), Unread> {
+        let (mut to, mut named, mut erased) = (from, BTreeSet::new(), BTreeSet::new());
+        let mut after = from.to_string();
+        loop {
+            let page = self.changes_after(Some(&after), 200)?;
+            if page.more && page.position == to {
+                // 進まない続きを、いつまでも読まない
+                return Err(Unread::Unreachable);
+            }
+            named.extend(page.changed);
+            erased.extend(page.erased);
+            (to, after) = (page.position, page.next);
+            if !page.more {
+                return Ok((to, named, erased));
+            }
+        }
     }
 
     fn changes(&self, after: Option<Position>, limit: usize) -> Result<Page, Unread> {
