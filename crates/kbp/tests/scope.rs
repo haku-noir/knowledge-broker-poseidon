@@ -768,8 +768,8 @@ fn whether_to_ask_depends_on_who_and_what_was_hidden() {
         (plan, done["warnings"].to_string().contains(k)),
         (None, false)
     );
-    // 値の変わった前の版と、直した版は、二度は数えない
-    assert_eq!(done["more"]["withheld"], 2);
+    // 知識を作った変更案も、知識と一緒に伏せてある。値の変わった前の版と、直した版は、二度は数えない
+    assert_eq!(done["more"]["withheld"], 3);
     assert!(!done.to_string().contains(bare(k)));
     let args = [&["--ai", "allow,gpt-5=deny"][..], &PERSON].concat();
     assert!(hide(&person, entry, &args).1.is_some());

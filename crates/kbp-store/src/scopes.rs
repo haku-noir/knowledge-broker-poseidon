@@ -389,7 +389,7 @@ impl<'a> Values<'a> {
         self.touched.get(&own).map(|(before, _)| &before.value)
     }
 
-    /// 直に変わり、先へ伝えたもの
+    /// 先へ伝えたもの。直に変わったものと、それと一緒に厳しくしたもの
     pub(crate) fn roots(&self) -> impl Iterator<Item = Obj> {
         self.tightened.keys().copied()
     }
@@ -467,11 +467,11 @@ impl<'a> Values<'a> {
         self.insert(obj, &Saved { value, peer })
     }
 
-    /// KBPのものを厳しくし、元にしたすべてへ伝える
+    /// KBPのものを厳しくし、元にしたすべてへ伝える。`why` は、理由の文章。直に変えたものでなければ `None`
     pub(crate) fn tighten(
         &mut self,
         to: &BTreeMap<Obj, Scope>,
-        reason: Option<Ulid>,
+        why: Option<Option<Ulid>>,
     ) -> Result<(), StoreError> {
         let (all, ledger) = reached(self.tx, to.keys().copied())?;
         let events = to.iter().map(|(obj, to)| Event::Tighten(*obj, to.clone()));
@@ -480,7 +480,7 @@ impl<'a> Values<'a> {
         for (obj, to) in to {
             // 今の値を何も変えない指定は、きっかけではない。前のきっかけと理由を残す
             let now = &all.get(obj).ok_or_else(broken)?.value;
-            if now.combine(to) != *now {
+            if let (true, Some(reason)) = (now.combine(to) != *now, why) {
                 let reason = reason.map(|id| id.to_string());
                 self.causes.insert(*obj, ("tighten", reason));
             }

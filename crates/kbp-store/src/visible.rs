@@ -68,7 +68,17 @@ pub(crate) fn pointed(
         return Ok(None);
     }
     let state = state(view, head)?.ok_or_else(broken)?;
-    Ok(Some(Pointed { head, state, all }))
+    let mut makers = BTreeMap::new();
+    for own in proposal::makers(conn, id, version)? {
+        let own = format!("{}/{own}", Kind::Proposal.name());
+        makers.extend(scopes::values_of(conn, &own)?);
+    }
+    Ok(Some(Pointed {
+        head,
+        state,
+        all,
+        makers,
+    }))
 }
 
 /// 指した対象の後に、値の変わったものを、参照の文字の順に並べる。知識は版ごとに、変更案は今の版の1件にし、抜粋、補足、理由は、持っている

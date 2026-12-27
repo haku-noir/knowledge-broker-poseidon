@@ -349,7 +349,8 @@ impl<'a> Work<'a> {
                 values.create(new, origin.as_ref())?;
                 Ok(())
             }
-            Change::Tighten { to, reason } => values.tighten(to, *reason),
+            Change::Tighten { to, reason } => values.tighten(to, Some(*reason)),
+            Change::Along(to) => values.tighten(to, None),
             Change::Loosen { to, reason } => values.loosen(to, *reason),
             Change::Text(own) => write_words(tx, own, *id),
             Change::Entry { id, body } => {

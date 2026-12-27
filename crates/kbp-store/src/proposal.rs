@@ -32,7 +32,7 @@ use kbp_rules::written::Basis;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::change::{
-    broken, by_kind, cited, id, id_or_none, internal, read_by, source, words, write,
+    broken, by_kind, cited, gather, id, id_or_none, internal, read_by, source, words, write,
 };
 use crate::changes::unsigned;
 use crate::value::{read_scope, scope_text};
@@ -50,6 +50,17 @@ pub(crate) fn newest(conn: &Connection, own: Ulid) -> Result<Option<u64>, StoreE
     let sql = "SELECT max(version) FROM proposal_versions WHERE id = ?1";
     let mut found = conn.prepare_cached(sql)?;
     Ok(found.query_row([own.to_string()], |row| row.get(0))?)
+}
+
+/// 知識の版を採用で作った変更案。`version` を省けば、どれかの版を作ったもの。知識でなければ、ない
+pub(crate) fn makers(
+    conn: &Connection,
+    known: Ulid,
+    version: Option<u64>,
+) -> Result<Vec<Ulid>, StoreError> {
+    let sql = "SELECT DISTINCT proposal FROM decisions
+               WHERE knowledge = ?1 AND made = coalesce(?2, made)";
+    gather(conn, sql, (known.to_string(), version), |row| id(row, 0))
 }
 
 /// 知識を、今の版で、対象か置き換える知識に挙げた、終わっていない変更案
