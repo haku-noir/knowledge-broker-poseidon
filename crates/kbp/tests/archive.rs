@@ -817,11 +817,20 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
     let agent = agent.set("KBP_AI", &format!("@{values}"));
     agent.ok("sync", &[], None);
 
-    let refs = ["ad:thread/cccc", "g-bbbbbbbb", "d-bbbbbbbb", "d-5a3e0000"];
+    // 送れない写しは、旧い参照の全体が合ったときだけ、あることを示す
+    let whole = "wp:goal/photo/g-bbbbbbbb";
+    #[rustfmt::skip]
+    let refs = ["ad:thread/cccc", "g-bbbbbbbb", "d-bbbbbbbb", "d-5a3e0000", whole,
+                "wp:g-bbbbbbbb", "wp:goal/q/g-bbbbbbbb", "wp:d-bbbbbbbb", "wp:d-5a3e0000"];
     let found = agent.ok("resolve", &refs, None);
     let want = format!("{open}#line=11-13");
     let want = [
         ("withheld", ""),
+        ("not_found", "写しにない"),
+        ("not_found", "写しにない"),
+        ("ok", &*want),
+        ("withheld", ""),
+        ("not_found", "写しにない"),
         ("not_found", "写しにない"),
         ("not_found", "写しにない"),
         ("ok", &*want),

@@ -152,9 +152,18 @@ fn kbp_11_a_report_that_cannot_be_sent_leaves_no_trace() {
         ])
     };
     assert_eq!(of(LINE), of(NONE));
-    // 分かっている参照の形では、あることは伏せない
-    let whole = format!("wp:run/{LINE}");
-    assert_eq!(of(&whole)[0], "withheld");
+    // 終わりのIDだけで当たるものは、`wp:` を付けても、ないときと同じ。送れるものは引ける
+    for head in ["wp:", "wp:run/", "wp:q/"] {
+        let [hidden, none] = [LINE, NONE].map(|own| format!("{head}{own}"));
+        let all = resolved(codex.ok("resolve", &[&hidden, &none], None));
+        assert_eq!(all, [missing(), missing()], "{head}");
+        assert_eq!(of(&hidden), of(&none));
+        let shown = format!("{head}{RUN}");
+        assert_eq!(
+            resolved(codex.ok("resolve", &[&shown], None)),
+            [found(&open.0)]
+        );
+    }
 }
 
 #[test]
