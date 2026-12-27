@@ -895,8 +895,8 @@ impl Reason {
                 "同じリポジトリが、もう登録してある。複製とworktreeも、同じリポジトリとみなす",
             ),
             Self::CollectionNameTaken => (Blocked, Some(41), "同じ名前の取り込み元がもうある"),
-            Self::AlreadyFrozen => (Blocked, None, "もう凍結の印が付いている"),
-            Self::NotFrozen => (Blocked, None, "凍結の印は付いていない"),
+            Self::AlreadyFrozen => (Blocked, Some(41), "もう凍結の印が付いている"),
+            Self::NotFrozen => (Blocked, Some(41), "凍結の印は付いていない"),
             Self::CollectionMoved => (
                 Conflict,
                 None,

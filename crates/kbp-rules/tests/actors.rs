@@ -570,6 +570,8 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::BackupsLeft, 34),
         (Reason::AlreadyCollected, 41),
         (Reason::CollectionNameTaken, 41),
+        (Reason::AlreadyFrozen, 41),
+        (Reason::NotFrozen, 41),
         (Reason::OtherRepository, 41),
         (Reason::NoCommit, 41),
         (Reason::ManyRoots, 41),
