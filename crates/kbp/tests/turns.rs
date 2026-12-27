@@ -44,6 +44,7 @@ tests! {
     kbp_10_an_earlier_version_reaches_the_next_as_in_proposals,
     kbp_10_a_given_source_does_not_untie_the_turn_it_is_written_in,
     kbp_10_a_broken_turn_stops_only_what_would_be_tied,
+    kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before,
     writing_does_not_wait_for_its_own_turn,
     without_acz_nothing_is_called_or_told,
     a_known_denial_of_the_turn_is_applied_at_once,
@@ -819,6 +820,48 @@ fn kbp_10_a_broken_turn_stops_only_what_would_be_tied() {
     }
     let tied = "SELECT item FROM basis WHERE source GLOB 'acz:*'";
     assert_eq!(rows(&place, tied), [""; 0]);
+}
+
+/// 変更案を直すときに渡し直した補足、抜粋、根拠を取り消す理由にも、前の版を書いたTurnの、後の不可が伝わる。だれが直しても同じ。原本から
+/// 写した抜粋には、伝わらない
+fn kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let (person, inside) = (place.with(&[]), during(&place, 5));
+    let codex = agent(&place, "ai:codex");
+    let given = ["書いた補足", "書いた抜粋", "書いた取り消す訳"];
+    let mut all = Vec::new();
+    for (by, more) in [(&person, &PERSON[..]), (&inside, &[])] {
+        let old = json!({"evidence": proof(&at(1), Some("1番目の問い。"))});
+        let k = known(&place, &format!("土台{}", all.len()), old);
+        let id = rows(&place, "SELECT max(id) FROM evidence").remove(0);
+        let evidence = json!([
+            {"ref": at(2), "role": "case", "depth": "unchecked", "excerpt": "2番目の問い。", "note": given[0]},
+            {"ref": at(6), "role": "case", "depth": "unchecked", "excerpt": given[1]}]);
+        let cancel = json!([{"id": id, "reason": given[2]}]);
+        let input = json!({"target": k, "evidence": evidence, "cancel_evidence": cancel});
+        let input = plan("link", "", input).to_string();
+        let p = first(&during(&place, 3).ok("proposal add", &[], Some(&input)));
+        let args = [&[&*p][..], more].concat();
+        let next = first(&by.ok("proposal revise", &args, Some(&input)));
+        let args = [&[&*next, "--expect", "2"][..], &PERSON].concat();
+        person.ok("proposal accept", &args, None);
+        all.push(k);
+    }
+    let seen = || {
+        let all = all.iter().map(|k: &String| {
+            let got = codex.ok("open", &[k, "--level", "4"], None).to_string();
+            [given[0], given[1], "2番目の問い。"].map(|own| got.contains(own))
+        });
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(seen(), [[true; 3]; 2]);
+    deny_one(&acz, 3);
+    assert_eq!(seen(), [[false, false, true]; 2]);
+    // 直す前と後の版の、どの文章も
+    let sql = "SELECT body FROM texts JOIN scopes ON text = texts.id
+               WHERE body GLOB '書いた*' AND ai NOT GLOB '*codex*'";
+    assert_eq!(rows(&place, sql), [""; 0]);
 }
 
 /// 書く操作では、発端のためにACZを呼ばず、知らせもしない。同じTurnで続けて書いても、同じ。読む操作と、次のTurnで、初めて尋ねる
