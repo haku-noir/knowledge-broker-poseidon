@@ -252,6 +252,8 @@ impl Store {
         own_name(&actors, caller.by, &looked)?;
         check(what, reason, &looked, &done)?;
         self.search_index(&tx, what, &mut done)?;
+        // 旧い参照は、記録に書く前に伏せる
+        done.masked(&tx, what.words())?;
 
         // 直した写しは、確定する前に、別のフォルダに書いておく
         self.stage_copies(&looked.copies.files)?;

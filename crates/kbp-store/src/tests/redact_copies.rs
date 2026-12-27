@@ -301,7 +301,9 @@ fn kbp_21_odd_copies_are_erased_too() {
         "backups/archive/ad-thread/b.md",
         &format!("一\n二 {SECRET}"),
     );
-    // 台帳にない。一つは形が読めない
+    // 台帳にない。一つは形が読めず、一つは、消せない旧い参照にもある
+    let named = format!("ad:thread/{SECRET}");
+    odd("archive/ad-thread/e.md", &talk(&named, SECRET));
     odd("archive/ad-thread/c.md", &talk("ad:thread/c", SECRET));
     odd("archive/ad-thread/d.md", &format!("一\n二\n{SECRET}"));
     let list = place("archive/manifest.jsonl");
@@ -312,8 +314,11 @@ fn kbp_21_odd_copies_are_erased_too() {
     let own = redact(&store, SECRET);
     let loose: Vec<_> = own.loose.iter().map(|own| (&*own.old, own.line)).collect();
     let c = [4, 7, 10].map(|line| ("ad:thread/c", line));
-    assert_eq!(loose, [&c[..], &[("ad:thread/d", 3)]].concat());
-    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+    let e = [4, 7, 10].map(|line| ("ad:thread/［消去］", line));
+    assert_eq!(loose, [&c[..], &[("ad:thread/d", 3)], &e[..]].concat());
+    // 旧い参照は、変えると別のものを指すので残し、知らせる。記録には写さない
+    assert!(own.elsewhere);
+    assert_eq!(left_in(&root, SECRET), ["archive/ad-thread/e.md"]);
     let after = rows(&store, ledger);
     assert_eq!(
         (before[0] == after[0], before[1] == after[1]),
