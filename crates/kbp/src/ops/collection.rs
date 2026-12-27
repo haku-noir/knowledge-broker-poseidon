@@ -279,8 +279,8 @@ fn change(
         Ok::<_, kbp_store::ChangeError>(outcome)
     })?;
     let (Done::Applied(own) | Done::Replayed(own)) = &done;
-    // 送り直しでは、今の登録を示す。試すだけのときは、まだ保存していない
-    let saved = store.collections()?;
+    // 送り直しでは、その操作が書いた版を示す（KBP-5）。消した文字は、消したまま。試すだけのときは、まだ保存していない
+    let saved = store.collections_written_by(request.op)?;
     let item = own.items.iter().find_map(|item| {
         let same = |own: &&Collection| own.id == item.obj.id();
         let now = made.as_ref().or(saved.iter().find(same))?;

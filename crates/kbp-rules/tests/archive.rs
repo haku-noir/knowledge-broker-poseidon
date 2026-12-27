@@ -113,12 +113,13 @@ fn ours(text: &str) -> (Value, Value) {
 #[test]
 fn kbp_26_copies_are_read_as_the_reference_reads_them() {
     let mut dice = Dice(7);
-    let asked: String = (0..3000)
+    let given: Vec<Value> = (0..3000)
         .map(|at| match at % 2 {
-            0 => format!("{}\n", written(&mut dice)),
-            _ => format!("{}\n", raw(&mut dice)),
+            0 => written(&mut dice),
+            _ => raw(&mut dice),
         })
         .collect();
+    let asked: String = given.iter().map(|own| format!("{own}\n")).collect();
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var_os("PYTHON");
     let python = python.unwrap_or(if cfg!(windows) { "python" } else { "python3" }.into());
@@ -137,17 +138,40 @@ fn kbp_26_copies_are_read_as_the_reference_reads_them() {
     let (mut readable, mut records) = (0, 0);
     let out = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.lines().count(), 3000);
-    for line in out.lines() {
+    for (line, given) in out.lines().zip(&given) {
         let theirs: Value = serde_json::from_str(line).unwrap();
         let text = theirs["text"].as_str().unwrap();
         let (head, found) = ours(text);
         assert_eq!(head, theirs["head"], "{text:?}");
         assert_eq!(found, theirs["records"], "{text:?}");
+        if given["head"].is_object() {
+            same_as_written(given, &head, &found);
+        }
         readable += usize::from(!head.is_null());
         records += found.as_array().map_or(0, Vec::len);
     }
     // 読めないものばかりでは、確かめたことにならない
     assert!(readable > 1800 && records > 3000, "{readable} {records}");
+}
+
+/// 書いた発言が、読み戻しても同じ。改行は、LFにそろう
+fn same_as_written(given: &Value, head: &Value, found: &Value) {
+    assert_eq!(head["title"], given["head"]["title"], "{given}");
+    let lf = |own: &Value| {
+        own.as_str()
+            .unwrap()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+    };
+    let wrote = given["records"].as_array().unwrap().iter();
+    let wrote: Vec<_> = wrote
+        .map(|own| (own[0]["peer"].clone(), lf(&own[1])))
+        .collect();
+    let back = found.as_array().unwrap().iter();
+    let back: Vec<_> = back
+        .map(|own| (own[0]["peer"].clone(), lf(&own[1])))
+        .collect();
+    assert_eq!(back, wrote, "{given}");
 }
 
 fn listed(file: &str, old: &str, records: u64, text: &str) -> Listed {

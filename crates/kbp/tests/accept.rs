@@ -371,6 +371,37 @@ fn kbp_31_a_named_person_can_be_recorded_before_connecting() {
     );
 }
 
+/// KBP-1。確認待ち、差し戻し、却下、取り下げの案の中身は、検索、照合、置き換える知識を開いた返事に出ない
+#[test]
+fn kbp_1_a_plan_is_not_found_by_its_words() {
+    let place = place();
+    let author = agent(&place, AGENT, "ai:claude");
+    let other = agent(&place, OTHER, "ai:claude");
+    let old = known(&place, "前");
+    let new = plan("new", "新しい", json!({"replaces": [old]}));
+    let plans = [(); 4].map(|()| add(&author, &[], &new));
+    for (op, plan) in ["proposal return", "proposal reject"]
+        .iter()
+        .zip(&plans[1..])
+    {
+        other.ok(op, &[plan, "--expect", "1", "--reason", "理由"], None);
+    }
+    author.ok("proposal withdraw", &[&plans[3]], None);
+    // 文で引く口。案の、題、本文、対象の語で引く
+    let by_words = || {
+        let found = author.ok("search", &["新しいの本文"], None)["data"]["knowledge"].clone();
+        let text = "新しいの題と、新しいの対象と、新しいの語の話";
+        let matched = author.ok("match", &["--text", text], None)["data"]["items"].clone();
+        [found, matched].map(|own| own.to_string().contains("新しいの"))
+    };
+    assert_eq!(by_words(), [false, false]);
+    let opened = author.ok("open", &[&old], None)["data"].to_string();
+    assert!(!opened.contains("新しい"), "{opened}");
+    accept(&other, &plans[0]);
+    // 採用すれば、同じ引き方で出る
+    assert_eq!(by_words(), [true, true]);
+}
+
 /// 種類ごとに、書いたとおりに知識が変わる。KBP-1：採用するまで、案の中身は知識として出ない。KBP-15：置き換えと廃止の後も、
 /// 元のIDから、置き換え先と当時の本文を開ける
 #[test]
@@ -1072,4 +1103,22 @@ fn kbp_16_opposite_premises_adopted_at_once_do_not_make_a_loop() {
         let done = accept_at_once(&person, &one, &two);
         assert_eq!(only_one(&done).1, "conflict", "{done:?}");
     }
+}
+
+/// KBP-6。ほかの担当が直した変更案は、最初に書いた担当も、直した担当も、採用できない
+#[test]
+fn kbp_6_everyone_who_wrote_a_plan_is_its_author() {
+    let place = place();
+    let [first, second] = [AGENT, OTHER].map(|who| agent(&place, who, "ai:claude"));
+    let made = propose(&first, "new", "二人", json!({}));
+    let more = plan("new", "直した二人", json!({})).to_string();
+    second.ok("proposal revise", &[&made], Some(&more));
+    let last = [&*next(&made), "--expect", "2"];
+    for own in [&first, &second] {
+        let error = own.refused("proposal accept", &last, None, "not_permitted");
+        assert_eq!(error["rule"], "KBP-6");
+    }
+    place
+        .with(&[])
+        .ok("proposal accept", &[&last[..], &PERSON].concat(), None);
 }

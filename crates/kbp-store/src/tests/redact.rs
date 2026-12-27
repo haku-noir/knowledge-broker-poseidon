@@ -643,6 +643,85 @@ fn kbp_34_stopped_late_and_ruined_a_restore_finishes() {
     stopped_and_ruined("redact-ruined-late", &STOPS[6..]);
 }
 
+/// 戻す操作が、消し直した後の片付けの途中で止まっても、送り直せば終わり、消した文章はどこにも残らない
+#[test]
+fn kbp_34_a_restore_stopped_while_clearing_finishes() {
+    let dir = TempDir::new("redact-clearing");
+    let (store, base) = started(&dir, "base", &format!("前、{SECRET}、後"));
+    let outside = dir.join("外");
+    fs::create_dir(&outside).unwrap();
+    // ほかの場所の控えは直らないので、戻すと、消し直すことになる
+    let copy = back_up(&store, Some(&outside));
+    redact(&store, SECRET);
+    fake_index(&store, SECRET);
+    drop(store);
+    let points = [
+        "redact:backup",
+        "redact:index",
+        "redact:packed",
+        "redact:truncated",
+    ];
+    std::thread::scope(|scope| {
+        for point in points {
+            let root = dir.join(point.replace(':', "-"));
+            copy_to(&base, &root);
+            let copy = &copy;
+            scope.spawn(move || {
+                let task = format!("file:{}", copy.path.display());
+                let mut child = Process::start(&root, Some(point), Some(("restore", &task)));
+                child.wait_for(REACHED);
+                child.kill();
+                let store = patient(&root);
+                let unpacked = "SELECT what FROM unpacked";
+                assert!(!rows(&store, unpacked).is_empty(), "{point}");
+                let which = crate::Which::File(&copy.path);
+                super::restore::restore(&store, Ulid::from_bits(1), which, false).unwrap();
+                assert_eq!(rows(&store, unpacked), Vec::<String>::new(), "{point}");
+                assert_eq!(left_in(&root, SECRET), Vec::<String>::new(), "{point}");
+                assert_eq!(bodies(&store), ["前、［消去］、後"], "{point}");
+                let told = "SELECT obj FROM events WHERE kind = 'redacted'";
+                assert_eq!(rows(&store, told).len(), 1, "{point}");
+            });
+        }
+    });
+}
+
+/// 戻す操作と消去を重ねて走らせても、消した文章は、どれも戻らない
+#[test]
+fn kbp_34_erasing_while_restoring_brings_nothing_back() {
+    let secrets = ["架空の鍵の一つ目", "架空の印の二つ目"];
+    let dir = TempDir::new("redact-beside");
+    let (store, root) = started(&dir, "root", &format!("前、{}、後", secrets[0]));
+    entry::put(&store, fresh(), &format!("前、{}、後", secrets[1])).unwrap();
+    let outside = dir.join("外");
+    fs::create_dir(&outside).unwrap();
+    let copy = back_up(&store, Some(&outside));
+    let restored = || {
+        let which = crate::Which::File(&copy.path);
+        super::restore::restore(&patient(&root), fresh(), which, false).unwrap();
+    };
+    for (at, secret) in secrets.into_iter().enumerate() {
+        let erase = || {
+            let own = redact_as(&patient(&root), fresh(), secret);
+            assert!(own.unwrap().erased, "{secret}");
+        };
+        // 片方が走り出してから、もう片方を始める。順番は、回ごとに入れ替える
+        let mut both: [&(dyn Fn() + Sync); 2] = [&restored, &erase];
+        both.rotate_left(at % 2);
+        std::thread::scope(|scope| {
+            scope.spawn(both[0]);
+            std::thread::sleep(Duration::from_millis(30));
+            both[1]();
+        });
+        assert_eq!(left_in(&root, secret), Vec::<String>::new(), "{secret}");
+    }
+    restored();
+    for secret in secrets {
+        assert_eq!(left_in(&root, secret), Vec::<String>::new(), "{secret}");
+    }
+    assert_eq!(bodies(&store), ["前、［消去］、後"; 2]);
+}
+
 /// 作る前、消す前、消した後の、どの控えから何度戻しても、消した文字列は戻らず、秘密でない所は残る。`redacted` は、
 /// 元の操作で一度だけ出る
 fn from_any_backup(name: &str, broken: bool) {
@@ -780,6 +859,29 @@ fn kbp_39_an_erased_excerpt_is_told_of_its_holders() {
             "{at}"
         );
     }
+}
+
+/// 一つの文章の変化が、二つの持ち主の2件になるとき、上限が1でも、分けずに同じ回に返し、次の回はその後から続ける
+#[test]
+fn kbp_39_one_text_told_as_two_is_not_split_by_the_limit() {
+    let dir = TempDir::new("redact-two");
+    let (store, _, plan, made) = adopted(&dir);
+    let mut at = store.position().unwrap();
+    redact(&store, "新しいの抜粋");
+    redact(&store, "目印の本文");
+    // 初めの件は文章の変化で2件、後の2件は、持ち主ごとに記録されている
+    for (holders, limited) in [(vec![plan, made], 2), (vec![plan], 1), (vec![made], 0)] {
+        let page = store.changes_for(&Reader::Human, at, &super::changes::KINDS, 1);
+        let page = page.unwrap();
+        let found: BTreeSet<Obj> = page.items.iter().map(|own| own.obj).collect();
+        assert_eq!(
+            (page.items.len(), found),
+            (holders.len(), holders.into_iter().collect())
+        );
+        assert_eq!(page.limited, limited);
+        at = page.position;
+    }
+    assert_eq!(at, store.position().unwrap());
 }
 
 /// 索引は、消すまで、だれも読まない。読み直しは、消して作り直すことから始める。ほかの `kbp` が読み直していれば、残って

@@ -132,6 +132,10 @@ fn every_local_branch_of_a_frozen_collection_is_read() {
     ]);
     assert_eq!(found(&own, "past"), all);
     assert_eq!(found(&own, "documents"), BTreeMap::new());
+    // 照合には出ない（KBP-25）
+    let matched = with_me(&own, "match", &["--text", WORD]);
+    assert_eq!(matched["data"]["items"], json!([]), "{matched}");
+    assert!(!matched.to_string().contains("git:"), "{matched}");
 }
 
 /// 本線の `docs/a.md` と、枝 `new` の、中身の違う `docs/a.md` と `docs/b.md`。凍結して読んだ後
