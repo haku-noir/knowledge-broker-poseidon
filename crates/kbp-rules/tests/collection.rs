@@ -247,6 +247,23 @@ fn kbp_34_restoring_keeps_the_registration_or_errs_on_the_strict_side() {
         told(Some(&now), true),
         ["丙 codex,gemini,x/- 広げた", "乙 /-"]
     );
+    // 記録に書く不可。今のDBが読めないか古ければ、残る不可のすべて。今のものを引き継ぐなら、控えから増えた分だけ
+    let noted = |current: Option<&[Collection]>, old| {
+        let all = restored(&held, current, &BTreeMap::new(), old).into_iter();
+        all.map(|own| own.denied.ai).collect::<Vec<_>>()
+    };
+    assert_eq!(noted(None, false), [deny(&["codex"])]);
+    assert_eq!(noted(Some(&held), false), [Ai::OPEN]);
+    assert_eq!(noted(Some(&held), true), [deny(&["codex"])]);
+    let now = [
+        one(1, "a", "甲", &["x"], Some(&["codex"])),
+        one(2, "b", "乙", &["y"], None),
+    ];
+    assert_eq!(noted(Some(&now), false), [deny(&["x"]), Ai::OPEN]);
+    assert_eq!(
+        noted(Some(&now), true),
+        [deny(&["codex", "x"]), deny(&["y"])]
+    );
     // 今のDBにないものの名前が使われていれば、外したものとして残す
     let taken = [one(9, "z", "甲", &[], None)];
     let all = restored(&held, Some(&taken), &BTreeMap::new(), false);

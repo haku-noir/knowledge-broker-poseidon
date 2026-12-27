@@ -1211,6 +1211,67 @@ fn kbp_7_after_a_restore_a_changed_knowledge_is_asked_again() {
     assert_eq!(rows(&store, open), ["2"]);
 }
 
+/// 戻すこと自体で不可に戻った登録が、その後に、緩めた後の控えから戻しても緩まないか。`twice` は、間に、DBがもう一度壊れるのでなく、
+/// 古い写しに替わる。`lacks` は、今のDBが古い写しに替わり、初めの控えには登録がない
+fn a_closed_registration_stays(name: &str, twice: bool, lacks: bool) {
+    use super::documents::{registered, set};
+    let own = |names: &[&str]| kbp_rules::collection::Edit {
+        scope: kbp_rules::scope::Wanted {
+            ai: Some(deny(names).ai),
+            external: None,
+        },
+        ..Default::default()
+    };
+    let dir = TempDir::new(name);
+    let root = &made(&dir, "root");
+    let store = patient(root);
+    let first = back_up(&store, None);
+    applied(super::collection::register(&store, fresh(), "a"));
+    let early = body(root);
+    applied(set(&store, fresh(), &own(&["codex"])));
+    let closed = back_up(&store, None);
+    applied(set(&store, fresh(), &own(&[])));
+    let open = back_up(&store, None);
+    let late = body(root);
+    let is_closed = || registered(&store).settings.scope == deny(&["codex"]);
+    assert!(!is_closed());
+
+    if lacks {
+        put(root, &early);
+    } else {
+        ruin(root, 0);
+    }
+    let from = if lacks { &first } else { &closed };
+    restore(&store, fresh(), Which::Id(from.id), false).unwrap();
+    assert!(is_closed());
+
+    if twice {
+        put(root, &late);
+    } else {
+        ruin(root, 0);
+    }
+    restore(&store, fresh(), Which::Id(open.id), false).unwrap();
+    assert!(is_closed(), "緩んだ");
+}
+
+/// KBP-34。取り込み元の登録も、戻すこと自体で不可に戻れば、その後に新しい控えから戻しても、緩まない
+#[test]
+fn kbp_34_a_registration_closed_by_a_restore_stays_closed() {
+    a_closed_registration_stays("registration", false, false);
+}
+
+/// KBP-34。その後に、DBが古い写しに替わったときも同じ
+#[test]
+fn kbp_34_a_registration_closed_by_a_restore_outlives_an_older_database() {
+    a_closed_registration_stays("registration-old", true, false);
+}
+
+/// KBP-34。古い写しに替わったDBにだけある登録に、記録の不可を当てたときも同じ
+#[test]
+fn kbp_34_a_registration_missing_from_the_backup_stays_closed() {
+    a_closed_registration_stays("registration-only", false, true);
+}
+
 /// KBP-33。写した控えだけから戻し、改訂し、同じ日のうちに、DBも記録も失って、同じ写しからもう一度戻しても、
 /// 同じ番号は別の内容に付かない。時計が控えより前なら、番号を決められないので、何も変えない
 #[test]
