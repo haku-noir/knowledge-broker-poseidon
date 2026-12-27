@@ -356,3 +356,33 @@ fn kbp_5_a_resend_does_not_need_the_source_file() {
     let shown = own.ok("show", &[made], None);
     assert_eq!(shown["data"]["items"][0]["detail"]["source"], "new:b ");
 }
+
+/// KBP-29。書き込みが鍵を待つ間に会話の値のファイルへ足された行も、投入の値に合わせる
+#[test]
+fn kbp_29_a_value_added_while_waiting_to_write_is_counted() {
+    // ほかの製品の記録を覚えていない場所にする。覚えていると、書き込みより前の読み直しで鍵を待つ
+    let place = Place::new();
+    world::connected(&place);
+    let own = claude(&place).set("KBP_AI", "@run/thread-K/ai.jsonl");
+    write_ai_file(&own, &[json!({"ai": {"all": "allow"}})]);
+    // 組み立てた直後の実行ファイルは、初めの起動が遅いことがある。待つ前に足さないように、先に一度起動する
+    own.run(&["--help"], None);
+    let lock = fs::File::options()
+        .write(true)
+        .open(place.db().with_file_name("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let got = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| own.ok("capture", &["--body", "気づき", "--op", OP], None));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!waiting.is_finished());
+        let later = json!({"ai": {"all": "allow", "except": {"codex": "deny"}}});
+        write_ai_file(&own, &[json!({"ai": {"all": "allow"}}), later]);
+        lock.unlock().unwrap();
+        waiting.join().unwrap()
+    });
+    assert_eq!(
+        ai_of(&got),
+        json!({"all": "allow", "except": {"codex": "deny"}})
+    );
+}

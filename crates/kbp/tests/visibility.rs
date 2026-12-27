@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::example::{example, replaced, same, same_with_file, write_ai_file};
 use common::world::{self, ADMIN, AGENT, OTHER, propose, prove, version};
-use common::{Caller, Place, copy_folder};
+use common::{Caller, End, Place, copy_folder};
 use kbp_rules::knowledge::{Impact, Proof};
 use kbp_rules::visibility::Ai;
 use serde_json::{Value, json};
@@ -675,6 +675,7 @@ fn kbp_10_reading_beside_a_tightening_gets_nothing_after_the_reply() {
     let (tightened, stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let (before, after) = (AtomicU32::new(0), AtomicU32::new(0));
     thread::scope(|scope| {
+        let end = End(&stop);
         for _ in 0..2 {
             scope.spawn(|| {
                 while !stop.load(Ordering::SeqCst) {
@@ -698,7 +699,7 @@ fn kbp_10_reading_beside_a_tightening_gets_nothing_after_the_reply() {
         let done = place.with(&[]).call("visibility", &args, None);
         tightened.store(true, Ordering::SeqCst);
         waited(&after);
-        stop.store(true, Ordering::SeqCst);
+        drop(end);
         assert_eq!(done["ok"], true, "{done}");
     });
     assert!(before.load(Ordering::SeqCst) >= 2 && after.load(Ordering::SeqCst) >= 2);

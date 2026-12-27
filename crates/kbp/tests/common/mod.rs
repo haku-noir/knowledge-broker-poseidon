@@ -262,3 +262,12 @@ pub fn at_once(
         [one.join().unwrap(), two.join().unwrap()]
     })
 }
+
+/// 抜けるとき（失敗して抜けるときも）に、並んで回る側へ終わりを知らせる
+pub struct End<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}

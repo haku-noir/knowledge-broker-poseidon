@@ -64,6 +64,7 @@ tests! {
     kbp_20_while_wmh_does_not_answer_the_copies_are_used_and_told,
     after_wmh_is_restored_nothing_is_returned_until_sync,
     a_slow_reader_does_not_bring_back_an_old_text,
+    kbp_10_a_denial_learned_while_reading_again_is_not_lost,
     kbp_39_changes_there_are_told_to_everyone,
     kbp_39_what_changes_there_while_waiting_is_told_too,
 }
@@ -1439,6 +1440,34 @@ fn a_slow_reader_does_not_bring_back_an_old_text() {
         slow.join().unwrap();
     });
     assert!(found(&own).1.to_string().contains("第三版"));
+}
+
+/// KBP-10。索引の読み直しのために相手に尋ねている間に、ほかの `kbp` が不可を知っても、遅れて返る側は渡さない
+fn kbp_10_a_denial_learned_while_reading_again_is_not_lost() {
+    let (place, wmh) = library();
+    synced(&place);
+    let own = agent(&place, "ai:codex");
+    wmh.write(|own| own["records"][DOC]["newest"] = 2.into());
+    wmh.set(
+        DOC,
+        "detail",
+        json!({"body": "林檎の第二版。\n"}),
+        "version",
+    );
+    fs::write(wmh.folder.join("pause"), "resolve 1").unwrap();
+    let kept = |got: &str| !got.contains("第二版") && !got.contains("林檎の甲");
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| found(&own).1.to_string());
+        until(|| wmh.folder.join("paused").exists());
+        wmh.set(DOC, "ai", denied(&["codex"]), "visibility");
+        let got = found(&own).1.to_string();
+        assert!(kept(&got), "{got}");
+        fs::write(wmh.folder.join("go"), "").unwrap();
+        let late = slow.join().unwrap();
+        assert!(kept(&late), "{late}");
+    });
+    let got = found(&own).1.to_string();
+    assert!(kept(&got), "{got}");
 }
 
 /// `changes` だけは、`index` と人に返すときも、先に変化を読んで伝える。届かなければ、最後に確かめた値で答えて知らせる

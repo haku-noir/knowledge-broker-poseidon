@@ -12,7 +12,7 @@ use std::thread;
 use common::example::{ai_file, write_ai_file};
 use common::repos::*;
 use common::world::ruin;
-use common::{Caller, Place};
+use common::{Caller, End, Place};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -869,11 +869,11 @@ fn a_search_beside_a_sync_sees_one_commit() {
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
+            let _end = End(&done);
             for n in 1..=2 {
                 write(n, "main");
                 sync(&own, &["--rebuild"]);
             }
-            done.store(true, Ordering::SeqCst);
         });
         let (me, mut searched) = (me(), 0);
         while !done.load(Ordering::SeqCst) || searched < 2 {
@@ -884,4 +884,37 @@ fn a_search_beside_a_sync_sees_one_commit() {
             searched += 1;
         }
     });
+}
+
+/// `sync` と `search` の間に控えと控えから戻す操作を重ねても、どれも通り、検索は同じ文書を返し続ける
+#[test]
+fn sync_search_backups_and_restores_overlap() {
+    let place = place();
+    let own = person(&place);
+    commit(&place, "甲", "main", "", &[file("docs/a.md", "# 目印\n")]);
+    run(&own, "collection add", &[], new("甲", &place.path("甲")));
+    sync(&own, &[]);
+    let me = me();
+    let made = own.ok("backup create", &["--as", &me], None);
+    let id = made["data"]["backup"]["id"].as_str().unwrap().to_owned();
+    let found = |got: &Value| got["data"]["documents"]["items"].as_array().unwrap().len();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _end = End(&done);
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                sync(&own, &["--rebuild"]);
+            }
+        });
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                let got = own.ok("search", &["目印", "--as", &me], None);
+                assert_eq!(found(&got), 1, "{got}");
+            }
+        });
+        own.ok("backup create", &["--as", &me], None);
+        own.ok("backup restore", &["--as", &me, "--backup", &id], None);
+    });
+    let got = own.ok("search", &["目印", "--as", &me], None);
+    assert_eq!(found(&got), 1, "{got}");
 }
