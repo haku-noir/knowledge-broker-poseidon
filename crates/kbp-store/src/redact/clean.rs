@@ -10,12 +10,12 @@ use kbp_rules::redact::{Words, whole};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-use super::look::is_damage;
 use super::{Outside, OutsideKind, Task, add_tasks, erase, source};
 use crate::after::{AFTER, Line, is_line};
 use crate::backup::{UNFINISHED, backup_files, problems};
 use crate::change::{gather, id};
 use crate::config::sync_folder;
+use crate::error::is_damage;
 use crate::restore::copy;
 use crate::store::{
     Store, configure, connect, hashed_id, remove_database, remove_unfinished, set_journal_mode,
