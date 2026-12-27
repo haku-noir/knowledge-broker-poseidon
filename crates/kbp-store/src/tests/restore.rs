@@ -1890,6 +1890,169 @@ fn kbp_34_an_older_record_is_not_used() {
     );
 }
 
+/// 控えの後の記録で、知識を `names` に不可にする
+fn close(store: &Store, names: &[&str]) {
+    let own = tighten([(knowledge(1, 1), deny(names))]);
+    applied(change(store, fresh(), own));
+}
+
+/// 知識が `name` に不可か
+fn is_closed(store: &Store, name: &str) -> bool {
+    let own = now(store, knowledge(1, 1)).unwrap().ai;
+    own.of(&Provider::new(name).unwrap()) == Permit::Deny
+}
+
+/// KBP-34。記録を始め直した後に、本体が始め直す前の写しに替わっても、今の記録にある不可は、知らせなく消えない。
+/// 戻す前に別の操作をしても、その途中で止まっても同じ
+#[test]
+fn kbp_34_a_database_from_before_the_record_restarted_is_noticed() {
+    let dir = TempDir::new("before-restart");
+    for how in ["direct", "changed", "note:placed"] {
+        let (store, root) = small(&dir, &how.replace(':', "-"));
+        let (own, old) = (back_up(&store, None), body(&root));
+        fs::remove_file(file(&root)).unwrap();
+        close(&store, &["codex"]);
+        let new = Change::Create([(knowledge(1, 5000), new(deny(&[]), &[]))].into());
+        applied(change(&store, fresh(), vec![new]));
+        let limit = read(&root).last.limit;
+        put(&root, &old);
+        let none = || drop(applied(change(&store, fresh(), vec![])));
+        if how == "note:placed" {
+            assert!(crash_at(how, none));
+        }
+        if how != "direct" {
+            none();
+            // よけた記録の番号は、もう使ったかもしれない
+            assert_eq!(read(&root).last.limit, limit, "{how}");
+        }
+        needs_consent(&store, Which::Id(own.id), how);
+        assert!(is_closed(&store, "codex"), "{how}");
+        assert!(again(&store, &own).carried, "{how}: 戻し終えた後");
+    }
+}
+
+/// KBP-34。同じ番号の記録でも、今のDBが覚えている行の所で中身が違えば、別に進んだもの。どこから分かれたかは分からない
+/// ので、すべての行の不可を当てる。覚えている行より前で終わっていれば、古いのは記録の方なので、今のDBは疑わない
+#[test]
+fn kbp_34_a_record_that_went_another_way_makes_the_database_doubtful() {
+    let dir = TempDir::new("another-way");
+    for (how, changed) in [
+        ("forked", false),
+        ("forked", true),
+        ("short", false),
+        ("short", true),
+    ] {
+        let (store, root) = small(&dir, &format!("{how}-{changed}"));
+        let own = back_up(&store, None);
+        let early = fs::read(file(&root)).unwrap();
+        let other = dir.join(format!("other-{changed}"));
+        if how == "forked" {
+            copy_to(&root, &other);
+            for name in ["codex", "agy", "gpt"] {
+                close(&patient(&other), &[name]);
+            }
+        }
+        for name in ["claude", "p1"] {
+            close(&store, &[name]);
+        }
+        match how {
+            "forked" => drop(fs::copy(file(&other), file(&root)).unwrap()),
+            _ => fs::write(file(&root), early).unwrap(),
+        }
+        if changed {
+            let done = applied(change(&store, fresh(), vec![]));
+            assert_eq!(done.warnings, [Warning::NoteRestarted]);
+        }
+        if how == "forked" {
+            needs_consent(&store, Which::Id(own.id), how);
+            assert!(
+                ["codex", "agy", "gpt"]
+                    .iter()
+                    .all(|own| is_closed(&store, own))
+            );
+        } else {
+            assert!(again(&store, &own).carried);
+        }
+        assert!(is_closed(&store, "claude") && is_closed(&store, "p1"));
+    }
+}
+
+/// KBP-34。止まらず、ファイルも入れ替えなければ、どの操作の後でも、どの控えからでも、承知なしに戻せる
+#[test]
+fn kbp_34_ordinary_use_never_needs_consent() {
+    let dir = TempDir::new("ordinary");
+    let (store, mut root) = small(&dir, "root");
+    let mut store = store;
+    let first = back_up(&store, None);
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    for (at, how) in [
+        "close",
+        "refused",
+        "copy",
+        "restore",
+        "close",
+        "back up",
+        "ruin",
+        "loosen",
+        "move",
+        "erase",
+        "restore",
+        "read-only",
+        "back up",
+        "ruin",
+        "close",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let why = format!("{at} {how}");
+        match how {
+            "close" => close(&store, &["codex", "agy"][at % 2..]),
+            "refused" => {
+                let (name, to) = (fresh(), fresh());
+                let wrong = change(&store, fresh(), vec![Change::Link { name, to }]);
+                assert!(wrong.is_err());
+            }
+            "copy" => drop(back_up(&store, Some(&out))),
+            "back up" => drop(back_up(&store, None)),
+            "restore" => assert!(again(&store, &first).carried, "{why}"),
+            "ruin" => {
+                ruin(&root, 1);
+                again(&store, &first);
+            }
+            "loosen" => loosen(&root, knowledge(1, 1), &deny(&[])),
+            "erase" => drop(redact(&store, id(OP), "甲")),
+            "read-only" => {
+                set_writable(&root, false);
+                close(&store, &["gpt"]);
+                set_writable(&root, true);
+                applied(change(&store, fresh(), vec![]));
+            }
+            _ => {
+                let to = dir.join("moved");
+                fs::rename(&root, &to).unwrap();
+                (store, root) = (patient(&to), to);
+                applied(change(&store, fresh(), vec![]));
+            }
+        }
+        assert_eq!(
+            rows(&store, "SELECT note_gap FROM meta WHERE note_gap > 0").len(),
+            0,
+            "{why}"
+        );
+        for own in store.backups().unwrap() {
+            let shown = store.preview_restore(&asked(fresh()), Which::Id(own.id));
+            let shown = shown.unwrap();
+            assert!(shown.carried && shown.unknown.is_empty(), "{why}");
+            assert!(shown.unknown_texts.is_empty(), "{why}");
+        }
+    }
+    let names = fs::read_dir(folder(&root).join("backups")).unwrap();
+    let mut names = names.map(|own| own.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|own| own.starts_with("after.jsonl.old")));
+}
+
 /// 戻すときに文章の全体を消したことも、記録に残る。一部だけを消した控えに戻しても、残りは戻らない
 #[test]
 fn kbp_34_text_erased_by_a_restore_stays_erased() {
