@@ -118,7 +118,7 @@ pub(crate) fn complete(
     for text in texts {
         let known = values.before(text);
         let known = known.is_some_and(|was| was.ai.readable_by(reader));
-        for (kind, id, _) in revs::holders(conn, text.id())? {
+        for (kind, id, _) in revs::holders(conn, text.id(), None)? {
             let own = current(conn, kind, id)?.ok_or_else(broken)?;
             if !whole(&heads, own) && !whole(&more, own) {
                 *holders.entry(own).or_default() |= known;

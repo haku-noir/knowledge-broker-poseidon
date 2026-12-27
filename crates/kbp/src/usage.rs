@@ -181,6 +181,14 @@ fn explained(name: &str) -> (&'static str, &'static str) {
         "own" => ("", "自作である"),
         "limit" => ("件数", "一度に返す件数"),
         "after" => ("位置", "続きを読む。前の返事の next を渡す"),
+        "type" => (
+            "種類",
+            "返す変化。visibility、redacted、state を「,」でつなぐ。省くと、全部",
+        ),
+        "wait" => (
+            "秒",
+            "変化があるまで待つ秒数。3600まで。--after と一緒に渡す",
+        ),
         "show_restricted" => ("", "会話の今の値を厳しくするものも、題を出す"),
         "same_version" => ("", "同じ版に結んだものだけを返す"),
         "target" => ("知識@版", "対象の知識"),

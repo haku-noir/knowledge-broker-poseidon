@@ -64,6 +64,8 @@ tests! {
     kbp_20_while_wmh_does_not_answer_the_copies_are_used_and_told,
     after_wmh_is_restored_nothing_is_returned_until_sync,
     a_slow_reader_does_not_bring_back_an_old_text,
+    kbp_39_changes_there_are_told_to_everyone,
+    kbp_39_what_changes_there_while_waiting_is_told_too,
 }
 
 fn main() -> ExitCode {
@@ -1437,4 +1439,86 @@ fn a_slow_reader_does_not_bring_back_an_old_text() {
         slow.join().unwrap();
     });
     assert!(found(&own).1.to_string().contains("第三版"));
+}
+
+/// `changes` だけは、`index` と人に返すときも、先に変化を読んで伝える。届かなければ、最後に確かめた値で答えて知らせる
+fn kbp_39_changes_there_are_told_to_everyone() {
+    let (first, wmh) = place("20");
+    let k = known(&first, "元のある", json!({"basis": [REPORT]}));
+    let from = rows(
+        &first,
+        "SELECT generation || ':' || (SELECT max(seq) FROM events) FROM meta",
+    );
+    let from = &from[0];
+    wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+    wmh.asked();
+    place_as(&first, AUTOMATION, "index").ok("show", &[&k], None);
+    assert_eq!(wmh.asked(), [""; 0]);
+    let args = ["--after", from];
+    for reader in ["index", "human", "ai:claude", "ai:codex"] {
+        let place = copied(&first, &wmh);
+        let (own, args) = match reader {
+            "index" => (place_as(&place, AUTOMATION, "index"), args.to_vec()),
+            "human" => (place.with(&[]), [&args[..], &PERSON].concat()),
+            _ => (agent(&place, reader), args.to_vec()),
+        };
+        let got = own.ok("changes", &args, None);
+        assert_eq!(wmh.asked()[0], "changes", "{reader}");
+        let refs: Vec<_> = refs_of(&got);
+        // 送れなくなった相手には、変更案と知識の2件とも、件数だけ
+        match reader {
+            "ai:codex" => assert_eq!((refs.len(), &got["more"]["withheld"]), (0, &json!(2))),
+            _ => assert!(refs.len() == 2 && refs.contains(&k), "{reader} {got}"),
+        }
+    }
+    // 位置だけを尋ねても、読んだ後の位置を返す
+    let got = place_as(&first, AUTOMATION, "index").ok("changes", &[], None);
+    let now = rows(&first, "SELECT max(seq) || '' FROM events");
+    let position = got["data"]["position"].as_str().unwrap();
+    assert!(position.ends_with(&format!(":{}", now[0])) && position != from);
+
+    wmh.mode("all", "crash");
+    let got = place_as(&first, AUTOMATION, "index").ok("changes", &["--after", position], None);
+    assert_eq!(
+        (refs_of(&got).len(), codes(&got)),
+        (0, vec!["stale_source"])
+    );
+}
+
+fn place_as<'a>(place: &'a Place, who: &str, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", who), ("KBP_FOR", reader)])
+}
+
+fn refs_of(own: &Value) -> Vec<String> {
+    let all = own["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| own["ref"].as_str().unwrap().into()).collect()
+}
+
+/// 待つ間に相手で変わったことも、答える前に読む。初めに届かなくても、待つ間に戻れば、古いとは知らせない
+fn kbp_39_what_changes_there_while_waiting_is_told_too() {
+    let (place, wmh) = place("20");
+    let k = known(&place, "元のある", json!({"basis": [REPORT]}));
+    let e = capture(&agent(&place, "ai:claude"), "投入", REPORT);
+    let own = place_as(&place, AUTOMATION, "index");
+    let from = own.ok("changes", &[], None)["data"]["position"].clone();
+    wmh.mode("all", "crash");
+    wmh.asked();
+    std::thread::scope(|scope| {
+        let args = ["--after", from.as_str().unwrap(), "--wait", "60"];
+        let waiting = scope.spawn(move || own.ok("changes", &args, None));
+        until(|| !wmh.asked().is_empty());
+        wmh.mode("all", "");
+        wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+        // 人の操作では、変化を読まない
+        let args = [
+            &[&*e, "--ai", "allow,agy=deny", "--reason", "狭める"][..],
+            &PERSON,
+        ]
+        .concat();
+        place.with(&[]).ok("visibility", &args, None);
+        let got = waiting.join().unwrap();
+        let refs = refs_of(&got);
+        assert!(refs[0] == e && refs.contains(&k), "{got}");
+        assert_eq!(codes(&got), [""; 0]);
+    });
 }

@@ -25,6 +25,7 @@ mod after;
 mod archive;
 mod backup;
 mod change;
+mod changes;
 mod collection;
 mod documents;
 mod entry;

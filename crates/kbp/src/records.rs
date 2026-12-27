@@ -15,7 +15,7 @@ use kbp_rules::record::{Answer, Product, Told, Used};
 use kbp_rules::refs::Ref;
 use kbp_rules::visibility::Reader;
 use kbp_store::{Asked, ChangeError, Done, Followed, Position, Records, Store, StoreError};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::call::Call;
 use crate::peer::{Page, Peer, Unread, answers, needs_whole, page};
@@ -73,9 +73,23 @@ fn unsaved(error: ChangeError, urgent: bool) -> Result<(), Halt> {
 impl Call {
     /// AIに返す前に、覚えている記録の変化を読み、値と印に反映する。届かなければ、最後に確かめた値で答えることを知らせる
     pub fn follow(&self, store: &Store, actors: &Actors, reader: &Reader) -> Result<(), Refusal> {
-        let is_ai = matches!(reader, Reader::AnyAi | Reader::Provider(_));
-        let Some(by) = actors.automation.filter(|_| is_ai) else {
-            return Ok(());
+        if matches!(reader, Reader::AnyAi | Reader::Provider(_)) {
+            let told = self.catch_up(store, actors, reader)?;
+            told.into_iter().for_each(|own| self.warn(own));
+        }
+        Ok(())
+    }
+
+    /// 覚えている記録の変化を読み、反映する。最後に確かめた値で答えるなら、その知らせを返す
+    pub fn catch_up(
+        &self,
+        store: &Store,
+        actors: &Actors,
+        reader: &Reader,
+    ) -> Result<Vec<Value>, Refusal> {
+        let mut stale = Vec::new();
+        let Some(by) = actors.automation else {
+            return Ok(stale);
         };
         for product in Product::ALL {
             let caught = self.asker(store, by, product)?.catch_up(false)?;
@@ -99,10 +113,10 @@ impl Call {
                     product.label(),
                     rfc3339(at)
                 );
-                self.warn(json!({"code": code, "message": message}));
+                stale.push(json!({"code": code, "message": message}));
             }
         }
-        Ok(())
+        Ok(stale)
     }
 
     /// 挙げられた記録を尋ねてから、変更を行う。保存するまでに、別の `kbp` が変化を読んでいれば、尋ね直す

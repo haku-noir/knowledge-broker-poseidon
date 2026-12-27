@@ -137,6 +137,7 @@ impl From<Reason> for Refusal {
         let next = match reason {
             Reason::CannotReapply => vec!["backup restore --accept-loss".into()],
             Reason::BackupsLeft => vec!["backup restore".into()],
+            Reason::Resync => vec!["resolve".into(), "changes".into()],
             Reason::MaterialChanged => vec!["show".into()],
             Reason::KnowledgeChanged => vec!["resolve".into()],
             Reason::ProposalChanged => vec!["proposal show".into()],

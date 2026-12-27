@@ -81,6 +81,8 @@ pub struct Peer {
     program: Option<PathBuf>,
     /// 相手に渡す場所。3製品で同じ
     places: [(&'static str, PathBuf); 2],
+    /// 待つ上限
+    wait: Duration,
     /// 待つ残り。1回の `kbp` の全部で分け合う
     left: Cell<Duration>,
     /// 一度届かなければ、その訳を覚えて、もう呼ばない
@@ -105,9 +107,16 @@ impl Peer {
                 ("WMH_DATA", root),
                 ("WMH_CONFIG", places.config_dir.clone()),
             ],
+            wait: settings.peer_wait,
             left: Cell::new(settings.peer_wait),
             gone: Cell::default(),
         })
+    }
+
+    /// 待つ残りと、届かなかったことを、初めに戻す。長く待つ操作が、また読むとき
+    pub fn renew(&self) {
+        self.left.set(self.wait);
+        self.gone.set(None);
     }
 
     /// 待つ残り
