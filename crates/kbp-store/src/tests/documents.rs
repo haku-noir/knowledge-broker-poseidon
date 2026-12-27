@@ -187,7 +187,7 @@ pub fn close(store: &Store) -> Result<Done, ChangeError> {
 }
 
 /// 影響が「大」の知識を、`path` を元に作る
-fn known(store: &Store, path: &str) -> Obj {
+pub fn known(store: &Store, path: &str) -> Obj {
     let mut write = super::knowledge::write("架空", deny(&[]), &[]);
     write.basis = vec![to(path)];
     write.draft.impact = Some(Impact::High);

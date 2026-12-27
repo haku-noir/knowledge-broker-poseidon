@@ -671,6 +671,34 @@ fn dump_or_none(store: &Store) -> Option<()> {
 
 /// 子のプロセスで行うこと
 pub fn child(store: &Store, root: &Path, task: &str) {
+    if task == "others" {
+        // ほかの製品の値の読み直しと、取り込み元の登録の変更で、交互に厳しくする
+        let mut names = Vec::new();
+        for at in (1u32..).take_while(|_| !root.join("止める").exists()) {
+            names.push(format!("p{at}"));
+            let denied = deny(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            // 一つ目の記録は積み上げる。回ごとの記録は、後の回で埋め直さないので、落ちれば分かる
+            let name = format!("p{at}");
+            let each = (at <= EACH).then(|| (each_record(at), deny(&[&name])));
+            for (peer, to) in [(obj(Kind::WmhReport, 1), denied.clone())]
+                .into_iter()
+                .chain(each)
+            {
+                loop {
+                    // 戻す操作が間に入ると、尋ね直しを求められる
+                    let read = [reading_in(peer, note(store, peer), to.clone(), [1, 1])];
+                    let done = store.reread(fresh(), Time(u64::from(at)), &read);
+                    if done.unwrap().again.is_empty() {
+                        break;
+                    }
+                }
+            }
+            applied(super::documents::set(store, fresh(), &registration(denied)));
+            fs::write(root.join("済み"), at.to_string()).unwrap();
+        }
+        println!("finished");
+        return;
+    }
     if task == "numbers" {
         // 版を作り続け、版と、返った更新番号を残す
         let text = fs::read_to_string(root.join("対象")).unwrap();
@@ -706,6 +734,78 @@ pub fn child(store: &Store, root: &Path, task: &str) {
         fs::write(root.join("済み"), at.to_string()).unwrap();
     }
     println!("finished");
+}
+
+/// 取り込み元の全体の、AIの値だけを変える
+fn registration(to: Scope) -> kbp_rules::collection::Edit {
+    kbp_rules::collection::Edit {
+        scope: kbp_rules::scope::Wanted {
+            ai: Some(to.ai),
+            external: None,
+        },
+        ..Default::default()
+    }
+}
+
+/// 回ごとに一度だけ厳しくする記録の数
+const EACH: u32 = 8;
+
+fn each_record(at: u32) -> Obj {
+    obj(Kind::WmhReport, 100 + u128::from(at))
+}
+
+/// KBP-34。ほかの製品の値の読み直しと取り込み元の登録の変更が続く間に戻しても、どちらで厳しくした分も残る
+#[test]
+fn kbp_34_a_restore_beside_rereading_and_registering_loosens_nothing() {
+    use super::documents::{begin, check, known, registered};
+    let dir = TempDir::new("others-overlap");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let used = begin(&store);
+    let peer = obj(Kind::WmhReport, 1);
+    let peers: Vec<_> = [peer]
+        .into_iter()
+        .chain((1..=EACH).map(each_record))
+        .collect();
+    for own in &peers {
+        super::scopes::reread(&store, 1, *own, deny(&[]));
+    }
+    let from_peer = [(knowledge(1, 1), new(deny(&[]), &peers))];
+    applied(change(
+        &store,
+        fresh(),
+        vec![Change::Create(from_peer.into())],
+    ));
+    let from_document = known(&store, "docs/a.md");
+    let own = back_up(&store, None);
+    let mut child = Process::start(&root, None, Some(("restore", "others")));
+    let done = || {
+        let text = fs::read_to_string(root.join("済み")).unwrap_or_default();
+        text.parse::<u32>().unwrap_or(0)
+    };
+    for _ in 0..2 {
+        let before = done();
+        let started = Instant::now();
+        while done() < before + 1 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restore(&store, fresh(), Which::Id(own.id), false).unwrap();
+    }
+    fs::write(root.join("止める"), "").unwrap();
+    child.wait_for("finished");
+    let names: Vec<_> = (1..=done()).map(|at| format!("p{at}")).collect();
+    let all = deny(&names.iter().map(String::as_str).collect::<Vec<_>>()).ai;
+    for own in [peer, knowledge(1, 1), from_document] {
+        let kept = now(&store, own).unwrap().ai;
+        assert_eq!(kept, all, "{own}");
+    }
+    assert_eq!(registered(&store).settings.scope.ai, all);
+    for at in 1..=done().min(EACH) {
+        let kept = now(&store, each_record(at)).unwrap().ai;
+        assert_eq!(kept, deny(&[&format!("p{at}")]).ai, "{at}");
+    }
+    check(&store, &used, "戻した後");
 }
 
 const SECRET: &str = "架空の秘密";
@@ -2988,7 +3088,7 @@ fn stopped_without_a_database(point: &'static str) {
     assert_eq!(position.is_ok(), done);
     let own = restore(&store, id(OP), Which::Id(newer.id), false).unwrap();
     // 戻し終えていれば、二度は戻さない。作りかけは、送り直しで残らない
-    assert!(!done || position == Ok(own.position.clone()));
+    assert!(!done || position == Ok(own.position));
     let left = contents(&root).into_iter().map(|own| own.0);
     assert!(!left.into_iter().any(|own| own.contains("new-")));
     let again = restore(&store, id(OP), Which::Id(newer.id), false).unwrap();
@@ -3126,4 +3226,26 @@ fn kbp_34_a_clock_that_went_back_loses_no_backup() {
     put(&root, &old);
     fs::remove_file(file(&root)).unwrap();
     needs_consent(&store, Which::Id(own.id), "clock");
+}
+
+/// KBP-39。別のプロセスが書いている間に続けて読んでも、どの変化も一度ずつ返る
+#[test]
+fn kbp_39_changes_are_read_once_while_another_process_writes() {
+    let dir = TempDir::new("changes-beside");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    let both = [1, 2].map(|at| (knowledge(at, 1), new(deny(&[]), &[])));
+    applied(change(&store, fresh(), vec![Change::Create(both.into())]));
+    let mut followers = Followers::new(&store);
+    let mut child = Process::start(&root, None, Some(("restore", "write")));
+    let started = Instant::now();
+    let (mut turn, mut beside) = (0, 0);
+    while !root.join("済み").exists() || beside < 40 {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        turn += 1;
+        beside += followers.read_beside(&store, 1 + turn % 3, "書いている間");
+    }
+    fs::write(root.join("止める"), "").unwrap();
+    child.wait_for("finished");
+    followers.finish(&store, &mut |_| 0, "終わり");
 }
