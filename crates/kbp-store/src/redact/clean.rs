@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::look::is_damage;
 use super::{Outside, OutsideKind, Task, add_tasks, erase, source};
-use crate::after::{Line, is_line, is_note};
+use crate::after::{AFTER, Line, is_line};
 use crate::backup::{UNFINISHED, backup_files, problems};
 use crate::change::{gather, id};
 use crate::config::sync_folder;
@@ -334,7 +334,7 @@ impl Store {
                         Err(_) => true,
                     },
                     false if name == DB || name == WAL => !is_fixed(conn, words)?,
-                    false if is_note(&name) => {
+                    false if name.starts_with(AFTER) => {
                         let mut lines = bytes.split_inclusive(|own| *own == b'\n');
                         lines.any(|own| !is_line(own) && words.is_in_bytes(own))
                     }

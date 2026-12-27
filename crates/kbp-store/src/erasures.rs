@@ -169,14 +169,18 @@ pub(crate) fn tell(tx: &Transaction, op: Ulid, obj: Obj) -> Result<bool, StoreEr
     Ok(true)
 }
 
-/// 変化に書く対象。別の値を持つ文章が、もうなければ、それを持っていた対象にする
+/// 変化に書く対象。別の値を持つ文章のままなら、根拠を送れない相手に見せずに済む。失われた持ち主は、文章からは引けないので、並べて書く
 pub(crate) fn shown(tx: &Transaction, obj: Obj, of: &[Obj]) -> Result<Vec<Obj>, StoreError> {
-    let there = "SELECT 1 FROM scopes WHERE key = ?1";
-    let there = tx.prepare_cached(there)?.exists([obj.to_string()])?;
-    Ok(match there || of.is_empty() {
-        true => vec![obj],
-        false => of.to_vec(),
-    })
+    let mut found = tx.prepare_cached("SELECT 1 FROM scopes WHERE key = ?1")?;
+    let mut there = |own: &Obj| found.exists([own.to_string()]);
+    let whole = of.is_empty() || there(&obj)?;
+    let mut all = Vec::from_iter(whole.then_some(obj));
+    for own in of {
+        if !whole || !there(own)? {
+            all.push(*own);
+        }
+    }
+    Ok(all)
 }
 
 /// 控えから戻す写しに、消去の操作と、「消した」という変化を、元の操作のまま足す。控えのファイルも直して

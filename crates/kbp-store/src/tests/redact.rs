@@ -785,12 +785,16 @@ fn kbp_39_an_erased_excerpt_is_told_of_its_holders() {
     assert_ne!(rows(&store, revs), before);
     let told = "SELECT obj FROM events WHERE kind = 'redacted' ORDER BY obj";
     assert_eq!(rows(&store, told), [own.found[0].obj.to_string()]);
-    // 初めの控えには、抜粋も、持ち主もない。次の控えには、変更案と抜粋だけがある
+    // 初めの控えには、抜粋も、持ち主もない。次の控えには、変更案と抜粋はあるが、知識のその版がない。文章からは引けない
+    // 持ち主は、並べて書く
     let all = store.backups().unwrap();
-    let holders = [made, plan].map(|own| own.to_string()).to_vec();
-    for (at, expected) in [(0, holders), (1, vec![own.found[0].obj.to_string()])] {
+    for (at, expected) in [(0, [made, plan]), (1, [made, own.found[0].obj])] {
         super::restore::again(&store, &all[at]);
-        assert_eq!(rows(&store, told), expected, "{at}");
+        assert_eq!(
+            rows(&store, told),
+            expected.map(|own| own.to_string()),
+            "{at}"
+        );
     }
 }
 

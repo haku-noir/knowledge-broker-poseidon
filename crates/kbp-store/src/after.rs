@@ -31,8 +31,8 @@ use crate::store::{Store, hashed_id};
 use crate::value::{ai_text, read_ai};
 use crate::{ChangeError, StoreError, Warning};
 
-/// 記録のファイルの名前
-const AFTER: &str = "after.jsonl";
+/// 記録のファイルの名前。よけたものも、この名前で始まる
+pub(crate) const AFTER: &str = "after.jsonl";
 /// 記録の形の版
 const FORM: u64 = 1;
 /// 上限を伸ばす先。残りがこの半分を切ったら伸ばす
@@ -322,12 +322,7 @@ pub(crate) fn lines(backups: &Path) -> Result<Vec<Line>, StoreError> {
     Ok(own.into_iter().map(|own| own.0).collect())
 }
 
-/// 控えの後の記録と、よけたものか。書き終えた行には、文章が入らない
-pub(crate) fn is_note(name: &str) -> bool {
-    name.starts_with(AFTER)
-}
-
-/// 記録の1行か
+/// 記録の1行か。書き終えた行には、文章が入らない
 pub(crate) fn is_line(line: &[u8]) -> bool {
     Line::read(line).is_some() || Head::read(line).is_ok_and(|own| own.is_some())
 }
