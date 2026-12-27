@@ -4,9 +4,9 @@ mod common;
 
 use std::fs;
 
-use common::at_once;
 use common::repos::*;
 use common::world::ruin;
+use common::{Caller, Place, at_once};
 use serde_json::{Value, json};
 
 const OP: &str = "01QAP8QZ00YYPN7BZNJT28ZW04";
@@ -215,6 +215,63 @@ fn kbp_5_a_resent_registration_keeps_erased_words_erased() {
     let erased = own.reply("redact", &args, Some(LATER));
     assert_eq!(erased["data"]["erased"], true, "{erased}");
     assert_eq!(renamed()["name"], "［消去］");
+}
+
+/// 戻す操作の一覧に、`name` が載る場面を作り、その戻す操作を、何度でも送る形で返す。控えの方が厳しいので、戻す操作は、
+/// 登録の行を書かない
+fn restored<'a>(place: &'a Place, own: &'a Caller, name: &str) -> impl Fn(&str) -> Value + 'a {
+    let me = me();
+    let folder = repository(place, "甲");
+    run(own, "collection add", &[], new(name, &folder));
+    let older = place.db().with_extension("older");
+    fs::copy(place.db(), &older).unwrap();
+    let ai = json!({"ai": {"all": "allow", "except": {"codex": "deny"}}});
+    run(own, "collection edit", &[name], ai);
+    let made = own.ok("backup create", &["--as", &me], None);
+    fs::copy(&older, place.db()).unwrap();
+    let id = made["data"]["backup"]["id"].as_str().unwrap().to_owned();
+    move |op| {
+        let args = ["--as", &me, "--backup", &id, "--op", op];
+        own.ok("backup restore", &args, None)["data"]["reapplied"]["collections"].take()
+    }
+}
+
+const RESTORE: &str = "01QAP8QZ00YYPN7BZNJT28ZW30";
+
+/// KBP-5。戻す操作の再送は、後で名前を変えても、戻した時点の名前を返す。消した文字は、消したまま
+#[test]
+fn kbp_5_a_resent_restore_names_collections_as_they_were() {
+    const THEN: &str = "戻した時の架空の名前";
+    let place = place();
+    let own = person(&place);
+    let restore = restored(&place, &own, THEN);
+    assert_eq!(restore(RESTORE), json!([THEN]));
+    run(
+        &own,
+        "collection edit",
+        &[THEN],
+        json!({"name": "後の名前"}),
+    );
+    assert_eq!(restore(RESTORE), json!([THEN]));
+    let me = me();
+    let args = ["redact", "--match", "-", "--reason", "貼り間違えた"];
+    let args = [&args[..], &["--as", &me, "--json"]].concat();
+    let erased = own.reply("redact", &args, Some(THEN));
+    assert_eq!(erased["data"]["erased"], true, "{erased}");
+    assert_eq!(restore(RESTORE), json!(["［消去］"]));
+}
+
+/// KBP-5。前の控えに戻し直して、今のDBから操作がなくなっても、控えにある返事は、戻した時点の名前を返す
+#[test]
+fn kbp_5_a_restore_resent_after_another_one_names_them_as_they_were() {
+    let place = place();
+    let own = person(&place);
+    let restore = restored(&place, &own, "一");
+    assert_eq!(restore(RESTORE), json!(["一"]));
+    run(&own, "collection edit", &["一"], json!({"name": "二"}));
+    restore("01QAP8QZ00YYPN7BZNJT28ZW31");
+    run(&own, "collection edit", &["二"], json!({"name": "三"}));
+    assert_eq!(restore(RESTORE), json!(["一"]));
 }
 
 #[test]

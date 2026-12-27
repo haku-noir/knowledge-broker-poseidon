@@ -105,19 +105,13 @@ pub fn restore(call: &Call) -> Result<Reply, Refusal> {
     if !call.args.dry_run() {
         let generation = NewIds::new(request.at)?.next();
         let done = store.restore(&request, generation, which, accept_loss == Some(true))?;
-        let all = match done.spread.is_empty() {
-            true => Vec::new(),
-            false => store.collections()?,
-        };
-        let spread = all.into_iter().filter(|own| done.spread.contains(&own.id));
-        let spread: Vec<_> = spread.map(|own| own.settings.name).collect();
         let previous = done.previous.as_deref().map(|own| place_of(&store, own));
         return Ok(Reply {
-            warnings: [warnings(&done.warnings), too_strict(&spread)].concat(),
+            warnings: [warnings(&done.warnings), too_strict(&done.names)].concat(),
             ..Reply::new(json!({
                 "backup": shown(&store, &done.backup),
                 "position": done.position.to_string(), "numbers": numbers(done.carried),
-                "reapplied": counts(done.tightened, done.redacted, &spread), "previous_place": previous,
+                "reapplied": counts(done.tightened, done.redacted, &done.names), "previous_place": previous,
             }))
         });
     }
