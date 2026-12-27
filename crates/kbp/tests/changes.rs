@@ -121,6 +121,11 @@ fn changes_match_the_examples() {
     });
     note();
     assert_eq!(places.len(), 8);
+    // 発端のTurnは、本物の会話と同じに、`external` が `none` の値を確かめ終えたものにする
+    let turns = [9, 11, 14].map(|turn| format!("{THREAD}#turn={turn}"));
+    for turn in turns.iter().map(String::as_str).chain([OTHER_TURN]) {
+        world::read_from_peer(&place, turn, None);
+    }
 
     let refs = [
         ("kbp:proposal/01QAP7FNY006WFRZ7X27VEE3JM@1", &plans[0]),
@@ -342,7 +347,7 @@ fn kbp_39_erasing_what_a_restore_lost_is_told_by_reference() {
     }
 }
 
-/// 発端は、どの相手にも送れるときだけ返す
+/// 発端は、どのAIにも送れるときだけ返す。`index` でも `external` は見ない
 #[test]
 fn kbp_11_the_source_is_hidden_when_someone_may_not_see_it() {
     let place = place();
@@ -359,6 +364,11 @@ fn kbp_11_the_source_is_hidden_when_someone_may_not_see_it() {
     };
     // 値を覚えていないTurnは、`show` と同じに返す
     let shown = [json!(turn), Value::Null];
+    for reader in readers {
+        assert_eq!(parts(&read(&place, reader, &from, &[])), shown, "{reader}");
+    }
+    // 確かめ終えた会話の `external` は、いつも `none`
+    world::read_from_peer(&place, &turn, None);
     for reader in readers {
         assert_eq!(parts(&read(&place, reader, &from, &[])), shown, "{reader}");
     }

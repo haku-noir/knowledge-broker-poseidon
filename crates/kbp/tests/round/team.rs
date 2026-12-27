@@ -356,6 +356,11 @@ fn restored(team: &Team, (backup, followed, kept): &(String, String, String)) {
     } = team;
     let product = Who::new(person.own.clone().set("KBP_FOR", "index"), AUTOMATION);
     // 厳しくした時の版の値が、変化に出る（後から作った版は、初めから厳しいので、変化ではない）
+    // 変更案の状態の変化から、書いた会話が分かる
+    let states = product.ok("changes", &["--after", followed, "--type", "state"]);
+    let mut wrote = rows(&states["data"]["items"]).iter();
+    let talk = format!("{TALK}#turn=1");
+    assert!(wrote.any(|own| own["source"] == talk), "{states}");
     let (changed, followed) = changes(&product, followed);
     assert!(changed.contains(kept), "{changed:?}");
     let resolved = product.ok("resolve", &[kept]);
