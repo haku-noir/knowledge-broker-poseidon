@@ -8,6 +8,12 @@ use core::ops::Range;
 
 /// 消した所に置く文字
 pub const ERASED: &str = "［消去］";
+
+/// 消した跡を含むか。書き手が同じ文字を書いただけのものも含む
+pub fn is_marked(text: &str) -> bool {
+    text.contains(ERASED)
+}
+
 /// 置き換えを繰り返す上限。過ぎたら、全部の行を消す
 const ROUNDS: usize = 8;
 

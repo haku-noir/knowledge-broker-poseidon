@@ -120,6 +120,23 @@ pub enum Fix {
     Erase,
 }
 
+/// 控えにある文章 `held` の直し方。直さなくてよければ `None`。`now` は今のDBのもの、`unseen` は今のDBが反映していない行、
+/// `noted` は記録の読める行にある、消した回数
+pub fn fix(held: &Text, now: Option<&Text>, unseen: u32, noted: u32) -> Option<Fix> {
+    match now {
+        Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
+        Some(now) if now == held => None,
+        Some(now) if now.erasures > held.erasures => Some(Fix::Current),
+        // 控えのファイルは、消した後に直してある。まだ消していない今のDBより、多く消してある
+        Some(now) if now.erasures == 0 && held.erasures > 0 => None,
+        // 別々に消した。どちらで消した所も残さない
+        Some(_) => Some(Fix::Erase),
+        // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
+        None if noted > held.erasures => Some(Fix::Erase),
+        None => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// 控えにある対象のすべて
@@ -204,19 +221,7 @@ pub fn plan(given: &Given) -> Result<Plan, Reason> {
         let unseen = given.unseen.as_ref();
         let unseen = unseen.map_or(0, |own| erasures(&own.redacted));
         let noted = erasures(&given.redacted);
-        let fix = match now {
-            Some(now) if unseen > now.erasures.max(held.erasures) => Some(Fix::Erase),
-            Some(now) if now == held => None,
-            Some(now) if now.erasures > held.erasures => Some(Fix::Current),
-            // 控えのファイルは、消した後に直してある。まだ消していない今のDBより、多く消してある
-            Some(now) if now.erasures == 0 && held.erasures > 0 => None,
-            // 別々に消した。どちらで消した所も残さない
-            Some(_) => Some(Fix::Erase),
-            // 回数が足りていれば、もう一度は消さない。一部だけを消した文章の、残りまで消さないため
-            None if noted > held.erasures => Some(Fix::Erase),
-            None => None,
-        };
-        if let Some(fix) = fix {
+        if let Some(fix) = fix(held, now, unseen, noted) {
             texts.insert(*id, fix);
         }
     }

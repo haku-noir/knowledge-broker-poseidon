@@ -16,7 +16,7 @@ use super::*;
 use crate::{ChangeError, Redacted, Redacting, words};
 
 /// 架空の秘密
-const SECRET: &str = "ひみつの合言葉-甲乙";
+pub const SECRET: &str = "ひみつの合言葉-甲乙";
 
 fn asked(op: Ulid) -> Request {
     let mut own = request(Operation::Redact, Some(owner()));
@@ -24,7 +24,7 @@ fn asked(op: Ulid) -> Request {
     own
 }
 
-fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeError> {
+pub fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeError> {
     let words = words(secret).unwrap();
     let what = Redacting::Words {
         words: &words,
@@ -33,13 +33,13 @@ fn redact_as(store: &Store, op: Ulid, secret: &str) -> Result<Redacted, ChangeEr
     store.redact(&asked(op), &what, Some("貼り間違えた"))
 }
 
-fn redact(store: &Store, secret: &str) -> Redacted {
+pub fn redact(store: &Store, secret: &str) -> Redacted {
     let own = redact_as(store, fresh(), secret).unwrap();
     assert_eq!(own.remaining, Vec::<String>::new());
     own
 }
 
-fn refused(own: Result<Redacted, ChangeError>) -> Reason {
+pub fn refused(own: Result<Redacted, ChangeError>) -> Reason {
     match own {
         Err(ChangeError::Refused(own)) => own.reason,
         other => panic!("{other:?}"),
@@ -47,7 +47,7 @@ fn refused(own: Result<Redacted, ChangeError>) -> Reason {
 }
 
 /// 領域をここに作り、`body` を投入する
-fn started(dir: &TempDir, name: &str, body: &str) -> (Store, PathBuf) {
+pub fn started(dir: &TempDir, name: &str, body: &str) -> (Store, PathBuf) {
     let root = dir.join(name);
     let store = patient(&root);
     init(&store, GENERATION).unwrap();
@@ -85,7 +85,7 @@ fn spellings(secret: &str) -> BTreeSet<Vec<u8>> {
 }
 
 /// `root` の中で、秘密がバイトの並びとして残っているファイル
-fn left_in(root: &Path, secret: &str) -> Vec<String> {
+pub fn left_in(root: &Path, secret: &str) -> Vec<String> {
     let all = spellings(secret).into_iter();
     let all: Vec<_> = all.map(|own| String::from_utf8(own).unwrap()).collect();
     // 文字でないバイトは、置き換わるだけで、前後の文字は残る
@@ -558,7 +558,7 @@ fn kbp_21_what_cannot_be_erased_is_shown() {
     assert_eq!(left_in(&root, SECRET), left);
 }
 
-/// 写しと担当の名前は、この版では消せないので、何も変えない
+/// 写しは、この版では消せないので、何も変えない
 #[test]
 fn what_cannot_be_redacted_yet_is_refused() {
     let dir = TempDir::new("redact-unsupported");
@@ -566,12 +566,10 @@ fn what_cannot_be_redacted_yet_is_refused() {
     fs::create_dir_all(folder(&root).join("archive/ad-thread")).unwrap();
     fs::write(folder(&root).join("archive/ad-thread/a.md"), SECRET).unwrap();
     let before = super::change::dump(&store);
-    for secret in [SECRET, super::change::OWNER] {
-        assert_eq!(
-            refused(redact_as(&store, fresh(), secret)),
-            Reason::CannotRedact
-        );
-    }
+    assert_eq!(
+        refused(redact_as(&store, fresh(), SECRET)),
+        Reason::CannotRedact
+    );
     assert_eq!(super::change::dump(&store), before);
 }
 
@@ -585,7 +583,8 @@ pub fn part(store: &Store, part: &str, stops: bool) -> bool {
         };
         store.redact(&asked(fresh()), &what, None)
     };
-    let Err(ChangeError::Unconfirmed(count)) = ask(None) else {
+    // 短くなくても、件数が違えば、消さずに今の件数を返す
+    let Err(ChangeError::Unconfirmed(count)) = ask(Some(u64::MAX)) else {
         return false;
     };
     if !stops || !crash_at("redact:committed", || drop(ask(Some(count)))) {

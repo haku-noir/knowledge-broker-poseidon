@@ -254,6 +254,8 @@ reasons! {
     NotMarkdown,
     /// 登録した場所が、別のリポジトリになっている
     RepositoryReplaced,
+    /// 登録に、消した跡がある
+    CollectionErased,
     OpMismatch,
     Resync,
     /// 使ってよい番号の上限に届き、控えの場所の記録を書けないので、伸ばせない
@@ -269,6 +271,8 @@ reasons! {
     ReasonHoldsIt,
     /// 済んだ消去の送り直しなのに、同じものが今もある
     WrittenAgain,
+    /// 操作する人自身の、結んでいない名前に当たった
+    OwnNameHit,
     /// 消すことをまだ扱えない所に当たった
     CannotRedact,
     /// 指された版に、消す本文がない
@@ -769,6 +773,11 @@ impl Reason {
                 None,
                 "取り込み元の場所が、登録したものと別のリポジトリになっている",
             ),
+            Self::CollectionErased => (
+                Unavailable,
+                None,
+                "登録に「［消去］」がある。collection edit で直すまで、読まない",
+            ),
             Self::OpMismatch => (OpMismatch, Some(5), "この操作IDは、別の内容で使われている"),
             Self::Resync => (Resync, None, "渡された位置は使えない。全体を読み直す"),
             Self::NumbersRunOut => (
@@ -797,10 +806,15 @@ impl Reason {
                 Some(5),
                 "この操作IDの消去は終わっている。同じ文字列が、その後にまた書かれている。消すなら、新しい操作IDで行う",
             ),
+            Self::OwnNameHit => (
+                Blocked,
+                Some(21),
+                "操作する人自身の名前にも当たる。消すと操作できなくなるので、何も消していない。先に、WMHのActorに結ぶ",
+            ),
             Self::CannotRedact => (
                 Unsupported,
                 None,
-                "写し、取り込み元の登録、担当の名前にも当たる。この版では消せないので、何も消していない",
+                "写しにも当たる。この版では消せないので、何も消していない",
             ),
             Self::NothingToRedact => (NotFound, None, "その版はないか、消す本文を持たない"),
             Self::ExportNeedsPerson => (

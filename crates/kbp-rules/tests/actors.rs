@@ -565,6 +565,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::AlreadyLinked, 40),
         (Reason::KindDiffers, 40),
         (Reason::CountNeeded, 21),
+        (Reason::OwnNameHit, 21),
         (Reason::CannotReapply, 34),
         (Reason::MayBeRestored, 5),
         (Reason::BackupsLeft, 34),

@@ -29,6 +29,7 @@ mod changes;
 mod collection;
 mod documents;
 mod entry;
+mod erased;
 mod examples;
 mod export;
 mod index;

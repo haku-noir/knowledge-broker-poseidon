@@ -5,11 +5,12 @@ use std::fs;
 use std::path::Path;
 
 use kbp_rules::change::Field;
+use kbp_rules::collection::told_apart;
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::{Words, whole};
-use rusqlite::Connection;
+use kbp_rules::redact::{ERASED, Words, whole};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use super::clean::{ERASING, entries, tasks};
@@ -89,6 +90,7 @@ impl Looked {
             of,
             field,
             count,
+            name: None,
         });
         Redacted {
             found: found.collect(),
@@ -260,6 +262,9 @@ impl Store {
                 || looked.stale.iter().any(|own| less(&own.text, own.erasures))
         };
         looked.backups = seen.iter().filter(behind).count() as u64;
+        if let Some(words) = what.words() {
+            tell_apart(conn, words, &mut looked.hits)?;
+        }
         self.supported(conn, what, &looked)?;
         Ok(looked)
     }
@@ -274,9 +279,8 @@ impl Store {
         let copy = "SELECT 1 FROM source_versions WHERE id = ?1 AND class = 'archive'";
         for own in &looked.hits {
             let own = own.obj;
-            if matches!(own.kind(), Kind::Actor | Kind::Collection)
-                || (own.kind() == Kind::Source
-                    && conn.prepare_cached(copy)?.exists([own.id().to_string()])?)
+            if own.kind() == Kind::Source
+                && conn.prepare_cached(copy)?.exists([own.id().to_string()])?
             {
                 return Err(Reason::CannotRedact.into());
             }
@@ -307,6 +311,56 @@ fn holds(folder: &Path, words: &Words) -> Result<bool, StoreError> {
         }
     }
     Ok(false)
+}
+
+/// 今ある取り込み元の名前を消した跡が、ほかの名前と重なれば、番号を付ける
+fn tell_apart(conn: &Connection, words: &Words, hits: &mut [Hit]) -> Result<(), StoreError> {
+    let sql = "SELECT name, body, max(version), active FROM collection_versions
+               JOIN texts ON texts.id = name GROUP BY collection_versions.id";
+    let mut names: BTreeMap<Ulid, String> = BTreeMap::new();
+    let all: Vec<_> = gather(conn, sql, [], |row| {
+        Ok((id(row, 0)?, row.get(1)?, row.get::<_, bool>(3)?))
+    })?;
+    names.extend(
+        all.into_iter()
+            .filter(|own| own.2)
+            .map(|own| (own.0, own.1)),
+    );
+    for own in hits {
+        if names.remove(&own.id).is_some() {
+            let taken = |name: &str| words.is_in(name) || names.values().any(|own| own == name);
+            own.body = told_apart(own.body.clone(), taken);
+            names.insert(own.id, own.body.clone());
+        }
+    }
+    Ok(())
+}
+
+/// 担当と取り込み元の、今の名前。当たる部分を伏せる。今のDBになければ、跡だけ
+pub(super) fn name(
+    conn: &Connection,
+    words: Option<&Words>,
+    found: &mut [Place],
+) -> Result<(), StoreError> {
+    for own in found {
+        let sql = match own.obj.kind() {
+            Kind::Actor => {
+                "SELECT body FROM actors JOIN texts ON texts.id = name_text WHERE actors.id = ?1"
+            }
+            Kind::Collection => {
+                "SELECT body FROM collection_versions AS own JOIN texts ON texts.id = name
+                 WHERE own.id = ?1 ORDER BY version DESC LIMIT 1"
+            }
+            _ => continue,
+        };
+        let key = [own.obj.id().to_string()];
+        let body: Option<String> = conn.query_row(sql, key, |row| row.get(0)).optional()?;
+        own.name = Some(match (body, words) {
+            (Some(own), Some(words)) => words.erase(&own).0,
+            (own, _) => own.unwrap_or_else(|| ERASED.into()),
+        });
+    }
+    Ok(())
 }
 
 /// 対象で消すときの文章。採用した変更案と、できた知識の版は、同じ文を別々に持つので、同じ項目の同じ文を一緒に選ぶ

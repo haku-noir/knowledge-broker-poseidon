@@ -73,6 +73,9 @@ fn read(
     texts: bool,
     until: Instant,
 ) -> Result<Vec<Sought>, Reason> {
+    if of.settings.is_erased() {
+        return Err(Reason::CollectionErased);
+    }
     let left = until.saturating_duration_since(Instant::now());
     let git = Git::open(settings, Path::new(&of.settings.place), left)?;
     let tip = git.tip(&of.settings.branch)?;

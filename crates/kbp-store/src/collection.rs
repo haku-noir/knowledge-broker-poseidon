@@ -67,7 +67,16 @@ pub(crate) fn save(tx: &Transaction, own: &Collection<Ulid>, op: &str) -> Result
 }
 
 pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
-    let mut rules: BTreeMap<Ulid, Vec<Rule>> = BTreeMap::new();
+    all_as(conn, |_, own| own)
+}
+
+/// `text` は、文章のIDと中身から、項目を作る
+pub(crate) fn all_as<T>(
+    conn: &Connection,
+    text: impl Fn(Ulid, String) -> T,
+) -> Result<Vec<Collection<T>>, StoreError> {
+    let words = |id| Ok::<_, StoreError>(text(id, words(conn, id)?));
+    let mut rules: BTreeMap<Ulid, Vec<Rule<T>>> = BTreeMap::new();
     let mut found = conn.prepare(
         "SELECT id, pattern, class, ai, external FROM collection_rules AS own
          WHERE version = (SELECT max(version) FROM collection_versions WHERE id = own.id)
@@ -79,7 +88,7 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
         let external: Option<String> = row.get(4)?;
         let read = |own: String| External::from_name(&own).ok_or_else(broken);
         let own = Rule {
-            pattern: words(conn, id(row, 1)?)?,
+            pattern: words(id(row, 1)?)?,
             class: Class::from_name(&class).ok_or_else(broken)?,
             wanted: Wanted {
                 ai: ai.map(|own| read_ai(&own).ok_or_else(broken)).transpose()?,
@@ -104,9 +113,9 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Collection>, StoreError> {
             active: row.get(3)?,
             assigned: row.get(4)?,
             settings: Settings {
-                name: words(conn, id(row, 5)?)?,
-                place: words(conn, id(row, 6)?)?,
-                branch: words(conn, id(row, 7)?)?,
+                name: words(id(row, 5)?)?,
+                place: words(id(row, 6)?)?,
+                branch: words(id(row, 7)?)?,
                 scope: read_scope(&scope).ok_or_else(broken)?,
                 rules: rules.remove(&own).unwrap_or_default(),
             },

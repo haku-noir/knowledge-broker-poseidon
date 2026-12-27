@@ -16,7 +16,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::redact::whole as erased_whole;
-use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, plan, restorer};
+use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, fix, plan, restorer};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::types::Value as Cell;
@@ -120,12 +120,23 @@ struct Side {
     generation: Ulid,
     progress: Progress,
     unwritten: Later,
-    collections: Vec<Collection>,
+    /// 文章のIDと、中身を持つ
+    collections: Vec<Collection<(Ulid, String)>>,
     /// 残っている操作。反映していない行があり得るときだけ読む
     done: Done,
 }
 
 impl Side {
+    /// 取り込み元の登録。`erased` の文章は、全体を消したものとして読む
+    fn registered(&self, erased: impl Fn(&Ulid) -> bool) -> Vec<Collection> {
+        let text = |(id, own): (Ulid, String)| match erased(&id) {
+            true => erased_whole(&own),
+            false => own,
+        };
+        let all = self.collections.iter().cloned();
+        all.map(|own| own.worded(text)).collect()
+    }
+
     fn read(conn: &Connection) -> Result<Self, StoreError> {
         for table in tables() {
             if !conn.table_exists(None, table)? {
@@ -171,7 +182,7 @@ impl Side {
             generation: position(conn)?.generation,
             progress: Progress::read(conn)?,
             unwritten: unwritten(conn)?.unwrap_or_default(),
-            collections: crate::collection::all(conn)?,
+            collections: crate::collection::all_as(conn, |id, own| (id, own))?,
             known,
             done,
         })
@@ -653,20 +664,34 @@ impl Store {
             let sum = denied.entry(*obj).or_insert(Scope::OPEN);
             *sum = sum.combine(own);
         }
-        let now = current.as_ref().map(|own| &*own.collections);
-        let collections = restored(&held.collections, now, &denied, unseen.is_some());
-        // 控えの後にパスを消した文書は、コミットの全体と同じ値にする
-        let erased = |id: &Ulid| {
-            let now = current.as_ref().and_then(|own| own.contents.texts.get(id));
-            noted.redacted.contains_key(id) || now.is_some_and(|own| own.erasures > 0)
+        // 消した文字のある登録から決めると、足す行で戻り、値も緩む。今のDBが古ければ、今のDBの登録も同じ
+        let gone = kept.redacted();
+        let times = |all: &after::Redacted, id: &Ulid| all.get(id).map_or(0, |own| own.erasures);
+        let late = |id: &Ulid| unseen.as_ref().map_or(0, |own| times(&own.redacted, id));
+        let texts = current.as_ref().map(|own| &own.contents.texts);
+        let fixed = |id: &Ulid| {
+            let own = held.contents.texts.get(id)?;
+            fix(
+                own,
+                texts.and_then(|all| all.get(id)),
+                late(id),
+                times(&gone, id),
+            )
         };
+        let registered = held.registered(|id| fixed(id).is_some());
+        let now = current.as_ref().map(|own| {
+            let known = |id: &Ulid| own.contents.texts.get(id).map_or(0, |own| own.erasures);
+            own.registered(|id| late(id) > known(id))
+        });
+        let old = unseen.is_some();
+        let collections = restored(&registered, now.as_deref(), &denied, old);
         let mut documents = BTreeMap::new();
         for (obj, of, path) in documents::all(&conn).map_err(not_whole)? {
             let new = collections.iter().find(|own| own.id == of);
             let new = new.and_then(|own| own.new.as_ref());
-            let own = new.or(held.collections.iter().find(|own| own.id == of));
+            let own = new.or(registered.iter().find(|own| own.id == of));
             let settings = &own.ok_or_else(broken)?.settings;
-            let path = path.filter(|own| !erased(own));
+            let path = path.filter(|own| fixed(own).is_none());
             documents.insert(obj, documents::value(&conn, settings, path)?);
         }
         let limits = all.iter().map(|own| own.limit);

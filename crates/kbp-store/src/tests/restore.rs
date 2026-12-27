@@ -153,14 +153,14 @@ pub fn ruin(root: &Path, how: u32) {
 }
 
 /// DBの本体。WALの内容も、すべて入れる
-fn body(root: &Path) -> Vec<u8> {
+pub fn body(root: &Path) -> Vec<u8> {
     let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
     raw(root).query_row(sql, [], |_| Ok(())).unwrap();
     fs::read(db(root)).unwrap()
 }
 
 /// 本体だけを、前に取っておいたものに替える
-fn put(root: &Path, bytes: &[u8]) {
+pub fn put(root: &Path, bytes: &[u8]) {
     for end in crate::store::BESIDE {
         let _ = fs::remove_file(crate::store::beside(&db(root), end));
     }
@@ -530,6 +530,7 @@ impl Truth {
         let after = values_of(&rows(&store, VALUES));
         assert!(after.keys().eq(shot.values.keys()), "{why}");
         // 文書は、戻した後の登録のとおり。前に読んだ値を引き継げなければ、すべて可から始めたのと同じに伝わる
+        self.documents.extend(super::documents::paths(&store));
         super::documents::check(&store, &self.documents, why);
         let sure = known && !behind;
         if sure && let Some(own) = &registered {
@@ -2070,6 +2071,8 @@ fn plain_words(store: &Store) -> BTreeSet<(String, String)> {
         let back = gone.remove(plan).unwrap_or_default().into_iter();
         live.extend(back.filter(|own| !undone.contains(&own.0)));
     }
+    // 消した跡のある語は、使わない
+    live.retain(|own| !own.1.contains("［消去］"));
     live
 }
 
@@ -2497,6 +2500,8 @@ fn history(
     let mut writable = true;
     for step in 0..steps {
         let why = format!("{round}-{step}");
+        // 消すか、戻すか、DBを替えると、パスが変わる
+        truth.documents.extend(super::documents::paths(&store));
         let mut held = Some(super::reader(root));
         let loosened = || {
             rows(
@@ -2653,17 +2658,26 @@ fn history(
                 truth.counts[7] += 1;
             }
             10 if writable => {
-                let part = ["の本文", "の補足", "の抜粋"][roll(3) as usize];
+                // 取り込み元の型と、使った文書のパスも消す
+                let parts = ["の本文", "の補足", "の抜粋", "docs/x", "**/a"];
+                let part = parts[roll(5) as usize];
                 let sql = format!("SELECT id FROM texts WHERE instr(body, '{part}') > 0");
                 let texts = rows(&store, &sql);
                 // 時々、確定した直後に止まる
                 let stops = roll(3) == 0;
-                // 語が跡の文字になると、同じ語どうしに見える（2の段で直す）
-                let words = format!("{sql} AND field IN ('topic', 'cue', 'synonym', 'cut')");
-                if rows(&store, &words).is_empty() && super::redact::part(&store, part, stops) {
+                if super::redact::part(&store, part, stops) {
                     let texts = texts.into_iter().map(|own| (own, part.into()));
                     truth.erased.extend(texts);
                     truth.counts[23] += 1;
+                    truth.documents.extend(super::documents::paths(&store));
+                    let to = super::documents::registered(&store).settings;
+                    for (obj, path) in &truth.documents {
+                        if values.contains_key(obj) {
+                            let value = levels(&super::documents::plain(&to, path.as_deref()));
+                            let last = truth.theirs.insert(*obj, value).unwrap();
+                            happen(*obj, denied(&last, &value), true);
+                        }
+                    }
                 }
             }
             11 | 12 if writable => {

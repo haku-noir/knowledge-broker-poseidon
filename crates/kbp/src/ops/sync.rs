@@ -357,6 +357,9 @@ fn one(
     rebuild: bool,
     wait: Duration,
 ) -> Result<Done, Failed> {
+    if own.settings.is_erased() {
+        return Err(Failed::Unread(Reason::CollectionErased.message()));
+    }
     let git = Git::open(settings, Path::new(&own.settings.place), wait)?;
     let (tip, indexing) = (git.tip(&own.settings.branch)?, indexing(&own.settings));
     let last = before.and_then(|own| Some(own.commit.as_ref()?.0.clone()));

@@ -31,6 +31,18 @@ fn to(path: &str) -> Ref {
     Ref::parse(&format!("git:a@{COMMIT}{mark}{path}")).unwrap()
 }
 
+/// 今のDBにある、使った文書のすべて。パスを消したものは、`None`
+pub fn paths(store: &Store) -> Used {
+    let sql = "SELECT documents.own || ' ' || ifnull(body, '') FROM documents LEFT JOIN texts ON texts.id = path";
+    let all = rows(store, sql).into_iter().map(|own| {
+        let (obj, path) = own.split_once(' ').unwrap();
+        let path = !path.is_empty() && !path.contains("［消去］");
+        let path = path.then(|| own.split_once(' ').unwrap().1.to_owned());
+        (Obj::parse(obj).unwrap(), path)
+    });
+    all.collect()
+}
+
 /// 登録した取り込み元の、文書を使う
 pub fn begin(store: &Store) -> Used {
     applied(register(store, fresh(), "a"));
@@ -42,15 +54,7 @@ pub fn begin(store: &Store) -> Used {
         now.use_documents(&refs, &InGit::default())?;
         Ok::<_, ChangeError>(Outcome::default())
     }));
-    let sql = "SELECT documents.own || ' ' || ifnull(body, '') FROM documents LEFT JOIN texts ON texts.id = path";
-    let used: Used = rows(store, sql)
-        .iter()
-        .map(|own| {
-            let (obj, path) = own.split_once(' ').unwrap();
-            let path = (!path.is_empty()).then(|| path.to_owned());
-            (Obj::parse(obj).unwrap(), path)
-        })
-        .collect();
+    let used = paths(store);
     assert_eq!(used.len(), PATHS.len());
     used
 }
@@ -87,7 +91,11 @@ pub fn plain(own: &Settings, path: Option<&str>) -> Scope {
         ai: rule.wanted.ai.clone().unwrap_or(own.scope.ai.clone()),
         external: rule.wanted.external.unwrap_or(own.scope.external),
     };
-    match path {
+    let patterns = own.rules.iter().map(|own| &own.pattern);
+    let mut texts = patterns.chain([&own.name, &own.place, &own.branch]);
+    let erased = texts.any(|own| own.contains("［消去］"));
+    // 消した跡のある登録では、どの型に当たるか分からない
+    match path.filter(|_| !erased) {
         Some(path) => {
             let rule = own.rules.iter().find(|own| fits(&own.pattern, path));
             rule.map_or(own.scope.clone(), of)
@@ -187,7 +195,7 @@ pub fn close(store: &Store) -> Result<Done, ChangeError> {
 }
 
 /// 影響が「大」の知識を、`path` を元に作る
-fn known(store: &Store, path: &str) -> Obj {
+pub fn known(store: &Store, path: &str) -> Obj {
     let mut write = super::knowledge::write("架空", deny(&[]), &[]);
     write.basis = vec![to(path)];
     write.draft.impact = Some(Impact::High);

@@ -14,6 +14,7 @@ use crate::markdown::RULES_VERSION;
 use crate::names::names;
 use crate::objects::Obj;
 use crate::reason::{Place, Reason, Reject};
+use crate::redact::is_marked;
 use crate::refs::Repo;
 use crate::scope::Wanted;
 use crate::secrets;
@@ -265,8 +266,10 @@ impl Settings {
         own.unwrap_or_else(|| self.scope.clone())
     }
 
-    /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする
+    /// 文書の公開範囲。パスがなければ、どのファイルを含むか分からないので、最も厳しい値にする。登録に消した跡があるときも、
+    /// 消えた型の厳しい値が外れないように、同じにする
     pub fn scope_at(&self, path: Option<&str>, nfc: Nfc) -> Scope {
+        let path = path.filter(|_| !self.is_erased());
         path.map_or_else(|| self.denied(), |own| self.scope_of(own, nfc))
     }
 
@@ -298,6 +301,15 @@ impl Settings {
         let pairs = self.scopes().zip(before.scopes());
         let all: Vec<_> = pairs.map(|(now, was)| now.denied_since(&was)).collect();
         Scope::combine_all(&Scope::OPEN, &all)
+    }
+
+    /// 消した跡があるか。直すまで、この取り込み元は読まない
+    pub fn is_erased(&self) -> bool {
+        let rules = self.rules.iter().map(|own| &own.pattern);
+        let mut all = [&self.name, &self.place, &self.branch]
+            .into_iter()
+            .chain(rules);
+        all.any(|own| is_marked(own))
     }
 
     /// 全体と型にある不可のすべて
@@ -358,6 +370,15 @@ pub struct Looked {
 fn active<'a>(all: &'a [Collection], name: &str) -> Option<&'a Collection> {
     all.iter()
         .find(|own| own.active && own.settings.name == name)
+}
+
+/// 消した跡のある名前が、ほかと重なれば、名指しできるように、後ろに番号を付ける
+pub fn told_apart(name: String, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_marked(&name) || !is_taken(&name) {
+        return name;
+    }
+    let mut all = (2_u64..).map(|n| format!("{name}{n}"));
+    all.find(|own| !is_taken(own)).unwrap_or_default()
 }
 
 /// 新しい取り込み元を登録する。外したものと同じリポジトリなら、同じ行を使う
@@ -517,6 +538,22 @@ impl Collection {
     }
 }
 
+impl<T> Collection<T> {
+    /// 文字の持ち方だけを変える
+    pub fn worded<U>(self, text: impl Fn(T) -> U) -> Collection<U> {
+        let settings = self.settings.try_map(|_, own| Ok(text(own)));
+        let Ok::<_, core::convert::Infallible>(settings) = settings;
+        Collection {
+            id: self.id,
+            version: self.version,
+            repo: self.repo,
+            assigned: self.assigned,
+            active: self.active,
+            settings,
+        }
+    }
+}
+
 /// 控えから戻した後の、取り込み元一つ
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Back {
@@ -549,8 +586,24 @@ pub fn restored(
             .cloned()
             .unwrap_or(none)
     };
-    let now_of = |repo: &Repo| current.iter().find(|own| own.repo == *repo);
     let mut out = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut named = |mut own: Settings, active: bool| {
+        if active {
+            own.name = told_apart(own.name, |one| names.contains(one));
+            names.insert(own.name.clone());
+        }
+        own
+    };
+    let current: Vec<Collection> = current
+        .iter()
+        .map(|own| Collection {
+            settings: named(own.settings.clone(), own.active),
+            ..own.clone()
+        })
+        .collect();
+    let current = &*current;
+    let now_of = |repo: &Repo| current.iter().find(|own| own.repo == *repo);
     for was in held {
         let now = now_of(&was.repo);
         let more = match now {
@@ -562,9 +615,13 @@ pub fn restored(
             Some(_) => Scope::OPEN,
         };
         let base = now.unwrap_or(was);
-        let settings = base.settings.clone().tightened(&more);
+        let mut settings = base.settings.clone().tightened(&more);
+        if now.is_none() {
+            settings = named(settings, was.active);
+        }
+        let spread = settings.scopes().ne(base.settings.scopes());
         // 今のDBにないものの名前が、もう使われていれば、外したものとして残す
-        let taken = now.is_none() && active(current, &was.settings.name).is_some();
+        let taken = now.is_none() && active(current, &settings.name).is_some();
         let own = Collection {
             id: was.id,
             version: was.version + 1,
@@ -584,7 +641,7 @@ pub fn restored(
                 Some(_) if !old => own.settings.denied_since(&was.settings),
                 _ => own.settings.denied(),
             },
-            spread: own.settings != base.settings,
+            spread,
             new: (same != *was).then_some(own),
         });
     }

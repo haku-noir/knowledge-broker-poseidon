@@ -24,6 +24,8 @@ pub struct Place {
     pub of: Vec<Obj>,
     pub field: Field,
     pub count: u64,
+    /// 担当か取り込み元なら、当たった部分を伏せた、今の名前。返すときに読み、残さない
+    pub name: Option<String>,
 }
 
 impl Place {
@@ -39,6 +41,7 @@ impl Place {
             of: of(own)?,
             field: Field::from_name(own["field"].as_str()?)?,
             count: own["count"].as_u64()?,
+            name: None,
         })
     }
 }

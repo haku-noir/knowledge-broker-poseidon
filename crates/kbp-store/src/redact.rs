@@ -9,11 +9,12 @@ mod look;
 
 pub(crate) use clean::{hides_index, is_left};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kbp_rules::actors::{Actors, By, Origin};
 use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::redact::Words;
 use kbp_rules::restore::Gone;
@@ -23,12 +24,13 @@ use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::after::{self, After, Line};
-use crate::change::{Entry, Key, Work, broken, cited, millis, read_actors, seen_text, write};
+use crate::asked::Who;
+use crate::change::{Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write};
 use crate::erasures::{Erasure, Place, known, places, tell};
-use crate::revs::{Revised, holders};
+use crate::revs::holders;
 use crate::store::{Store, hashed_id};
 use crate::visible::current;
-use crate::{ChangeError, StoreError, Warning};
+use crate::{ChangeError, StoreError, Warning, documents};
 
 use look::Looked;
 
@@ -120,7 +122,14 @@ impl Store {
             person(tx, request)?;
             let lines = after::lines(&self.backups)?;
             let looked = self.look(tx, what, &lines)?;
+            let actors = read_actors(tx)?;
+            own_name(
+                &actors,
+                actors.caller(request.given.named()?, request.checked)?.by,
+                &looked,
+            )?;
             let mut own = looked.result();
+            look::name(tx, what.words(), &mut own.found)?;
             if clean::is_left(tx)? {
                 own.remaining.push("backups".into());
             }
@@ -205,6 +214,7 @@ impl Store {
         let begin = actors.begin(&caller, request)?;
         let mut done = looked.result();
         (done.lost, done.erased) = (lost, gone || !looked.hits.is_empty());
+        own_name(&actors, caller.by, &looked)?;
         check(what, reason, &looked, &done)?;
 
         let mut work = Work::new(&tx, request.op, request.at)?;
@@ -220,14 +230,19 @@ impl Store {
             source: request.source.as_ref(),
             at: millis(request.at)?,
         };
-        let redacted = erase_all(&tx, request, &looked, reason)?;
+        let who = Who {
+            author: Some(actors.automation.map_or(caller.by, By::Wmh)),
+            agent: false,
+            itself: true,
+        };
+        let (redacted, tightened) = erase_all(work, request, &looked, reason, who)?;
         entry.write_text(&tx, &done.text())?;
         add_tasks(&tx, &looked.stale)?;
         clean::begin(&tx)?;
         // 消したことは、確定する前に記録する。後にすると、止まるのとDBが壊れるのが重なったときに、元に戻る
         let own = after::Entry {
             op: request.op,
-            tightened: after::Tightened::new(),
+            tightened,
             redacted,
         };
         after.settle(&tx, Some(own))?;
@@ -263,6 +278,7 @@ impl Store {
         let left = self.clean_up(conn, self.wait);
         done.remaining = left.unwrap_or_else(|_| vec!["ocean".into()]);
         done.outside = self.left_outside(conn, what.words(), &done.sources, lines)?;
+        look::name(conn, what.words(), &mut done.found)?;
         if let Some(words) = what.words() {
             let (left, foreign) = self.remains(conn, words)?;
             done.remaining.extend(left);
@@ -290,6 +306,25 @@ fn person(conn: &Connection, request: &Request) -> Result<(), ChangeError> {
     match caller.named.reader {
         Reader::Human => Ok(()),
         _ => Err(Reason::RedactNeedsPerson.into()),
+    }
+}
+
+/// 操作する人自身の、WMHのActorに結んでいない名前を消すと、だれも操作できなくなり得る
+fn own_name(actors: &Actors, by: By, looked: &Looked) -> Result<(), ChangeError> {
+    let By::Name(id) = by else {
+        return Ok(());
+    };
+    let own = actors.all.get(&id).map(|own| &own.origin);
+    let tied = matches!(
+        own,
+        Some(Origin::Kbp {
+            linked: Some(_),
+            ..
+        })
+    );
+    match !tied && looked.hits.iter().any(|own| own.obj == Obj::actor(id)) {
+        true => Err(Reason::OwnNameHit.into()),
+        false => Ok(()),
     }
 }
 
@@ -322,13 +357,15 @@ fn check(
     }
 }
 
-/// 文章、更新番号、変化、理由、控えの中で直す文章を書く。控えの後の記録に書く分を返す
+/// 文章、値、更新番号、変化、理由、控えの中で直す文章を書く。控えの後の記録に書く分を返す
 fn erase_all(
-    tx: &Transaction,
+    mut work: Work,
     request: &Request,
     looked: &Looked,
     reason: Option<&str>,
-) -> Result<after::Redacted, ChangeError> {
+    who: Who,
+) -> Result<(after::Redacted, after::Tightened), ChangeError> {
+    let tx = work.tx;
     let (op, mut gone) = (request.op.to_string(), after::Redacted::new());
     let mut objs: BTreeMap<Obj, bool> = BTreeMap::new();
     for own in &looked.hits {
@@ -366,14 +403,33 @@ fn erase_all(
     }
     // 消す前に読んだ番号のまま、消した本文を書き戻せないようにする
     let live = objs.into_iter().filter(|own| own.1).map(|own| own.0);
-    Revised::default().settle(tx, &op, live.collect())?;
+    let live: Vec<Obj> = live.collect();
+    // 型かパスが消えた文書の値を、登録から決め直す。厳しくなるだけで、`collection edit` と同じに伝える
+    let mut registered = BTreeSet::new();
+    for own in &live {
+        match own.kind() {
+            Kind::Collection => _ = registered.insert(own.id()),
+            Kind::Document => {
+                let sql = "SELECT collection FROM documents WHERE id = ?1";
+                let key = [own.id().to_string()];
+                registered.insert(tx.query_row(sql, key, |row| Ok(id(row, 0)))??);
+            }
+            _ => {}
+        }
+    }
+    for own in registered {
+        work.values.reread(&documents::readings(tx, own)?)?;
+    }
+    work.revised.moved(tx, live)?;
+    work.settle(&[], &[], who)?;
+    let (_, tightened) = work.values.record()?;
     let tasks = looked.hits.iter().map(|own| Task {
         text: own.id,
         erasures: own.erasures,
         body: Some(own.body.clone()),
     });
     add_tasks(tx, &tasks.collect::<Vec<_>>())?;
-    Ok(gone)
+    Ok((gone, tightened))
 }
 
 /// 一つの文章を書き換え、その対象に変化を残したか、返事に挙げた操作の、入力の照合値を消す。文章を足さなかった
