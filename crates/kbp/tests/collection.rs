@@ -428,3 +428,29 @@ fn kbp_41_two_registrations_at_once_keep_only_one() {
         );
     }
 }
+
+/// KBP-19。登録を変える、外す、凍結するのは、人だけ。エージェントと代理が行うと断り、登録は変わらない
+#[test]
+fn kbp_19_an_agent_cannot_change_a_collection() {
+    let place = place();
+    let folder = repository(&place, "甲");
+    let own = person(&place);
+    run(&own, "collection add", &[], new("一", &folder));
+    let args = ["--as", &me(), "--name", "係", "--kind", "agent"];
+    own.ok("actor add", &args, None);
+    let agent = place.with(&[("KBP_ACTOR", "name:係"), ("KBP_FOR", "ai:claude")]);
+    let kept = own.ok("collection list", &["--as", &me()], None)["data"].take();
+    let proxy = ["一", "--as", &me(), "--decided-by", &me()];
+    for (op, input) in [
+        ("collection edit", Some(r#"{"name":"二"}"#)),
+        ("collection remove", None),
+        ("collection freeze", None),
+    ] {
+        agent.refused(op, &["一"], input, "needs_person");
+        own.refused(op, &proxy, input, "needs_person");
+    }
+    assert_eq!(
+        own.ok("collection list", &["--as", &me()], None)["data"],
+        kept
+    );
+}

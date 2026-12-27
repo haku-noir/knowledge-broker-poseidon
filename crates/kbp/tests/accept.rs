@@ -408,8 +408,20 @@ fn kbp_1_knowledge_changes_only_by_adoption() {
         all.map(|own| (text(&own["role"]), own["excerpt_bytes"].as_u64().unwrap()))
             .collect()
     };
+    // 文で引く口。採用していない案の、題、本文、対象の語で引く
+    let by_words = || {
+        let found = author.ok("search", &["新しいの本文"], None)["data"]["knowledge"].clone();
+        let text = "新しいの題と、新しいの対象と、新しいの語の話";
+        let matched = author.ok("match", &["--text", text], None)["data"]["items"].clone();
+        [found, matched].map(|own| own.to_string().contains("新しいの"))
+    };
+    assert_eq!(by_words(), [false, false]);
     let before = [show(&author, &old), show(&author, &near)];
     assert!(!format!("{before:?}{}", similar()).contains("新しい"));
+    for own in [&old, &near] {
+        let opened = author.ok("open", &[own], None)["data"].to_string();
+        assert!(!opened.contains("新しい"), "{opened}");
+    }
     assert_eq!(rows(REPORT).len() + rows(DOC).len(), 0);
 
     let done = items(&accept(&other, &plans[0]));
@@ -444,6 +456,7 @@ fn kbp_1_knowledge_changes_only_by_adoption() {
         (&json!(made), &json!("前の本文"))
     );
     assert!(similar().contains("新しい"));
+    assert_eq!(by_words(), [true, true]);
 
     // 廃止。置き換え先を付ける
     let more = json!({"target": made, "replaced_by": near});
@@ -1072,4 +1085,22 @@ fn kbp_16_opposite_premises_adopted_at_once_do_not_make_a_loop() {
         let done = accept_at_once(&person, &one, &two);
         assert_eq!(only_one(&done).1, "conflict", "{done:?}");
     }
+}
+
+/// KBP-6。ほかの担当が直した変更案は、最初に書いた担当も、直した担当も、採用できない
+#[test]
+fn kbp_6_everyone_who_wrote_a_plan_is_its_author() {
+    let place = place();
+    let [first, second] = [AGENT, OTHER].map(|who| agent(&place, who, "ai:claude"));
+    let made = propose(&first, "new", "二人", json!({}));
+    let more = plan("new", "直した二人", json!({})).to_string();
+    second.ok("proposal revise", &[&made], Some(&more));
+    let last = [&*next(&made), "--expect", "2"];
+    for own in [&first, &second] {
+        let error = own.refused("proposal accept", &last, None, "not_permitted");
+        assert_eq!(error["rule"], "KBP-6");
+    }
+    place
+        .with(&[])
+        .ok("proposal accept", &[&last[..], &PERSON].concat(), None);
 }

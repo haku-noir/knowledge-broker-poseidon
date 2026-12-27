@@ -460,6 +460,12 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
         ("capture", vec!["--body", "話"], None, "invalid_input", none.clone()),
         ("evidence add", vec![&k, "--ref", REPORT], None, "invalid_input", none.clone()),
         ("mark add", vec![&k, "--reason", "訳"], None, "invalid_input", none.clone()),
+        ("redact", vec!["--target", &k, "--reason", "訳"], None, "needs_person", json!("KBP-2")),
+        ("archive add", vec!["--place", &new, "--ai", "deny"], None, "needs_person", none.clone()),
+        ("collection add", vec![], None, "needs_person", none.clone()),
+        ("collection edit", vec!["甲"], None, "needs_person", none.clone()),
+        ("collection remove", vec!["甲"], None, "needs_person", none.clone()),
+        ("collection freeze", vec!["甲"], None, "needs_person", none.clone()),
     ];
     let person = place.with(&[]);
     for (op, args, input, code, rule) in cases {
