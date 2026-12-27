@@ -679,13 +679,16 @@ impl Store {
                          AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
             let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
+            // 一つの会話に、違うTurnから始まる変化がいくつもあれば、一番前のもので、ほかにも当たる
+            let mut named: Vec<Obj> = named.iter().copied().collect();
+            named.dedup_by_key(|own| (own.kind(), own.id()));
             for own in named {
                 if own.kind() != Kind::Turn {
-                    all.push(*own);
+                    all.push(own);
                     continue;
                 }
-                let turns = scopes::values_of(tx, &target(*own))?.into_iter();
-                all.extend(turns.map(|turn| turn.0).filter(|turn| after(*own, *turn)));
+                let turns = scopes::values_of(tx, &target(own))?.into_iter();
+                all.extend(turns.map(|turn| turn.0).filter(|turn| after(own, *turn)));
             }
             let mut once: BTreeSet<Obj> = all.iter().copied().collect();
             let first = all.len();

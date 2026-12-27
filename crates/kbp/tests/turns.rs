@@ -49,6 +49,7 @@ tests! {
     quotes_and_excerpts_are_compared_with_what_was_said,
     an_undone_or_lost_turn_marks_what_cites_it,
     an_erased_turn_takes_only_the_excerpts_that_are_gone,
+    changes_from_several_turns_of_a_talk_are_read_at_once,
     an_excerpt_seen_before_the_time_ran_out_is_kept,
     kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
     after_a_restore_there_slow_turns_are_read_over_several_calls,
@@ -1065,6 +1066,47 @@ fn an_erased_turn_takes_only_the_excerpts_that_are_gone() {
     for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
         assert_eq!(stays(caller, &all, more), [true, true, false, false]);
     }
+}
+
+/// 同じ会話の、違うTurnから始まる変化がいくつたまっても、種類が混ざっても、一度に読める。どのTurnも、一度だけ尋ねる
+fn changes_from_several_turns_of_a_talk_are_read_at_once() {
+    let (place, acz) = place();
+    let all = [(3, 3, 3), (8, 8, 8), (10, 12, 11)];
+    let all = all.map(|own| quoting(&place, own.0, own.1, own.2));
+    let all: Vec<&String> = all.iter().collect();
+    let own = agent(&place, "ai:claude");
+    // 本物のACZは、Turnごとに変化を出す
+    (1..=12).for_each(|no| acz.log(TALK, "visibility", no));
+    acz.asked();
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(acz.asked(), ["changes", "resolve 5", "changes"]);
+
+    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+    acz.put(11, "said", json!(["11番目の問い。", "［消去］"]));
+    acz.deny(9, &["codex"]);
+    let mixed = [("redacted", 8), ("visibility", 5), ("redacted", 11)];
+    let mixed = mixed.into_iter().chain([("redacted", 8), ("undone", 9)]);
+    mixed.for_each(|(kind, no)| acz.log(TALK, kind, no));
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(stays(&own, &all, &[]), [true, false, false]);
+    assert_eq!(marks(&own, all[0]), json!([]));
+    assert_eq!(marks(&own, all[1]), json!(["source_changed"]));
+    let codex = agent(&place, "ai:codex");
+    let all: Vec<&str> = all.into_iter().map(|own| &**own).collect();
+    assert_eq!(statuses(&codex, &all), ["ok", "ok", "withheld"]);
+
+    // ACZが戻った後の、まだ尋ね直していないものと重なるとき
+    acz.mode("thread", Some("crash"));
+    acz.write(|own| own["generation"] = SECOND.into());
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    acz.write(|own| own["modes"] = json!({}));
+    acz.log(TALK, "visibility", 5);
+    acz.log(TALK, "visibility", 2);
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
 }
 
 /// 混んで時間が切れても、残っていると確かめた抜粋は消さない。確かめられなかったものだけを消し、位置は進める
