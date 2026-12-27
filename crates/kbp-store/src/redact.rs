@@ -128,7 +128,7 @@ pub struct Redacted {
     sources: Vec<(String, i64)>,
     /// 消した抜粋の参照先。同じく、列の形
     quoted: Vec<String>,
-    /// 消す前の索引で当たったもの。残さない
+    /// 消す前の索引で当たったもの。消すと索引からなくなるので、操作の返事に残して、送り直しにも返す
     indexed: Vec<Outside>,
 }
 
@@ -362,7 +362,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         if let Some(words) = what.words() {
             let (found, whole) = self.indexed_originals(conn, words)?;
-            (own.indexed, own.unsearched) = (found, !whole);
+            // 送り直しでは、残したものに足す。同じ場所は、`show_outside` が1件にする
+            own.indexed.extend(found);
+            own.unsearched = !whole;
         }
         Ok(())
     }
@@ -807,7 +809,7 @@ impl Redacted {
         look::name(conn, words, &mut self.found)
     }
 
-    /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列も、場所も残さない
+    /// `operations` に残す形。ほかの操作の返事としても読める。消した文字列は残さない。参照は、当たる部分を伏せて残す
     fn text(&self, words: Option<&Words>) -> String {
         let kept = |own: &String| words.map_or_else(|| own.clone(), |words| kept(words, own));
         let sources = self.sources.iter().map(|own| (kept(&own.0), own.1));
@@ -816,10 +818,14 @@ impl Redacted {
         let loose: Vec<_> = loose
             .map(|own| json!([own.old, own.line, own.count]))
             .collect();
+        let indexed = self.indexed.iter();
+        let indexed: Vec<_> = indexed
+            .map(|own| json!([kept(&own.place), own.at]))
+            .collect();
         let own = json!({"found": found, "loose": loose, "erased": self.erased, "backups": self.backups,
             "elsewhere": self.elsewhere, "lost": self.lost,
             "sources": sources.collect::<Vec<_>>(),
-            "quoted": self.quoted.iter().map(kept).collect::<Vec<_>>()});
+            "quoted": self.quoted.iter().map(kept).collect::<Vec<_>>(), "indexed": indexed});
         json!({"items": [], "settings": null, "redacted": own}).to_string()
     }
 
@@ -829,7 +835,17 @@ impl Redacted {
             let sources = own["sources"].as_array()?.iter();
             let loose = own["loose"].as_array()?.iter();
             let quoted = own["quoted"].as_array()?.iter();
+            let indexed = own["indexed"].as_array()?.iter();
             Some(Self {
+                indexed: indexed
+                    .map(|own| {
+                        Some(Outside {
+                            kind: OutsideKind::Original,
+                            place: own[0].as_str()?.into(),
+                            at: own[1].as_u64(),
+                        })
+                    })
+                    .collect::<Option<_>>()?,
                 quoted: quoted
                     .map(|own| Some(own.as_str()?.into()))
                     .collect::<Option<_>>()?,
