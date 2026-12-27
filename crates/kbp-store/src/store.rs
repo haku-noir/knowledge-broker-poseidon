@@ -174,7 +174,7 @@ pub struct Store {
     pub(crate) folder: PathBuf,
     pub(crate) db: PathBuf,
     pub(crate) backups: PathBuf,
-    wait: Duration,
+    pub(crate) wait: Duration,
     pub(crate) keep_days: u32,
     pub(crate) local: fn(Time) -> Local,
 }
@@ -308,7 +308,7 @@ impl Store {
         };
         let (done, warnings) = match request.dry_run {
             true => (self.tried(work)?, Vec::new()),
-            false => self.locked(request.op, request.at, work)?,
+            false => self.locked(request.op, request.at, true, work)?,
         };
         Ok(match done {
             Done::Applied(reply) => Done::Applied(Reply { warnings, ..reply }),
@@ -339,7 +339,7 @@ impl Store {
     /// 相手が控えから戻ったかは、対象ごとに、覚えている世代と [`Reading::seen`] から決める。
     /// 戻っていれば、厳しくなる向きだけを取り込む
     pub fn reread(&self, op: Ulid, at: Time, read: &[Reading]) -> Result<Reread, ChangeError> {
-        let ((changed, again), warnings) = self.locked(op, at, |tx| {
+        let ((changed, again), warnings) = self.locked(op, at, false, |tx| {
             let mut work = Work::new(tx, op, at)?;
             let again = work.values.reread(read)?;
             let (changed, tightened) = work.reread()?;
@@ -381,14 +381,19 @@ impl Store {
     /// 鍵と書き込みの権利を取って `work` を行い、確定する。`work` が断れば、DBには何も残さない。
     ///
     /// 先に、記録を使えるようにし、その日の最初の変更なら控えを作る。`work` が厳しくした分と、使ってよい番号の上限は、
-    /// 確定の前に、控えの後の記録へ書く
+    /// 確定の前に、控えの後の記録へ書く。`tidies` なら、前の消去の片付けが残っていれば、続きを行う。読む操作が行う
+    /// 読み直しでは、待つ時間が短いので行わない
     pub(crate) fn locked<T>(
         &self,
         op: Ulid,
         at: Time,
+        tidies: bool,
         work: impl FnOnce(&Transaction) -> Result<(T, Tightened), ChangeError>,
     ) -> Result<(T, Vec<Warning>), ChangeError> {
         let (_lock, mut conn) = self.hold(false)?;
+        if tidies {
+            self.keep_going(&mut conn, Duration::ZERO)?;
+        }
         let due = self.backup_due(at);
         let mut after = After::ready(&mut conn, self, op, at, due)?;
         if due && self.back_up_today(op, at, after.note()).is_err() {
@@ -400,7 +405,12 @@ impl Store {
         let (done, tightened) = work(&tx)?;
         #[cfg(test)]
         crate::stop::at("change:applied");
-        after.settle(&tx, Some(Entry { op, tightened }))?;
+        let own = Entry {
+            op,
+            tightened,
+            redacted: BTreeMap::new(),
+        };
+        after.settle(&tx, Some(own))?;
         after.told(&tx)?;
         let warnings = after.warnings;
         tx.commit()?;

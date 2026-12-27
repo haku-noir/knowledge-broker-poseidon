@@ -15,7 +15,7 @@ use kbp_rules::material::{Given, Material};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::proposal::{Action, Edit};
 use kbp_rules::reason::Reason;
-use kbp_rules::restore::Later;
+use kbp_rules::restore::{Gone, Later};
 use kbp_rules::review::Act;
 use kbp_rules::setup::{NewActor, add};
 use kbp_rules::visibility::{Permit, Provider, Reader, Scope};
@@ -91,7 +91,8 @@ fn key(own: Obj) -> String {
     format!("{}/{}@", own.kind().name(), own.id())
 }
 
-/// 消す操作は、まだない。記録に書いてから、文章の一部を消して確定する。その部分がなければ偽
+/// 控えを直す前に止まった消去。記録に書いてから、文章の一部を消して確定するだけで、控えは直さない。その部分が
+/// なければ偽
 fn redact(store: &Store, text: Ulid, part: &str) -> bool {
     let (_lock, mut conn) = store.hold(false).unwrap();
     let mut after = After::ready(&mut conn, store, fresh(), Time(NOW), false).unwrap();
@@ -101,7 +102,13 @@ fn redact(store: &Store, text: Ulid, part: &str) -> bool {
                WHERE id = ?1 AND instr(body, ?2) > 0";
     let found = tx.execute(sql, [&text.to_string(), part]).unwrap() == 1;
     if found {
-        let redacted = [text].into();
+        let sql = "SELECT erasures FROM texts WHERE id = ?1";
+        let erasures = tx.query_row(sql, [text.to_string()], |row| row.get(0));
+        let gone = Gone {
+            erasures: erasures.unwrap(),
+            of: Vec::new(),
+        };
+        let redacted = [(text, gone)].into();
         let own = Later {
             redacted,
             ..Later::default()

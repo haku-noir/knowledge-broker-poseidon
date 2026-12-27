@@ -16,6 +16,7 @@ mod collection;
 mod config;
 mod documents;
 mod entry;
+mod erasures;
 mod error;
 mod examples;
 mod export;
@@ -29,6 +30,7 @@ mod material;
 mod proposal;
 mod reading;
 mod records;
+mod redact;
 mod restore;
 mod review;
 mod revs;
@@ -57,6 +59,7 @@ pub use config::{
     ConfigError, CosmosFile, DataRoot, Places, Settings, Space, claim_data_root, data_root,
     settings,
 };
+pub use erasures::Place;
 pub use error::StoreError;
 pub use examples::{Exampled, Tested};
 pub use export::{Exported, Sum};
@@ -69,6 +72,7 @@ pub use matching::{even, nfc, word};
 pub use proposal::{Apart, Cancelled, Decided, Outside, Plan, Proved, Reviewed};
 pub use reading::Citing;
 pub use records::{Asked, Asking, Followed, Held, Looked, Records};
+pub use redact::{Outside as LeftOutside, OutsideKind, Redacted, What as Redacting, words};
 pub use restore::{Origin, Preview, Restored, Which};
 pub use scopes::{Reading, Reads, Reread, Seen};
 pub use search::{Texts, evened, mark, mark_text};

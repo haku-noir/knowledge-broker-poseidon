@@ -36,6 +36,7 @@ mod mark;
 mod material;
 mod proposal;
 mod records;
+mod redact;
 mod restore;
 mod review;
 mod scopes;
@@ -158,6 +159,7 @@ fn child_process() {
         "after" => after::child(root, &value),
         "backup" => backup::child(&patient(root), root, &value),
         "restore" => restore::child(&patient(root), root, &value),
+        "redact" => redact::child(&patient(root)),
         "scopes" => scopes::child(&patient(root), &value),
         "records" => records::child(&patient(root), &value),
         "capture" => println!(

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{LARGEST, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::restore::Later;
+use kbp_rules::restore::{Gone, Later};
 use kbp_rules::visibility::{External, Scope};
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
@@ -44,6 +44,9 @@ pub(crate) type Done = BTreeSet<Ulid>;
 /// 新しく不可になった分。ほかは可の値で書く
 pub(crate) type Tightened = BTreeMap<Obj, Scope>;
 
+/// 消した文章
+pub(crate) type Redacted = BTreeMap<Ulid, Gone>;
+
 /// 記録の中の、ある行。その行までの中身が同じ記録だけが、同じ照合値を持つ
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
@@ -57,6 +60,7 @@ pub struct Note {
 pub(crate) struct Entry {
     pub(crate) op: Ulid,
     pub(crate) tightened: Tightened,
+    pub(crate) redacted: Redacted,
 }
 
 /// 見出し
@@ -119,8 +123,10 @@ pub(crate) struct Line {
     pub(crate) tightened: Tightened,
     /// 控えから戻したことで不可になった分。その対象だけに効き、先へは伝えない
     pub(crate) alone: Tightened,
-    /// 消した文章
-    pub(crate) redacted: BTreeSet<Ulid>,
+    /// 消し始めた文章
+    pub(crate) redacted: Redacted,
+    /// 済んだ消去（[`crate::erasures`]）。ほかの項目は空
+    pub(crate) erased: Option<Value>,
 }
 
 impl Line {
@@ -137,8 +143,10 @@ impl Line {
             }
         }
         if !self.redacted.is_empty() {
-            let all: Vec<_> = self.redacted.iter().map(Ulid::to_string).collect();
-            text += &format!(r#","redact":{}"#, json!(all));
+            text += &format!(r#","redact":{}"#, redacted_text(&self.redacted));
+        }
+        if let Some(own) = &self.erased {
+            text += &format!(r#","erased":{own}"#);
         }
         text + "}\n"
     }
@@ -146,11 +154,8 @@ impl Line {
     fn read(line: &[u8]) -> Option<Self> {
         let own: Value = serde_json::from_slice(line).ok()?;
         let redacted = match &own["redact"] {
-            Value::Null => Some(BTreeSet::new()),
-            all => {
-                let all = all.as_array()?.iter();
-                all.map(|id| Ulid::parse(id.as_str()?)).collect()
-            }
+            Value::Null => Some(Redacted::new()),
+            all => read_redacted(all),
         };
         let read = |name| match &own[name] {
             Value::Null => Some(Tightened::new()),
@@ -168,6 +173,7 @@ impl Line {
             tightened: read("tighten")?,
             alone: read("alone")?,
             redacted: redacted?,
+            erased: Some(own["erased"].clone()).filter(|own| !own.is_null()),
         })
     }
 }
@@ -179,6 +185,28 @@ fn tightened_text(all: &Tightened) -> String {
         format!(r#"{{"obj":"{obj}","ai":{ai},"external":"{external}"}}"#)
     });
     format!("[{}]", all.collect::<Vec<_>>().join(","))
+}
+
+fn redacted_text(all: &Redacted) -> Value {
+    let all = all.iter().map(|(id, own)| {
+        let of: Vec<_> = own.of.iter().map(Obj::to_string).collect();
+        json!({"text": id.to_string(), "n": own.erasures, "of": of})
+    });
+    all.collect()
+}
+
+fn read_redacted(all: &Value) -> Option<Redacted> {
+    let read = |own: &Value| {
+        let of = own["of"].as_array()?.iter();
+        let gone = Gone {
+            erasures: own["n"].as_u64()?.try_into().ok()?,
+            of: of
+                .map(|own| Obj::parse(own.as_str()?))
+                .collect::<Option<_>>()?,
+        };
+        Some((Ulid::parse(own["text"].as_str()?)?, gone))
+    };
+    all.as_array()?.iter().map(read).collect()
 }
 
 fn read_tightened(all: &Value) -> Option<Tightened> {
@@ -287,12 +315,30 @@ impl Read {
     }
 }
 
+/// 控えの場所の記録の、すべての行。ないか、途中が壊れていれば空
+pub(crate) fn lines(backups: &Path) -> Result<Vec<Line>, StoreError> {
+    let own = Read::open(&backups.join(AFTER), None, true)?;
+    let own = own.map(|own| own.lines()).unwrap_or_default();
+    Ok(own.into_iter().map(|own| own.0).collect())
+}
+
+/// 控えの後の記録と、よけたものか。書き終えた行には、文章が入らない
+pub(crate) fn is_note(name: &str) -> bool {
+    name.starts_with(AFTER)
+}
+
+/// 記録の1行か
+pub(crate) fn is_line(line: &[u8]) -> bool {
+    Line::read(line).is_some() || Head::read(line).is_ok_and(|own| own.is_some())
+}
+
 /// 控えから戻すときに見る、控えの場所の記録
 pub(crate) struct Kept {
     /// 使い続けている記録。続きを足せて、控えの後の行を当てられる
     pub(crate) read: Option<Read>,
     id: Option<Ulid>,
     lines: Vec<(Line, String)>,
+    all: Vec<Line>,
     /// 途中が壊れた記録の、読める行。ふつうの記録か、ファイルがなければ `None`
     broken: Option<Broken>,
     /// 残っている記録の上限。使い続けているものでなくても、番号を飛ばすときに使う
@@ -310,6 +356,7 @@ impl Kept {
             read: None,
             id: None,
             lines: Vec::new(),
+            all: Vec::new(),
             broken: None,
             limit: 0,
         };
@@ -320,6 +367,7 @@ impl Kept {
             return Ok(own);
         };
         (own.lines, own.limit) = (read.lines(), read.last.limit);
+        own.all = own.lines.iter().map(|own| own.0.clone()).collect();
         let head = &read.head;
         own.id = Some(head.id);
         let same = match current {
@@ -342,6 +390,11 @@ impl Kept {
             own.read = Some(read);
         }
         Ok(own)
+    }
+
+    /// 読めた行のすべて。途中が壊れていれば空
+    pub(crate) fn lines(&self) -> &[Line] {
+        &self.all
     }
 
     fn holds(&self, note: &Note) -> bool {
@@ -389,7 +442,7 @@ impl Kept {
         let mut all = None;
         for line in self.lines.iter().map(|(line, _)| line).filter(lost) {
             let all = all.get_or_insert_with(Later::default);
-            all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
+            all.add(&line.tightened, &line.alone, &line.redacted);
         }
         all
     }
@@ -442,7 +495,7 @@ impl Broken {
         let from = gap.map_or(from, |gap| gap.min(from));
         let mut all = Later::default();
         for line in lines().filter(|line| line.n >= from) {
-            all.add(&line.tightened, &line.alone, line.redacted.iter().copied());
+            all.add(&line.tightened, &line.alone, &line.redacted);
         }
         old.then_some(all)
     }
@@ -552,6 +605,8 @@ impl After {
             warnings: Vec::new(),
         };
         let late = unwritten(&tx)?;
+        let erased = tx.prepare("SELECT 1 FROM unwritten WHERE erased IS NOT NULL");
+        let erased = erased?.exists([])?;
         let mut changed = false;
         match own.open(&known, store.space.name(), whole || late.is_some(), op) {
             Ok((read, started, old)) => {
@@ -587,10 +642,14 @@ impl After {
             own.warnings.push(Warning::NoteRestarted);
         }
         if let Some(late) = late
-            && own.append(&tx, None, tightening(late), 0)?
+            && own.append(&tx, None, late, 0)?
         {
-            tx.execute("DELETE FROM unwritten", [])?;
+            let sql = "UPDATE unwritten SET tightened = '[]', redacted = '[]'";
+            tx.execute(sql, [])?;
             changed = true;
+        }
+        if changed || erased {
+            changed |= own.say_erased(&tx)?;
         }
         if changed {
             tx.commit()?;
@@ -690,6 +749,7 @@ impl After {
             tightened: told.tightened,
             alone: told.alone,
             redacted: told.redacted,
+            erased: None,
         };
         self.replaced = fs::exists(&self.path)?;
         if self.replaced {
@@ -772,17 +832,23 @@ impl After {
         }
         // 上限を伸ばすだけの行にも、操作を書く。後で、反映した行かを見分けられる
         let op = own.as_ref().map(|own| own.op);
-        let own = own.filter(|own| !own.tightened.is_empty());
+        let own = own.filter(|own| !own.tightened.is_empty() || !own.redacted.is_empty());
         if own.is_none() && extended(now.number, now.limit) == now.limit {
             return Ok(());
         }
-        let more = own.as_ref().map(|own| tightening(own.tightened.clone()));
+        let more = own.as_ref().map(|own| Later {
+            tightened: own.tightened.clone(),
+            redacted: own.redacted.clone(),
+            ..Later::default()
+        });
         if self.append(tx, op, more.unwrap_or_default(), now.number)? {
             return Ok(());
         }
         if let Some(own) = own {
-            let sql = "INSERT INTO unwritten(op_id, tightened) VALUES (?1, ?2)";
-            let row = (own.op.to_string(), tightened_text(&own.tightened));
+            let sql = "INSERT INTO unwritten(op_id, tightened, redacted) VALUES (?1, ?2, ?3)
+                       ON CONFLICT(op_id) DO UPDATE SET tightened = ?2, redacted = ?3";
+            let redacted = redacted_text(&own.redacted).to_string();
+            let row = (own.op.to_string(), tightened_text(&own.tightened), redacted);
             write(tx, sql, row)?;
         }
         match now.number > now.limit {
@@ -807,6 +873,43 @@ impl After {
         own: Later,
         number: u64,
     ) -> Result<bool, StoreError> {
+        self.add(tx, op, own, None, number)
+    }
+
+    /// 済んだ消去のうち、まだ書けていないものを、一つずつ足す。何かを変えたかを返す
+    pub(crate) fn say_erased(&mut self, tx: &Transaction) -> Result<bool, StoreError> {
+        let mut found = tx.prepare("SELECT op_id, erased FROM unwritten WHERE erased NOT NULL")?;
+        let all = found.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        for (op, erased) in all.collect::<Result<Vec<(String, String)>, _>>()? {
+            let own = serde_json::from_str(&erased).map_err(|_| broken())?;
+            let op = Ulid::parse(&op).ok_or_else(broken)?;
+            if self.add(tx, Some(op), Later::default(), Some(own), 0)? {
+                let sql = "UPDATE unwritten SET erased = NULL WHERE op_id = ?1";
+                write(tx, sql, [op.to_string()])?;
+            }
+        }
+        let sql = "DELETE FROM unwritten
+                   WHERE (tightened, redacted) = ('[]', '[]') AND erased IS NULL";
+        Ok(tx.execute(sql, [])? > 0)
+    }
+
+    /// 使い続けている記録の、すべての行
+    pub(crate) fn lines(&self) -> Vec<Line> {
+        let all = self.read.as_ref().map(Read::lines);
+        all.unwrap_or_default()
+            .into_iter()
+            .map(|own| own.0)
+            .collect()
+    }
+
+    fn add(
+        &mut self,
+        tx: &Transaction,
+        op: Option<Ulid>,
+        own: Later,
+        erased: Option<Value>,
+        number: u64,
+    ) -> Result<bool, StoreError> {
         let limit = known(tx)?.limit;
         let written = self.read.as_mut().is_some_and(|read| {
             let line = Line {
@@ -818,6 +921,7 @@ impl After {
                 tightened: own.tightened,
                 alone: own.alone,
                 redacted: own.redacted,
+                erased,
             };
             let text = line.text();
             let written = add_line(&self.path, read.whole.len(), &text).is_ok();
@@ -847,26 +951,19 @@ impl After {
     }
 }
 
-/// 元にしたすべてへ伝える分だけ
-fn tightening(tightened: Tightened) -> Later {
-    Later {
-        tightened,
-        ..Later::default()
-    }
-}
-
 /// 前の操作で書けなかった分。一つにまとめる
-pub(crate) fn unwritten(tx: &Connection) -> Result<Option<Tightened>, StoreError> {
-    let mut found = tx.prepare("SELECT tightened FROM unwritten")?;
+pub(crate) fn unwritten(tx: &Connection) -> Result<Option<Later>, StoreError> {
+    let sql =
+        "SELECT tightened, redacted FROM unwritten WHERE (tightened, redacted) <> ('[]', '[]')";
+    let mut found = tx.prepare(sql)?;
     let mut rows = found.query([])?;
-    let mut all: Option<Tightened> = None;
+    let mut all: Option<Later> = None;
     while let Some(row) = rows.next()? {
-        let own = serde_json::from_str(&row.get::<_, String>(0)?).ok();
-        for (obj, own) in own.as_ref().and_then(read_tightened).ok_or_else(broken)? {
-            let sum = all.get_or_insert_default().entry(obj);
-            let sum = sum.or_insert(Scope::OPEN);
-            *sum = sum.combine(&own);
-        }
+        let read = |at| serde_json::from_str(&row.get::<_, String>(at)?).map_err(|_| broken());
+        let (tightened, redacted) = (read_tightened(&read(0)?), read_redacted(&read(1)?));
+        let sum = all.get_or_insert_default();
+        let (tightened, redacted) = tightened.zip(redacted).ok_or_else(broken)?;
+        sum.add(&tightened, &Tightened::new(), &redacted);
     }
     Ok(all)
 }

@@ -3,7 +3,7 @@
 //! 控えの写しを直し終えてから、今のDBへ一度に書き戻す。今のDBが読めなければ、そのファイルを
 //! `backups/` へ移し、写しをDBの名前に変える。どこで止まっても、同じ操作を送り直せば続けられる。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use kbp_rules::collection::{Back, Collection, restored};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::Obj;
 use kbp_rules::reason::{Reason, Reject};
-use kbp_rules::restore::{Contents, Fix, Given, Later, Plan, Text, plan, restorer};
+use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, plan, restorer};
 use kbp_rules::visibility::{Reader, Scope};
 use rusqlite::backup::{Backup as Copying, StepResult};
 use rusqlite::types::Value as Cell;
@@ -25,7 +25,7 @@ use rusqlite::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::after::{After, Done, Kept, Known, Tightened, known, unwritten, use_number};
+use crate::after::{self, After, Done, Kept, Known, Tightened, known, unwritten, use_number};
 use crate::backup::{Progress, UNFINISHED, damage, date, problems};
 use crate::change::{Entry, Key, broken, by_kind, millis, read_actors, read_by, seen_text, write};
 use crate::changes::position;
@@ -118,7 +118,7 @@ struct Side {
     known: Known,
     generation: Ulid,
     progress: Progress,
-    unwritten: Tightened,
+    unwritten: Later,
     collections: Vec<Collection>,
     /// 残っている操作。反映していない行があり得るときだけ読む
     done: Done,
@@ -375,11 +375,8 @@ impl Store {
             None => after.insert(After::resume(&tx, self, op, at, own.kept.read.clone())?),
         };
         // 控えに残っていた、前に書けなかった分も、ここで書く
-        let noted = Later {
-            tightened: own.held.unwritten.clone(),
-            alone,
-            redacted: erased,
-        };
+        let mut noted = own.held.unwritten.clone();
+        noted.add(&Tightened::new(), &alone, &erased);
         if !after.append(&tx, Some(op), noted, known(&tx)?.number)? {
             return Err(Reason::RestoreNotNoted.into());
         }
@@ -443,7 +440,7 @@ impl Store {
         at: Time,
         own: &Weighed,
         live: Option<&Connection>,
-    ) -> Result<(u64, u64, BTreeSet<Ulid>), ChangeError> {
+    ) -> Result<(u64, u64, after::Redacted), ChangeError> {
         let mut values = Values::new(tx, op.to_string(), millis(at)?);
         let current = own.current.as_ref().map(|own| &own.rows);
         let held = own.held.rows.clone();
@@ -452,7 +449,12 @@ impl Store {
         Revised::default().settle(tx, &op.to_string(), values.own())?;
         let (changed, _) = values.record()?;
 
-        let (mut fixed, mut erased) = (0, BTreeSet::new());
+        let (mut fixed, mut erased) = (0, after::Redacted::new());
+        let lines = own.kept.lines();
+        let noted = |id: &Ulid| {
+            let all = lines.iter().filter_map(|own| own.redacted.get(id));
+            all.map(|own| i64::from(own.erasures)).max().unwrap_or(0)
+        };
         for (own, fix) in &own.plan.texts {
             let id = own.to_string();
             let read = |conn: &Connection| {
@@ -465,15 +467,20 @@ impl Store {
             let now = live.and_then(|live| read(live).optional().transpose());
             let (body, erasures) = match (fix, now.transpose()?) {
                 (Fix::Current, now) => now.ok_or_else(broken)?,
-                // どちらで消した回数よりも、多くする
-                (Fix::Erase, now) => (ERASED.into(), held.1.max(now.map_or(0, |own| own.1)) + 1),
+                // どちらで消した回数よりも、記録よりも、多くする。残りまで消したことが、次に戻すときも分かる
+                (Fix::Erase, now) => {
+                    let most = held.1.max(now.map_or(0, |own| own.1)).max(noted(own));
+                    (ERASED.into(), most + 1)
+                }
             };
-            if body == held.0 {
+            if body == held.0 && erasures <= held.1 {
                 continue;
             }
             fixed += 1;
             if *fix == Fix::Erase {
-                erased.insert(*own);
+                let erasures = erasures.try_into().map_err(|_| broken())?;
+                let of = Vec::new();
+                erased.insert(*own, Gone { erasures, of });
             }
             let sql = "UPDATE texts SET body = ?2, erasures = ?3 WHERE id = ?1";
             write(tx, sql, (&id, body, erasures))?;
@@ -606,10 +613,11 @@ impl Store {
             (noted.or_else(|| older.then(Later::default)), doubtful)
         });
         let (unseen, doubtful) = seen.unwrap_or_default();
-        let unwritten = current.as_ref().map(|own| own.unwritten.clone());
+        let unwritten = current.as_ref();
+        let unwritten = unwritten.map(|own| own.unwritten.tightened.clone());
         let mut noted = Later::default();
         for own in later.iter().chain(&unseen) {
-            noted.add(&own.tightened, &own.alone, own.redacted.iter().copied());
+            noted.add(&own.tightened, &own.alone, &own.redacted);
         }
         let all_noted = [&noted.tightened, &noted.alone].map(|own| own.iter());
         let mut denied = Tightened::new();
@@ -622,7 +630,7 @@ impl Store {
         // 控えの後にパスを消した文書は、コミットの全体と同じ値にする
         let erased = |id: &Ulid| {
             let now = current.as_ref().and_then(|own| own.contents.texts.get(id));
-            noted.redacted.contains(id) || now.is_some_and(|own| own.erasures > 0)
+            noted.redacted.contains_key(id) || now.is_some_and(|own| own.erasures > 0)
         };
         let mut documents = BTreeMap::new();
         for (obj, of, path) in documents::all(&conn).map_err(not_whole)? {
@@ -728,7 +736,7 @@ fn not_whole(error: StoreError) -> ChangeError {
 /// `from` の内容の全部を、一つの取引で `to` に写す。確定するまで、`to` を読む側には前の内容が見える
 ///
 /// `_point` は、写している途中で止める試験のためのもの
-fn copy(from: &Connection, to: &mut Connection, _point: &str) -> Result<(), StoreError> {
+pub(crate) fn copy(from: &Connection, to: &mut Connection, _point: &str) -> Result<(), StoreError> {
     let copying = Copying::new(from, to)?;
     loop {
         match copying.step(PAGES)? {
