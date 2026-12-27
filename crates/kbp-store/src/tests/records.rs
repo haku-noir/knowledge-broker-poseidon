@@ -112,6 +112,7 @@ fn read(
         to,
         asked: asked.collect(),
         erased: Vec::new(),
+        begun: Vec::new(),
     }
 }
 

@@ -73,6 +73,11 @@ pub struct Asking {
 }
 
 impl Asking {
+    /// 元か根拠に使った記録か
+    pub fn is_used(&self) -> bool {
+        !self.conditions.is_empty()
+    }
+
     /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
     pub fn all(&self) -> Vec<Used> {
         let used = |version| Used {
@@ -139,6 +144,8 @@ pub struct Followed {
     pub asked: Vec<Asked>,
     /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる
     pub erased: Vec<Used>,
+    /// 索引に入れるので、初めて値を覚える記録。位置が `from` のままのときだけ覚える
+    pub begun: Vec<(Obj, Scope)>,
 }
 
 impl Followed {
@@ -155,6 +162,7 @@ impl Followed {
     /// 値か印が変わり、操作として残すか。ほかは、控えも、控えの後の記録も作らずに書く
     fn is_change(&self) -> bool {
         self.erases()
+            || !self.begun.is_empty()
             || self.asked.iter().any(|own| {
                 let marked = |(used, before, now): (Used, &Condition, Condition)| {
                     now.mark(before, used.version).is_some()
@@ -164,10 +172,19 @@ impl Followed {
     }
 
     fn save(&self, tx: &Transaction, op: Ulid, at: Time) -> Result<((), Tightened), ChangeError> {
-        if position(tx, self.product)? != Some(self.from) {
-            return Err(ChangeError::Again);
+        match position(tx, self.product)? {
+            Some(now) if now == self.from => {}
+            None if !self.begun.is_empty() && !holds(tx, self.product)? => {}
+            _ => return Err(ChangeError::Again),
         }
         let mut work = Work::new(tx, op, at)?;
+        for (obj, value) in &self.begun {
+            if scopes::value(tx, *obj)?.is_some() {
+                return Err(ChangeError::Again);
+            }
+            let generation = Some(self.from.generation);
+            work.values.begin(*obj, value.clone(), generation)?;
+        }
         let told = self.asked.iter().filter(|own| !own.told.is_empty());
         let read = told.map(|own| Reading {
             obj: own.own.obj,
@@ -406,6 +423,19 @@ pub(crate) fn carry(from: &Connection, to: &Transaction) -> Result<(), StoreErro
 }
 
 impl Store {
+    /// `all` のうち、値を覚えていないもの
+    pub fn unvalued(&self, all: &BTreeSet<Obj>) -> Result<BTreeSet<Obj>, StoreError> {
+        self.read_until(self.deadline(), |tx| {
+            let mut left = BTreeSet::new();
+            for own in all {
+                if scopes::value(tx, *own)?.is_none() {
+                    left.insert(*own);
+                }
+            }
+            Ok(left)
+        })
+    }
+
     /// 挙げられた記録のうち、値を覚えているものを、最後に確かめた日時の、最も古いもの
     pub fn checked_at(&self, all: &BTreeSet<Obj>) -> Result<Option<Time>, StoreError> {
         self.read_until(self.deadline(), |tx| {
@@ -572,7 +602,7 @@ impl Now<'_> {
                 let (Some(value), Some(at)) = (answer.and_then(Answer::value), at) else {
                     continue;
                 };
-                let values = Values::new(self.tx, self.op.to_string(), millis(self.at)?);
+                let mut values = Values::new(self.tx, self.op.to_string(), millis(self.at)?);
                 values.begin(used.obj, value.clone(), Some(at.generation))?;
             }
             let known = conditions(self.tx, used.obj)?;

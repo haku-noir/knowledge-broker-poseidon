@@ -386,7 +386,7 @@ impl<'a> Values<'a> {
 
     /// 初めて使う文書か記録を、決まった値で覚える。`generation` は、記録を尋ねる前に見た、相手の世代
     pub(crate) fn begin(
-        mut self,
+        &mut self,
         obj: Obj,
         value: Scope,
         generation: Option<Ulid>,

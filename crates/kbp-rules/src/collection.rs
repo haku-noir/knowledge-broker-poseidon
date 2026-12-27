@@ -19,6 +19,9 @@ use crate::scope::Wanted;
 use crate::secrets;
 use crate::visibility::{Reader, Scope};
 
+/// WMHの報告と文書をまとめて呼ぶ名前。取り込み元の名前にはできない
+pub const WMH: &str = "WMH";
+
 names! {
     /// 文書の分類
     Class {
@@ -310,6 +313,9 @@ impl Settings {
             ("place", &self.place, 1000),
             ("branch", &self.branch, 200),
         ];
+        if self.name.eq_ignore_ascii_case(WMH) {
+            return Err(bad(Reason::BadCollection, Place::Named("name")));
+        }
         for (name, text, most) in own {
             let place = Place::Named(name);
             if !is_line(text, most) {
