@@ -606,3 +606,36 @@ fn kbp_21_an_erased_proposal_is_revised_before_it_is_adopted() {
     let done = accept(&kept, "2");
     assert_eq!(done["ok"], true, "{done}");
 }
+
+/// 抜粋は索引に入らない。元の記録で消された抜粋だけを消すときに、索引を消さずに済む
+#[test]
+fn kbp_21_an_excerpt_is_never_in_the_index() {
+    let place = Place::new();
+    world::connected(&place);
+    configure(&place, "");
+    let files = [file("docs/a.md", "# 題\n\n探す話\n")];
+    commit(&place, "写真", "main", "", &files);
+    let own = place.with(&[]);
+    let input = with(new("写真", &place.path("写真")), json!({}));
+    own.ok("collection add", &HUMAN, Some(&input.to_string()));
+    world::read_from_peer(&place, DOC, None);
+    let known = world::version(&place, None, "地の文", Impact::Normal);
+    let to = format!("{DOC}@2");
+    world::prove(
+        &place,
+        &known,
+        &[(&to, Proof::Support, "抜粋だけの文", None)],
+    );
+    own.ok("sync", &["写真", "--as", ADMIN, "--for", "human"], None);
+    let got = own.ok(
+        "search",
+        &[&["抜粋だけの文", "探す話"][..1], &HUMAN].concat(),
+        None,
+    );
+    assert_eq!(got["data"]["documents"]["items"], json!([]), "{got}");
+    let left = left(&place.root_of("LOCALAPPDATA"), "抜粋だけの文");
+    assert!(
+        !left.is_empty() && left.iter().all(|own| !own.contains("index.sqlite3")),
+        "{left:?}"
+    );
+}

@@ -27,12 +27,13 @@ use sha2::{Digest, Sha256};
 use crate::after::{Tightened, use_number};
 use crate::asked::{self, Who};
 use crate::changes::unsigned;
+use crate::erasures;
 use crate::revs::{self, Revised};
 use crate::scopes::{self, Values};
 use crate::store::{damaged, hashed_id};
 use crate::value::{ai_text, read_ai, read_scope, scope_text};
 use crate::{
-    CosmosFile, Shown, StoreError, documents, examples, knowledge, mark, proposal, records, visible,
+    CosmosFile, Shown, StoreError, documents, examples, knowledge, mark, proposal, visible,
 };
 
 /// 操作の返事。再送には、残しておいた最初のものを返す
@@ -372,9 +373,6 @@ impl<'a> Work<'a> {
             Change::Evidence(own) => {
                 proven.insert(own.knowledge);
                 knowledge::save_evidence(tx, own, op)?;
-                if let Some((from, to)) = own.copied_from.zip(own.excerpt) {
-                    records::inherit(tx, from, to)?;
-                }
                 let cause = knowledge::pointing(tx, own.id)?;
                 if own.role == Proof::Counter {
                     let causes = std::slice::from_ref(&cause);
@@ -534,9 +532,13 @@ impl<'a> Work<'a> {
         Ok(())
     }
 
-    /// 相手の記録を読み直した操作を終える。値も印も変わらなければ、操作としては残さない。変わったKBPのものと、伝えた分を返す
-    pub(crate) fn reread(mut self) -> Result<(Vec<Obj>, Tightened), ChangeError> {
-        if self.values.changed() || !self.marked.is_empty() {
+    /// 相手の記録を読み直した操作を終える。`told` は、消した抜粋。値も印も抜粋も変わらなければ、操作としては残さない。変わったKBPの
+    /// ものと、伝えた分を返す
+    pub(crate) fn reread(
+        mut self,
+        told: &[erasures::Mark],
+    ) -> Result<(Vec<Obj>, Tightened), ChangeError> {
+        if self.values.changed() || !self.marked.is_empty() || !told.is_empty() {
             let automation = read_actors(self.tx)?.automation.map(By::Wmh);
             let who = Who {
                 author: automation,
@@ -552,7 +554,13 @@ impl<'a> Work<'a> {
                 source: None,
                 at: millis(self.at)?,
             };
-            entry.write(self.tx, &Reply::default())?;
+            let mut reply: Value =
+                serde_json::from_str(&reply_text(&Reply::default())).map_err(|_| broken())?;
+            if !told.is_empty() {
+                // 控えから戻した後も、消したことを、この操作の名で知らせる
+                reply["told"] = told.iter().map(erasures::mark_json).collect();
+            }
+            entry.write_text(self.tx, &reply.to_string())?;
         }
         Ok(self.values.record()?)
     }

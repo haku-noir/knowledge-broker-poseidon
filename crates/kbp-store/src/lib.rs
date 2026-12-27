@@ -72,7 +72,7 @@ pub use mark::Noted;
 pub use matching::{even, nfc, word};
 pub use proposal::{Apart, Cancelled, Decided, Outside, Plan, Proved, Reviewed};
 pub use reading::Citing;
-pub use records::{Asked, Asking, Followed, Held, Looked, Records};
+pub use records::{Asked, Asking, Followed, Held, Looked, Quoted, Records};
 pub use redact::{
     Loose as LooseCopy, Outside as LeftOutside, OutsideKind, Redacted, What as Redacting, words,
 };

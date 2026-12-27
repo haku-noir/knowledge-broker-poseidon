@@ -19,7 +19,7 @@ use kbp_rules::change::{Field, Operation, Request};
 use kbp_rules::ids::Ulid;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
-use kbp_rules::redact::{Words, check_reason};
+use kbp_rules::redact::{Words, check_reason, whole};
 use kbp_rules::restore::Gone;
 use kbp_rules::visibility::Reader;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -29,7 +29,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::after::{self, After, Line};
 use crate::asked::Who;
 use crate::change::{Entry, Key, Work, broken, cited, id, millis, read_actors, seen_text, write};
-use crate::erasures::{Erasure, Place, known, places, tell};
+use crate::erasures::{Erasure, Mark, Place, known, places, tell};
 use crate::revs::holders;
 use crate::store::{Store, hashed_id};
 use crate::visible::current;
@@ -325,7 +325,7 @@ impl Store {
         lines: &[Line],
         mut done: Redacted,
     ) -> Result<Redacted, ChangeError> {
-        let left = self.clean_up(conn, self.wait);
+        let left = self.clean_up(conn, self.wait, true);
         done.remaining = left.unwrap_or_else(|_| vec!["ocean".into()]);
         self.show_outside(conn, what, lines, &mut done)?;
         done.masked(conn, what.words())?;
@@ -557,6 +557,48 @@ fn erase_all(
     });
     add_tasks(tx, &tasks.collect::<Vec<_>>())?;
     Ok((gone, tightened))
+}
+
+/// 元の記録で消された抜粋の全体を消し、変化、持ち主の更新番号、控えの中で直す分を書く。記録に書く分と、知らせることを返す。空き領域と
+/// 控えは、次の変更の操作が片付ける。回数は、記録にあるほかの操作のものより多くする。今のDBが古い写しに替わっていても、控えに勝つ
+pub(crate) fn erase_excerpts(
+    work: &mut Work,
+    op: Ulid,
+    all: &[Ulid],
+    lines: &[Line],
+) -> Result<(after::Redacted, Vec<Mark>), ChangeError> {
+    let (tx, mut gone, mut told) = (work.tx, after::Redacted::new(), Vec::new());
+    let mut tasks = Vec::new();
+    for id in all {
+        let sql = "SELECT body, erasures FROM texts WHERE id = ?1";
+        let read = |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+        let (body, now) = tx.query_row(sql, [id.to_string()], read)?;
+        let noted = lines.iter().filter(|own| own.op != Some(op));
+        let noted = noted.filter_map(|own| own.redacted.get(id));
+        let most = noted.map(|own| own.erasures.into()).max().unwrap_or(0);
+        let (body, erasures) = (whole(&body), now.max(most) + 1);
+        let (obj, of) = (Obj::text(*id), owners(tx, *id)?);
+        erase(tx, *id, &body, erasures)?;
+        tell(tx, op, obj)?;
+        let own = Gone {
+            erasures: erasures.try_into().map_err(|_| broken())?,
+            of: of.clone(),
+        };
+        gone.insert(*id, own);
+        told.push((obj, of));
+        tasks.push(Task {
+            text: *id,
+            erasures,
+            body: Some(body),
+        });
+    }
+    if !tasks.is_empty() {
+        let objs = told.iter().map(|own| own.0).collect();
+        work.revised.moved(tx, objs)?;
+        add_tasks(tx, &tasks)?;
+        clean::pack(tx)?;
+    }
+    Ok((gone, told))
 }
 
 /// 一つの文章を書き換え、その対象に変化を残したか、返事に挙げた操作の、入力の照合値を消す。文章を足さなかった

@@ -188,7 +188,6 @@ pub fn dump(store: &Store) -> Vec<String> {
             "review_marks",
             "positions",
             "record_versions",
-            "erased_excerpts",
         ] {
             let columns = match table {
                 "meta" => "space, schema_version, generation, automation, number",
