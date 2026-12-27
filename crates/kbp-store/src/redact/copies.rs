@@ -463,13 +463,16 @@ impl Store {
             all.extend(tasks(live)?);
         }
         let noted = || lines.iter().flat_map(|own| &own.copies);
-        if live.is_none() {
-            // 戻した内容にないファイルも、ほかの控えにはある
-            let known: BTreeSet<_> = all.iter().map(|own| own.file.clone()).collect();
-            let rest = noted().filter(|own| own.erasures > 0 && !known.contains(&own.file));
-            let rest = rest.filter(|own| self.has_copy(&own.file, &own.sha256));
-            all.extend(rest.cloned());
-        }
+        // 戻した内容にないファイルも、ほかの控えにはある。今のDBが古い写しに替わっていれば、戻す前に残した控えにも
+        let known: BTreeSet<_> = all.iter().map(|own| own.file.clone()).collect();
+        let live_rows = live.map(rows).transpose()?.unwrap_or_default();
+        let done = |own: &Copied| {
+            let mut all = live_rows.iter().filter(|one| one.file == own.file);
+            all.any(|one| one.erasures >= own.erasures.into())
+        };
+        let rest = noted().filter(|own| own.erasures > 0 && !known.contains(&own.file));
+        let rest = rest.filter(|own| !done(own) && self.has_copy(&own.file, &own.sha256));
+        all.extend(rest.cloned());
         add_tasks(tx, &all)?;
         let roots = self.copy_roots();
         let new = self.new_copies()?;

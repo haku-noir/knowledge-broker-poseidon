@@ -430,17 +430,13 @@ impl Kept {
         &self.all
     }
 
-    fn sum(&self) -> Later {
+    /// 読めた行のすべてを合わせたもの
+    pub(crate) fn sum(&self) -> Later {
         let mut sum = Later::default();
         for own in &self.all {
             own.add_to(&mut sum);
         }
         sum
-    }
-
-    /// 読めた行にある、消した文章
-    pub(crate) fn redacted(&self) -> Redacted {
-        self.sum().redacted
     }
 
     /// 使い続けている記録でなくても、読めた行のうち、控えに反映していないかもしれないもの。ほかにも行があったかもしれない
