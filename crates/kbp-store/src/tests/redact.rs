@@ -1165,3 +1165,18 @@ fn kbp_21_a_text_only_the_record_knows_is_erased_whole() {
     assert_eq!(bodies(&store), ["［消去］"]);
     assert_gone(&root, "消した後");
 }
+
+/// 控えの後の記録を読めない間でも、消し終えたら、終えたと返す。読めなかったファイルは、残りとして示す
+#[test]
+fn kbp_21_a_finished_redaction_is_told_while_the_record_is_shut() {
+    let dir = TempDir::new("redact-shut");
+    let (store, root) = started(&dir, "root", &format!("前、{SECRET}、後"));
+    let held = super::after::shut(&super::after::file(&root));
+    let own = redact_as(&store, id(OP), SECRET).unwrap();
+    assert!(own.erased && own.warnings.contains(&crate::Warning::NoteFailed));
+    assert_eq!(own.remaining, ["backups/after.jsonl"]);
+    drop(held);
+    let own = redact_as(&store, id(OP), SECRET).unwrap();
+    assert!(own.erased && own.remaining.is_empty());
+    assert_eq!(left_in(&root, SECRET), Vec::<String>::new());
+}

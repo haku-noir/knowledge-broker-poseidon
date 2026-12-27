@@ -862,26 +862,29 @@ impl View<'_> {
         same_version: bool,
     ) -> Result<(Vec<Linked>, usize), StoreError> {
         let sql = "SELECT obj, role, ref, NULL AS excerpt, 0 AS proof, n FROM refs
-                   WHERE target = ?1 AND role <> 'cited'
+                   WHERE target IN (?1, ?2) AND role <> 'cited'
                    UNION ALL
                    SELECT 'kbp:knowledge/' || knowledge || '@' ||
                           (SELECT max(version) FROM knowledge_versions AS own
                            WHERE own.id = knowledge),
                           role, ref, excerpt, 1, id
-                   FROM evidence WHERE target = ?1 AND cancelled IS NULL
+                   FROM evidence WHERE target IN (?1, ?2) AND cancelled IS NULL
                    UNION ALL
                    SELECT 'kbp:proposal/' || id || '@' || version, role, ref, excerpt, 1, n
-                   FROM proposal_evidence WHERE target = ?1 AND act = 'add'
+                   FROM proposal_evidence WHERE target IN (?1, ?2) AND act = 'add'
                    UNION ALL
                    SELECT 'kbp:proposal/' || proposal || '@' || version, 'source', source, NULL, 0,
                           decisions.rowid + 1
                    FROM decisions JOIN operations USING (op_id)
                    WHERE decided_id IS NOT NULL
                      AND CASE WHEN source GLOB 'git:*' THEN substr(source, 1, instr(source, '@') - 1)
-                              ELSE substr(source, 1, instr(source, '/') + 26) END = ?1
+                              WHEN instr(source, '/') = 0 THEN ''
+                              ELSE substr(source, 1, instr(source, '/') + 26) END IN (?1, ?2)
                    ORDER BY 1, 2, 6";
         let mut found = self.tx.prepare_cached(sql)?;
-        let mut rows = found.query([asked.target()])?;
+        // 登録していなかった名前は、文字として持つので、`target` が空
+        let to = asked.target();
+        let mut rows = found.query([if asked.is_git() { "" } else { &to }, &to])?;
         let (mut all, mut withheld) = (Vec::new(), 0);
         let mut sources = BTreeSet::new();
         while let Some(row) = rows.next()? {

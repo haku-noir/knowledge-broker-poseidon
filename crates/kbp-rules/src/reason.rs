@@ -276,6 +276,8 @@ reasons! {
     CountNeeded,
     /// 消す理由に、消すものが入っている
     ReasonHoldsIt,
+    /// 消す操作の発端に、消すものが入っている
+    SourceHoldsIt,
     /// 済んだ消去の送り直しなのに、同じものが今もある
     WrittenAgain,
     /// 操作する人自身の、結んでいない名前に当たった
@@ -825,6 +827,11 @@ impl Reason {
                 InvalidInput,
                 None,
                 "理由に、消すものが入っている。中身を書かずに説明してください",
+            ),
+            Self::SourceHoldsIt => (
+                InvalidInput,
+                None,
+                "発端に、消すものが入っている。それを含まない発端を渡してください",
             ),
             Self::WrittenAgain => (
                 OpMismatch,

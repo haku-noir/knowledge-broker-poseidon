@@ -50,7 +50,8 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
         false,
     )?;
     let basis = own.basis.iter().map(|own| git.full(own)).collect();
-    let own = Capture { basis, ..own };
+    let refs = own.refs.into_iter().map(|own| call.kept(own)).collect();
+    let own = Capture { basis, refs, ..own };
     let records: Vec<_> = own.basis.iter().map(|own| (own.clone(), false)).collect();
     let mut looked = Looked {
         git,

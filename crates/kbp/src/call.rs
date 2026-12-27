@@ -167,11 +167,19 @@ impl Call {
         let Some(own) = Ref::parse(&own) else {
             return Ok(Err(Reason::BadSource));
         };
+        let own = self.kept(own);
         let worded = |body| Worded {
             id: ids.next(),
             body,
         };
         Ok(Ok(Some(own.map(worded))))
+    }
+
+    /// 参照を保存する形にする。登録を読めなければ、どの名前も文字にする
+    pub fn kept(&self, own: Ref) -> Ref {
+        let known = own.is_git().then(|| self.store().ok()?.collections().ok());
+        let known = known.flatten().unwrap_or_default();
+        own.kept(|repo| known.iter().any(|own| own.repo == *repo))
     }
 
     /// 変更の頼み。`actors` は、WMHに尋ねるときに名乗る担当と、覚えている状態を見るため。今のDBが読めなければ
