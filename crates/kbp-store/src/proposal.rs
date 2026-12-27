@@ -1232,7 +1232,7 @@ impl View<'_> {
         }
         let evidence = knowledge::evidence(self.tx, id)?.into_iter();
         all.extend(evidence.map(|own| own.1));
-        all.retain(|own| own.is_git() || Used::of(own).is_some());
+        all.retain(|own| own.is_git() || !Used::all(own).is_empty());
         // 送れないものは、挙げてあることも分からないようにする
         let mut shown = Vec::new();
         for own in all {
@@ -1261,11 +1261,14 @@ impl View<'_> {
         if held.iter().any(|own| own.same_source(to)) {
             return Ok(None);
         }
-        let Some((used, answer)) = self.looked.records.of(to) else {
-            return Ok(None);
-        };
-        let known = scopes::value(self.tx, used.obj)?.is_some();
-        Ok(answer.refused(used.version, known, proof))
+        for (used, answer) in self.looked.records.of(to) {
+            let known = scopes::is_confirmed(self.tx, used.obj)?;
+            let refused = answer.refused(used.version, known, proof);
+            if refused.is_some() {
+                return Ok(refused);
+            }
+        }
+        Ok(None)
     }
 
     /// 変更案の一つの版が挙げ、引用した、Gitの参照と、ほかの製品の記録。記録には、原本の文も要るかを付ける。終わったものと、送れない
@@ -1286,8 +1289,7 @@ impl View<'_> {
         })
     }
 
-    /// 引用と抜粋を照らす、原本の文字。ACZを読めるようにするときは、ここに足す。別の値を持つ文章
-    /// （抜粋、補足、理由）は入れない
+    /// 引用と抜粋を照らす、原本の文字。別の値を持つ文章（抜粋、補足、理由）は入れない
     fn original(&self, to: &Ref) -> Result<Original, StoreError> {
         if to.is_git() {
             return Ok(match self.pointed(to)? {
@@ -1304,17 +1306,23 @@ impl View<'_> {
                 },
             });
         }
-        if let Some((used, answer)) = self.looked.records.of(to) {
-            let own = self.pointed(to)?;
-            return Ok(match (own, answer) {
-                (Some(own), _) if !self.readable(&own) => Original::Withheld,
-                (_, Answer::Told(own)) => match &own.words {
-                    _ if own.condition.still(used.version) == Still::Missing => Original::Lost,
-                    Some(own) => Original::Open(own.clone()),
-                    None => Original::Unread,
-                },
-                _ => Original::Unread,
-            });
+        let records = self.looked.records.of(to);
+        if !records.is_empty() {
+            if self.pointed(to)?.is_some_and(|own| !self.readable(&own)) {
+                return Ok(Original::Withheld);
+            }
+            let missing = |(used, answer): &(Used, &Answer)| {
+                let told = answer.told();
+                told.is_some_and(|own| own.condition.still(used.version) == Still::Missing)
+            };
+            if records.iter().any(missing) {
+                return Ok(Original::Lost);
+            }
+            // 会話の範囲では、すべてのTurnの発言を並べる。文は一つずつ照らすので、二つにまたがるものは合わない
+            let words = records.iter().map(|own| own.1.told()?.words.clone());
+            let words = words.collect::<Option<Vec<Words>>>();
+            let sum = words.and_then(|own| own.into_iter().reduce(Words::and));
+            return Ok(sum.map_or(Original::Unread, Original::Open));
         }
         let Ref::Object {
             kind, id, version, ..

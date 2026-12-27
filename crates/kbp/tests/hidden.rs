@@ -137,7 +137,8 @@ fn scene() -> Scene {
     // 本文の元が送れなくなった知識を、人が緩めた形
     let based = world::write(&world::draft("元のある"), Ai::OPEN, &[&k]);
     let based = world::knows(&place, None, &based);
-    let mut loosened = vec![based.clone()];
+    // 発端を付けて書いた投入も、発端と一緒に送れなくなる
+    let mut loosened = vec![based.clone(), holder, said];
     let mut plans = |action: &str, mark: &str, more: Value, all: &[(&str, &str)]| {
         let own = propose(&claude, action, mark, more);
         all.iter().for_each(|(at, to)| put(&own, &format!("detail/{at}"), to));
@@ -286,7 +287,8 @@ fn hidden_names_are_shown_once_beside_the_heading() {
     let k = version(&place, None, "狭い", Impact::Normal);
     let input = json!({"body": "撮影日のない写真がある。", "refs": [k, "wp:goal/g-1"]});
     let linked = first(&own.ok("capture", &[], Some(&input.to_string())));
-    let said = own.set("KBP_ACTOR", THREAD).set("KBP_SOURCE", TURN);
+    // 会話の全体が発端なら、発端が送れなくなっても、投入は送れる
+    let said = own.set("KBP_ACTOR", THREAD).set("KBP_SOURCE", THREAD);
     let body = "一覧の色分けは、三つまでが見やすい。";
     let said = first(&said.ok("capture", &["--body", body], None));
     world::deny_codex(&place, ADMIN, &k);
@@ -331,6 +333,12 @@ fn kbp_11_a_thread_that_wrote_an_entry_is_hidden_with_its_source() {
         (made, source, hidden)
     });
     world::read_from_peer(&place, TURN, Some("codex"));
+    let got = agent(&place, OTHER, "ai:codex").ok("resolve", &[&made[0].0, &made[1].0], None);
+    let all = got["data"]["items"].as_array().unwrap();
+    let all: Vec<_> = all.iter().map(|own| &own["status"]).collect();
+    assert_eq!(all, ["withheld", "ok"]);
+    // 発端のTurnと一緒に送れなくなった投入を、人が緩めた形
+    world::loosen(&place, &made[0].0);
     for (own, source, hidden) in made {
         let shown = item(&place, &own);
         assert_eq!(shown["hidden"], hidden, "{source:?}");

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{EventKind, Operation, Outcome, Request, State};
+use kbp_rules::change::{Change, EventKind, Operation, Outcome, Request, Source, State};
 use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
@@ -22,7 +22,7 @@ use kbp_rules::reason::Reason;
 use kbp_rules::review::Recorded;
 use kbp_rules::scope::Pointed;
 use kbp_rules::setup::First;
-use kbp_rules::visibility::{Ledger, Scope};
+use kbp_rules::visibility::{Ai, Conversation, Ledger, Scope};
 use kbp_rules::written::{Basis, New, Written};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -60,12 +60,37 @@ pub struct Now<'a> {
     pub(crate) at: Time,
     /// 写しのファイルがある所（`ocean/`）
     pub(crate) folder: &'a Path,
+    /// エージェントが書くものの発端が、会話のTurnなら、そのTurn
+    origin: Option<Basis>,
+}
+
+/// 発端が会話のTurnなら、そのTurn。会話の全体や、ほかのものなら `None`
+fn turns(source: &Source) -> Result<Option<Basis>, Reason> {
+    match source.clone().map(|own| own.body).basis() {
+        Err(own @ Reason::TooManyTurns) => Err(own),
+        Err(_) => Ok(None),
+        Ok(own) => {
+            let first = |own: &Basis| own.first().map(|own| own.kind());
+            Ok(own.filter(|own| first(own) == Some(Kind::Turn)))
+        }
+    }
 }
 
 impl Now<'_> {
     /// 元の中の、公開範囲の値の分かるものと、今の値
     pub fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
         scopes::known(self.tx, own)
+    }
+
+    /// エージェントが書くときの、会話の値。もう分かっている、発端のTurnの値も合わせる。代理の記録では使わない
+    pub fn talk(&self, own: Option<Conversation>) -> Result<Option<Conversation>, StoreError> {
+        let mut now = Ai::OPEN;
+        if let Some(own) = &self.origin {
+            for value in self.known(own)?.values() {
+                now = now.combine(&value.ai);
+            }
+        }
+        Ok(own.map(|own| own.with(&now)))
     }
 
     /// これから書くものの値。`Change::Create` で書くものと、同じ計算をする
@@ -278,7 +303,12 @@ impl Store {
                 return Ok((Done::Replayed(reply), Tightened::new()));
             }
             let mut outcome = actors.begin(&caller, request)?;
-            let who = Who {
+            // 人が書いたものと、自動処理が書いたものは、発端が変わっても引き継がない
+            let source = request.source.as_ref();
+            let source = source.filter(|_| caller.kind == ActorKind::Agent);
+            let origin = source.map(turns).transpose()?.flatten();
+            let mut who = Who {
+                origin: origin.clone(),
                 author: Some(actors.automation.map_or(by, By::Wmh)),
                 agent: caller.kind == ActorKind::Agent,
                 itself: caller.is_person_itself(),
@@ -290,12 +320,18 @@ impl Store {
                 op: request.op,
                 at: request.at,
                 folder: &self.folder,
+                origin,
             };
             let decided = decide(&now).map_err(|own| view.told(own.into(), input))?;
             outcome.changes.extend(decided.changes);
             outcome.items.extend(decided.items);
             outcome.stricter.extend(decided.stricter);
             outcome.left.extend(decided.left);
+            // 本人の判断を代わりに残したものも、引き継がない
+            let proxy = |own: &Change| matches!(own, Change::Decide(own) if own.decided.is_some());
+            if outcome.changes.iter().any(proxy) {
+                who.origin = None;
+            }
             #[cfg(test)]
             crate::stop::at("change:decided");
             let done = apply(tx, request, &key, by, who, outcome, None);

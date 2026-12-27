@@ -26,3 +26,8 @@ harness = false
 [[test]]
 name = "follow"
 harness = false
+
+# ACZの代役にもなる
+[[test]]
+name = "turns"
+harness = false

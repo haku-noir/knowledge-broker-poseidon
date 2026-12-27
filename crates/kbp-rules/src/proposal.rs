@@ -403,13 +403,15 @@ impl Proposal {
     pub fn records(&self) -> Vec<(Ref, bool)> {
         let basis = self.basis.iter().map(|own| (own.clone(), false));
         let evidence = self.evidence.iter().map(|own| {
-            let text = own.excerpt.is_some() || own.to.to_string().contains('#');
+            // 会話のTurnには、写せる行も見出しもない
+            let spot = own.to.lines().is_some() || own.to.section().is_some();
+            let text = own.excerpt.is_some() || spot;
             (own.to.clone(), text)
         });
         let quotes = quotes(&self.draft.body).into_iter().flatten();
         let quotes = quotes.map(|own| (own.to, true));
         let all = basis.chain(evidence).chain(quotes);
-        all.filter(|own| Used::of(&own.0).is_some()).collect()
+        all.filter(|own| !Used::all(&own.0).is_empty()).collect()
     }
 
     /// 今の版でなければならない知識と、場所

@@ -178,7 +178,7 @@ pub fn sync(call: &Call) -> Result<Reply, Refusal> {
             Some(Refreshed {
                 unread: Some(why), ..
             }) => {
-                let why = why.about_records().1;
+                let why = why.about_records(Product::Wmh).1;
                 let message = format!("「{WMH}」を読めない：{why}");
                 warnings.push(json!({"code": "collection_unreadable", "message": message}));
             }

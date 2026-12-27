@@ -1,21 +1,22 @@
 //! ほかの製品の記録を、元と根拠に使うときの決まり（`docs/detail.md` の8章「元と根拠に使う」）。尋ねるのは、呼ぶ側が行う。
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::mark::Mark;
 use crate::names::names;
-use crate::objects::Obj;
+use crate::objects::{Kind, Obj};
 use crate::quote::Words;
 use crate::reason::Reason;
 use crate::refs::Ref;
 use crate::visibility::Scope;
-use crate::written::Basis;
 
 names! {
     /// 記録を読む相手の製品。読む製品を足すときは、ここと [`BAD`] と、`kbp` の `peer.rs` を直す
     Product {
         Wmh = "wmh",
+        Acz = "acz",
     }
     /// 尋ねた答え
     Status {
@@ -37,7 +38,7 @@ names! {
 }
 
 /// 元か根拠に使っていれば、見直す状態。どの種類かによらず、意味は一つ
-const BAD: [&str; 7] = [
+const BAD: [&str; 8] = [
     "replaced",
     "rejected",
     "withdrawn",
@@ -45,7 +46,10 @@ const BAD: [&str; 7] = [
     "cancelled",
     "returned",
     "corrected",
+    UNDONE,
 ];
+/// 取り消した会話のTurn。ACZは、状態ではなく、答えの種類で示す
+pub const UNDONE: &str = "undone";
 /// 記録はあるが、実体が失われた状態
 const GONE: &str = "lost";
 
@@ -54,12 +58,15 @@ impl Product {
     pub fn label(self) -> &'static str {
         match self {
             Self::Wmh => "WMH",
+            Self::Acz => "ACZ",
         }
     }
 
-    /// 記録を読む製品のものか
+    /// 記録を読む製品のものか。ACZの依頼や返信は、厳しくなった知らせが出ないので、読まない
     pub fn of(own: Obj) -> Option<Self> {
-        Self::from_name(own.kind().name().split_once(':')?.0)
+        let own = own.kind();
+        let product = Self::from_name(own.name().split_once(':')?.0)?;
+        (own != Kind::Message).then_some(product)
     }
 }
 
@@ -72,17 +79,15 @@ pub struct Used {
 }
 
 impl Used {
-    /// 参照が指す記録。元にも根拠にもできない形なら `None`
-    pub fn of(to: &Ref) -> Option<Self> {
-        let Basis::Objects { first, .. } = to.basis().ok()?? else {
-            return None;
+    /// 参照が指す記録。会話の範囲は、Turnごとに分ける。元にも根拠にもできない形なら空
+    pub fn all(to: &Ref) -> Vec<Self> {
+        let Ok(Some(basis)) = to.basis() else {
+            return Vec::new();
         };
-        Product::of(first)?;
-        let version = to.object()?.2;
-        Some(Self {
-            obj: first,
-            version,
-        })
+        let version = to.object().and_then(|own| own.2);
+        let all = basis.objects();
+        let all = all.filter(|own| Product::of(*own).is_some());
+        all.map(|obj| Self { obj, version }).collect()
     }
 }
 
