@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::after::{VALUES, file, read, set_writable, values_of};
 use super::change::{OP, applied, dump, fresh, id, init_with, owner, request};
+use super::changes::Followers;
 use super::documents::Used;
 use super::knowledge::{
     adopt, evidence, made as made_knowledge, prove, revised as revised_knowledge, revs,
@@ -1761,6 +1762,50 @@ fn kbp_34_text_erased_by_a_restore_stays_erased() {
     }
 }
 
+/// KBP-39。控えの後に消したことと、厳しくしたことは、戻した後の変化に、一度ずつ残る。控えのときの続きから読める
+#[test]
+fn kbp_39_what_a_restore_applies_again_is_told_once() {
+    let dir = TempDir::new("told-again");
+    let root = made(&dir, "root");
+    let (store, own) = (patient(&root), knowledge(1, 1));
+    let known = made_knowledge(&store, &write("甲の話、乙の話", deny(&[]), &[]));
+    let texts = rows(&store, "SELECT body FROM knowledge_versions");
+    applied(change(
+        &store,
+        fresh(),
+        with_text(own, deny(&[]), &[], fresh(), "丙"),
+    ));
+    let (whole, from) = (back_up(&store, None), store.position().unwrap());
+    assert!(redact(&store, id(&texts[0]), "甲"));
+    let mut denied = deny(&[]);
+    denied.ai = kbp_rules::visibility::Ai::new(Permit::Deny, []);
+    applied(change(&store, fresh(), tighten([(own, denied)])));
+    again(&store, &whole);
+    let now = store.position().unwrap();
+    assert_ne!(now.generation, from.generation);
+    let from = crate::Position {
+        seq: from.seq,
+        ..now
+    };
+    // どこにも送れなくなったものも、`index` には、参照だけを返す
+    for reader in [Reader::Index, Reader::Human] {
+        let (mut at, mut found) = (from, Vec::new());
+        loop {
+            let page = store.changes_for(&reader, at, &super::changes::KINDS, 1);
+            let page = page.unwrap();
+            found.extend(page.items.iter().map(|own| (own.obj, own.kind.name())));
+            at = page.position;
+            if page.limited == 0 {
+                break;
+            }
+        }
+        let mut wanted = vec![(own, "visibility"), (known, "redacted")];
+        wanted.sort();
+        found.sort();
+        assert_eq!((found, at), (wanted, now));
+    }
+}
+
 /// 読めないまま戻したことは、再送でも知らせる。その後に別の操作をし、最初の返事も失われていれば、
 /// 古い送り直しでは戻さない
 #[test]
@@ -1836,7 +1881,7 @@ fn kbp_34_random_histories_survive_any_restore() {
         let rounds: Vec<_> = rounds
             .map(|round| {
                 let dir = &dir;
-                scope.spawn(move || history(dir, round))
+                scope.spawn(move || history(dir, round, 50, None))
             })
             .collect();
         rounds
@@ -1848,6 +1893,51 @@ fn kbp_34_random_histories_survive_any_restore() {
     let sums =
         std::array::from_fn::<_, 24, _>(|at| counts.iter().map(|own| own[at]).sum::<usize>());
     assert!(from > 0 || sums.iter().all(|sum| *sum > 3), "{sums:?}");
+}
+
+/// KBP-39。同じ列の間に、件数の上限を変えて少しずつ読んでも、変化は、どれも一度ずつ返る。控えから戻した後は、断られてから、今の位置
+/// から続けられる
+fn followed(round: u32) {
+    let (dir, mut own) = (TempDir::new(&format!("followed-{round}")), None);
+    history(&dir, round, 16, Some(&mut own));
+    let counts = own.unwrap().counts;
+    assert!(counts.iter().all(|own| *own > 0), "{counts:?}");
+}
+
+macro_rules! rounds {
+    ($($name:ident = $round:expr,)*) => {$(
+        #[test]
+        fn $name() {
+            followed($round);
+        }
+    )*};
+}
+
+// 文章だけの変化と、控えから戻すことの、どちらも起きる種
+rounds! {
+    kbp_39_changes_are_read_once_one = 200,
+    kbp_39_changes_are_read_once_two = 202,
+    kbp_39_changes_are_read_once_three = 214,
+    kbp_39_changes_are_read_once_four = 215,
+    kbp_39_changes_are_read_once_five = 220,
+    kbp_39_changes_are_read_once_six = 224,
+    kbp_39_changes_are_read_once_seven = 233,
+    kbp_39_changes_are_read_once_eight = 235,
+}
+
+/// 手で広く探すときに、`KBP_SEEDS=<初め>-<終わり>` で流す。列の長さは `KBP_STEPS`
+#[test]
+#[ignore = "広く探すときだけ"]
+fn kbp_39_changes_are_read_once_widely() {
+    let own = std::env::var("KBP_SEEDS").unwrap();
+    let (from, to) = own.split_once('-').unwrap();
+    for round in from.parse().unwrap()..=to.parse().unwrap() {
+        let dir = TempDir::new("widely");
+        let mut own = None;
+        let steps = std::env::var("KBP_STEPS").map_or(50, |own| own.parse().unwrap());
+        history(&dir, round, steps, Some(&mut own));
+        println!("{round} {:?}", own.unwrap().counts);
+    }
 }
 
 /// 投入を作るか、未処理のものを不要にする。不要にしたら真
@@ -2289,13 +2379,23 @@ fn grow(store: &Store, roll: &mut dyn FnMut(u32) -> u32, own: &[Obj], old: bool)
 /// 替わったまま別の操作をしてから戻した、失われた版を開いた、変更案を書いたか取り下げた、
 /// 写しのほかをすべて失った、変更案を採用した、投入を不要にした、使用済みの投入がある、代理の採用を取り消した、
 /// 見直しの印を付けたか消した、戻した後にまだ尋ねていない知識があった、取り込み元の登録を変えた、のそれぞれの回数を返す
-fn history(dir: &TempDir, round: u32) -> [usize; 24] {
+fn history(
+    dir: &TempDir,
+    round: u32,
+    steps: usize,
+    mut follow: Option<&mut Option<Followers>>,
+) -> [usize; 24] {
     let root = &made(dir, &format!("history-{round}"));
     let out = dir.join(format!("out-{round}"));
     fs::create_dir(&out).unwrap();
     let (store, mut dice) = (patient(root), dice(104 + round));
     super::review::join(&store);
     let roll = &mut dice;
+    // 読む側の目は、操作の列を変えないように、分けておく
+    let mut other = super::scopes::dice(904 + round);
+    if let Some(own) = &mut follow {
+        **own = Some(Followers::new(&store));
+    }
     let peers = [Kind::WmhReport, Kind::Document].map(|kind| obj(kind, 1));
     let mut truth = Truth {
         past: vec![],
@@ -2320,7 +2420,7 @@ fn history(dir: &TempDir, round: u32) -> [usize; 24] {
     let first = |own: &Obj| (*own, levels(&now(&store, *own).unwrap()));
     truth.theirs = truth.documents.keys().map(first).collect();
     let mut writable = true;
-    for step in 0..50 {
+    for step in 0..steps {
         let why = format!("{round}-{step}");
         let mut held = Some(super::reader(root));
         let loosened = || {
@@ -2652,6 +2752,14 @@ fn history(dir: &TempDir, round: u32) -> [usize; 24] {
         }
         held.get_or_insert_with(|| super::reader(root));
         truth.check(root, &store, &why);
+        if let Some(own) = follow.as_deref_mut().and_then(Option::as_mut) {
+            match truth.swapped {
+                true => own.forget(&store),
+                false => own.step(&store, &mut other, &why),
+            }
+            // 後の確かめは、読む側のない列で行う
+            continue;
+        }
         super::documents::check(&store, &truth.documents, &why);
         // 戻した後は、変わった知識から順に、また尋ねる
         for (id, problem) in super::visible::unsettled(&raw(root)) {
@@ -2666,6 +2774,9 @@ fn history(dir: &TempDir, round: u32) -> [usize; 24] {
         if step % 5 == 4 {
             check_words(&store, &why);
         }
+    }
+    if let Some(own) = follow.and_then(Option::as_mut) {
+        own.finish(&store, &mut other, &format!("{round}"));
     }
     truth.counts
 }

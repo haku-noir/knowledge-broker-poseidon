@@ -812,9 +812,28 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
     let refused = agent.refused("open", &[refs[0], "--level", "1"], None, "withheld");
     assert_eq!(refused["refs"], json!([refs[0]]), "{refused}");
     agent.refused("open", &[refs[1], "--level", "1"], None, "not_found");
+}
 
-    // 索引を作る相手には、どの相手にも送れる写しだけを候補に並べる。写しの external は、初めは none
+/// KBP-11。索引を作る相手には、二つ以上に当たっても、どの相手にも送れる写しだけを候補に並べる。写しの external は、
+/// 初めは none
+#[test]
+fn kbp_11_the_index_is_told_only_copies_open_to_all() {
+    let place = Place::new();
+    world::connected(&place);
+    let entry = |id: &str| {
+        format!(
+            "---\narchive: wp-goal\nold: \"wp:goal/photo/g-{id}\"\ntitle: 目標\nproject: photo\n\
+             state: closed\n---\n<!-- wp id=d-5a3e0000 kind=decision state=current \
+             at=2030-04-01T09:00:00.000Z -->\n決定\n\n"
+        )
+    };
+    let files = [
+        ("wp-goal/g-aaaaaaaa.md", &*entry("aaaaaaaa")),
+        ("wp-goal/g-bbbbbbbb.md", &*entry("bbbbbbbb")),
+    ];
+    let copy = put(&place, &files, "allow").remove(0);
     let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    index.ok("sync", &[], None);
     let told = |listed: &[&str]| {
         let found = index.ok("resolve", &["d-5a3e0000"], None);
         let (status, note) = answered(&found)[0];
@@ -831,7 +850,7 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
     };
     told(&[]);
     let args = [
-        &*open,
+        &*copy,
         "--external",
         "public",
         "--reason",
@@ -840,7 +859,7 @@ fn kbp_11_old_references_to_copies_that_cannot_be_sent() {
         "human",
     ];
     as_admin(&place.with(&[]), "visibility", &args);
-    told(&[&open]);
+    told(&[&copy]);
 }
 
 fn part(found: &Value, n: usize) -> (&str, &str) {

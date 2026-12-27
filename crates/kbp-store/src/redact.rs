@@ -403,7 +403,7 @@ pub(crate) fn erase(
 
 /// 別の値を持つ文章を持つ対象の、今の版
 pub(crate) fn owners(conn: &Connection, text: Ulid) -> Result<Vec<Obj>, StoreError> {
-    let all = holders(conn, text)?.into_iter();
+    let all = holders(conn, text, None)?.into_iter();
     let mut all = all
         .map(|(kind, id, _)| current(conn, kind, id)?.ok_or_else(broken))
         .collect::<Result<Vec<_>, _>>()?;

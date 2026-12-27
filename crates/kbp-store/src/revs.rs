@@ -115,7 +115,7 @@ impl Revised {
                 self.touched(obj.kind(), obj.id(), Cause::one(obj));
                 continue;
             }
-            for (kind, id, cause) in holders(tx, obj.id())? {
+            for (kind, id, cause) in holders(tx, obj.id(), None)? {
                 self.touched(kind, id, cause);
             }
         }
@@ -196,14 +196,19 @@ impl Revised {
 }
 
 /// 別の値を持つ文章（抜粋、補足、理由）を持つ対象と、文章の値が変わったことを見せてよい相手を決める、きっかけ：根拠なら指す先、変更案なら
-/// その版、印の理由なら印のきっかけ
+/// その版、印の理由なら印のきっかけ。採用で、変更案の文章を知識も使うようになるので、
+/// `at` を渡せば、その操作の後から使ったものを除く
 pub(crate) fn holders(
     conn: &Connection,
     text: Ulid,
+    at: Option<Ulid>,
 ) -> Result<Vec<(Kind, Ulid, Cause)>, StoreError> {
     // 列は、持つ対象、きっかけ
     let sql = "SELECT 'kbp:knowledge/' || knowledge || '@1', cause FROM evidence
-                 WHERE excerpt = ?1 OR note = ?1 OR reason = ?1
+                 WHERE (excerpt = ?1 OR note = ?1 OR reason = ?1) AND NOT EXISTS (
+                   SELECT 1 FROM operations AS used JOIN operations AS own ON own.op_id = ?2
+                   WHERE used.op_id = iif(reason = ?1, cancelled, evidence.op_id)
+                     AND used.rowid > own.rowid)
                UNION SELECT 'kbp:knowledge/' || knowledge || '@1', cause FROM review_marks
                  WHERE reason = ?1 OR cleared_reason = ?1
                UNION SELECT 'kbp:proposal/' || id || '@' || version,
@@ -218,7 +223,7 @@ pub(crate) fn holders(
                  WHERE r.reason = ?1
                UNION SELECT 'kbp:entry/' || entry, '' FROM entry_results WHERE reason = ?1";
     let mut found = conn.prepare_cached(sql)?;
-    let mut rows = found.query([text.to_string()])?;
+    let mut rows = found.query((text.to_string(), at.map(|own| own.to_string())))?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;

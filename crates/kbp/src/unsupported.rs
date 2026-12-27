@@ -2,7 +2,7 @@
 
 use crate::refusal::Refusal;
 
-pub const OPERATIONS: &[&str] = &["source check", "redact", "changes"];
+pub const OPERATIONS: &[&str] = &["source check", "redact"];
 
 /// まだ扱えない操作か、知らない操作
 pub fn operation(words: &[String]) -> Refusal {
