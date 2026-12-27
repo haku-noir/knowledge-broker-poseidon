@@ -1506,7 +1506,8 @@ fn kbp_39_what_changes_there_while_waiting_is_told_too() {
     std::thread::scope(|scope| {
         let args = ["--after", from.as_str().unwrap(), "--wait", "60"];
         let waiting = scope.spawn(move || own.ok("changes", &args, None));
-        until(|| !wmh.asked().is_empty());
+        // 読んで消すと、代役が書く前に消して、待ち続けることがある
+        until(|| wmh.folder.join("asked").exists());
         wmh.mode("all", "");
         wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
         // 人の操作では、変化を読まない

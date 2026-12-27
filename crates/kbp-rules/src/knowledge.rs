@@ -435,7 +435,7 @@ pub(crate) fn restore(
     let obj = object(own.from.id(), own.next)?;
     let new = New {
         own: Scope::OPEN,
-        conversation: Conversation::NoFile,
+        conversation: Conversation::Copied,
         basis: [Basis::one(own.from)].into(),
     };
     let changes = lay(ids, obj, own.own.clone(), &own.basis, new, own.author);
@@ -562,7 +562,7 @@ pub fn copy_text(
 ) -> (Ulid, [Change; 2]) {
     let new = New {
         own: Scope::OPEN,
-        conversation: Conversation::NoFile,
+        conversation: Conversation::Copied,
         basis: [Basis::one(Obj::text(from.id))].into(),
     };
     let id = ids();
@@ -680,7 +680,7 @@ pub(crate) fn evidence(
         };
         let excerpt = own.excerpt.as_ref().map(|own| {
             let talk = match own.copied {
-                true => Conversation::NoFile,
+                true => Conversation::Copied,
                 false => conversation.clone(),
             };
             put(Field::Excerpt, &own.body, new([basis.clone()].into(), talk))

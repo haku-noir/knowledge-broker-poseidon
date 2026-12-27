@@ -61,12 +61,12 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
         looked.records = answers;
         store.change(&request, &input, |now| {
             // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-            let file = ValueFile::read(&now.caller.named.reader);
+            let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
             unread = now.view().with(&looked).unread_basis(&own.basis)??;
             now.use_documents(&own.basis, &looked.git)?;
             now.use_records(&own.basis, &looked.records)?;
             let mut next = || ids.next();
-            entry::capture(&mut next, &request, &own, file.conversation, |own| {
+            entry::capture(&mut next, &request, &own, talk, |own| {
                 now.known(own).map_err(ChangeError::from)
             })
         })
@@ -116,7 +116,7 @@ pub fn drop(call: &Call) -> Result<Reply, Refusal> {
     let request = call.request(Some(&store.actors()?))?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now| -> Result<_, ChangeError> {
-        let talk = ValueFile::read(&now.caller.named.reader).conversation;
+        let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
         let all = all.iter().map(|id| Ok((*id, now.entry(*id)?)));
         let all = all.collect::<Result<Vec<_>, StoreError>>()?;
         Ok(entry::drop(

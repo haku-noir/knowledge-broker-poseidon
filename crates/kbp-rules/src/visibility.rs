@@ -606,6 +606,8 @@ impl<K: Ord + Clone> Ledger<K> {
 /// 会話の値のファイル。読めなかったときは、これを作らずに書き込みを断る
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Conversation {
+    /// 何も書かず、もうある文章や原本から写しただけか、KBPが決めた文。会話の値も、発端も引き継がない
+    Copied,
     /// ファイルを渡されていない
     NoFile,
     /// 先頭の行と、残りの行
@@ -620,6 +622,20 @@ impl Conversation {
         Ok(Self::Lines(first, lines.collect()))
     }
 
+    /// 発端の今の値 `ai` も合わせる。制限がなければ、変わらない
+    #[must_use]
+    pub fn with(self, ai: &Ai) -> Self {
+        match self {
+            own if *ai == Ai::OPEN => own,
+            Self::Copied => Self::Copied,
+            Self::NoFile => Self::Lines(ai.clone(), Vec::new()),
+            Self::Lines(first, mut rest) => {
+                rest.push(ai.clone());
+                Self::Lines(first, rest)
+            }
+        }
+    }
+
     /// その値のものを読むと、会話の今の値より厳しくなるか。渡されていなければ、分からないので偽
     pub fn would_tighten(&self, ai: &Ai) -> bool {
         self.now().is_some_and(|now| now.combine(ai) != now)
@@ -628,7 +644,7 @@ impl Conversation {
     /// 会話の今の値。渡されていなければ `None`
     pub fn now(&self) -> Option<Ai> {
         match self {
-            Self::NoFile => None,
+            Self::Copied | Self::NoFile => None,
             Self::Lines(first, rest) => {
                 Some(rest.iter().fold(first.clone(), |sum, own| sum.combine(own)))
             }

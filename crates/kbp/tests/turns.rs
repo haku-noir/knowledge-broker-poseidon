@@ -1,0 +1,1290 @@
+//! KBP-10、KBP-11、KBP-20。ACZの会話のTurnを、元、根拠、発端に使い、その後の変化を読んで反映する所を、代役のACZで確かめる
+//! （`docs/detail.md` の8章「ACZの会話」）。
+//!
+//! この試験の実行ファイルを `acz` の名前で置くと、代役になる。隣の `world.json` から答え、呼ばれ方を `asked` に残す。`wmh` の名前で
+//! 置くと、担当のことだけを答える。試験の一覧と `main` を自分で持ち、1件ずつ流せる。
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, plan, propose};
+use common::{Caller, Place, copy_folder};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const TALK: &str = "acz:thread/01QAP30VM0P3WHJWZ8S2GTZJ0Y";
+const FAR: &str = "acz:thread/01QAP30VM0SK2MJHHSDZYQQ1XE";
+const FIRST: &str = "01QAP30VM0H4N8P2C6F0Q9D7ZA";
+const SECOND: &str = "01QAP30VM0H4N8P2C6F0Q9D7ZB";
+const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+/// 代役の返事の題。KBPのどこにも残らない
+const TITLE: &str = "代役の題";
+/// 「届かない」と「まだ確かめていない」を、文で見分ける
+const UNKNOWN: &str = "まだ一度も確かめていない";
+
+type Test = (&'static str, fn());
+
+macro_rules! tests {
+    ($($name:ident,)+) => { const TESTS: &[Test] = &[$((stringify!($name), $name as fn())),+]; };
+}
+
+tests! {
+    kbp_10_what_was_written_in_a_turn_follows_it,
+    kbp_10_what_an_agent_writes_is_tied_to_its_turn,
+    kbp_10_what_an_agent_writes_in_proposals_is_tied_to_its_turn,
+    kbp_10_people_and_what_is_recorded_for_them_are_not_tied,
+    kbp_10_a_turn_only_tightens_what_was_written_in_it,
+    writing_does_not_wait_for_its_own_turn,
+    without_acz_nothing_is_called_or_told,
+    a_known_denial_of_the_turn_is_applied_at_once,
+    turns_are_used_one_by_one,
+    turns_that_cannot_be_used_are_refused,
+    a_turn_can_be_used_once_it_is_sent,
+    quotes_and_excerpts_are_compared_with_what_was_said,
+    an_undone_or_lost_turn_marks_what_cites_it,
+    erased_turns_hide_the_excerpts_after_them,
+    kbp_20_one_unanswered_turn_stops_nothing,
+    kbp_20_without_acz_the_last_known_values_are_used,
+    a_turn_that_never_existed_is_asked_for_once,
+    after_a_restore_there_only_stricter_values_are_taken,
+    kbp_34_after_a_restore_here_the_turns_are_read_again,
+    a_late_reader_does_not_undo_a_denial,
+    a_first_use_is_asked_again_when_another_reader_has_passed_the_change,
+    a_long_talk_is_read_in_a_few_calls,
+}
+
+fn main() -> ExitCode {
+    let program = std::env::current_exe().unwrap();
+    let folder = program.parent().unwrap();
+    match program.file_stem().unwrap().to_str().unwrap() {
+        "acz" => return stand_in(folder),
+        "wmh" => return actors(),
+        _ => {}
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|own| own == "--list") {
+        TESTS.iter().for_each(|own| println!("{}: test", own.0));
+        return ExitCode::SUCCESS;
+    }
+    let named = args.iter().find(|own| !own.starts_with('-'));
+    let some = TESTS.iter().filter(|own| match named {
+        Some(name) if args.iter().any(|own| own == "--exact") => own.0 == name,
+        Some(name) => own.0.contains(&**name),
+        None => true,
+    });
+    let some: Vec<&Test> = some.collect();
+    std::thread::scope(|scope| some.iter().for_each(|own| drop(scope.spawn(own.1))));
+    println!(
+        "test result: ok. {} passed; 0 failed; 0 ignored;",
+        some.len()
+    );
+    ExitCode::SUCCESS
+}
+
+// ---- 代役 ----
+
+fn stand_in(folder: &Path) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let world: Value =
+        serde_json::from_str(&fs::read_to_string(folder.join("world.json")).unwrap()).unwrap();
+    // エージェントから渡されたものは、外してある
+    let given = std::env::vars().filter(|own| own.0.starts_with("KBP_") || own.0 == "ACZ_TOKEN");
+    assert_eq!(given.count(), 0);
+    let reply = answer(&world, &args);
+    let mut asked = fs::File::options();
+    let asked = asked.create(true).append(true).open(folder.join("asked"));
+    let line = json!(args).to_string() + "\n";
+    asked.unwrap().write_all(line.as_bytes()).unwrap();
+    pause(folder, &args[0]);
+    match world["modes"][&args[0]]
+        .as_str()
+        .or(world["modes"]["all"].as_str())
+    {
+        Some("crash") => return ExitCode::from(3),
+        Some("old") => println!("{}", reply.to_string().replacen("\"0.9\"", "\"0.8\"", 1)),
+        Some(_) => std::thread::sleep(Duration::from_secs(5)),
+        None => println!("{reply}"),
+    }
+    ExitCode::from(u8::from(reply["ok"] != true))
+}
+
+/// `pause` に書かれた操作の答えを決めた後に、`go` が置かれるまで待つ
+fn pause(folder: &Path, operation: &str) {
+    if fs::read_to_string(folder.join("pause")).is_ok_and(|own| own == operation) {
+        fs::rename(folder.join("pause"), folder.join("paused")).unwrap();
+        until(|| folder.join("go").exists());
+    }
+}
+
+fn until(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "待っても進まない");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn told(data: Value, limited: usize, next: Option<String>) -> Value {
+    json!({"contract": "0.9", "ok": true, "data": data,
+           "more": {"limited": limited, "withheld": 0, "next": next}})
+}
+
+fn refused(code: &str) -> Value {
+    json!({"contract": "0.9", "ok": false, "error": {"code": code}})
+}
+
+/// `wmh` の代役。尋ねられた担当は、最後に渡される
+fn actors() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let own = args.iter().rfind(|own| own.starts_with("wmh:actor/"));
+    let kind = match own.map(|own| &**own) {
+        Some(ADMIN) => "person",
+        Some(AUTOMATION) => "automation",
+        _ => "agent",
+    };
+    let own = json!({"ref": own, "status": "ok", "actor_kind": kind, "state": "active"});
+    println!("{}", told(json!({"items": [own]}), 0, None));
+    ExitCode::SUCCESS
+}
+
+/// 会話とTurnの範囲
+fn spot(own: &str) -> (&str, usize, usize) {
+    let (talk, turns) = own.split_once("#turn=").expect("Turnのない参照で尋ねた");
+    let (from, to) = turns.split_once('-').unwrap_or((turns, turns));
+    (talk, from.parse().unwrap(), to.parse().unwrap())
+}
+
+fn answer(world: &Value, args: &[String]) -> Value {
+    // 本物の `acz` は、読む操作で担当を受けない
+    let known = ["--for", "--space", "--json", "--after", "--limit"];
+    let mut flags = args.iter().filter(|own| own.starts_with("--"));
+    assert!(flags.all(|own| known.contains(&&**own)), "{args:?}");
+    let option = |name: &str| {
+        let at = args.iter().position(|own| own == name)?;
+        Some(args[at + 1].as_str())
+    };
+    assert_eq!(option("--for"), Some("index"));
+    let turns = |talk: &str| world["talks"][talk].as_array();
+    match &*args[0] {
+        "changes" => {
+            let log = world["log"].as_array().unwrap();
+            let generation = world["generation"].as_str().unwrap();
+            let place = |seq: usize| format!("{generation}:{seq}");
+            let Some(after) = option("--after") else {
+                return told(json!({"position": place(log.len()), "items": []}), 0, None);
+            };
+            let (theirs, seq) = after.split_once(':').unwrap();
+            let seq: usize = seq.parse().unwrap();
+            if theirs != generation || seq > log.len() {
+                return refused("resync");
+            }
+            let limit: usize = option("--limit").unwrap().parse().unwrap();
+            let end = log.len().min(seq + limit);
+            let items = log[seq..end].iter();
+            let items = items.map(
+                |own| json!({"ref": own[0], "type": own[1], "first_turn": own[2], "source": null}),
+            );
+            let items: Vec<Value> = items.collect();
+            let next = (end < log.len()).then(|| place(end));
+            let data = json!({"position": place(end), "items": items});
+            told(data, log.len() - end, next)
+        }
+        "resolve" => {
+            let refs = args.iter().filter(|own| own.starts_with("acz:"));
+            let items: Vec<Value> = refs.map(|own| item(own, turns(spot(own).0))).collect();
+            assert!((1..=50).contains(&items.len()));
+            told(json!({"items": items}), 0, None)
+        }
+        _ => {
+            assert_eq!(args[..2], ["thread", "read"]);
+            let to = args.iter().find(|own| own.starts_with("acz:")).unwrap();
+            let (talk, from, last) = spot(to);
+            let from = option("--after").map_or(from, |own| own.parse().unwrap());
+            // 一度に、2 Turnまで返す
+            let end = last.min(from + 1);
+            let all = (from..=end).map(|no| {
+                let own = &turns(talk).unwrap()[no - 1];
+                let said = own["said"].as_array().unwrap().iter();
+                let said = said.map(|own| {
+                    let masked = usize::from(own.as_str().unwrap().contains("[伏せた値]"));
+                    json!({"no": 1, "text": own, "masked": masked})
+                });
+                json!({"no": no, "status": "ok", "ai": own["ai"], "utterances": said.collect::<Vec<_>>()})
+            });
+            let data = json!({"title": TITLE, "turns": all.collect::<Vec<_>>()});
+            let next = (end < last).then(|| (end + 1).to_string());
+            told(data, last - end, next)
+        }
+    }
+}
+
+fn item(name: &str, turns: Option<&Vec<Value>>) -> Value {
+    let bare = |status: &str| json!({"ref": name, "status": status});
+    let (_, from, to) = spot(name);
+    assert_eq!(from, to, "範囲のまま尋ねた");
+    let Some(own) = turns.and_then(|own| own.get(from - 1)) else {
+        return bare("not_found");
+    };
+    if let Some(status) = own["status"].as_str() {
+        return bare(status);
+    }
+    if own["ai"] == json!({"all": "deny", "except": {}}) {
+        return bare("withheld");
+    }
+    let undone = own["undone"] == true;
+    json!({
+        "ref": name, "status": if undone { "undone" } else { "ok" }, "title": TITLE, "summary": null,
+        "state": own["state"], "version": null, "current_version": null, "ai": own["ai"], "external": "none",
+        "turns": [{"no": from, "state": own["state"], "undone": undone, "ai": own["ai"]}],
+    })
+}
+
+// ---- 場所 ----
+
+/// 代役の世界。書き換えて、変化を足す
+struct Acz {
+    folder: PathBuf,
+}
+
+fn denied(names: &[&str]) -> Value {
+    let except: BTreeMap<_, _> = names.iter().map(|own| (*own, "deny")).collect();
+    json!({"all": "allow", "except": except})
+}
+
+fn turn(said: &[&str]) -> Value {
+    json!({"state": "completed", "ai": denied(&[]), "said": said})
+}
+
+impl Acz {
+    fn write(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.folder.join("world.json");
+        let mut own = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        change(&mut own);
+        fs::write(path, own.to_string()).unwrap();
+    }
+
+    fn log(&self, talk: &str, kind: &str, first: impl Into<Option<usize>>) {
+        let row = json!([talk, kind, first.into()]);
+        self.write(|own| own["log"].as_array_mut().unwrap().push(row));
+    }
+
+    /// Turnの項目だけを変える。変化には出ない
+    fn put(&self, no: usize, name: &str, value: Value) {
+        self.write(|own| own["talks"][TALK][no - 1][name] = value);
+    }
+
+    /// 値を決めたTurnから後を、送れないものにして知らせる
+    fn deny(&self, first: usize, names: &[&str]) {
+        self.write(|own| {
+            let all = own["talks"][TALK].as_array_mut().unwrap();
+            let all = all.iter_mut().skip(first - 1);
+            all.for_each(|own| own["ai"] = denied(names));
+        });
+        self.log(TALK, "visibility", first);
+    }
+
+    fn mode(&self, operation: &str, mode: Option<&str>) {
+        self.write(|own| own["modes"][operation] = mode.into());
+    }
+
+    /// 前に見てから、`acz` が呼ばれた操作と、参照の数
+    fn asked(&self) -> Vec<String> {
+        let path = self.folder.join("asked");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(path);
+        let all = text.lines().map(|own| {
+            let own: Vec<String> = serde_json::from_str(own).unwrap();
+            match &*own[0] {
+                "resolve" => {
+                    let refs = own.iter().filter(|own| own.starts_with("acz:"));
+                    format!("resolve {}", refs.count())
+                }
+                name => name.to_owned(),
+            }
+        });
+        all.collect()
+    }
+}
+
+fn program(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// 領域と、20 Turnの会話のある代役
+fn place() -> (Place, Acz) {
+    let place = Place::new();
+    world::connected(&place);
+    world::joined(&place, OTHER);
+    let folder = place.dir.join("bin");
+    fs::create_dir_all(&folder).unwrap();
+    let from = std::env::current_exe().unwrap();
+    for name in ["acz", "wmh"] {
+        let to = program(&folder, name);
+        if fs::hard_link(&from, &to).is_err() {
+            fs::copy(&from, &to).unwrap();
+        }
+    }
+    settings(&place, &folder, Some("acz"));
+    let talk: Vec<Value> = (1..=20)
+        .map(|no| turn(&[&format!("{no}番目の問い。"), &format!("{no}番目の答え。")]))
+        .collect();
+    let own = json!({"generation": FIRST, "log": [], "talks": {TALK: talk, FAR: [turn(&["遠い話。"])]},
+                     "modes": {}});
+    fs::write(folder.join("world.json"), own.to_string()).unwrap();
+    (place, Acz { folder })
+}
+
+fn settings(place: &Place, folder: &Path, acz: Option<&str>) {
+    let config = place.root_of("APPDATA");
+    fs::create_dir_all(&config).unwrap();
+    let mut text = format!(
+        "wmh = {}\npeer_wait_seconds = 20\nlock_wait_seconds = 60\n",
+        json!(program(folder, "wmh"))
+    );
+    if let Some(name) = acz {
+        text += &format!("acz = {}\n", json!(program(folder, name)));
+    }
+    fs::write(config.join("kbp.toml"), text).unwrap();
+}
+
+/// 同じ代役につないだ、領域の写し
+fn copied(from: &Place, acz: &Acz) -> Place {
+    let place = Place::new();
+    copy_folder(
+        &from.root_of("LOCALAPPDATA"),
+        &place.root_of("LOCALAPPDATA"),
+    );
+    fs::create_dir_all(place.dir.join("bin")).unwrap();
+    settings(&place, &acz.folder, Some("acz"));
+    place
+}
+
+fn at(no: usize) -> String {
+    format!("{TALK}#turn={no}")
+}
+
+fn agent<'a>(place: &'a Place, reader: &str) -> Caller<'a> {
+    place.with(&[("KBP_ACTOR", AGENT), ("KBP_FOR", reader)])
+}
+
+/// `no` 番目のTurnの中の、claude の担当
+fn during(place: &Place, no: usize) -> Caller<'_> {
+    agent(place, "ai:claude").set("KBP_SOURCE", &at(no))
+}
+
+fn first(done: &Value) -> String {
+    done["data"]["items"][0]["ref"].as_str().unwrap().into()
+}
+
+fn capture(own: &Caller, body: &str, more: &[&str]) -> String {
+    first(&own.ok("capture", &[&["--body", body][..], more].concat(), None))
+}
+
+fn proof(to: &str, excerpt: Option<&str>) -> Value {
+    json!([{"ref": to, "role": "裏付け", "depth": "原文と照合", "excerpt": excerpt}])
+}
+
+/// 人が採用した知識
+fn known(place: &Place, mark: &str, more: Value) -> String {
+    let args = [&["--accept"][..], &PERSON].concat();
+    let input = plan("new", mark, more).to_string();
+    let made = place.with(&[]).ok("proposal add", &args, Some(&input));
+    made["data"]["items"][1]["ref"].as_str().unwrap().into()
+}
+
+/// 人が、変更案を採用する。変わった知識を返す
+fn adopt(place: &Place, own: &str) -> String {
+    let made = place.with(&[]).ok(
+        "proposal accept",
+        &[&[own, "--expect", "1"][..], &PERSON].concat(),
+        None,
+    );
+    made["data"]["items"][1]["ref"].as_str().unwrap().into()
+}
+
+fn statuses(own: &Caller, all: &[&str]) -> Vec<String> {
+    let got = own.ok("resolve", all, None);
+    let all = got["data"]["items"].as_array().unwrap().iter();
+    all.map(|own| own["status"].as_str().unwrap().into())
+        .collect()
+}
+
+fn marks(own: &Caller, name: &str) -> Value {
+    own.ok("show", &[name], None)["data"]["items"][0]["detail"]["marks"].clone()
+}
+
+fn codes(own: &Value) -> Vec<&str> {
+    let all = own["warnings"].as_array().unwrap().iter();
+    let all = all.map(|own| own["code"].as_str().unwrap());
+    // 会話の値のファイルがないので、制限のあるものを返すたびに付く
+    all.filter(|own| *own != "cite_source").collect()
+}
+
+fn rows(place: &Place, sql: &str) -> Vec<String> {
+    let db = Connection::open(place.db()).unwrap();
+    let mut found = db.prepare(sql).unwrap();
+    let rows = found.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+fn value(place: &Place, key: &str) -> String {
+    rows(place, &format!("SELECT ai FROM scopes WHERE key = '{key}'")).remove(0)
+}
+
+// ---- 発端 ----
+
+/// 会話のTurnを厳しくした後の初めの操作から、そのTurnで書いた投入、変更案、そこからできた知識、それを元にした記録が、送れない相手に
+/// 出ない。書く操作の返事にも出ない。操作ごとに、別の写しで試す
+fn kbp_10_what_was_written_in_a_turn_follows_it() {
+    let (first, acz) = place();
+    let own = during(&first, 5);
+    let e = capture(&own, "隠す投入", &[]);
+    let p = propose(&own, "new", "隠す案", json!({}));
+    let k = adopt(&first, &propose(&own, "new", "隠す", json!({})));
+    let next = during(&first, 2);
+    let based = capture(&next, "隠す知識から", &["--basis", &k]);
+    let through = known(&first, "隠す投入の先", json!({"basis": [e]}));
+    let before = capture(&next, "前のTurnの投入", &[]);
+    let all = [&*e, &p, &k, &based, &through, &before];
+    let codex = agent(&first, "ai:codex");
+    assert_eq!(statuses(&codex, &all), ["ok"; 6]);
+
+    acz.deny(5, &["codex"]);
+    let text = json!({"text": "隠すの対象と隠すの語"}).to_string();
+    let similar = plan("new", "隠す", json!({})).to_string();
+    let tries: [(&str, Vec<&str>, Option<&str>); 8] = [
+        ("show", all.to_vec(), None),
+        ("links", vec![&e], None),
+        ("search", vec!["隠すの本文", "--all"], None),
+        ("match", vec![], Some(&text)),
+        ("open", vec![&k, "--level", "2"], None),
+        ("proposal list", vec![], None),
+        ("entry list", vec![], None),
+        ("proposal add", vec![], Some(&similar)),
+    ];
+    let id = &k[14..40];
+    std::thread::scope(|scope| {
+        for (operation, args, input) in &tries {
+            let place = copied(&first, &acz);
+            scope.spawn(move || {
+                let got = agent(&place, "ai:codex").call(operation, args, *input);
+                let got = got.to_string();
+                for word in ["隠す投入", "隠す案", "隠すの要点", "隠す知識から"] {
+                    let ours = *operation == "proposal add" && word == "隠すの要点";
+                    assert!(ours || !got.contains(word), "{operation}: {got}");
+                }
+                assert!(*operation != "proposal add" || !got.contains(id), "{got}");
+            });
+        }
+    });
+    let gone = ["withheld"; 5];
+    assert_eq!(statuses(&codex, &all), [&gone[..], &["ok"]].concat());
+    assert_eq!(statuses(&agent(&first, "ai:claude"), &all), ["ok"; 6]);
+    // 値のほかの印は付かず、`links` でも、元としては返さない
+    assert_eq!(marks(&agent(&first, "ai:claude"), &k), json!(["scope"]));
+    let got = agent(&first, "ai:claude").ok("links", &[&at(5)], None);
+    let roles = got["data"]["results"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter();
+    let roles: BTreeSet<_> = roles.map(|own| own["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["source"].into());
+    assert!(
+        !rows(&first, "SELECT body FROM texts")
+            .concat()
+            .contains(TITLE)
+    );
+}
+
+/// 発端を結んだ文章と、結んでいない文章。値を持つものごとに見る
+fn tied(place: &Place, turn: &str) -> [Vec<String>; 2] {
+    ["", "NOT"].map(|sign| {
+        let sql = format!(
+            "SELECT DISTINCT body FROM texts JOIN scopes ON key = obj OR text = texts.id
+             WHERE {sign} EXISTS (SELECT 1 FROM basis WHERE item = key AND source = '{turn}')"
+        );
+        rows(place, &sql)
+    })
+}
+
+/// 書いた文章のどれにも、発端が結ばれているか
+fn all_tied(place: &Place, words: &str) {
+    let [yes, no] = tied(place, &at(7));
+    for word in words.split_whitespace() {
+        assert!(yes.iter().any(|own| own == word), "{word} {yes:?}");
+    }
+    let loose: Vec<_> = no.iter().filter(|own| own.contains("書いた")).collect();
+    assert_eq!(loose, [""; 0]);
+}
+
+/// エージェントが文章を書く、どの操作でも、書いたものに発端が結ばれる
+fn kbp_10_what_an_agent_writes_is_tied_to_its_turn() {
+    let (place, _) = place();
+    let base = known(&place, "土台", json!({}));
+    let e = capture(&agent(&place, "ai:claude"), "不要にする投入", &[]);
+    let own = during(&place, 7);
+    capture(&own, "書いた投入", &[]);
+    let talk = own.clone().set("KBP_ACTOR", TALK);
+    capture(&talk, "書いた投入（担当のない会話）", &[]);
+    own.ok("entry drop", &[&e, "--reason", "書いた不要の訳"], None);
+    own.ok("mark add", &[&base, "--reason", "書いた印の訳"], None);
+    own.ok("mark clear", &[&base, "--reason", "書いた印を消す訳"], None);
+    let args = [&*e, "--ai", "allow,agy=deny", "--reason", "書いた狭める訳"];
+    own.ok("visibility", &args, None);
+    let tool = |title: &str| {
+        json!({"class": "tool", "title": title, "summary": "書いた用途", "place": "書いた場所"})
+            .to_string()
+    };
+    let source = first(&own.ok("source add", &[], Some(&tool("書いた題"))));
+    own.ok("source version", &[&source], Some(&tool("書いた次の題")));
+    all_tied(
+        &place,
+        "書いた投入 書いた投入（担当のない会話） 書いた不要の訳 書いた印の訳 書いた印を消す訳 書いた狭める訳 書いた題 \
+         書いた用途 書いた次の題",
+    );
+}
+
+/// 変更案と採否で書くものも同じ。原本から写した抜粋には結ばれない
+fn kbp_10_what_an_agent_writes_in_proposals_is_tied_to_its_turn() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let more = json!({"evidence": proof(&at(1), Some("1番目の問い。"))});
+    let base = known(&place, "土台", more);
+    let own = during(&place, 7);
+    let judge = own.clone().set("KBP_ACTOR", OTHER);
+    let ids = rows(&place, "SELECT id FROM evidence");
+    let cited = json!([{"ref": at(2), "role": "裏付け", "depth": "原文と照合",
+                        "excerpt": "2番目の問い。", "note": "書いた補足"},
+                       {"ref": at(6), "role": "case", "depth": "unchecked", "excerpt": "書いた抜粋"}]);
+    let more = json!({"target": base, "evidence": cited,
+                      "cancel_evidence": [{"id": ids[0], "reason": "書いた取り消す訳"}]});
+    let link = add(&own, &[], &plan("link", "", more));
+    let args = [&*link, "--expect", "1", "--note", "書いた一言"];
+    judge.ok("proposal accept", &args, None);
+    let made = propose(&own, "new", "書いた案", json!({}));
+    let args = [&*made, "--expect", "1", "--reason", "書いた差し戻す訳"];
+    judge.ok("proposal return", &args, None);
+    let revised = plan("new", "書いた直し", json!({})).to_string();
+    let made = first(&own.ok("proposal revise", &[&made], Some(&revised)));
+    let args = [&*made, "--reason", "書いた取り下げる訳"];
+    own.ok("proposal withdraw", &args, None);
+    let made = propose(&own, "new", "書いた案", json!({}));
+    let args = [&*made, "--expect", "1", "--reason", "書いた却下の訳"];
+    judge.ok("proposal reject", &args, None);
+    let examples = ["--show", "書いた例", "--show", "土台の対象を直す"];
+    own.ok("example add", &[&[&*base][..], &examples].concat(), None);
+    all_tied(
+        &place,
+        "書いた補足 書いた抜粋 書いた取り消す訳 書いた一言 書いた差し戻す訳 書いた却下の訳 書いた案の題 書いた直しの本文 \
+         書いた取り下げる訳 書いた例",
+    );
+    let copied = tied(&place, &at(7)).map(|own| own.contains(&"2番目の問い。".to_owned()));
+    assert_eq!(copied, [false, true]);
+}
+
+/// 人が書いたものと、本人の判断を代わりに残したものは、発端のTurnが変わっても、そのまま
+fn kbp_10_people_and_what_is_recorded_for_them_are_not_tied() {
+    let (place, acz) = place();
+    let [own, person] = [during(&place, 3), place.with(&[("KBP_SOURCE", &at(3))])];
+    let e = [&["--body", "人の投入"][..], &PERSON].concat();
+    let e = first(&person.ok("capture", &e, None));
+    let p = propose(&agent(&place, "ai:claude"), "new", "採る", json!({}));
+    let judge = own.clone().set("KBP_ACTOR", OTHER);
+    let args = [
+        &p,
+        "--expect",
+        "1",
+        "--decided-by",
+        ADMIN,
+        "--note",
+        "本人の一言",
+    ];
+    let done = judge.ok("proposal accept", &args, None);
+    let k = done["data"]["items"][1]["ref"].as_str().unwrap();
+    assert_eq!(
+        rows(&place, "SELECT item FROM basis WHERE source GLOB 'acz:*'"),
+        [""; 0]
+    );
+    assert_eq!(
+        rows(&place, "SELECT key FROM scopes WHERE key GLOB 'acz:*'"),
+        [""; 0]
+    );
+    // 一緒に、エージェントの書いた投入で、このTurnも覚える
+    let ours = capture(&own, "エージェントの投入", &[]);
+    acz.deny(1, &["codex"]);
+    let codex = agent(&place, "ai:codex");
+    assert_eq!(
+        statuses(&codex, &[&ours, &e, &p, k]),
+        ["withheld", "ok", "ok", "ok"]
+    );
+    let shown = codex.ok("proposal show", &[&p], None).to_string();
+    assert!(shown.contains("本人の一言"), "{shown}");
+}
+
+/// Turnが戻っても緩まない。人が緩めた後は、もう一度厳しくなったときだけ、その分だけ厳しくする。`external` は変えない
+fn kbp_10_a_turn_only_tightens_what_was_written_in_it() {
+    let (place, acz) = place();
+    let own = during(&place, 4);
+    let e = capture(&own, "投入", &["--external", "public"]);
+    let reader = agent(&place, "ai:claude");
+    // 読んだ後に、送れない相手
+    let all = |names: &[&str]| {
+        reader.ok("resolve", &[&e], None);
+        assert_eq!(value(&place, &e), denied(names).to_string());
+    };
+    all(&[]);
+    acz.deny(4, &["codex", "agy"]);
+    all(&["agy", "codex"]);
+    acz.deny(4, &[]);
+    all(&["agy", "codex"]);
+    let args = [
+        &[&*e, "--ai", "allow,agy=deny", "--reason", "確かめた"][..],
+        &PERSON,
+    ]
+    .concat();
+    place.with(&[]).ok("visibility", &args, None);
+    all(&["agy"]);
+    acz.log(TALK, "visibility", 4);
+    all(&["agy"]);
+    // 緩めた codex は、claude だけが新しく不可になっても、変わらない
+    acz.deny(4, &["claude"]);
+    all(&["agy", "claude"]);
+    acz.deny(4, &["claude", "codex"]);
+    all(&["agy", "claude", "codex"]);
+    let external = format!("SELECT external FROM scopes WHERE key = '{e}'");
+    assert_eq!(rows(&place, &external), ["public"]);
+}
+
+/// 書く操作では、発端のためにACZを呼ばず、知らせもしない。同じTurnで続けて書いても、同じ。読む操作と、次のTurnで、初めて尋ねる
+fn writing_does_not_wait_for_its_own_turn() {
+    let (place, acz) = place();
+    acz.mode("all", Some("crash"));
+    let own = during(&place, 6);
+    for body in ["一つ目", "二つ目"] {
+        let got = own.ok("capture", &["--body", body], None);
+        assert_eq!(codes(&got), [""; 0], "{got}");
+    }
+    propose(&own, "new", "案", json!({}));
+    assert_eq!(acz.asked(), [""; 0]);
+    // 本当に届かないときは、まだ確かめていないことを、日時なしで知らせる
+    let got = own.ok("entry list", &[], None);
+    let message = got["warnings"][0]["message"].as_str().unwrap();
+    assert_eq!(codes(&got), ["stale_source"]);
+    assert!(
+        message.contains(UNKNOWN) && !message.contains("Z に確かめた"),
+        "{message}"
+    );
+    let got = during(&place, 7).ok("capture", &["--body", "次のTurn"], None);
+    assert_eq!(codes(&got), ["stale_source"]);
+    // 書いたものを送れない相手には、まだ確かめていないものがあることも知らせない（KBP-11）
+    for e in rows(&place, "SELECT key FROM scopes WHERE side = 'own'") {
+        world::deny_codex(&place, ADMIN, &e);
+    }
+    let got = agent(&place, "ai:codex").ok("entry list", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+
+    acz.mode("all", None);
+    acz.asked();
+    // 6番目だけを尋ねる。今書いている7番目は、尋ねず、知らせない
+    let got = during(&place, 7).ok("capture", &["--body", "続き"], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(acz.asked(), ["changes", "changes", "resolve 1", "changes"]);
+    let due = "SELECT key FROM scopes WHERE due = 1 OR restored = 1";
+    assert_eq!(rows(&place, due), [at(7)]);
+    // 元に挙げれば、書いているTurnでも尋ねる
+    capture(&during(&place, 7), "挙げる", &["--basis", &at(7)]);
+    assert_eq!(rows(&place, due), [""; 0]);
+    acz.asked();
+    own.ok("entry list", &[], None);
+    assert_eq!(acz.asked(), ["changes"]);
+    // 確かめた後のTurnなら、同じTurnで書くときも、変化は読む。似た知識などを返すため
+    during(&place, 7).ok("capture", &["--body", "もう一つ"], None);
+    assert_eq!(acz.asked(), ["changes"]);
+}
+
+/// `acz` の場所が分からない領域と、つないでいない領域では、参照を手で渡していても、何も呼ばず、知らせない
+fn without_acz_nothing_is_called_or_told() {
+    let (place, acz) = place();
+    settings(&place, &acz.folder, None);
+    let own = during(&place, 6);
+    let e = capture(&own, "投入", &[]);
+    let p = propose(&own, "new", "案", json!({}));
+    for got in [
+        own.ok("show", &[&e, &p], None),
+        during(&place, 8).ok("capture", &["--body", "次"], None),
+        own.ok("changes", &[], None),
+    ] {
+        assert_eq!(codes(&got), [""; 0], "{got}");
+    }
+    for to in [at(6), format!("{TALK}#turn=1-2")] {
+        let error = own.refused(
+            "capture",
+            &["--body", "x", "--basis", &to],
+            None,
+            "unsupported",
+        );
+        assert_eq!(error["next"], json!([]), "{error}");
+    }
+    let bare = Place::new();
+    fs::create_dir_all(bare.dir.join("bin")).unwrap();
+    settings(&bare, &acz.folder, Some("acz"));
+    bare.init();
+    let name = format!("name:{}", common::OWNER);
+    let args = [
+        "--name",
+        "書き手",
+        "--kind",
+        "agent",
+        "--as",
+        &name,
+        "--for",
+        "human",
+    ];
+    bare.with(&[]).ok("actor add", &args, None);
+    let own = during(&bare, 3).set("KBP_ACTOR", "name:書き手");
+    let e = capture(&own, "投入", &[]);
+    assert_eq!(codes(&own.ok("show", &[&e], None)), [""; 0]);
+    own.refused(
+        "capture",
+        &["--body", "x", "--basis", &at(3)],
+        None,
+        "unsupported",
+    );
+    assert_eq!(acz.asked(), [""; 0]);
+
+    // 場所が分かるようになれば、前に書いたものにも伝わる
+    acz.deny(1, &["codex"]);
+    settings(&place, &acz.folder, Some("acz"));
+    assert_eq!(statuses(&agent(&place, "ai:codex"), &[&p]), ["withheld"]);
+    // 元に使った後で分からなくなれば、最後に確かめた値を使って知らせる
+    capture(
+        &agent(&place, "ai:claude"),
+        "元のある",
+        &["--basis", &at(9)],
+    );
+    settings(&place, &acz.folder, None);
+    acz.asked();
+    let own = agent(&place, "ai:claude");
+    assert_eq!(codes(&own.ok("entry list", &[], None)), ["stale_source"]);
+    let got = own.ok("capture", &["--body", "続き", "--basis", &at(9)], None);
+    assert!(codes(&got).contains(&"stale_source"), "{got}");
+    assert_eq!(acz.asked(), [""; 0]);
+}
+
+/// 発端のTurnの不可をもう知っていれば、書いたときから合わせ、会話で読んだものとして知らせる。会話の値のファイルには、書いたものの行だけが増える
+fn a_known_denial_of_the_turn_is_applied_at_once() {
+    let (place, acz) = place();
+    acz.deny(5, &["codex"]);
+    let own = during(&place, 5);
+    let e = capture(&own, "初め", &[]);
+    assert!(!value(&place, &e).contains("codex"));
+    own.ok("show", &[&e], None);
+    assert!(value(&place, &e).contains("codex"));
+    fs::write(
+        place.dir.join("ai.jsonl"),
+        "{\"ai\":{\"all\":\"allow\",\"except\":{}}}\n",
+    )
+    .unwrap();
+    for own in [own.clone(), own.clone().set("KBP_AI", "@ai.jsonl")] {
+        let got = own.ok("capture", &["--body", "続き"], None);
+        assert_eq!(got["data"]["items"][0]["ai"], denied(&["codex"]));
+        let told = &got["warnings"][0];
+        assert_eq!(told["code"], "stricter_applied", "{got}");
+        assert!(
+            told["message"]
+                .as_str()
+                .unwrap()
+                .contains("会話で読んだもの"),
+            "{got}"
+        );
+        assert_eq!(value(&place, &first(&got)), denied(&["codex"]).to_string());
+    }
+    let file = fs::read_to_string(place.dir.join("ai.jsonl")).unwrap();
+    assert!(!file.contains("acz:"), "{file}");
+}
+
+// ---- 元と根拠 ----
+
+/// 値はTurnごとに持ち、範囲の中の最も厳しいものになる。変わった最初のTurnから後だけを、尋ね直す
+fn turns_are_used_one_by_one() {
+    let (place, acz) = place();
+    acz.put(3, "ai", denied(&["codex"]));
+    acz.put(4, "ai", json!({"all": "deny", "except": {}}));
+    let own = agent(&place, "ai:claude");
+    let range = |from: usize, to: usize| format!("{TALK}#turn={from}-{to}");
+    let [open, one] = [range(1, 2), range(2, 3)];
+    let k = known(
+        &place,
+        "甲",
+        json!({"basis": [open], "evidence": proof(&open, None)}),
+    );
+    let e = capture(&own, "投入", &["--basis", &one]);
+    let closed = capture(&own, "送れない", &["--basis", &range(3, 4)]);
+    let codex = agent(&place, "ai:codex");
+    assert_eq!(statuses(&codex, &[&k, &e]), ["ok", "withheld"]);
+    assert_eq!(statuses(&own, &[&closed]), ["withheld"]);
+    let keys = "SELECT key FROM scopes WHERE key GLOB 'acz:*' ORDER BY key";
+    assert_eq!(rows(&place, keys), [1, 2, 3, 4].map(at));
+    let external = format!("SELECT external FROM scopes WHERE key = '{e}'");
+    assert_eq!(rows(&place, &external), ["none"]);
+    // 送れない範囲は、根拠では断る
+    let input = plan("new", "乙", json!({"evidence": proof(&one, None)})).to_string();
+    codex.refused("proposal add", &[], Some(&input), "withheld");
+
+    acz.asked();
+    acz.deny(3, &["codex", "agy"]);
+    assert_eq!(
+        statuses(&agent(&place, "ai:agy"), &[&k, &e]),
+        ["ok", "withheld"]
+    );
+    assert_eq!(acz.asked(), ["changes", "resolve 2", "changes"]);
+    // 番号のない変化では、会話の全部。覚えていない会話の変化では、尋ねない
+    acz.log(TALK, "new_kind", None);
+    acz.log(FAR, "visibility", 1);
+    own.ok("entry list", &[], None);
+    assert_eq!(acz.asked(), ["changes", "resolve 4", "changes"]);
+    acz.log(FAR, "visibility", 1);
+    own.ok("entry list", &[], None);
+    assert_eq!(acz.asked(), ["changes"]);
+}
+
+/// 会話の全体、長すぎる範囲、依頼、送る前のTurn、ないTurnは使えない
+fn turns_that_cannot_be_used_are_refused() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    acz.put(8, "state", json!("waiting"));
+    acz.put(9, "status", json!("lost"));
+    acz.put(10, "status", json!("unavailable"));
+    let cases = [
+        (TALK.to_owned(), "invalid_input"),
+        (format!("{TALK}#turn=1-201"), "invalid_input"),
+        (TALK.replace("thread", "message"), "unsupported"),
+        (at(8), "unavailable"),
+        (at(9), "not_found"),
+        (at(10), "unavailable"),
+        (format!("{TALK}#turn=7-8"), "unavailable"),
+        (at(21), "not_found"),
+        (format!("{TALK}#turn=20-21"), "not_found"),
+    ];
+    std::thread::scope(|scope| {
+        for (to, code) in &cases {
+            let own = &own;
+            scope.spawn(move || {
+                let error = own.refused("capture", &["--body", "x", "--basis", to], None, code);
+                assert!(!error.to_string().contains(TITLE));
+                let input = plan("new", "新しい", json!({"evidence": proof(to, None)}));
+                let got = own.call("proposal add", &[], Some(&input.to_string()));
+                assert_eq!(got["error"]["code"], *code, "{to} {got}");
+            });
+        }
+    });
+    let quote = json!({"basis": [at(1)], "body": format!("[Quote] 「1番目の問い。」（{TALK}）")});
+    let quote = plan("new", "引く", quote).to_string();
+    own.refused("proposal add", &[], Some(&quote), "invalid_input");
+    let source = own.clone().set("KBP_SOURCE", &format!("{TALK}#turn=1-201"));
+    source.refused("capture", &["--body", "x"], None, "invalid_input");
+}
+
+/// 送って値が決まれば使える。失われた後も、値が分かっていれば、本文の元には使える
+fn a_turn_can_be_used_once_it_is_sent() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    acz.put(8, "state", json!("waiting"));
+    let args = ["--body", "x", "--basis", &at(8)];
+    own.refused("capture", &args, None, "unavailable");
+    acz.put(8, "state", json!("sent"));
+    acz.put(8, "ai", denied(&["codex"]));
+    let e = capture(&own, "送った後", &["--basis", &at(8)]);
+    assert!(value(&place, &e).contains("codex"));
+    acz.put(8, "status", json!("lost"));
+    acz.log(TALK, "lost", None);
+    let e = capture(&own, "失われた後", &["--basis", &at(8)]);
+    assert!(value(&place, &e).contains("codex"));
+    let input = plan("new", "新しい", json!({"evidence": proof(&at(8), None)})).to_string();
+    own.refused("proposal add", &[], Some(&input), "not_found");
+}
+
+/// 引用と抜粋は、発言ごとに照らす。二つの発言にまたがるものは合わず、伏せた値に当たり得るものは、照らせなかったことを示す
+fn quotes_and_excerpts_are_compared_with_what_was_said() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let own = agent(&place, "ai:claude");
+    let range = format!("{TALK}#turn=1-5");
+    let check = |more: Value| {
+        let input = plan("new", "照らす", more).to_string();
+        let got = own.ok("proposal check", &[], Some(&input));
+        let checks = got["data"]["checks"].as_array().unwrap().iter();
+        let bad = checks.filter(|own| own["ok"] == false).count();
+        (bad == 0, got["data"]["not_checked_at"] == json!({}))
+    };
+    let quote = |text: &str, to: &str| json!({"basis": [to], "body": format!("[Quote] 「{text}」（{to}）")});
+    for (more, expected) in [
+        (quote("3番目の答え。", &at(3)), (true, true)),
+        (quote("3番目の答え。", &range), (true, true)),
+        (quote("3番目の答え。", &at(4)), (false, true)),
+        (quote("3番目の問い。 3番目の答え。", &at(3)), (false, true)),
+        (quote("鍵は token=abc です。", &at(6)), (true, false)),
+        (
+            json!({"evidence": proof(&range, Some("5番目の問い。"))}),
+            (true, true),
+        ),
+        (
+            json!({"evidence": proof(&range, Some("6番目の問い。"))}),
+            (false, true),
+        ),
+    ] {
+        assert_eq!(check(more.clone()), expected, "{more}");
+    }
+    // 抜粋がなければ、発言は読まない
+    acz.asked();
+    check(json!({"evidence": proof(&at(2), None)}));
+    assert!(!acz.asked().contains(&"thread".into()));
+    let k = known(
+        &place,
+        "写す",
+        json!({"evidence": proof(&at(2), Some("2番目の答え。"))}),
+    );
+    let copied = format!(
+        "SELECT body FROM evidence JOIN texts ON texts.id = excerpt WHERE knowledge = '{}'",
+        &k[14..40]
+    );
+    assert_eq!(rows(&place, &copied), ["2番目の答え。"]);
+    acz.mode("thread", Some("crash"));
+    assert_eq!(check(quote("2番目の答え。", &at(2))), (true, false));
+}
+
+/// 根拠を並べた段の、返事の文
+fn proofs(own: &Caller, of: &str) -> String {
+    let got = own.ok("open", &[of, "--level", "4"], None);
+    got["data"]["parts"].to_string()
+}
+
+/// 取り消したTurnと、失われたTurnは、直に挙げた知識に、一つずつ印を付ける。状態の移り変わりでは付けない。発端には付けない
+fn an_undone_or_lost_turn_marks_what_cites_it() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    acz.put(3, "state", json!("sent"));
+    let range = format!("{TALK}#turn=2-4");
+    let k = known(&place, "範囲", json!({"evidence": proof(&range, None)}));
+    let other = known(&place, "前", json!({"basis": [at(1)]}));
+    let from = adopt(
+        &place,
+        &propose(&during(&place, 3), "new", "発端", json!({})),
+    );
+    acz.put(3, "state", json!("completed"));
+    acz.log(TALK, "state", 1);
+    assert_eq!(marks(&own, &k), json!([]));
+    assert!(proofs(&own, &k).contains("\"same\""));
+
+    [3, 4]
+        .into_iter()
+        .for_each(|no| acz.put(no, "undone", json!(true)));
+    acz.log(TALK, "undone", 3);
+    let item = own.ok("show", &[&k], None)["data"]["items"][0].clone();
+    assert_eq!(item["detail"]["marks"], json!(["source_changed"]));
+    assert_eq!(item["detail"]["mark_notes"].as_array().unwrap().len(), 1);
+    assert!(proofs(&own, &k).contains("\"changed\""));
+    own.ok("mark clear", &[&k, "--reason", "見直した"], None);
+    acz.log(TALK, "state", 1);
+    assert_eq!(marks(&own, &k), json!([]));
+
+    (1..=20).for_each(|no| acz.put(no, "status", json!("lost")));
+    acz.log(TALK, "lost", None);
+    assert_eq!(marks(&own, &k), json!(["source_lost"]));
+    assert_eq!(marks(&own, &other), json!(["source_lost"]));
+    assert_eq!(marks(&own, &from), json!([]));
+    assert!(proofs(&own, &k).contains("\"missing\""));
+}
+
+/// 消したと読んだTurnから後を指す抜粋は、だれにも返さない。前のTurnのものは返す
+fn erased_turns_hide_the_excerpts_after_them() {
+    let (place, acz) = place();
+    let excerpt = |from: usize, to: usize, no: usize| {
+        let to = format!("{TALK}#turn={from}-{to}");
+        let text = format!("{no}番目の答え。");
+        known(
+            &place,
+            &format!("抜粋{no}"),
+            json!({"evidence": proof(&to, Some(&text))}),
+        )
+    };
+    let [before, across, after] = [excerpt(1, 3, 2), excerpt(3, 5, 4), excerpt(7, 8, 8)];
+    acz.log(TALK, "redacted", 5);
+    let own = agent(&place, "ai:claude");
+    assert_eq!(marks(&own, &before), json!([]));
+    assert_eq!(marks(&own, &across), json!(["source_changed"]));
+    assert_eq!(marks(&own, &after), json!(["source_changed"]));
+    let person = place.with(&[]);
+    for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
+        for (of, text, there) in [
+            (&before, "2番目", true),
+            (&across, "4番目", false),
+            (&after, "8番目", false),
+        ] {
+            let args = [&[&**of, "--level", "4"][..], more].concat();
+            let got = caller.ok("open", &args, None).to_string();
+            assert_eq!(got.contains(&format!("{text}の答え")), there, "{got}");
+        }
+    }
+}
+
+// ---- 届かないとき ----
+
+/// 1件だけが答えられないとき、そのTurnは前に確かめた値で使い、残して知らせる。ほかは進む。ACZがKBPの値を待っていても、KBPは待たずに答える
+fn kbp_20_one_unanswered_turn_stops_nothing() {
+    let (place, acz) = place();
+    let own = during(&place, 3);
+    let k = adopt(&place, &propose(&own, "new", "同じTurnで開いた", json!({})));
+    let e = capture(&own, "元のある", &["--basis", &at(4)]);
+    own.ok("show", &[&k, &e], None);
+    [3, 4]
+        .into_iter()
+        .for_each(|no| acz.put(no, "status", json!("unavailable")));
+    acz.write(|own| own["talks"][TALK][5]["ai"] = denied(&["codex"]));
+    let other = capture(&during(&place, 6), "ほかのTurn", &[]);
+    acz.log(TALK, "visibility", 1);
+    let codex = agent(&place, "ai:codex");
+    let got = codex.ok("resolve", &[&k, &e, &other], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    assert!(
+        got["warnings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Z に確かめた")
+    );
+    assert_eq!(
+        statuses(&codex, &[&k, &e, &other]),
+        ["ok", "ok", "withheld"]
+    );
+    let got = own.ok("capture", &["--body", "続き", "--basis", &at(4)], None);
+    assert!(codes(&got).contains(&"stale_source"), "{got}");
+    // ACZは `index` で読む。KBPは、ACZを呼ばずに、すぐ答える
+    acz.asked();
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    assert_eq!(statuses(&index, &[&k, &e]), ["ok", "ok"]);
+    assert_eq!(acz.asked(), [""; 0]);
+    // 答えられるようになれば、変化がなくても尋ねて、伝える
+    acz.write(|own| {
+        for no in [2, 3] {
+            own["talks"][TALK][no] =
+                json!({"state": "completed", "ai": denied(&["codex"]), "said": []});
+        }
+        own["talks"][TALK][2]["ai"] = denied(&["codex"]);
+        own["talks"][TALK][2]["status"] = Value::Null;
+    });
+    let got = codex.ok("resolve", &[&k, &e], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(statuses(&codex, &[&k, &e]), ["withheld", "withheld"]);
+}
+
+/// 止まっているとき、版が違うとき、遅いとき：最後に確かめた値で答えて知らせる。書く操作も止まらない
+fn kbp_20_without_acz_the_last_known_values_are_used() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    let e = capture(&own, "元のある", &["--basis", &at(4)]);
+    for (mode, code, refused) in [
+        ("crash", "stale_source", "unavailable"),
+        ("old", "product_mismatch", "unsupported"),
+    ] {
+        acz.mode("all", Some(mode));
+        let got = own.ok("show", &[&e], None);
+        assert_eq!(codes(&got), [code], "{got}");
+        let message = got["warnings"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("ACZ") && !message.contains("WMH"),
+            "{message}"
+        );
+        assert_eq!(message.contains("ACZ を更新"), mode == "old", "{message}");
+        let got = own.ok("capture", &["--body", "続き", "--basis", &at(4)], None);
+        assert!(codes(&got).contains(&code), "{got}");
+        own.refused(
+            "capture",
+            &["--body", "x", "--basis", &at(5)],
+            None,
+            refused,
+        );
+    }
+    // 待つのは、どの製品も合わせて、決めた上限まで
+    acz.mode("all", Some("late"));
+    let config = place.root_of("APPDATA").join("kbp.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("peer_wait_seconds = 20", "peer_wait_seconds = 1"),
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert_eq!(codes(&own.ok("show", &[&e], None)), ["stale_source"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// ないTurnと、確かめる前に失われたTurnが発端なら、一度だけ尋ね、もう尋ねない。知らせも出さず、書いたものは、自分の値のまま返す。
+/// 元と根拠には使えない
+fn a_turn_that_never_existed_is_asked_for_once() {
+    let (place, acz) = place();
+    acz.put(9, "status", json!("lost"));
+    let own = agent(&place, "ai:claude");
+    for to in [
+        at(9),
+        format!("{}#turn=1", TALK.replace("GTZJ0Y", "GTZJ0Z")),
+    ] {
+        let writer = own.clone().set("KBP_SOURCE", &to);
+        let e = capture(&writer, "投入", &[]);
+        assert!(codes(&own.ok("show", &[&e], None)).is_empty());
+        assert!(acz.asked().contains(&"resolve 1".into()), "{to}");
+        capture(&writer, "同じ発端の続き", &[]);
+        assert!(codes(&own.ok("show", &[&e], None)).is_empty());
+        // 書くときは、そのTurnしか覚えていなければ呼ばない
+        let asked = acz.asked();
+        assert!(asked.iter().all(|own| own == "changes"), "{to} {asked:?}");
+        assert_eq!(statuses(&agent(&place, "ai:codex"), &[&e]), ["ok"]);
+        own.refused(
+            "capture",
+            &["--body", "x", "--basis", &to],
+            None,
+            "not_found",
+        );
+        acz.asked();
+    }
+    // 見つかったと知らされれば、尋ねて伝える
+    acz.write(|own| {
+        own["talks"][TALK][8] = json!({"state": "completed", "ai": denied(&["codex"]), "said": []})
+    });
+    acz.log(TALK, "visibility", 9);
+    let e = "SELECT item FROM basis WHERE source GLOB '*turn=9' LIMIT 1";
+    let e = rows(&place, e).remove(0);
+    assert_eq!(statuses(&agent(&place, "ai:codex"), &[&e]), ["withheld"]);
+}
+
+// ---- 戻したとき、重なったとき ----
+
+/// ACZが控えから戻った後は、覚えているTurnを全部読み直し、厳しくなる向きだけを取り込む
+fn after_a_restore_there_only_stricter_values_are_taken() {
+    let (place, acz) = place();
+    let [one, two] = [3, 6].map(|no| capture(&during(&place, no), "投入", &[]));
+    acz.deny(5, &["codex"]);
+    let codex = agent(&place, "ai:codex");
+    assert_eq!(statuses(&codex, &[&one, &two]), ["ok", "withheld"]);
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+        own["talks"][TALK][5]["ai"] = denied(&[]);
+        own["talks"][TALK][2]["ai"] = denied(&["codex"]);
+    });
+    let got = codex.ok("resolve", &[&one, &two], None);
+    assert_eq!(codes(&got), [""; 0]);
+    assert_eq!(statuses(&codex, &[&one, &two]), ["withheld", "withheld"]);
+    assert!(value(&place, &at(6)).contains("codex"));
+    let position = "SELECT generation || ':' || seq FROM positions WHERE product = 'acz'";
+    assert_eq!(rows(&place, position), [format!("{SECOND}:0")]);
+}
+
+/// KBPを控えから戻した後は、覚えているTurnも、まだ確かめていない発端のTurnも、今の位置から読み直して伝える
+fn kbp_34_after_a_restore_here_the_turns_are_read_again() {
+    let (place, acz) = place();
+    let seen = capture(&during(&place, 3), "確かめたTurn", &[]);
+    let own = agent(&place, "ai:claude");
+    own.ok("show", &[&seen], None);
+    let unseen = capture(&during(&place, 5), "まだのTurn", &[]);
+    let person = place.with(&[]);
+    let backup = person.ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+    acz.deny(1, &["codex"]);
+    let codex = agent(&place, "ai:codex");
+    assert_eq!(
+        statuses(&codex, &[&seen, &unseen]),
+        ["withheld", "withheld"]
+    );
+    let args = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+    person.ok("backup restore", &args, None);
+    assert_eq!(rows(&place, "SELECT product FROM positions"), [""; 0]);
+    assert_eq!(
+        statuses(&codex, &[&seen, &unseen]),
+        ["withheld", "withheld"]
+    );
+    // 緩める向きは、取り込まない
+    acz.deny(1, &[]);
+    assert_eq!(
+        statuses(&codex, &[&seen, &unseen]),
+        ["withheld", "withheld"]
+    );
+}
+
+/// 値を可と読んだ `slow` が保存する前に、Turnが厳しくなり、別の会話が書いて、変化を読み終える。`slow` の返したものも、前からあるものも、
+/// 不可のまま残る
+fn overlapped(place: &Place, acz: &Acz, e: &str, slow: impl FnOnce() -> String + Send) {
+    fs::write(acz.folder.join("pause"), "resolve").unwrap();
+    let late = std::thread::scope(|scope| {
+        let slow = scope.spawn(slow);
+        until(|| acz.folder.join("paused").exists());
+        acz.deny(3, &["codex"]);
+        let made = capture(&during(place, 4), "間の投入", &[]);
+        let codex = agent(place, "ai:codex");
+        assert_eq!(statuses(&codex, &[e, &made]), ["withheld"; 2]);
+        fs::write(acz.folder.join("go"), "").unwrap();
+        slow.join().unwrap()
+    });
+    let all = [e, &late];
+    assert_eq!(statuses(&agent(place, "ai:codex"), &all), ["withheld"; 2]);
+}
+
+/// 古い答えを持った読み手が後から保存しても、間に別の `kbp` が伝えた不可は消えない
+fn a_late_reader_does_not_undo_a_denial() {
+    let (place, acz) = place();
+    let e = capture(&during(&place, 3), "投入", &[]);
+    let own = agent(&place, "ai:claude");
+    overlapped(&place, &acz, &e, || first(&own.ok("resolve", &[&e], None)));
+}
+
+/// 初めて元に使うTurnの値を尋ねている間に、別の会話が同じTurnを発端に使い、変化を読み終えても、緩い値のまま残らない
+fn a_first_use_is_asked_again_when_another_reader_has_passed_the_change() {
+    let (place, acz) = place();
+    let e = capture(&during(&place, 3), "投入", &[]);
+    let own = agent(&place, "ai:claude");
+    own.ok("show", &[&e], None);
+    overlapped(&place, &acz, &e, || {
+        capture(&own, "元に使う", &["--basis", &at(4)])
+    });
+}
+
+/// 1,000 Turnの会話で、覚えているTurnが100のとき。変化がなければ1回、あれば、覚えているTurnだけを50件ずつ尋ねる
+fn a_long_talk_is_read_in_a_few_calls() {
+    let (place, acz) = place();
+    acz.write(|own| {
+        let all = (1..=1000).map(|_| turn(&["文。"]));
+        own["talks"][TALK] = all.collect::<Vec<_>>().into();
+    });
+    let own = agent(&place, "ai:claude");
+    let e = capture(
+        &own,
+        "長い会話から",
+        &["--basis", &format!("{TALK}#turn=401-500")],
+    );
+    acz.asked();
+    let timed = |name: &str| {
+        let start = Instant::now();
+        let got = own.ok("resolve", &[&e], None);
+        let took = start.elapsed();
+        assert_eq!(codes(&got), [""; 0]);
+        println!("{name}: {took:?} {:?}", acz.asked());
+    };
+    timed("変化がない");
+    acz.log(TALK, "visibility", 1);
+    timed("最初のTurnから、値は同じ");
+    acz.deny(2, &["codex"]);
+    timed("最初の方から、全部が厳しくなる");
+    acz.log(TALK, "visibility", 900);
+    acz.asked();
+    own.ok("resolve", &[&e], None);
+    assert_eq!(acz.asked(), ["changes"]);
+    assert_eq!(statuses(&agent(&place, "ai:codex"), &[&e]), ["withheld"]);
+}

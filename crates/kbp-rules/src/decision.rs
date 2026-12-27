@@ -360,7 +360,7 @@ pub fn value_after(own: &Proposal, of: Obj, around: &Around) -> New {
     let more = [of].into_iter().chain(target).map(Basis::one);
     New {
         own: first(),
-        conversation: Conversation::NoFile,
+        conversation: Conversation::Copied,
         basis: cited.chain(more).collect(),
     }
 }
@@ -779,7 +779,7 @@ fn adopt(
         own: first(),
         author: saved.author,
     };
-    let talk = Some(Conversation::NoFile);
+    let talk = Some(Conversation::Copied);
     let target = own.target.map(|own| (own.id(), own.part()));
     let (made, mut changes) = match (own.action, target, next) {
         (Action::New, ..) => create(ids, &checked, &write, talk)?,

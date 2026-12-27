@@ -16,7 +16,7 @@ use kbp_rules::matching::Axis;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Action, Edit, Proposal};
 use kbp_rules::reason::Reason;
-use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
+use kbp_rules::record::{Answer, Condition, Product, Status, Told, UNDONE, Used};
 use kbp_rules::refs::Ref;
 use kbp_rules::review::{self, Asked};
 use kbp_rules::scope::Loosening;
@@ -33,6 +33,9 @@ const SECRET: &str = "wmh:report/01QAP85N20TS9V05PV3PMFBCVG";
 const SEEN: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
 const DARK: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT2";
 const TALK: &str = "acz:thread/01QAP8QZ00YYPN7BZNJT28ZW04";
+/// 送れるTurnと、codex に送れないTurn
+const SPOKEN: &str = "acz:thread/01QAP8QZ00YYPN7BZNJT28ZW04#turn=1";
+const WHISPER: &str = "acz:thread/01QAP8QZ00YYPN7BZNJT28ZW04#turn=2";
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
 /// でたらめな列の長さ
 const STEPS: usize = 11;
@@ -61,6 +64,13 @@ enum Who {
     Judge,
     /// 本人の判断を、代わりに記録する
     Proxy,
+    /// 送れない領域だけで書く、claude の担当
+    Whisper,
+}
+
+/// `n` 番目の操作の、発端のTurn
+fn turn(n: u64) -> String {
+    format!("{TALK}#turn={}", 1000 + n)
 }
 
 /// 相手の変化を読んだ所
@@ -132,23 +142,30 @@ impl World {
         world::joined(&one, OTHER);
         let begun = store(&one).restart(Product::Wmh, None, place(1)).unwrap();
         assert!(begun);
-        world::read_from_peer(&one, REPORT, None);
-        world::read_from_peer(&one, SECRET, Some("codex"));
+        let begun = store(&one).restart(Product::Acz, None, place(1)).unwrap();
+        assert!(begun);
+        for own in [REPORT, SPOKEN] {
+            world::read_from_peer(&one, own, None);
+        }
+        for own in [SECRET, WHISPER] {
+            world::read_from_peer(&one, own, Some("codex"));
+        }
         world::adopt(&one, |now, _| {
-            let refs = [REPORT, SECRET].map(|own| Ref::parse(own).unwrap());
+            let refs = [REPORT, SECRET, SPOKEN, WHISPER].map(|own| Ref::parse(own).unwrap());
             let told = refs.iter().map(|own| {
                 let mut condition = Condition::only(Status::Ok);
-                condition.state = Some("accepted".into());
+                let talk = own.to_string().starts_with(TALK);
+                condition.state = (!talk).then(|| "accepted".into());
                 let (value, words) = (None, None);
                 let told = Told {
                     condition,
                     value,
                     words,
                 };
-                (Used::of(own).unwrap(), Answer::Told(told))
+                (Used::all(own)[0], Answer::Told(told))
             });
             let looked = Records {
-                positions: [(Product::Wmh, place(1))].into(),
+                positions: [(Product::Wmh, place(1)), (Product::Acz, place(1))].into(),
                 answers: told.collect(),
             };
             now.use_records(&refs, &looked).map(|()| vec![])
@@ -198,6 +215,13 @@ impl World {
             Who::Judge => (OTHER, Reader::Provider(provider("codex"))),
             Who::Person => (ADMIN, Reader::Human),
             Who::Proxy => (OTHER, Reader::Provider(provider("claude"))),
+            Who::Whisper => (AGENT, Reader::Provider(provider("claude"))),
+        };
+        // 代理の記録には、判断の発端が要る
+        let source = match who {
+            Who::Proxy => Some(TALK.to_owned()),
+            Who::Codex | Who::Whisper => Some(turn(n)),
+            Who::Person | Who::Judge => None,
         };
         let request = Request {
             op: ids(),
@@ -209,8 +233,7 @@ impl World {
             },
             checked: Err(Reason::KindUnknown),
             channel: Channel::Cli,
-            // 代理の記録には、判断の発端が要る
-            source: (who == Who::Proxy).then(|| Ref::parse(TALK).unwrap().map(|_| unreachable!())),
+            source: source.map(|own| Ref::parse(&own).unwrap().map(|_| unreachable!())),
             at: Time(at),
             source_failed: None,
             secret_checked: false,
@@ -225,25 +248,39 @@ impl World {
 
     /// `n` 番目に、相手の記録の変化を読んだものとする
     fn follow(&self, n: u64, to: &str, change: usize) {
-        let used = Used::of(&Ref::parse(to).unwrap()).unwrap();
+        self.follow_as(n, to, change, &[]);
+    }
+
+    /// `denied` は、新しく送れなくなった相手
+    fn follow_as(&self, n: u64, to: &str, change: usize, denied: &[&str]) {
+        let used = Used::all(&Ref::parse(to).unwrap())[0];
         let named = [used.obj].into();
-        let asking = self.store.asking(Product::Wmh, &named).unwrap();
-        let from = self.store.held(Product::Wmh).unwrap().unwrap().position;
+        let product = Product::of(used.obj).unwrap();
+        let asking = self.store.asking(product, &named, &[]).unwrap();
+        let from = self.store.held(product, &[]).unwrap().unwrap().position;
         let (status, state) = match change {
             0 => (Status::Ok, "accepted"),
             1 => (Status::Ok, "returned"),
             2 => (Status::Ok, "corrected"),
             _ => (Status::Lost, "accepted"),
         };
+        let state = match (product, change) {
+            (Product::Wmh, _) => Some(state),
+            (Product::Acz, 1) => Some(UNDONE),
+            _ => None,
+        };
         let told = |used: Used| {
             let condition = Condition {
                 status,
-                state: Some(state.into()),
+                state: state.map(String::from),
                 newest: None,
                 corrected: false,
             };
             let value = Some(Scope {
-                ai: ai(if to == SECRET { &["codex"] } else { &[] }),
+                ai: match [SECRET, WHISPER].contains(&to) {
+                    true => ai(&["codex"]),
+                    false => ai(denied),
+                },
                 external: External::None,
             });
             let words = None;
@@ -263,7 +300,7 @@ impl World {
             sure: true,
         });
         let own = Followed {
-            product: Product::Wmh,
+            product,
             from: from.unwrap(),
             to: place(n),
             asked: asked.collect(),
@@ -375,13 +412,17 @@ impl World {
     }
 
     fn capture(&self, n: u64, body: &str, basis: &[&str]) -> Obj {
+        self.capture_as(n, Who::Person, body, basis)
+    }
+
+    fn capture_as(&self, n: u64, who: Who, body: &str, basis: &[&str]) -> Obj {
         let own = Capture {
             body: body.into(),
             refs: vec![],
             basis: basis.iter().map(|own| Ref::parse(own).unwrap()).collect(),
             own: Scope::OPEN,
         };
-        let done = self.act(n, Who::Person, Operation::Capture, |now, asked, ids| {
+        let done = self.act(n, who, Operation::Capture, |now, asked, ids| {
             let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
             entry::capture(ids, asked, &own, Some(Conversation::NoFile), known)
         });
@@ -440,10 +481,13 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
     }
     let more = if reader == "human" { &PERSON[..] } else { &[] };
     let refs: Vec<String> = refs.iter().map(ToString::to_string).collect();
-    let known: Vec<&String> = refs
-        .iter()
-        .filter(|own| own.contains("knowledge"))
-        .collect();
+    // 発端と一緒に送れなくなったものは、直に指すと断られる
+    let closed = own.rows("SELECT key FROM scopes WHERE side = 'own' AND ai LIKE '%deny%'");
+    let sent = |own: &&String| reader == "human" || !closed.contains(own);
+    let sent: Vec<&String> = refs.iter().filter(sent).collect();
+    let known = sent.iter().filter(|own| own.contains("knowledge"));
+    let known: Vec<&String> = known.copied().collect();
+    let sent: Vec<&str> = sent.iter().map(|own| &***own).collect();
     let all: Vec<&str> = refs.iter().map(|own| &**own).collect();
     let text = json!({"text": TOPICS.join("と")}).to_string();
     let first = own.rows("SELECT generation || ':0' FROM meta");
@@ -474,11 +518,12 @@ fn everything(own: &World, reader: &str, refs: &[Obj], turn: usize) -> Vec<(Stri
     asked.push((changes, None));
     for part in all.chunks(50) {
         asked.push(([&["show"][..], part].concat(), None));
-        match turn % 3 {
-            1 => asked.push(([&["links"][..], part].concat(), None)),
-            2 => asked.push(([&["resolve"][..], part].concat(), None)),
-            _ => {}
+        if turn % 3 == 2 {
+            asked.push(([&["resolve"][..], part].concat(), None));
         }
+    }
+    for part in sent.chunks(50).filter(|_| turn % 3 == 1) {
+        asked.push(([&["links"][..], part].concat(), None));
     }
     for own in known.iter().rev().take(2) {
         match turn % 3 {
@@ -534,7 +579,8 @@ fn same(worlds: &[World; 2], reader: &str, refs: &[Obj], turn: usize, why: &str)
         let all = all.map(|own| scope.spawn(move || everything(own, reader, refs, turn)));
         all.map(|own| own.join().unwrap())
     });
-    for ((args, bare), (_, full)) in bare.iter().zip(&full) {
+    for ((args, bare), (other, full)) in bare.iter().zip(&full) {
+        assert_eq!(args, other, "{why}");
         assert_eq!(bare, full, "{why} {args}");
     }
 }
@@ -613,6 +659,8 @@ struct Game {
     dark: Things,
     /// 見えるものの、すべての版
     refs: Vec<Obj>,
+    /// 見える変更案を書いた操作のうち、発端のTurnをまだ確かめていないもの
+    turns: Vec<u64>,
     /// 送れない操作で変えた、見える知識
     touched: Vec<Ulid>,
     /// 行った操作の種類ごとの数
@@ -631,6 +679,7 @@ impl Game {
             dark: Things::default(),
             refs: vec![],
             touched: vec![],
+            turns: vec![],
             met: std::collections::BTreeMap::new(),
         };
         (0..2).for_each(|_| own.capture());
@@ -704,6 +753,7 @@ impl Game {
         assert_eq!(shown(&bare), shown(&full), "{own:?}");
         let made = bare.ok()?;
         self.refs.push(made);
+        self.turns.push(n);
         if !accepts {
             self.met("出しただけ");
             return None;
@@ -754,8 +804,17 @@ impl Game {
             0 => self.capture(),
             13 => {
                 let (n, change) = (self.next(), self.dice.roll(5));
-                all_of(&self.worlds, |own| own.follow(n, REPORT, change));
+                let to = [REPORT, SPOKEN][self.dice.roll(2)];
+                all_of(&self.worlds, |own| own.follow(n, to, change));
                 self.met(&format!("見える記録の変化{change}"));
+                // 見える変更案の、発端のTurnを初めて尋ねる。送れなくなれば、どちらの領域でも見えなくなる
+                if let Some(at) = self.dice.pick(&self.turns) {
+                    self.turns.retain(|own| *own != at);
+                    let denied = [&["codex"][..], &[]][self.dice.roll(2)];
+                    let n = self.next();
+                    all_of(&self.worlds, |own| own.follow_as(n, &turn(at), 0, denied));
+                    self.met("見える発端");
+                }
             }
             1 | 2 => self.create(),
             3 => {
@@ -771,7 +830,8 @@ impl Game {
             4 | 5 => {
                 let all = [&self.open.entries[..], &self.open.known].concat();
                 let to = self.dice.pick(&all).filter(|own| own.id() != k.id());
-                let to = to.map_or(Ref::parse(REPORT).unwrap(), reference);
+                let other = [REPORT, SPOKEN][self.dice.roll(2)];
+                let to = to.map_or(Ref::parse(other).unwrap(), reference);
                 link.evidence = vec![evidence(&to, PROOFS[self.dice.roll(4)])];
                 self.adopt(&link, accepts);
             }
@@ -888,10 +948,21 @@ impl Game {
 
     fn hidden(&mut self) {
         let k = self.dice.pick(&self.open.known);
-        match self.dice.roll(10) {
+        match self.dice.roll(12) {
+            10 | 11 => {
+                // 書いた後で、発端のTurnが送れなくなる
+                let n = self.next();
+                let body = format!("隠した会話の投入{n}");
+                let made = self.worlds[1].capture_as(n, Who::Whisper, &body, &[]);
+                let next = self.next();
+                self.worlds[1].follow_as(next, &turn(n), 0, &["codex"]);
+                self.dark.known.push(made);
+                self.met("送れない発端");
+            }
             8 | 9 => {
                 let (n, change) = (self.next(), self.dice.roll(5));
-                self.worlds[1].follow(n, SECRET, change);
+                let to = [SECRET, WHISPER][self.dice.roll(2)];
+                self.worlds[1].follow(n, to, change);
                 self.met(&format!("送れない記録の変化{change}"));
             }
             0 | 1 => {
@@ -899,7 +970,8 @@ impl Game {
                 own.draft = draft(&format!("隠した{}", self.n), TOPICS[self.dice.roll(2)]);
                 let basis = self.dice.pick(&self.open.entries);
                 own.basis = basis.into_iter().map(reference).collect();
-                own.basis.push(Ref::parse(SECRET).unwrap());
+                let to = [SECRET, WHISPER][self.dice.roll(2)];
+                own.basis.push(Ref::parse(to).unwrap());
                 let kind = [Relation::Conflict, Relation::Premise][self.dice.roll(2)];
                 own.relations = k.into_iter().map(|own| (kind, own)).collect();
                 if let Some(done) = self.sneak(&own, None) {
@@ -908,7 +980,8 @@ impl Game {
             }
             2..=4 => {
                 let dark = self.dice.pick(&self.dark.known);
-                let to = dark.map_or(Ref::parse(SECRET).unwrap(), reference);
+                let other = [SECRET, WHISPER][self.dice.roll(2)];
+                let to = dark.map_or(Ref::parse(other).unwrap(), reference);
                 let role = PROOFS[self.dice.roll(4)];
                 let mut own = plan(Action::Link, k);
                 own.evidence = vec![evidence(&to, role)];
@@ -1003,7 +1076,13 @@ fn turned(seed: u64) {
     assert!(!denied.is_empty(), "{why}");
     let refs = &own.refs;
     let [_, full] = &own.worlds;
-    world::read_from_peer(&full.place, SECRET, None);
+    let closed = r#"SELECT key FROM scopes WHERE side = 'peer' AND ai LIKE '%"codex"%'"#;
+    let closed = full.rows(closed);
+    let peers = |denied| {
+        let all = closed.iter();
+        all.for_each(|own| world::read_from_peer(&full.place, own, denied));
+    };
+    peers(None);
     full.set(n, loosen, &denied);
     let [codex, claude] = ["ai:codex", "ai:claude"].map(|reader| {
         let refs: Vec<String> = refs.iter().map(ToString::to_string).collect();
@@ -1011,7 +1090,7 @@ fn turned(seed: u64) {
         full.agent(reader).ok("show", &refs, None)
     });
     assert_eq!(codex, claude, "{why}");
-    world::read_from_peer(&full.place, SECRET, Some("codex"));
+    peers(Some("codex"));
     let n = own.next();
     own.worlds[1].set(n, tighten, &denied);
     let refs = &own.refs;
@@ -1306,6 +1385,9 @@ fn kbp_11_unseen_evidence_does_not_age_a_new_one() {
     for world in &own.worlds {
         world::read_from_peer(&world.place, &turn("1"), None);
         world::read_from_peer(&world.place, &turn("2"), Some("codex"));
+        // 知らせに出る、確かめた日時もそろえる
+        let sql = "UPDATE scopes SET checked_at = 5, reads = reads + 1 WHERE key GLOB 'acz:*'";
+        assert!(world.db().execute(sql, []).unwrap() > 1);
     }
     let mut link = plan(Action::Link, Some(k));
     link.relations = vec![(Relation::Conflict, near)];

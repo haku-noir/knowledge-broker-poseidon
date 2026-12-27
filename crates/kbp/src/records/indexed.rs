@@ -18,7 +18,7 @@ use super::{Asker, Caught, Halt, MOST, unsaved};
 use crate::call::Call;
 use crate::peer::{Shown, Unread, entries, listed};
 use crate::refusal::Refusal;
-use crate::reply::{warnings, wmh_actor};
+use crate::reply::warnings;
 use crate::stamp::{NewIds, now, rfc3339};
 
 /// どこまで読むか
@@ -103,7 +103,7 @@ impl Call {
             Err(Halt::Unread(why)) => {
                 done.unread = Some(why);
                 if let Some(index) = &mut index {
-                    index.wmh_unread(now(), &why.about_records().1)?;
+                    index.wmh_unread(now(), &why.about_records(Product::Wmh).1)?;
                 }
             }
             Err(Halt::Refused(own)) => return Err(own),
@@ -165,16 +165,15 @@ impl Asker<'_> {
     /// 今の位置を控えてから、入れるものを全部並べる
     fn relist(&self, index: &mut Index, done: &mut Refreshed) -> Result<(), Halt> {
         let to = self.changes(None, 1)?.position;
-        let (named, mut all) = (wmh_actor(self.by), BTreeSet::new());
+        let mut all = BTreeSet::new();
         for (kind, state) in [("report", "accepted,recorded"), ("doc", "current")] {
             let mut after: Option<String> = None;
             loop {
-                let mut args = vec!["list", kind, "--state", state, "--limit", "200"];
-                args.extend(["--as", &named, "--for", "index"]);
+                let mut more = vec!["--state", state, "--limit", "200"];
                 if let Some(own) = &after {
-                    args.extend(["--after", own]);
+                    more.extend(["--after", own]);
                 }
-                let (found, next) = listed(&self.peer.ask(&args)?)?;
+                let (found, next) = listed(&self.ask(&["list", kind], &more)?)?;
                 all.extend(found);
                 if next.is_none() || next == after {
                     break;
@@ -210,7 +209,7 @@ impl Asker<'_> {
                 Caught::Nothing => return Ok(false),
             };
             // 読んだ回数は、尋ねる前に控える
-            let mut asking = self.store.asking(self.product, &named)?;
+            let mut asking = self.store.asking(self.product, &named, self.but)?;
             let shown = self.shown(some)?;
             match self.changes(Some(from), 1) {
                 Ok(_) => {}
@@ -275,7 +274,7 @@ impl Asker<'_> {
 
     /// 版を付けずに `show` する。大きさの上限で切れるので、続きも尋ねる
     fn shown(&self, some: &[Obj]) -> Result<Vec<Shown>, Unread> {
-        let (named, mut all) = (wmh_actor(self.by), Vec::new());
+        let mut all = Vec::new();
         let used = |obj: &Obj| Used {
             obj: *obj,
             version: None,
@@ -283,9 +282,8 @@ impl Asker<'_> {
         let mut left: Vec<Used> = some.iter().map(used).collect();
         while !left.is_empty() {
             let refs: Vec<String> = left.iter().map(ToString::to_string).collect();
-            let mut args = vec!["show", "--as", &named, "--for", "index"];
-            args.extend(refs.iter().map(String::as_str));
-            let own = entries(&self.peer.ask(&args)?, &left)?;
+            let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+            let own = entries(&self.ask(&["show"], &refs)?, &left)?;
             let before = left.len();
             left.retain(|used| !own.iter().any(|own| own.0 == *used));
             if left.len() == before {
@@ -316,7 +314,7 @@ pub fn unfinished(
         state.reload || !held.due.is_empty() || done.all_hidden || !done.hidden.is_empty();
     let own = match done.unread {
         Some(why) => {
-            let (code, told) = why.about_records();
+            let (code, told) = why.about_records(Product::Wmh);
             let at = rfc3339(state.read_at);
             let message = format!("{told}。WMHの報告と文書は、{at} に確かめた文と値で答えた");
             Some(json!({"code": code, "message": message}))

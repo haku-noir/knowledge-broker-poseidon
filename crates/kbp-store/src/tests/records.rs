@@ -3,19 +3,24 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use kbp_rules::actors::{ActorKind, Claim, Name};
+use kbp_rules::change::{Change, Operation, Outcome};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{Depth, Excerpt, NewEvidence, Proof};
 use kbp_rules::objects::{Kind, Obj};
+use kbp_rules::reason::Reason;
 use kbp_rules::record::{Answer, Condition, Product, Status, Told, Used};
 use kbp_rules::refs::Ref;
-use kbp_rules::visibility::{Reader, Scope};
+use kbp_rules::setup::{NewActor, add};
+use kbp_rules::visibility::{Provider, Reader, Scope};
 
-use super::change::{OP, applied, dump, fresh, id};
+use super::change::{OP, applied, dump, fresh, id, owner, request};
 use super::knowledge::{adopt, made as knows, prove, write};
 use super::restore::{again, back_up};
-use super::scopes::{deny, now, obj};
+use super::scopes::{deny, new, now, obj};
 use super::*;
 use crate::{Asked, ChangeError, Followed, Position, Records};
+use serde_json::json;
 
 const PRODUCT: Product = Product::Wmh;
 
@@ -49,7 +54,7 @@ fn to(own: Obj) -> Ref {
 /// `position` で尋ねた値で、初めて使う
 fn answers(all: &[Obj], position: Position) -> Records {
     let answers = all.iter().map(|own| {
-        let used = Used::of(&to(*own)).unwrap();
+        let used = Used::all(&to(*own))[0];
         (used, Answer::Told(told(deny(&[]), 1)))
     });
     Records {
@@ -88,7 +93,7 @@ fn read(
 ) -> Followed {
     let named: BTreeSet<Obj> = all.iter().map(|own| own.0).collect();
     let asked = store
-        .asking(PRODUCT, &named)
+        .asking(PRODUCT, &named, &[])
         .unwrap()
         .into_iter()
         .map(|own| {
@@ -143,8 +148,106 @@ pub fn child(store: &Store, task: &str) {
     println!("finished");
 }
 
+/// 発端の3つのTurnと、それで書いたもの、書いたものを元にしたもの
+fn talked() -> ([Obj; 3], [Obj; 2]) {
+    let talk = Ulid::parse("01QAP30VM0NM418HTA2QJPQM4A").unwrap();
+    let turns = [3, 4, 5].map(|no| Obj::new(Kind::Turn, talk, Some(no)).unwrap());
+    (turns, [1, 2].map(|own| obj(Kind::Entry, own)))
+}
+
+/// エージェントが、会話の中で書く
+fn talks(store: &Store) {
+    let agent = NewActor::Name(Name::new("書き手").unwrap(), ActorKind::Agent);
+    let asked = request(Operation::ActorAdd, Some(owner()));
+    let add = |now: &crate::Now| add(&mut fresh, &asked, &now.actors, &now.caller, &agent);
+    applied(store.change(&asked, &json!({}), add));
+    let (_, [own, next]) = talked();
+    let writer = Claim::Name(Name::new("書き手").unwrap());
+    for (by, item, basis) in [(writer, own, vec![]), (owner(), next, vec![own])] {
+        let outcome = Outcome {
+            changes: vec![Change::Create([(item, new(deny(&[]), &basis))].into())],
+            ..Outcome::default()
+        };
+        let asked = request(Operation::Capture, Some(by));
+        applied(store.change(&asked, &json!({}), |_| Ok::<_, Reason>(outcome)));
+    }
+    assert!(store.restart(Product::Acz, None, at(3)).unwrap());
+}
+
+/// 初めて尋ねた答え：送れない、ない、まだ答えない
+fn heard(store: &Store) -> Followed {
+    let (turns, _) = talked();
+    let asked = store.asking(Product::Acz, &BTreeSet::new(), &[]).unwrap();
+    let asked = asked.into_iter().map(|own| {
+        let value = |status, value| Told {
+            condition: Condition::only(status),
+            value,
+            words: None,
+        };
+        let told = match turns.iter().position(|turn| *turn == own.obj) {
+            Some(0) => vec![value(Status::Ok, Some(deny(&["codex"])))],
+            Some(1) => vec![value(Status::Missing, None)],
+            _ => vec![],
+        };
+        Asked {
+            told: own.all().into_iter().zip(told).collect(),
+            own,
+            sure: true,
+        }
+    });
+    Followed {
+        product: Product::Acz,
+        from: at(3),
+        to: at(9),
+        asked: asked.collect(),
+        erased: Vec::new(),
+        begun: Vec::new(),
+    }
+}
+
+/// KBP-4。発端のTurnを初めて尋ねた答えも、値が分からないまま終わったものも、どこで止めても、同じに残る
+#[test]
+fn kbp_4_the_first_answer_about_an_origin_is_kept_whole() {
+    stops("turn");
+    let dir = TempDir::new("follow-origin");
+    let store = patient(&made(&dir, "root"));
+    talks(&store);
+    let (turns, items) = talked();
+    assert_eq!(
+        items.map(|own| now(&store, own)),
+        [Some(deny(&[])), Some(deny(&[]))]
+    );
+    let own = heard(&store);
+    assert!(own.is_urgent() && follow(&store, &own));
+    let denied = Some(deny(&["codex"]));
+    assert_eq!(items.map(|own| now(&store, own)), [denied.clone(), denied]);
+    let claude = Reader::Provider(Provider::new("claude").unwrap());
+    // 値が分かったのは初めだけ。ないものは、もう尋ねない
+    let known = turns.map(|own| store.remembers(own).unwrap());
+    assert_eq!(known, [true, false, false]);
+    let left = store.asking(Product::Acz, &BTreeSet::new(), &[]).unwrap();
+    assert_eq!(
+        left.iter().map(|own| own.obj).collect::<Vec<_>>(),
+        [turns[2]]
+    );
+    assert!(store.awaits(Product::Acz, &claude, &[]).unwrap());
+    // 今書いているTurnだけが残っているなら、待つものはない
+    assert!(
+        !store
+            .awaits(Product::Acz, &Reader::AnyAi, &turns[2..])
+            .unwrap()
+    );
+    assert!(!store.held(Product::Acz, &turns[2..]).unwrap().unwrap().due);
+}
+
 /// 値だけが変わるか、値のほかが変わる
 fn stopped(store: &Store, task: &str) -> bool {
+    if task == "turn" {
+        return store
+            .follow(id(OP), Time(50), &heard(store))
+            .unwrap()
+            .is_some();
+    }
     let value = task == "value";
     let answer = if value {
         (deny(&["codex"]), 1)
@@ -158,7 +261,7 @@ fn stopped(store: &Store, task: &str) -> bool {
         &[(doc(1), Some(answer)), (doc(2), None)],
     );
     if !value {
-        own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+        own.erased = vec![Used::all(&to(doc(1)))[0]];
     }
     store.follow(id(OP), Time(50), &own).unwrap().is_some()
 }
@@ -179,7 +282,14 @@ fn stops(task: &str) {
     let dir = TempDir::new(&format!("follow-stop-{task}"));
     let base = made(&dir, "base");
     // 尋ね切れなかった記録も入れるのは、片方だけにする
-    let both = if task == "value" { 1 } else { 2 };
+    let both = match task {
+        "turn" => 0,
+        "value" => 1,
+        _ => 2,
+    };
+    if task == "turn" {
+        talks(&patient(&base));
+    }
     for own in 1..=both {
         cites(&patient(&base), doc(own), at(3)).unwrap();
     }
@@ -258,9 +368,9 @@ fn kbp_10_an_old_answer_never_loosens_what_another_has_read() {
     // 尋ね切れなかったものは、位置が進んでも残り、変化がなくても、次に尋ねる
     let left = read(&store, at(5), at(6), &[(doc(1), None), (doc(2), None)]);
     assert!(follow(&store, &left));
-    let held = store.held(PRODUCT).unwrap().unwrap();
+    let held = store.held(PRODUCT, &[]).unwrap().unwrap();
     assert_eq!((held.position, held.due), (Some(at(6)), true));
-    let asked = store.asking(PRODUCT, &BTreeSet::new()).unwrap();
+    let asked = store.asking(PRODUCT, &BTreeSet::new(), &[]).unwrap();
     assert_eq!(asked.len(), 2);
 }
 
@@ -278,12 +388,12 @@ fn kbp_10_an_unconfirmed_answer_only_tightens() {
     assert!(follow(&store, &unsure));
     assert_eq!(now(&store, doc(1)), Some(deny(&["agy", "codex"])));
     assert_eq!(marks(&store, known), ["scope"]);
-    assert!(store.held(PRODUCT).unwrap().unwrap().due);
+    assert!(store.held(PRODUCT, &[]).unwrap().unwrap().due);
     // 確かめられれば、緩んだ所も、新しい版も分かる
     assert!(follow(&store, &read(&store, at(5), at(5), &answer)));
     assert_eq!(now(&store, doc(1)), Some(deny(&["codex"])));
     assert_eq!(marks(&store, known), ["scope", "source_changed"]);
-    assert!(!store.held(PRODUCT).unwrap().unwrap().due);
+    assert!(!store.held(PRODUCT, &[]).unwrap().unwrap().due);
 }
 
 /// 控えから戻すと、位置は消え、次は始め直しになる。消した抜粋の印は残り、控えの後に変わったことには、読み直したときに印が付く
@@ -295,14 +405,14 @@ fn kbp_34_erased_excerpts_stay_hidden_after_a_restore() {
     let backup = back_up(&store, None);
     assert_eq!(excerpts(&store, known), [Some("写した文".into())]);
     let mut own = read(&store, at(3), at(4), &[(doc(1), Some((deny(&[]), 2)))]);
-    own.erased = vec![Used::of(&to(doc(1))).unwrap()];
+    own.erased = vec![Used::all(&to(doc(1)))[0]];
     assert!(follow(&store, &own));
     assert_eq!(excerpts(&store, known), [None]);
     assert_eq!(marks(&store, known), ["source_changed"]);
     again(&store, &backup);
     assert_eq!(excerpts(&store, known), [None]);
     assert_eq!(marks(&store, known), [""; 0]);
-    let held = store.held(PRODUCT).unwrap().unwrap();
+    let held = store.held(PRODUCT, &[]).unwrap().unwrap();
     assert_eq!((held.position, held.due), (None, true));
 
     // 間に別のものが始め直していれば、何もしない
@@ -332,5 +442,8 @@ fn what_stays_the_same_is_not_an_operation() {
     assert!(follow(&store, &own));
     assert_eq!(operations(&store), before);
     assert!(dump(&store) != first);
-    assert_eq!(store.held(PRODUCT).unwrap().unwrap().position, Some(at(8)));
+    assert_eq!(
+        store.held(PRODUCT, &[]).unwrap().unwrap().position,
+        Some(at(8))
+    );
 }

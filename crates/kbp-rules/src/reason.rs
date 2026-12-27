@@ -240,7 +240,10 @@ reasons! {
     RecordUnread,
     /// 同じく、約束の版が合わない。古い方を更新するまで、送り直しても通らない
     RecordOutdated,
+    TurnOutdated,
     RecordKbpOutdated,
+    /// 会話の範囲が長すぎる
+    TooManyTurns,
     /// 登録していないか、外したリポジトリの文書
     NotCollected,
     /// コミットか、その中のファイルがない
@@ -728,15 +731,21 @@ impl Reason {
                 None,
                 "WMHと約束の版が合わないので、記録を確かめられない。WMH を更新する",
             ),
+            Self::TurnOutdated => (
+                Unsupported,
+                None,
+                "ACZと約束の版が合わないので、会話を確かめられない。ACZ を更新する",
+            ),
             Self::RecordKbpOutdated => (
                 Unsupported,
                 None,
-                "WMHと約束の版が合わないので、記録を確かめられない。KBP を更新する",
+                "元の製品と約束の版が合わないので、記録を確かめられない。KBP を更新する",
             ),
+            Self::TooManyTurns => (InvalidInput, None, "会話の範囲は、200 Turnまで"),
             Self::AczUnread => (
                 Unsupported,
                 None,
-                "この版では、ACZの会話の公開範囲を読めないので、元にも根拠にも挙げられない",
+                "ACZの公開範囲を読めないので、元にも根拠にも挙げられない。読めるのは、WMHにつないだ領域で、acz の場所が分かるときの、会話のTurnだけ",
             ),
             Self::NotCollected => (
                 NotFound,

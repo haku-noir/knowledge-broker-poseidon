@@ -25,8 +25,10 @@ const SECRET: &str = "代役の中身";
 
 fn main() -> ExitCode {
     let program = std::env::current_exe().unwrap();
-    if program.file_stem().unwrap() == "wmh" {
-        return stand_in(program.parent().unwrap());
+    match program.file_stem().unwrap().to_str().unwrap() {
+        "wmh" => return stand_in(program.parent().unwrap()),
+        "acz" => return stand_in_acz(),
+        _ => {}
     }
     // 一覧はないので、全体で1件として流される（`tools/check.py`）
     if std::env::args().any(|own| own == "--list") {
@@ -133,6 +135,21 @@ fn stand_in(folder: &Path) -> ExitCode {
         None if mode == "crash" => 3,
         None => 0,
     })
+}
+
+/// 変化がなく、どのTurnも送れると答える `acz`
+fn stand_in_acz() -> ExitCode {
+    let refs = std::env::args().filter(|own| own.starts_with("acz:"));
+    let items = refs.map(|own| {
+        json!({"ref": own, "status": "ok", "state": "completed", "external": "none",
+               "ai": {"all": "allow", "except": {}}})
+    });
+    let items: Vec<Value> = items.collect();
+    let data = json!({"items": items, "position": format!("{OP}:0")});
+    let more = json!({"limited": 0, "withheld": 0, "next": null});
+    let reply = json!({"contract": "0.9", "ok": true, "data": data, "more": more});
+    println!("{reply}");
+    ExitCode::SUCCESS
 }
 
 /// 代役を `folder` に置く
@@ -342,6 +359,16 @@ fn actors_wmh_does_not_confirm_match_the_examples() {
     set_mode(&place, "");
     own.ok("init", &INIT, None);
     read_from_peer(&place, TURN, None);
+    // 例は、ACZには届く場面
+    let wmh = place
+        .dir
+        .join("bin")
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    let acz = wmh.with_file_name(format!("acz{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&wmh, &acz).unwrap();
+    let config = place.root_of("APPDATA").join("kbp.toml");
+    let text = fs::read_to_string(&config).unwrap() + &format!("acz = {}\n", json!(acz));
+    fs::write(&config, text).unwrap();
     // 担当を覚えてから、尋ねられなくする
     capturing(&own, AGENT).ok("capture", &[], Some(BODY));
     set_mode(&place, "refused");

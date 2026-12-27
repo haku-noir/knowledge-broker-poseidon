@@ -267,7 +267,7 @@ fn world() -> World {
     let said = first(&said.ok("capture", &["--body", &text("の投入")], None));
     for of in [&a, &c] {
         let notes: [_; 4] = std::array::from_fn(|_| [text("の抜粋"), text("の補足")]);
-        let to = [REPORT, &source, docs[1], &b];
+        let to = [REPORT, TURN, docs[1], &b];
         let roles = [Proof::Support, Proof::Case, Proof::Counter, Proof::Applied];
         let all = to.iter().zip(roles).zip(&notes);
         let all: Vec<_> = all
@@ -308,7 +308,9 @@ fn world() -> World {
             "new" | "revise" => content(action, &topics[2], own),
             _ => plan(action, "", world_with(own)),
         };
-        let own = world::add(&claude, &[], &own);
+        // 発端のTurnの値は、書いたものとは別に決まる
+        let by = if action == "new" { &claude } else { &writer };
+        let own = world::add(by, &[], &own);
         refs.push(own.clone());
         own
     };
@@ -371,7 +373,7 @@ fn world() -> World {
     let example = &shown["data"]["items"][0]["detail"]["examples"][1]["id"];
     put(
         "revise",
-        json!({"target": d, "basis": [docs[0], b, TURN], "evidence": [proof(REPORT)],
+        json!({"target": d, "basis": [docs[0], b, TURN], "evidence": [proof(REPORT), proof(OPEN)],
                          "relations": [{"kind": "premise", "ref": b}]}),
     );
     put(
@@ -383,7 +385,7 @@ fn world() -> World {
     put(
         "link",
         json!({"target": a, "remove_relations": [ids[0]], "cancel_evidence": [{"id": ids[1], "reason": text("の訳")}],
-                       "relations": [{"kind": "general", "ref": c}], "evidence": [proof(REPORT)],
+                       "relations": [{"kind": "general", "ref": c}], "evidence": [proof(REPORT), proof(TURN)],
                        "show": [text("の例")], "remove_examples": [example]}),
     );
     refs.extend(docs.iter().map(|own| (*own).to_owned()));

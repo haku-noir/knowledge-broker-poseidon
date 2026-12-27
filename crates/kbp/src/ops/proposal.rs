@@ -710,7 +710,7 @@ fn save(
             let view = now.view().with(&outside);
             near = Some((view.similar(own, &[])?, now.caller.named.reader.clone()));
             // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
-            let talk = ValueFile::read(&now.caller.named.reader).conversation;
+            let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
             let last = revised.map(|own| looked(now, own)).transpose()?;
             let next = last.as_ref().map(|own| now.next_proposal(own.id));
             let last = last.as_ref().zip(next.transpose()?);
@@ -808,7 +808,7 @@ pub fn withdraw(call: &Call) -> Result<Reply, Refusal> {
     let request = call.request(Some(&store.actors()?))?;
     let mut ids = NewIds::new(request.at)?;
     let done = store.change(&request, &input, |now: &Now| {
-        let talk = ValueFile::read(&now.caller.named.reader).conversation;
+        let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
         let (last, ids) = (looked(now, own)?, &mut || ids.next());
         let (actors, caller) = (&now.actors, &now.caller);
         proposal::withdraw(ids, &request, actors, caller, &last, &reason, talk)
@@ -870,6 +870,11 @@ fn judge(call: &Call, to: State, field: &'static str) -> Result<Reply, Refusal> 
             reader = Some(now.caller.named.reader.clone());
             // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
             let talk = ValueFile::read(&now.caller.named.reader).conversation;
+            let talk = match &decided {
+                // 代理の記録には、発端の値を引き継がない
+                Some(_) => talk,
+                None => now.talk(talk)?,
+            };
             let (actors, ids) = (&now.actors, &mut || ids.next());
             let (caller, mut first) = match &decided {
                 Some(own) => actors.on_behalf(&now.caller, &request, own, checked)?,

@@ -172,6 +172,14 @@ impl Original {
 }
 
 impl Words {
+    /// 続く記録の文も合わせる。本文は、初めのものだけを、行で指せる
+    #[must_use]
+    pub fn and(mut self, next: Self) -> Self {
+        self.others.extend(next.others);
+        self.partial |= next.partial;
+        self
+    }
+
     /// 行か見出しの指定が示す箇所の、見出しと文。`open` で開くものと同じ。見出しがないか、二つ以上あって選べなければ、空。
     /// 指定がなければ `None`
     fn place(&self, to: &Ref) -> Option<(String, String)> {

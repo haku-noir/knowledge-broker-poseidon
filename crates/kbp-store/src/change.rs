@@ -19,6 +19,7 @@ use kbp_rules::refs::{Ref, Worded};
 use kbp_rules::review::Left;
 use kbp_rules::scope;
 use kbp_rules::visibility::{Reader, Scope};
+use kbp_rules::written::Basis;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -294,6 +295,8 @@ pub(crate) struct Work<'a> {
     at: Time,
     pub(crate) revised: Revised,
     pub(crate) values: Values<'a>,
+    /// 書いたものに結ぶ、発端の会話のTurn
+    origin: Option<Basis>,
     /// 根拠を足した知識
     proven: BTreeSet<Ulid>,
     /// 新しく印の付いた知識
@@ -311,6 +314,7 @@ impl<'a> Work<'a> {
             at,
             revised: Revised::default(),
             values: Values::new(tx, op.to_string(), millis(at)?),
+            origin: None,
             proven: BTreeSet::new(),
             marked: Vec::new(),
             muted: Vec::new(),
@@ -324,6 +328,7 @@ impl<'a> Work<'a> {
             op,
             revised,
             values,
+            origin,
             proven,
             marked,
             ..
@@ -340,7 +345,7 @@ impl<'a> Work<'a> {
         };
         match change {
             Change::Create(new) => {
-                values.create(new)?;
+                values.create(new, origin.as_ref())?;
                 Ok(())
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),
@@ -568,7 +573,7 @@ impl<'a> Work<'a> {
         let given = given.map(|id| Ok::<_, StoreError>((id, words(tx, id)?)));
         let given = given.transpose()?;
         let (mut asked, mut later) = (Vec::new(), Vec::new());
-        for own in asked::settling(self, changes, stricter, who)? {
+        for own in asked::settling(self, changes, stricter, &who)? {
             let (op, at, mut n) = (self.op.clone(), self.at, 0);
             // 時刻は操作のもので、残りは、操作と知識と、何番目かから決まる
             let mut ids = || {
@@ -649,6 +654,7 @@ pub(crate) fn apply(
     };
     let before = examples::before(tx, &outcome.changes)?;
     let mut work = Work::new(tx, request.op, request.at)?;
+    work.origin.clone_from(&who.origin);
     for change in &outcome.changes {
         work.put(change)?;
     }

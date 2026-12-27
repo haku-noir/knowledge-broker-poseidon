@@ -362,8 +362,7 @@ impl View<'_> {
     /// 元の中の、値の分かるものと、値。尋ねたばかりの記録は、覚えている値に、その値も合わせる
     pub(crate) fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
         let mut known = scopes::known(self.tx, own)?;
-        let told = own.first().map(|own| (own, self.looked.records.value(own)));
-        if let Some((obj, Some(told))) = told {
+        for (obj, told) in self.looked.records.values(own) {
             let now = known.entry(obj).or_insert_with(|| told.clone());
             *now = now.combine(told);
         }
