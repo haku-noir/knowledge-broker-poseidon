@@ -194,6 +194,135 @@ fn a_branch_is_found_only_by_its_whole_name() {
     }
 }
 
+/// `PATH` の `git` と、あれば、Git for Windows の中継ぎ（`cmd/git.exe`）
+fn programs() -> Vec<PathBuf> {
+    let file = format!("git{}", std::env::consts::EXE_SUFFIX);
+    let paths = std::env::var_os("PATH").unwrap();
+    let found = std::env::split_paths(&paths).map(|own| own.join(&file));
+    let found: Vec<_> = found.filter(|own| own.is_file()).collect();
+    let beside = |own: &PathBuf| Some(own.ancestors().nth(3)?.join("cmd").join(&file));
+    let beside = found.iter().filter_map(beside).filter(|own| own.is_file());
+    let mut all = vec![found[0].clone()];
+    all.extend(beside.take(1));
+    all
+}
+
+/// 一度の起動の確かめで「そのまま」（`open_unless` の `None`）になるのは、`open` と `tip` が同じコミットを返すときだけ
+#[test]
+fn one_call_says_unmoved_only_where_two_calls_agree() {
+    let place = Place::new();
+    // 枝の名前に使える記号を含む
+    let real = [
+        "main", "side", "dup", "-x", "--all", "枝/一", "a{b}", "x@y", "#1", "50%", "(d+e=f)", "!g]",
+    ];
+    let all = real.map(|own| commit(own, &[], &[("100644", "a", own.as_bytes())]));
+    let folder = repository(&place, "own", &all);
+    git(
+        &folder,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    // 枝と同じ名前のタグと、枝のない名前のタグ
+    for tag in ["side", "only", "refs/heads/dup", "refs/heads/ghost"] {
+        git(&folder, &["tag", tag, "main"]);
+    }
+    let not = [
+        "alias",
+        "only",
+        "ghost",
+        "Main",
+        "SIDE",
+        "mai",
+        "枝",
+        "",
+        "*",
+        "mai*",
+        "mai?",
+        "mai[n]",
+        "ma\\in",
+        "ma in",
+        "main ",
+        "main^",
+        "main~0",
+        "main^{commit}",
+        "main:a",
+        "main@{0}",
+        "main@{upstream}",
+        "main..main",
+        "main...side",
+        "heads/main",
+        "refs/heads/main",
+        "main/",
+        "main\n",
+        "ma\0in",
+    ];
+    let main = git(&folder, &["rev-parse", "main"]);
+    let unmoved = |program: &Path, folder: &Path, name: &str, commit: &str| {
+        let settings = Settings {
+            git: Some(program.into()),
+            ..Settings::default()
+        };
+        let found = Git::open_unless(&settings, folder, WAIT, Some((name, commit)));
+        found.map(|own| own.is_none())
+    };
+    let programs = programs();
+    let check = || {
+        std::thread::scope(|scope| {
+            for name in real.iter().chain(&not) {
+                let (folder, main, programs) = (&folder, &main, &programs);
+                scope.spawn(move || {
+                    // 名前をゆるく読むと着くコミットを尋ねる。違うものに当たる間違いが、出るようにする
+                    let loose = format!("refs/heads/{name}^{{commit}}");
+                    let loose = command(folder, &["rev-parse", "--verify", "-q", &loose]).output();
+                    let loose = loose
+                        .ok()
+                        .and_then(|own| String::from_utf8(own.stdout).ok());
+                    let loose = loose.and_then(|own| Oid::parse(own.trim_end()));
+                    let commit = loose.map_or(main.clone(), |own| own.as_str().into());
+                    let tip = open(folder).and_then(|own| own.tip(name));
+                    let same = tip.is_ok_and(|own| own.commit.as_str() == commit);
+                    for program in programs {
+                        let said = unmoved(program, folder, name, &commit) == Ok(true);
+                        assert!(!said || same, "{name:?} {program:?}");
+                        // 同じ名前のタグがあいまいにするもののほかは、一度で分かる
+                        if real.contains(name) && *name != "dup" {
+                            assert!(said, "{name:?} {program:?}");
+                        }
+                    }
+                });
+            }
+        });
+    };
+    check();
+    git(&folder, &["pack-refs", "--all"]);
+    check();
+
+    let first = &programs[0];
+    fs::create_dir(folder.join("sub")).unwrap();
+    let inside = unmoved(first, &folder.join("sub"), "main", &main);
+    assert_eq!(inside, Err(Unread::NotRepository));
+    let shallow = clone(&place, &folder, "shallow", &["--depth=1"]);
+    assert_eq!(unmoved(first, &shallow, "main", &main), Ok(true));
+    // コミットがないものと、コミットでないものを指す枝
+    let tree = git(&folder, &["rev-parse", "main^{tree}"]);
+    let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
+    git(
+        &folder,
+        &[&who[..], &["tag", "-a", "-m", "m", "note", "main"]].concat(),
+    );
+    let note = git(&folder, &["rev-parse", "note"]);
+    let lost = "1".repeat(40);
+    for (name, points, asked) in [
+        ("lost", &lost, &lost),
+        ("tree", &tree, &tree),
+        ("note", &note, &main),
+    ] {
+        let at = folder.join(".git/refs/heads").join(name);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, format!("{points}\n")).unwrap();
+        assert_ne!(unmoved(first, &folder, name, asked), Ok(true), "{name}");
+    }
+}
+
 fn clone(place: &Place, from: &Path, name: &str, more: &[&str]) -> PathBuf {
     let own = url(from);
     git(
