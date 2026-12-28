@@ -168,8 +168,9 @@ fn a_backup_in_use_matches_the_example() {
     let folder = place.db().with_file_name("backups");
     let names = fs::read_dir(&folder).unwrap();
     let names = names.map(|own| own.unwrap().file_name().into_string().unwrap());
-    // 一番前のものは、文字列を書く前の控え
-    let last = names.filter(|own| own.ends_with(".sqlite3")).max().unwrap();
+    // 一番前のものは、文字列を書く前の控え。同じ分の2つ目からは `-2` が付くので、`.sqlite3` を除いて並べる
+    let names = names.filter_map(|own| own.strip_suffix(".sqlite3").map(String::from));
+    let last = names.max().unwrap() + ".sqlite3";
     let held = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
