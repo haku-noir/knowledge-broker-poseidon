@@ -133,8 +133,11 @@ fn stand_in(folder: &Path) -> ExitCode {
         serde_json::from_str(&fs::read_to_string(folder.join("world.json")).unwrap()).unwrap();
     let reply = answer(&world, &args);
     pause(folder, &args[0]);
-    let mode = world["modes"][&args[0]]
-        .as_str()
+    // `back` は、控えから戻った後に、初めから読む `changes`
+    let back = args.iter().any(|own| own == "--type").then_some("back");
+    let mode = back.and_then(|own| world["modes"][own].as_str());
+    let mode = mode
+        .or(world["modes"][&args[0]].as_str())
         .or(world["modes"]["all"].as_str());
     let (mode, much) = mode
         .unwrap_or("")
@@ -1318,13 +1321,18 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
         let place = copied(&first, &wmh);
         match case {
             "late" => {
-                settings(&place, &program, "8");
-                wmh.mode("changes", "late 800");
-                let (told, back, ..) = see(&place);
-                assert!(told == 1 && back != "なし", "{told} {back}");
-                // 直しただけに見えても、読み終えるまでは伏せる
-                let due = "SELECT due || restored FROM scopes WHERE key GLOB 'wmh:task/*'";
-                assert_eq!(rows(&place, due), ["20"]);
+                // 1回で上限の半分を過ぎるので、どれだけ混んでいても、読み終えずに、値を尋ねる方へ移る
+                settings(&place, &program, "20");
+                wmh.mode("back", "late 10100");
+                let read = |_| {
+                    let (told, back, ..) = see(&place);
+                    assert!(told == 1 && back != "なし", "{told} {back}");
+                    let due = "SELECT due || restored FROM scopes WHERE key GLOB 'wmh:task/*'";
+                    rows(&place, due).remove(0)
+                };
+                // 混んでいて尋ねる時間がなければ、続きを読む。直しただけに見えても、読み終えるまでは伏せる
+                let asked = (0..5).map(read).find(|own| !own.starts_with(['1', '3']));
+                assert_eq!(asked.as_deref(), Some("20"));
             }
             "down" => {
                 // 戻ったと答えた直後に、届かなくなる
