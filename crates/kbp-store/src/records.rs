@@ -174,8 +174,11 @@ impl Asked {
         let now = all.fold(None, |sum: Option<Scope>, own| {
             Some(sum.map_or_else(|| own.clone(), |sum| sum.combine(own)))
         });
+        // `lost` に付く値は、消した時か、古い控えのもの。生きている記録の答えがなければ、緩めない
+        let alive =
+            |own: &(Used, Told)| own.1.value.is_some() && own.1.condition.status != Status::Lost;
         match now {
-            Some(now) if self.sure => now,
+            Some(now) if self.sure && self.told.iter().any(alive) => now,
             Some(now) => self.own.theirs.combine(&now),
             None => self.own.theirs.clone(),
         }

@@ -64,6 +64,8 @@ tests! {
     a_late_reader_does_not_undo_a_denial,
     a_first_use_is_asked_again_when_another_reader_has_passed_the_change,
     a_long_talk_is_read_in_a_few_calls,
+    kbp_10_a_talk_closed_and_erased_before_reading_stays_closed,
+    kbp_10_an_erased_talk_never_loosens_a_turn,
 }
 
 fn main() -> ExitCode {
@@ -241,7 +243,11 @@ fn item(name: &str, turns: Option<&Vec<Value>>) -> Value {
         return bare("not_found");
     };
     if let Some(status) = own["status"].as_str() {
-        return bare(status);
+        let mut item = bare(status);
+        for (key, value) in own["left"].as_object().into_iter().flatten() {
+            item[key] = value.clone();
+        }
+        return item;
     }
     if own["ai"] == json!({"all": "deny", "except": {}}) {
         return bare("withheld");
@@ -1567,4 +1573,83 @@ fn a_long_talk_is_read_in_a_few_calls() {
     own.ok("resolve", &[&e], None);
     assert_eq!(acz.asked(), ["changes"]);
     assert_eq!(statuses(&agent(&place, "ai:codex"), &[&e]), ["withheld"]);
+}
+
+// ---- 利用者が消した会話 ----
+
+/// 全部のTurnを `lost` にして知らせる。`left` は、`resolve` の返事に足すもの
+fn erased_talk(acz: &Acz, left: Value) {
+    acz.write(|own| {
+        for turn in own["talks"][TALK].as_array_mut().unwrap() {
+            turn["status"] = "lost".into();
+            turn["left"] = left.clone();
+        }
+    });
+    acz.log(TALK, "lost", None);
+}
+
+/// 消した時の値。`codex` などに送れない
+fn left(names: &[&str]) -> Value {
+    json!({"ai": denied(names), "external": "none"})
+}
+
+/// 会話を codex に送れなくして、読む前に消す。発端、元、根拠の抜粋のどれも、codex に出ない。KBPを控えから戻しても同じ
+fn kbp_10_a_talk_closed_and_erased_before_reading_stays_closed() {
+    for (first_turn, early) in [(Some(1), false), (None, false), (Some(1), true)] {
+        let (place, acz) = place();
+        let own = during(&place, 3);
+        let e = capture(&own, "投入", &[]);
+        let p = propose(&own, "new", "案", json!({}));
+        let tool = json!({"class": "tool", "title": "道具", "summary": "用途", "place": "場所"});
+        let s = first(&own.ok("source add", &[], Some(&tool.to_string())));
+        let based = known(&place, "元", json!({"basis": [at(2)]}));
+        let proved = json!({"evidence": proof(&at(1), Some("1番目の答え。"))});
+        let quoting = known(&place, "抜粋", proved);
+        let all = [&*e, &p, &s, &based];
+        let [codex, claude] = ["ai:codex", "ai:claude"].map(|own| agent(&place, own));
+        assert_eq!(statuses(&codex, &all), ["ok"; 4]);
+        assert!(proofs(&codex, &quoting).contains("1番目の答え"));
+        let person = place.with(&[]);
+        let backup = person.ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+        let args = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+
+        acz.log(TALK, "visibility", first_turn);
+        erased_talk(&acz, left(&["codex"]));
+        if early {
+            person.ok("backup restore", &args, None);
+        }
+        for restore in [false, true] {
+            if restore {
+                person.ok("backup restore", &args, None);
+            }
+            assert_eq!(statuses(&codex, &all), ["withheld"; 4]);
+            let got = codex.call("open", &[&quoting, "--level", "4"], None);
+            assert!(!got.to_string().contains("1番目の答え"), "{got}");
+            assert_eq!(statuses(&claude, &all), ["ok"; 4]);
+            assert!(proofs(&claude, &quoting).contains("1番目の答え"));
+            for own in [&based, &quoting] {
+                let got = marks(&claude, own).to_string();
+                assert!(got.contains("source_lost"), "{got}");
+            }
+        }
+    }
+}
+
+/// 消した会話に付いた値が、覚えている値より緩くても、値がなくても、片方だけでも、Turnの値も、後から書くものの値も緩まない
+fn kbp_10_an_erased_talk_never_loosens_a_turn() {
+    for given in [left(&[]), Value::Null, json!({"ai": denied(&[])})] {
+        let (place, acz) = place();
+        let e = capture(&during(&place, 3), "前の投入", &[]);
+        acz.deny(3, &["codex"]);
+        let [codex, claude] = ["ai:codex", "ai:claude"].map(|own| agent(&place, own));
+        assert_eq!(statuses(&codex, &[&e]), ["withheld"]);
+        erased_talk(&acz, given.clone());
+        assert_eq!(statuses(&codex, &[&e]), ["withheld"]);
+        assert!(value(&place, &at(3)).contains("codex"), "{given}");
+        let later = capture(&during(&place, 3), "後の投入", &[]);
+        let based = known(&place, "後の元", json!({"basis": [at(3)]}));
+        let all = [&*e, &later, &based];
+        assert_eq!(statuses(&codex, &all), ["withheld"; 3], "{given}");
+        assert_eq!(statuses(&claude, &all), ["ok"; 3], "{given}");
+    }
 }
