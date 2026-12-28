@@ -81,6 +81,8 @@ tests! {
     kbp_11_an_index_older_than_a_known_restore_returns_nothing,
     kbp_11_an_answer_cut_midway_returns_no_old_text,
     kbp_21_an_excerpt_taken_unread_is_compared_whenever_it_was_erased,
+    kbp_21_an_excerpt_taken_unread_waits_for_any_record,
+    kbp_11_a_first_use_after_a_restore_does_not_vouch_for_the_index,
 }
 
 fn main() -> ExitCode {
@@ -360,6 +362,7 @@ impl Wmh {
 fn place(wait: &str) -> (Place, Wmh) {
     let place = Place::new();
     world::connected(&place);
+    world::answered(&place);
     world::joined(&place, OTHER);
     let folder = place.dir.join("bin");
     fs::create_dir_all(&folder).unwrap();
@@ -2446,15 +2449,101 @@ fn kbp_21_an_excerpt_taken_unread_is_compared_whenever_it_was_erased() {
                 .call("proposal show", &[&args[..1], more].concat(), None)
                 .to_string()
         };
-        // 消したと知っていれば、照らすまで、人にだけ見せる
+        // 照らすまで、人にだけ見せる
         assert!(see(&person, &PERSON).contains("甲の文"), "{case}");
-        let shown = see(&own, &[]).contains("甲の文");
-        assert_eq!(shown, ["unread", "back"].contains(&case), "{case}");
+        assert!(!see(&own, &[]).contains("甲の文"), "{case}");
         away(&wmh, false);
         let got = see(&own, &[]) + &see(&person, &PERSON);
         assert!(!got.contains("甲の文"), "{case} {got}");
         own.ok("capture", &["--body", "次の変更"], None);
         assert_eq!(left(&place, "甲の文"), Vec::<PathBuf>::new(), "{case}");
         assert!(proofs(&own, &stays).contains("乙の文"), "{case}");
+    }
+}
+
+/// 照らせないまま受けた抜粋は、消したことを読んでいない記録のものでも、照らすまで人にだけ見せ、届けば照らす。原本にあるものは、また出て、
+/// その後は届かなくても出る。原本を開けないだけなら、消さずに待つ
+fn kbp_21_an_excerpt_taken_unread_waits_for_any_record() {
+    let (first, wmh) = place("20");
+    let world = wmh.read();
+    for case in ["cited", "indexed", "lost", "task"] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let (of, kept) = match case {
+            "task" => (format!("{TASK}@1"), "要点"),
+            _ => (format!("{DOC}@1"), "乙の文。"),
+        };
+        // KBPがこの記録を覚える前に、消しておく
+        wmh.write(|own| own["records"][DOC]["detail"]["body"] = "［消去］\n乙の文。\n".into());
+        wmh.log(DOC, "redacted");
+        match case {
+            "indexed" => drop(synced(&place)),
+            _ => drop(known(&place, "先に", json!({"basis": [of]}))),
+        }
+        let (person, codex) = (place.with(&[]), place_as(&place, OTHER, "ai:codex"));
+        let index = place_as(&place, AUTOMATION, "index");
+        codex.ok("changes", &[], None);
+        away(&wmh, true);
+        let with = |text: &str| json!({"evidence": proof(&of, Some(text))});
+        let gone = propose(&codex, "new", "消した文の案", with("甲の文。"));
+        let right = propose(&codex, "new", "正しい案", with(kept));
+        // 消した文と、原本にある文が、AI、`index`、人に出るか
+        let see = |shown: [bool; 2], to_person: [bool; 2]| {
+            for (own, args, shown) in [
+                (&codex, &[][..], shown),
+                (&index, &[], shown),
+                (&person, &PERSON, to_person),
+            ] {
+                let got = [(&gone, "甲の文。"), (&right, kept)].map(|(of, text)| {
+                    let got = own.ok("proposal show", &[&[&**of], args].concat(), None);
+                    got["data"].to_string().contains(&format!("\"{text}\""))
+                });
+                assert_eq!(got, shown, "{case}");
+            }
+        };
+        see([false; 2], [true; 2]);
+        if case == "lost" {
+            let held = wmh.read()["records"][DOC].clone();
+            wmh.write(|own| own["records"][DOC] = Value::Null);
+            away(&wmh, false);
+            see([false; 2], [true; 2]);
+            wmh.write(|own| own["records"][DOC] = held);
+            wmh.log(DOC, "state");
+        }
+        away(&wmh, false);
+        see([false, true], [false, true]);
+        // 届かない間に採用しても、根拠を写しても、照らし終えた抜粋を、また伏せることはない
+        away(&wmh, true);
+        let args = [&[&*right, "--expect", "1"][..], &PERSON].concat();
+        let made = person.ok("proposal accept", &args, None)["data"]["items"][1]["ref"].take();
+        let made = made.as_str().unwrap();
+        assert!(proofs(&codex, made).contains(kept), "{case}");
+        let copy = known(&place, "統合", json!({"replaces": [made]}));
+        assert!(proofs(&codex, &copy).contains(kept), "{case}");
+    }
+}
+
+/// WMHの記録を覚えていない控えにKBPを戻し、索引だけが残った後、記録を初めて使っても、索引が手前の変化を読んだことにはならない
+fn kbp_11_a_first_use_after_a_restore_does_not_vouch_for_the_index() {
+    let (place, wmh) = library();
+    let (own, person) = (agent(&place, "ai:claude"), place.with(&[]));
+    let made = person.ok("backup create", &PERSON, None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap();
+    synced(&place);
+    let args = [&["--backup", backup][..], &PERSON].concat();
+    person.ok("backup restore", &args, None);
+    let erased = json!({"body": "［消去］林檎。\n"});
+    wmh.set(DOC, "detail", erased, "redacted");
+    capture(&own, "投入", &format!("{DOC}@1"));
+    away(&wmh, true);
+    assert_eq!(titles(&own), [""; 0]);
+    own.refused("open", &[DOC], None, "not_found");
+    for down in [false, true] {
+        away(&wmh, down);
+        let (items, got) = found(&own);
+        assert!(
+            items.len() == 3 && !got.to_string().contains("林檎の甲"),
+            "{got}"
+        );
     }
 }

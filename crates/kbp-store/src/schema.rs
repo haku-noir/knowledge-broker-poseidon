@@ -241,6 +241,8 @@ CREATE TABLE texts(
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   -- 抜粋を、書いたときに原本と照らした操作。写したものでは、写した元のもの。照らせないまま受けたなら空
   matched  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- ほかの製品の記録の抜粋を、照らせないまま受けてから、まだ一度も照らせていないか。抜粋でなければ空
+  waits    INTEGER CHECK (waits IN (0, 1)),
   actor    TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   own      TEXT AS (CASE WHEN obj GLOB 'kbp:*' THEN obj END)
@@ -1038,8 +1040,8 @@ CREATE TABLE positions(
   seq        INTEGER NOT NULL CHECK (seq >= 0),
   -- 相手が控えから戻った後、消したことと公開範囲の変化を、初めからどこまで読んだか。読み終えたら空
   back       INTEGER CHECK (back >= 0),
-  -- 相手かKBPが控えから戻った後に、読み始めた所。それより手前の変化は、すべては読んでいない
-  since      INTEGER NOT NULL DEFAULT 0 CHECK (since >= 0)
+  -- 読み始めた所。それより手前の変化は、すべては読んでいない
+  since      INTEGER NOT NULL CHECK (since >= 0)
 ) STRICT;
 
 -- `since` の後の変化に挙がったWMHの記録と、最後に挙がった変化を読み終えた所。索引が、それより手前までしか読んでいなければ、返さない

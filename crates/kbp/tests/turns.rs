@@ -349,6 +349,7 @@ fn program(folder: &Path, name: &str) -> PathBuf {
 fn place() -> (Place, Acz) {
     let place = Place::new();
     world::connected(&place);
+    world::answered(&place);
     world::joined(&place, OTHER);
     let folder = place.dir.join("bin");
     fs::create_dir_all(&folder).unwrap();
@@ -874,7 +875,8 @@ fn kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before()
         });
         all.collect::<Vec<_>>()
     };
-    assert_eq!(seen(), [[true; 3]; 2]);
+    // 一部が伏せられていて照らせない抜粋は、値によらず、AIには返さない
+    assert_eq!(seen(), [[true, false, true]; 2]);
     deny_one(&acz, 3);
     assert_eq!(seen(), [[false, false, true]; 2]);
     // 直す前と後の版の、どの文章も
@@ -904,6 +906,9 @@ fn kbp_10_what_was_denied_before_a_revision_stays_on_what_is_given_again() {
     assert_eq!(statuses(&codex, &[&next, &k]), ["withheld", "ok"]);
     let got = codex.ok("open", &[&k, "--level", "4"], None).to_string();
     assert!(!got.contains("書いた"), "{got}");
+    let sql = "SELECT body FROM texts JOIN scopes ON text = texts.id
+               WHERE body GLOB '書いた*' AND ai NOT GLOB '*codex*'";
+    assert_eq!(rows(&place, sql), [""; 0]);
     // 人には見える
     let args = [&[&*k, "--level", "4"][..], &PERSON].concat();
     let got = person.ok("open", &args, None).to_string();
@@ -1503,24 +1508,35 @@ fn kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased() {
     assert_eq!(rows(&place, sql), [""; 0]);
 }
 
-/// 発端に使っただけのTurnでも、消したと読んだ後、届かない間に渡された抜粋は、届くようになれば照らす。消したTurnより前のものは残る
+/// 発端に使っただけのTurnでも、消したのが覚える前でも後でも、届かない間に渡された抜粋は、照らすまで伏せ、届くようになれば照らす。原本に
+/// あるものは残る
 fn kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared() {
-    let (place, acz) = place();
-    let own = agent(&place, "ai:claude");
-    for no in [2, 8] {
-        capture(&during(&place, no), "書いた話", &[]);
+    for before in [false, true] {
+        let (place, acz) = place();
+        let own = agent(&place, "ai:claude");
+        let learn = || {
+            for no in [2, 8] {
+                capture(&during(&place, no), "書いた話", &[]);
+            }
+            own.ok("changes", &[], None);
+        };
+        if !before {
+            learn();
+        }
+        acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+        acz.log(TALK, "redacted", 5);
+        learn();
+        acz.mode("all", Some("crash"));
+        let all = [2, 8].map(|no| quoting(&place, no, no, no));
+        let all = all.each_ref();
+        assert!(
+            all.iter()
+                .all(|of| !proofs(&own, of).contains("番目の答え"))
+        );
+        acz.mode("all", None);
+        assert_eq!(stays(&own, &all, &[]), [true, false]);
+        assert_eq!(stays(&place.with(&[]), &all, &PERSON), [true, false]);
     }
-    own.ok("changes", &[], None);
-    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
-    acz.log(TALK, "redacted", 5);
-    own.ok("changes", &[], None);
-    acz.mode("all", Some("crash"));
-    let all = [2, 8].map(|no| quoting(&place, no, no, no));
-    let all = all.each_ref();
-    assert!(!proofs(&own, all[1]).contains("8番目の答え"));
-    acz.mode("all", None);
-    assert_eq!(stays(&own, &all, &[]), [true, false]);
-    assert_eq!(stays(&place.with(&[]), &all, &PERSON), [true, false]);
 }
 
 /// 戻した直後のACZが、まだ答えられない間は、消したと挙がった抜粋を、AIにも `index` にも返さない。知識と、挙がらない抜粋は返す。人には見せる。

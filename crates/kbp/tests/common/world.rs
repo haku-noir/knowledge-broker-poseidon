@@ -101,7 +101,21 @@ pub fn connected(place: &Place) {
     store
         .init(fresh(), &mut fresh, &init, &json!({}), &first, made)
         .unwrap();
+    // 相手の実行ファイルがない場所では、抜粋を照らせず、AIに伏せたままになる。値や件数を見る試験のために、受けたときに照らし終えたものとする
+    let sql = "CREATE TRIGGER compared AFTER UPDATE OF waits ON texts WHEN NEW.waits
+               BEGIN UPDATE texts SET waits = 0 WHERE id = NEW.id; END";
+    execute(place, sql);
     joined(place, AGENT);
+}
+
+/// 代役の相手がいるので、照らせないまま受けた抜粋を、本物と同じに扱う
+pub fn answered(place: &Place) {
+    execute(place, "DROP TRIGGER compared");
+}
+
+fn execute(place: &Place, sql: &str) {
+    let db = rusqlite::Connection::open(place.db()).unwrap();
+    db.execute(sql, []).unwrap();
 }
 
 /// エージェントを足す
@@ -304,7 +318,8 @@ pub fn indexed(place: &Place, all: &[[&str; 5]]) {
     let mut index = store(place).index().unwrap().unwrap();
     // DBと同じ所まで読んでいる。DBがまだ読んでいなければ、そこから読み始めたものとする
     let db = rusqlite::Connection::open(place.db()).unwrap();
-    let sql = "INSERT OR IGNORE INTO positions(product, generation, seq) VALUES ('wmh', ?1, 1)";
+    let sql = "INSERT OR IGNORE INTO positions(product, generation, seq, since)
+               VALUES ('wmh', ?1, 1, 1)";
     db.execute(sql, [fresh().to_string()]).unwrap();
     let sql = "SELECT generation || ':' || seq FROM positions WHERE product = 'wmh'";
     let position: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
