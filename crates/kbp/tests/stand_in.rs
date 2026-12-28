@@ -704,13 +704,17 @@ fn actors_match_the_examples() {
     let place = Place::new();
     place.init();
     let own = with_stand_in(&place, "");
+    let me = format!("name:{OWNER}");
     for name in ["add.automation", "add.taken", "list.alone", "link.first"] {
-        let own_name = [("利用者", OWNER)];
-        same(
-            &own,
-            &replaced(&example(&format!("actor-{name}")), &own_name),
-        );
+        let example = example(&format!("actor-{name}"));
+        same(&own, &replaced(&example, &[("利用者", OWNER)]));
     }
+    let agent = ["--name", "架空の担当", "--kind", "agent"];
+    let place = Place::new();
+    place.init();
+    let own = place.with(&[]);
+    own.ok("actor add", &[&agent[..], &["--as", &me]].concat(), None);
+    same(&own, &example("actor-add.agent"));
 }
 
 fn names_are_linked_one_to_one() {

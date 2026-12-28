@@ -22,7 +22,7 @@ const DOC: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
 const WORD: &str = "架空の合言葉";
 /// 例での、使用中の控え
 #[cfg(windows)]
-const IN_USE: &str = "控え kbp-20300401-0930.sqlite3（使用中）";
+const IN_USE: &str = "backups/kbp-20300401-0930.sqlite3";
 /// 改行、引用符、まとめ方の二つある字を含む、架空の秘密
 const SECRET: &str = "ひみつが\"甲\"\n乙の話";
 
