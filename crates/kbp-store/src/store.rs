@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Standing};
 use kbp_rules::backup::Local;
-use kbp_rules::change::{Change, EventKind, Operation, Outcome, Request, Source, State};
+use kbp_rules::change::{Change, EventKind, Operation, Outcome, Request, State};
 use kbp_rules::collection::Collection;
 use kbp_rules::decision::Adoption;
 use kbp_rules::ids::{Time, Ulid};
@@ -19,6 +19,7 @@ use kbp_rules::material::Current;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::proposal::{self, Edge};
 use kbp_rules::reason::Reason;
+use kbp_rules::refs::Ref;
 use kbp_rules::review::Recorded;
 use kbp_rules::scope::Pointed;
 use kbp_rules::setup::First;
@@ -61,12 +62,12 @@ pub struct Now<'a> {
     /// 写しのファイルがある所（`ocean/`）
     pub(crate) folder: &'a Path,
     /// エージェントが書くものの発端が、会話のTurnなら、そのTurn
-    origin: Option<Basis>,
+    origin: Vec<Basis>,
 }
 
 /// 発端が会話のTurnなら、そのTurn。会話の全体や、ほかのものなら `None`
-fn turns(source: &Source) -> Result<Option<Basis>, Reason> {
-    match source.clone().map(|own| own.body).basis() {
+fn turns(source: &Ref) -> Result<Option<Basis>, Reason> {
+    match source.basis() {
         Err(own @ Reason::TooManyTurns) => Err(own),
         Err(_) => Ok(None),
         Ok(own) => {
@@ -85,7 +86,7 @@ impl Now<'_> {
     /// エージェントが書くときの、会話の値。もう分かっている、発端のTurnの値も合わせる。代理の記録では使わない
     pub fn talk(&self, own: Option<Conversation>) -> Result<Option<Conversation>, StoreError> {
         let mut now = Ai::OPEN;
-        if let Some(own) = &self.origin {
+        for own in &self.origin {
             for value in self.known(own)?.values() {
                 now = now.combine(&value.ai);
             }
@@ -323,7 +324,14 @@ impl Store {
             // 人が書いたものと、自動処理が書いたものは、発端が変わっても引き継がない
             let source = request.source.as_ref();
             let source = source.filter(|_| caller.kind == ActorKind::Agent);
-            let origin = source.map(turns).transpose()?.flatten();
+            let source = source.map(|own| own.clone().map(|own| own.body));
+            let origin = source.as_ref().map(turns).transpose()?.flatten();
+            // 発端を渡しても、書いている会話のTurnは結ぶ。渡すのは、書き手が選ぶため
+            let during = request.during.clone();
+            let during = during.filter(|_| caller.kind == ActorKind::Agent);
+            let during = during.map_or(Ok(None), |own| turns(&own?));
+            let more = during.as_ref().ok().cloned().flatten();
+            let origin: Vec<Basis> = origin.into_iter().chain(more).collect();
             let mut who = Who {
                 origin: origin.clone(),
                 author: Some(actors.automation.map_or(by, By::Wmh)),
@@ -347,7 +355,9 @@ impl Store {
             // 本人の判断を代わりに残したものも、引き継がない
             let proxy = |own: &Change| matches!(own, Change::Decide(own) if own.decided.is_some());
             if outcome.changes.iter().any(proxy) {
-                who.origin = None;
+                who.origin.clear();
+            } else {
+                during?;
             }
             #[cfg(test)]
             crate::stop::at("change:decided");

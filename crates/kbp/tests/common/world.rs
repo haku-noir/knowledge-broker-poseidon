@@ -72,6 +72,7 @@ fn request(operation: Operation, by: Option<&str>) -> Request {
         source: None,
         at: now(),
         source_failed: None,
+        during: None,
         secret_checked: false,
         dry_run: false,
     }

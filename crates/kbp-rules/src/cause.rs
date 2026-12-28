@@ -65,7 +65,7 @@ impl Cause {
             }
             match Ref::parse(own)?.basis().ok()?? {
                 Basis::Objects { first, last } => Some((first, last)),
-                Basis::Document(_) => None,
+                Basis::Document(_) | Basis::Before(_) => None,
             }
         };
         let all = text.split(' ').filter(|own| !own.is_empty()).map(one);

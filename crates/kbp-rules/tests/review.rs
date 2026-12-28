@@ -78,6 +78,7 @@ fn request() -> Request {
         channel: Channel::Cli,
         source: None,
         source_failed: None,
+        during: None,
         at: Time(1),
         secret_checked: false,
         dry_run: false,

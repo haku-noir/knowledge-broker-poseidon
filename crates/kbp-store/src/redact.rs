@@ -285,7 +285,7 @@ impl Store {
             author: Some(actors.automation.map_or(caller.by, By::Wmh)),
             agent: false,
             itself: true,
-            origin: None,
+            origin: Vec::new(),
         };
         let (redacted, tightened) = erase_all(work, request, &looked, (reason, what.words()), who)?;
         let (reply, texts) = done.text(request, what.words());

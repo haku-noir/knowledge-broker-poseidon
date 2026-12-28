@@ -297,7 +297,7 @@ pub(crate) struct Work<'a> {
     pub(crate) revised: Revised,
     pub(crate) values: Values<'a>,
     /// 書いたものに結ぶ、発端の会話のTurn
-    origin: Option<Basis>,
+    origin: Vec<Basis>,
     /// 根拠を足した知識
     proven: BTreeSet<Ulid>,
     /// 新しく印の付いた知識
@@ -315,7 +315,7 @@ impl<'a> Work<'a> {
             at,
             revised: Revised::default(),
             values: Values::new(tx, op.to_string(), millis(at)?),
-            origin: None,
+            origin: Vec::new(),
             proven: BTreeSet::new(),
             marked: Vec::new(),
             muted: Vec::new(),
@@ -346,7 +346,7 @@ impl<'a> Work<'a> {
         };
         match change {
             Change::Create(new) => {
-                values.create(new, origin.as_ref())?;
+                values.create(new, origin)?;
                 Ok(())
             }
             Change::Tighten { to, reason } => values.tighten(to, *reason),

@@ -40,6 +40,10 @@ tests! {
     kbp_10_what_an_agent_writes_in_proposals_is_tied_to_its_turn,
     kbp_10_people_and_what_is_recorded_for_them_are_not_tied,
     kbp_10_a_turn_only_tightens_what_was_written_in_it,
+    kbp_10_a_revised_source_follows_the_turn_of_the_version_before,
+    kbp_10_an_earlier_version_reaches_the_next_as_in_proposals,
+    kbp_10_a_given_source_does_not_untie_the_turn_it_is_written_in,
+    kbp_10_a_broken_turn_stops_only_what_would_be_tied,
     writing_does_not_wait_for_its_own_turn,
     without_acz_nothing_is_called_or_told,
     a_known_denial_of_the_turn_is_applied_at_once,
@@ -665,6 +669,157 @@ fn kbp_10_a_turn_only_tightens_what_was_written_in_it() {
     all(&["agy", "claude", "codex"]);
     let external = format!("SELECT external FROM scopes WHERE key = '{e}'");
     assert_eq!(rows(&place, &external), ["public"]);
+}
+
+/// 一つのTurnだけを、`codex` に送れないものにして知らせる
+fn deny_one(acz: &Acz, no: usize) {
+    acz.put(no, "ai", denied(&["codex"]));
+    acz.log(TALK, "visibility", no);
+}
+
+/// 3番目のTurnの中で登録した資料と、`by` が改訂した版
+fn revised(place: &Place, by: &Caller, more: &[&str]) -> [String; 2] {
+    let tool = json!({"class": "tool", "title": "道具", "summary": "用途", "place": "場所"});
+    let tool = Some(tool.to_string());
+    let old = first(&during(place, 3).ok("source add", &[], tool.as_deref()));
+    let args = [&[&*old][..], more].concat();
+    let new = first(&by.ok("source version", &args, tool.as_deref()));
+    [old, new]
+}
+
+/// 資料を改訂しても、前の版を書いたTurnが後から厳しくなれば、だれが改訂した版にも、その先の知識にも伝わる。つながりは `links` に
+/// 出さず、元が変わった印も付けない
+fn kbp_10_a_revised_source_follows_the_turn_of_the_version_before() {
+    let (place, acz) = place();
+    let [person, plain] = [place.with(&[]), agent(&place, "ai:claude")];
+    let (inside, mut all, mut ks) = (during(&place, 5), Vec::new(), Vec::new());
+    for (by, more) in [(&person, &PERSON[..]), (&inside, &[]), (&plain, &[])] {
+        let [old, new] = revised(&place, by, more);
+        let links = plain.ok("links", &[&old], None);
+        assert_eq!(links["data"]["results"][0]["items"], json!([]));
+        let k = known(&place, &format!("元{}", ks.len()), json!({"basis": [new]}));
+        let far = known(&place, &format!("先{}", ks.len()), json!({"basis": [k]}));
+        all.extend([old, new, k.clone(), far]);
+        ks.push(k);
+    }
+    let all: Vec<&str> = all.iter().map(|own| &**own).collect();
+    let codex = agent(&place, "ai:codex");
+    assert_eq!(statuses(&codex, &all), ["ok"; 12]);
+    deny_one(&acz, 3);
+    assert_eq!(statuses(&codex, &all), ["withheld"; 12]);
+    for k in &ks {
+        assert_eq!(marks(&plain, k), json!(["scope"]));
+    }
+}
+
+/// 前の版だけを指して伏せても、新しい版に伝わる。人が新しい版を緩めた後は、前の版をもう一度伏せても変わらず、Turnが新しく不可になれば、
+/// また厳しくなる。資料でも変更案でも同じ
+fn kbp_10_an_earlier_version_reaches_the_next_as_in_proposals() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    let p = propose(&during(&place, 3), "new", "初め", json!({}));
+    let next = plan("new", "次", json!({})).to_string();
+    let next = first(&own.ok("proposal revise", &[&p], Some(&next)));
+    let all = [revised(&place, &own, &[]), [p, next]];
+    let person = place.with(&[]);
+    let (hide, loosen) = (["--ai", "allow,codex=deny"], ["--ai", "allow"]);
+    let codex = agent(&place, "ai:codex");
+    let sent = |expected: [&str; 2]| {
+        for own in &all {
+            assert_eq!(statuses(&codex, &[&own[0], &own[1]]), expected);
+        }
+    };
+    let set = |at: usize, ai: [&str; 2]| {
+        for own in &all {
+            let args = [&[&*own[at]][..], &ai, &PERSON].concat();
+            person.ok("visibility", &args, None);
+        }
+    };
+    set(0, hide);
+    sent(["withheld", "withheld"]);
+    set(1, loosen);
+    set(0, hide);
+    sent(["withheld", "ok"]);
+    deny_one(&acz, 3);
+    sent(["withheld", "withheld"]);
+}
+
+/// `--source` を渡しても、今書いているTurn（`KBP_SOURCE`）と、渡したTurnの両方を結ぶ。返す発端は、渡されたもの
+fn kbp_10_a_given_source_does_not_untie_the_turn_it_is_written_in() {
+    let (place, acz) = place();
+    // 渡した発端によらず、今書いているTurnは尋ねない
+    for body in ["一つ目", "二つ目"] {
+        capture(&during(&place, 9), body, &["--source", "x:なし"]);
+    }
+    assert_eq!(acz.asked(), [""; 0]);
+    let file = place.dir.join("turn.txt");
+    fs::write(&file, at(5) + "\n").unwrap();
+    let plain = agent(&place, "ai:claude");
+    let by_file = plain
+        .clone()
+        .set("KBP_SOURCE", &format!("@{}", file.display()));
+    let (one, coded) = (at(1), format!("{TALK}#turn=%35"));
+    let mut all = Vec::new();
+    for own in [during(&place, 5), by_file] {
+        for given in [&*one, TALK, "x:なし", &coded, ""] {
+            let args = ["--source", given];
+            let e = capture(&own, "投入", if given.is_empty() { &[] } else { &args });
+            let shown = own.ok("show", &[&e], None);
+            let expected = if given.is_empty() { &at(5) } else { given };
+            assert_eq!(shown["data"]["items"][0]["detail"]["source"], expected);
+            all.push(e);
+        }
+    }
+    // 番号を符号で書いたTurnだけを渡しても、同じTurn
+    all.push(capture(&plain, "投入", &["--source", &coded]));
+    let all: Vec<&str> = all.iter().map(|own| &**own).collect();
+    let codex = agent(&place, "ai:codex");
+    deny_one(&acz, 1);
+    let mut expected = ["ok"; 11];
+    (expected[0], expected[5]) = ("withheld", "withheld");
+    assert_eq!(statuses(&codex, &all), expected);
+    deny_one(&acz, 5);
+    assert_eq!(statuses(&codex, &all), ["withheld"; 11]);
+}
+
+/// `KBP_SOURCE` を読めないか、形が違えば、`--source` があっても、エージェントは書けない。結ばない人と代理の記録は、止めず、結ばない
+fn kbp_10_a_broken_turn_stops_only_what_would_be_tied() {
+    let (place, _) = place();
+    let file = place.dir.join("turn.txt");
+    fs::write(&file, "\n目印").unwrap();
+    let bad = format!("@{}", file.display());
+    let args = ["--body", "投入", "--source", "new:発端"];
+    let many = format!("{TALK}#turn=1-201");
+    for (source, code) in [
+        ("@ない.txt", "unavailable"),
+        (&bad, "invalid_input"),
+        (&many, "invalid_input"),
+    ] {
+        let own = agent(&place, "ai:claude").set("KBP_SOURCE", source);
+        own.refused("capture", &args, None, code);
+    }
+    for source in [&*at(3), "@ない.txt", &bad] {
+        let person = place.with(&[("KBP_SOURCE", source)]);
+        person.ok("capture", &[&args[..], &PERSON].concat(), None);
+        let p = propose(&agent(&place, "ai:claude"), "new", "採る", json!({}));
+        let judge = agent(&place, "ai:claude")
+            .set("KBP_ACTOR", OTHER)
+            .set("KBP_SOURCE", source);
+        let args = [
+            &*p,
+            "--expect",
+            "1",
+            "--reason",
+            "本人の訳",
+            "--decided-by",
+            ADMIN,
+            "--source",
+            &at(4),
+        ];
+        judge.ok("proposal return", &args, None);
+    }
+    let tied = "SELECT item FROM basis WHERE source GLOB 'acz:*'";
+    assert_eq!(rows(&place, tied), [""; 0]);
 }
 
 /// 書く操作では、発端のためにACZを呼ばず、知らせもしない。同じTurnで続けて書いても、同じ。読む操作と、次のTurnで、初めて尋ねる

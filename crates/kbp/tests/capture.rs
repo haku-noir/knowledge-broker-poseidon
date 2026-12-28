@@ -370,6 +370,7 @@ fn kbp_5_a_resend_does_not_need_the_source_file() {
     );
     assert_eq!(other["rule"], "KBP-35");
     // 直接渡した文字は、変えない
+    let own = own.unset("KBP_SOURCE");
     own.refused(
         "capture",
         &["--body", "a", "--source", " new:b"],

@@ -173,6 +173,7 @@ fn request(source: Option<&str>) -> Request {
         source: source.map(|own| parse(own).map(worded)),
         at: Time(1),
         source_failed: None,
+        during: None,
         secret_checked: false,
         dry_run: false,
     }

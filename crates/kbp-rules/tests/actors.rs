@@ -67,6 +67,7 @@ fn request(operation: Operation, given: Given) -> Request {
         source: None,
         at: Time(1),
         source_failed: None,
+        during: None,
         secret_checked: false,
         dry_run: false,
     }

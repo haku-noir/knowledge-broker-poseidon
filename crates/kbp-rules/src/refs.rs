@@ -262,10 +262,9 @@ impl Ref {
             )
             | (Target::WmhReport | Target::KbpEntry | Target::AczMessage, None) => Ok(one(None)),
             (Target::AczThread, None) => {
-                let turns = match spot
-                    .as_ref()
-                    .and_then(|own| span(own.to_string().as_bytes()))
-                {
+                // 箇所を比べるときと同じに、符号を解いて読む
+                let spot = spot.as_ref().map(|own| decoded(&own.to_string()));
+                let turns = match spot.and_then(|own| span(&own)) {
                     Some((Unit::Turn, from, to)) => whole(from).zip(whole(to)),
                     _ => None,
                 };

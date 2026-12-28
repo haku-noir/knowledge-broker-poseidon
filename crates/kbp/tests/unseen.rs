@@ -238,6 +238,7 @@ impl World {
             source: source.map(|own| Ref::parse(&own).unwrap().map(|_| unreachable!())),
             at: Time(at),
             source_failed: None,
+            during: None,
             secret_checked: false,
             dry_run: false,
         };
