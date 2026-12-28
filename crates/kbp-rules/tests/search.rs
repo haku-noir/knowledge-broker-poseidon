@@ -1,5 +1,6 @@
 //! 語で探す規則。分け方、当たった所の示し方、並べ方。
 
+use kbp_rules::collection::Class;
 use kbp_rules::ids::Time;
 use kbp_rules::search::*;
 use proptest::prelude::*;
@@ -127,14 +128,16 @@ fn titles_come_first_then_headings_then_new_ones() {
         Found { title, heads, all }
     };
     let order = [
-        found("甲乙", "").rank(Time(1)),
-        found("甲", "乙").rank(Time(1)),
-        found("甲", "甲").rank(Time(9)),
-        found("甲", "").rank(Time(2)),
-        found("", "甲乙").rank(Time(9)),
-        found("", "乙").rank(Time(9)),
-        found("", "").rank(Time(9)),
-        found("", "").rank(Time(1)),
+        found("甲乙", "").rank(Class::Document, Time(1)),
+        found("甲", "乙").rank(Class::Document, Time(1)),
+        found("甲", "甲").rank(Class::Document, Time(9)),
+        found("甲", "").rank(Class::Document, Time(2)),
+        found("", "甲乙").rank(Class::Document, Time(9)),
+        found("", "乙").rank(Class::Document, Time(9)),
+        found("", "").rank(Class::Design, Time(1)),
+        found("", "").rank(Class::Document, Time(9)),
+        found("", "").rank(Class::Document, Time(1)),
+        found("", "").rank(Class::Report, Time(9)),
     ];
     assert!(order.is_sorted());
 }
