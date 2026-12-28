@@ -2319,6 +2319,20 @@ fn kbp_10_a_new_automation_reads_everything_there_again() {
     assert_eq!(got["data"]["items"][0]["made"], false);
     assert_eq!(sees(&place, &all), "[1, 0, 0] [0, 0] ");
 
+    // 同じ控えにもう一度戻ると、付け替えた担当もいなくなる。いる担当に付け替えれば、また伝わる
+    let doc = json!([DOC, "visibility", clock()]);
+    wmh.back(FIRST, json!([doc]));
+    wmh.write(|own| {
+        own["actors"][NEXT] = Value::Null;
+        own["records"][DOC]["ai"] = denied(&["codex"]);
+    });
+    assert_eq!(sees(&place, &all), "[1, 0, 0] [0, 0] stale_source");
+    let got = replace(&place, NEXT, ADMIN, &[]);
+    assert_eq!(got["error"]["code"], "not_found");
+    assert_eq!(replace(&place, THIRD, ADMIN, &[])["warnings"], json!([]));
+    assert_eq!(state(&place), [THIRD, &format!("{FIRST}:1")]);
+    assert_eq!(sees(&place, &all), "[0, 0, 0] [0, 0] ");
+
     // 覚えている記録がなければ、読んだ所も残さない。後から初めて使える
     let (place, wmh) = self::place("20");
     before_automation(&wmh);
