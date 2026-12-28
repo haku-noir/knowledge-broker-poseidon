@@ -54,6 +54,7 @@ tests! {
     after_a_restore_there_nothing_unread_is_erased,
     after_a_restore_a_reworded_summary_erases_nothing,
     after_a_restore_an_excerpt_masked_here_stays,
+    an_excerpt_of_a_section_with_an_erased_heading_stays,
     kbp_10_after_a_restore_there_every_value_is_asked_at_once,
     many_records_are_read_over_several_calls,
     what_cannot_be_saved_is_refused_only_when_it_got_stricter,
@@ -1299,6 +1300,45 @@ fn after_a_restore_an_excerpt_masked_here_stays() {
     wmh.write(|own| own["log"] = json!([[DOC, "created"], [&doc, "redacted"]]));
     put(text);
     assert_eq!(see(&first), (masked.into(), true));
+}
+
+/// 節を指す抜粋は、見出しの文字がKBPか原本で消されて節を選べなくなっても、残りの文が文書のどこかにあれば残す。なければ、全体を消す
+fn an_excerpt_of_a_section_with_an_erased_heading_stays() {
+    let (first, wmh) = place("20");
+    let put = |head: &str, text: &str| {
+        let body = format!("# 灯台\n\n## {head}\n\n{text}\n\n## 次\n\n別の話\n");
+        wmh.write(|own| own["records"][DOC]["detail"]["body"] = body.into());
+    };
+    let (head, text) = ("架空77の節", "架空77は北。\n\n窓口は南。");
+    let (hidden, gone) = ("［消去］の節", "［消去］は北。\n\n窓口は南。");
+    put(head, text);
+    let spot = format!("{DOC}@1#sec={head}");
+    for own in ["架空77は北。", "窓口は南。"] {
+        known(&first, own, json!({"evidence": proof(&spot, Some(own))}));
+    }
+    let place = copied(&first, &wmh);
+    let args = ["redact", "--match", "-", "--reason", "誤り", "--json"];
+    let args = [&args[..], &PERSON].concat();
+    place.with(&[]).reply("redact", &args, Some("架空77"));
+    let see = |from: &Place| {
+        let place = copied(from, &wmh);
+        agent(&place, "ai:claude").ok("changes", &[], None);
+        rows(
+            &place,
+            "SELECT body FROM texts WHERE field = 'excerpt' ORDER BY body",
+        )
+    };
+    let told = json!([[DOC, "created"], [format!("{DOC}@1"), "redacted"]]);
+    for (generation, log) in [(SECOND, json!([])), (FIRST, told)] {
+        wmh.write(|own| (own["generation"], own["log"]) = (generation.into(), log));
+        put(head, text);
+        assert_eq!(see(&place), ["窓口は南。", "［消去］は北。"]);
+        put(hidden, gone);
+        assert_eq!(see(&place), ["窓口は南。", "［消去］は北。"]);
+        assert_eq!(see(&first), ["窓口は南。", "［消去］"]);
+        put(hidden, "ほかの話");
+        assert_eq!(see(&place), ["［消去］"; 2]);
+    }
 }
 
 /// 控えから戻った後、一度に照らす上限を超えた分も、値だけは初めに尋ねる。変わったと知らされたものも同じ。値を確かめ終えたものを、何度も
