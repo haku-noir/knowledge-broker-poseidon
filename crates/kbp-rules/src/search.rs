@@ -10,6 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use crate::collection::Class;
 use crate::ids::Time;
 use crate::markdown::Document;
 use crate::matching::Dictionary;
@@ -249,11 +250,17 @@ pub struct Found {
 }
 
 impl Found {
-    /// 並べる順。そのものだけで決まるので、ほかに何があっても変わらない。同じなら、参照の順にする
-    pub fn rank(&self, at: Time) -> impl Ord + use<> {
+    /// 並べる順。そのものだけで決まるので、ほかに何があっても変わらない。同じなら、参照の順にする。`class` で分けるのは今の文書の欄
+    /// だけで、台帳の資料と、ほかの欄のものは、`Document` を渡す
+    pub fn rank(&self, class: Class, at: Time) -> impl Ord + use<> {
         let near = self.title.with(self.heads);
         let counts = [self.all, self.title, near].map(|own| Reverse(own.count()));
-        (counts, Reverse(at))
+        let stage = match class {
+            Class::Design => 0,
+            Class::Document => 1,
+            Class::Report => 2,
+        };
+        (counts, stage, Reverse(at))
     }
 }
 

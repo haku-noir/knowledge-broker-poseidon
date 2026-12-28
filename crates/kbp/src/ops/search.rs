@@ -581,8 +581,15 @@ impl Looking<'_> {
                 });
             }
         }
-        for own in &mut all {
-            own.sort_by_cached_key(|own| (own.found.rank(own.at), own.name.clone()));
+        for (column, own) in all.iter_mut().enumerate() {
+            own.sort_by_cached_key(|own| {
+                let class = match &own.target {
+                    Target::Document(found) if column == 1 => found.class,
+                    Target::Record(found) => class_of(found),
+                    _ => Class::Document,
+                };
+                (own.found.rank(class, own.at), own.name.clone())
+            });
         }
         Ok(all)
     }

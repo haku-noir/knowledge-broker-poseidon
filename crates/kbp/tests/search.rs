@@ -1216,3 +1216,97 @@ fn kbp_11_a_path_written_in_another_form_meets_the_same_rule() {
     let made = own.ok("capture", &[], Some(&input));
     assert_eq!(made["data"]["items"][0]["ai"], deny);
 }
+
+// ---- 今の文書の欄の並べ方 ----
+
+/// 本文に「目印語」のある文書を一つ持つ取り込み元。コミットした日時の秒は `at`
+fn holding(place: &Place, name: &str, at: u64, path: &str, title: &str, more: Value) {
+    let body = format!("# {title}\n\n目印語を含む。\n");
+    commit_at(place, name, "main", "", &[file(path, &body)], at);
+    register(place, name, more);
+}
+
+/// 当たり方が同じなら、設計文書、文書と資料、報告の順で、その中は新しい順。続きでも同じで、送れない設計文書があっても、ほかは変わらない。
+/// 過去の記録の欄は、新しい順のまま
+#[test]
+fn documents_of_the_same_hit_are_ordered_by_class_then_time() {
+    let place = place("");
+    let report = "docs/ai-context/a/RESULT.md";
+    let (title, design) = ("目印語の報告", "docs/design/a.md");
+    holding(&place, "題の報告", 1_600_000_000, report, title, json!({}));
+    holding(&place, "設計", 1_700_000_000, design, "設計", json!({}));
+    let closed = json!({"all": "allow", "except": {"codex": "deny"}});
+    let closed = json!({"rules": [{"pattern": "**", "class": "design", "ai": closed}]});
+    holding(
+        &place,
+        "伏せる",
+        1_750_000_000,
+        design,
+        "伏せた設計",
+        closed,
+    );
+    holding(
+        &place,
+        "文書",
+        1_900_000_000,
+        "docs/a.md",
+        "文書",
+        json!({}),
+    );
+    holding(&place, "報告", 1_950_000_000, report, "報告", json!({}));
+    holding(&place, "旧設計", 1_700_000_000, design, "旧設計", json!({}));
+    holding(&place, "旧報告", 1_800_000_000, report, "旧報告", json!({}));
+    for name in ["旧設計", "旧報告"] {
+        person(&place, "collection freeze", &[name], Value::Null);
+    }
+    person(&place, "sync", &[], Value::Null);
+    let tool = json!({"class": "tool", "title": "道具", "summary": "目印語を数える", "place": "x"});
+    person(&place, "source add", &[], tool);
+    let records = [
+        "wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV",
+        "wmh:report/01QAP85N20TS9V05PV3PMFBCVF",
+    ];
+    for own in records {
+        world::read_from_peer(&place, own, None);
+    }
+    let [doc, filed] = records.map(|own| format!("{own}@1"));
+    let text = "目印語を含む。";
+    let rows = [
+        [&*doc, "2020-04-01T00:00:00.000Z", "WMHの文書", "要点", text],
+        [
+            &*filed,
+            "2040-04-01T00:00:00.000Z",
+            "WMHの報告",
+            "要点",
+            text,
+        ],
+    ];
+    world::indexed(&place, &rows);
+
+    let [claude, codex] = ["ai:claude", "ai:codex"].map(|own| agent(&place, own));
+    let mut all = vec![title, "伏せた設計", "設計", "文書", "道具"];
+    all.extend(["WMHの文書", "WMHの報告", "報告"]);
+    let got = find(&claude, &["目印語"]);
+    assert_eq!(titles(&got, "documents"), all, "{got}");
+    assert_eq!(titles(&got, "past"), ["旧報告", "旧設計"], "{got}");
+    all.remove(1);
+    for word in ["目印語", "目印語zzz"] {
+        let got = find(&codex, &[word]);
+        assert_eq!(got["data"]["partial"], word != "目印語", "{got}");
+        assert_eq!(titles(&got, "documents"), all, "{got}");
+        assert_eq!(got["data"]["documents"]["limited"], 0, "{got}");
+    }
+    let (mut seen, mut after) = (Vec::new(), None::<String>);
+    loop {
+        let mut args = vec!["目印語", "--in", "documents", "--limit", "1"];
+        args.extend(after.iter().flat_map(|own| ["--after", own]));
+        let got = find(&codex, &args);
+        seen.extend(titles(&got, "documents"));
+        assert_eq!(got["data"]["documents"]["limited"], all.len() - seen.len());
+        after = got["data"]["documents"]["next"].as_str().map(String::from);
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, all);
+}
