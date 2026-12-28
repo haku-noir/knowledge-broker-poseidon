@@ -45,6 +45,7 @@ tests! {
     kbp_10_a_given_source_does_not_untie_the_turn_it_is_written_in,
     kbp_10_a_broken_turn_stops_only_what_would_be_tied,
     kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before,
+    kbp_10_what_was_denied_before_a_revision_stays_on_what_is_given_again,
     writing_does_not_wait_for_its_own_turn,
     without_acz_nothing_is_called_or_told,
     a_known_denial_of_the_turn_is_applied_at_once,
@@ -862,6 +863,36 @@ fn kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before()
     let sql = "SELECT body FROM texts JOIN scopes ON text = texts.id
                WHERE body GLOB '書いた*' AND ai NOT GLOB '*codex*'";
     assert_eq!(rows(&place, sql), [""; 0]);
+}
+
+/// 直す前に、もう分かっていた前の版の不可は、渡し直した補足と抜粋にも付く。採用した知識の根拠にも出ない
+fn kbp_10_what_was_denied_before_a_revision_stays_on_what_is_given_again() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let person = place.with(&[]);
+    let codex = agent(&place, "ai:codex");
+    let k = known(&place, "土台", json!({}));
+    let evidence = json!([{"ref": at(6), "role": "case", "depth": "unchecked",
+                           "excerpt": "書いた抜粋", "note": "書いた補足"}]);
+    let input = plan("link", "", json!({"target": k, "evidence": evidence})).to_string();
+    let p = first(&during(&place, 3).ok("proposal add", &[], Some(&input)));
+    deny_one(&acz, 3);
+    assert_eq!(statuses(&codex, &[&p]), ["withheld"]);
+    let args = [&[&*p][..], &PERSON].concat();
+    let made = person.ok("proposal revise", &args, Some(&input));
+    let (next, rev) = (first(&made), made["data"]["items"][0]["rev"].to_string());
+    let args = [&[&*next, "--expect", &rev][..], &PERSON].concat();
+    person.ok("proposal accept", &args, None);
+    assert_eq!(statuses(&codex, &[&next, &k]), ["withheld", "ok"]);
+    let got = codex.ok("open", &[&k, "--level", "4"], None).to_string();
+    assert!(!got.contains("書いた"), "{got}");
+    // 人には見える
+    let args = [&[&*k, "--level", "4"][..], &PERSON].concat();
+    let got = person.ok("open", &args, None).to_string();
+    assert!(
+        got.contains("書いた補足") && got.contains("書いた抜粋"),
+        "{got}"
+    );
 }
 
 /// 書く操作では、発端のためにACZを呼ばず、知らせもしない。同じTurnで続けて書いても、同じ。読む操作と、次のTurnで、初めて尋ねる
