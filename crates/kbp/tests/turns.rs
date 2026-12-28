@@ -1299,6 +1299,19 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
     let all = all.map(|own| quoting(&place, own.0, own.1, own.2));
     let all: Vec<&String> = all.iter().collect();
     let own = agent(&place, "ai:claude");
+    // KBPで一部を伏せた抜粋は、残りの文が今の発言にある間は残す
+    let kept = quoting(&place, 1, 1, 1);
+    let person = place.with(&[]);
+    let args = ["redact", "--match", "-", "--reason", "誤り", "--json"];
+    person.reply("redact", &[&args[..], &PERSON].concat(), Some("1番目の"));
+    let backup = person.ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+    let masked = || {
+        rows(
+            &place,
+            "SELECT body FROM texts WHERE body = '［消去］答え。'",
+        )
+        .len()
+    };
     for (no, said) in [(4, "［消去］"), (12, "[伏せた値]"), (14, "［消去］")] {
         acz.put(no, "said", json!([format!("{no}番目の問い。"), said]));
     }
@@ -1319,11 +1332,20 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
     assert_eq!(stays(&own, &all, &[]), [false, true, true, true]);
     assert_eq!(marks(&own, all[0]), json!(["source_changed"]));
     assert_eq!(marks(&own, all[1]), json!([]));
+    assert_eq!((masked(), marks(&own, &kept)), (1, json!([])));
     // 失われたTurnと伏せられたTurnは、変化があったときに、また照らす
     acz.put(12, "said", json!(["12番目の問い。", "［消去］"]));
     acz.log(FAR, "state", None);
     own.ok("changes", &[], None);
     assert_eq!(stays(&own, &all, &[]), [false, true, false, true]);
+    // KBPが戻ったとき
+    let args = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+    for left in [1, 0] {
+        person.ok("backup restore", &args, None);
+        own.ok("changes", &[], None);
+        assert_eq!(masked(), left);
+        acz.put(1, "said", json!(["［消去］"]));
+    }
 }
 
 /// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない

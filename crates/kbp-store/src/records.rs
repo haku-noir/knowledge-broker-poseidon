@@ -12,7 +12,7 @@ use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::quote::{Match, Original, Words};
 use kbp_rules::record::{Answer, Condition, Product, Status, Still, Told, Used};
-use kbp_rules::redact::{is_marked, whole};
+use kbp_rules::redact::{ERASED, is_marked, whole};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use kbp_rules::written::Basis;
@@ -89,7 +89,21 @@ impl Quoted {
     pub fn stays(&self, records: &Records) -> bool {
         let asked = |own: &Used| records.answers.contains_key(own);
         let whole = Used::all(&self.to).iter().all(asked);
-        whole && records.original(&self.to).matches(&self.to, &self.body) == Match::Same
+        whole && self.meets(&records.original(&self.to)) == Match::Same
+    }
+
+    /// KBPで一部を伏せた抜粋は、原本とそのままでは合わないので、伏せた所で区切った残りの文が、どれもあるかを見る
+    fn meets(&self, original: &Original) -> Match {
+        let same = |text: &str| original.matches(&self.to, text);
+        match same(&self.body) {
+            Match::Same => Match::Same,
+            _ if is_marked(&self.body) => {
+                let mut left = self.body.split(ERASED).filter(|own| !own.trim().is_empty());
+                left.find_map(|own| Some(same(own)).filter(|own| *own != Match::Same))
+                    .unwrap_or(Match::Same)
+            }
+            other => other,
+        }
     }
 
     /// 続きを読めば照らせるか。失われたか送れないものは、相手が変わるまで照らせないので、偽
@@ -110,7 +124,7 @@ impl Quoted {
             matches!(kind, Kind::WmhDoc | Kind::WmhReport | Kind::Turn)
         };
         let marked = |own: &Original| matches!(own, Original::Open(own) if own.others.iter().any(|own| is_marked(own)));
-        match original.matches(&self.to, &self.body) {
+        match self.meets(&original) {
             Match::Same => Some(true),
             Match::Unlike => {
                 Some(!(marked(&original) || Used::all(&self.to).iter().any(versioned)))

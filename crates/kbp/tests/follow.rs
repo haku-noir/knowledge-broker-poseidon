@@ -53,6 +53,7 @@ tests! {
     kbp_11_what_was_erased_before_a_restore_is_gone_too,
     after_a_restore_there_nothing_unread_is_erased,
     after_a_restore_a_reworded_summary_erases_nothing,
+    after_a_restore_an_excerpt_masked_here_stays,
     kbp_10_after_a_restore_there_every_value_is_asked_at_once,
     many_records_are_read_over_several_calls,
     what_cannot_be_saved_is_refused_only_when_it_got_stricter,
@@ -1235,19 +1236,12 @@ fn after_a_restore_a_reworded_summary_erases_nothing() {
         (new["title"], new["summary"]) = (title.into(), summary.into());
         wmh.write(|own| own["records"][id] = new);
     };
-    for (id, title, summary) in [
-        (&short[0], "作業", "写した文。"),
-        (&short[1], "写した文。", "要点"),
-        (&short[2], "目標", "写した文。"),
-        (&short[3], "成果物", "写した文。"),
-    ] {
-        put(id, title, summary, "");
-    }
+    short.iter().for_each(|id| put(id, "題", "写した文。", ""));
+    put(&short[1], "写した文。", "要点", "");
     put(&doc, "文書", "要点", "写した文。");
     let all = short.iter().chain([&doc]);
     let all = all.map(|id| proof(&format!("{id}@1"), Some("写した文。"))[0].clone());
-    let more = json!({"evidence": all.collect::<Vec<_>>()});
-    known(&first, "五つ", more);
+    known(&first, "五つ", json!({"evidence": all.collect::<Vec<_>>()}));
 
     wmh.write(|own| own["generation"] = SECOND.into());
     for (title, summary, left) in [
@@ -1268,6 +1262,43 @@ fn after_a_restore_a_reworded_summary_erases_nothing() {
         assert_eq!(kept(&place).1, left.max(1) - 1, "{title}");
         wmh.write(|own| own["log"] = json!([]));
     }
+}
+
+/// KBPで一部を伏せた抜粋は、残りの文がどれも今の原本にあれば、どちらが控えから戻っても残し、印も付けない。一つでもなければ、全体を消す
+fn after_a_restore_an_excerpt_masked_here_stays() {
+    let (first, wmh) = place("20");
+    let (doc, text) = (format!("{DOC}@1"), "鍵は架空77で、灯台の話。");
+    let masked = "鍵は［消去］で、灯台の話。";
+    let put = |body: &str| wmh.write(|own| own["records"][DOC]["detail"]["body"] = body.into());
+    put(text);
+    let k = known(&first, "鍵", json!({"evidence": proof(&doc, Some(text))}));
+    let person = first.with(&[]);
+    let args = ["redact", "--match", "-", "--reason", "誤り", "--json"];
+    person.reply("redact", &[&args[..], &PERSON].concat(), Some("架空77"));
+    let backup = person.ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+    let back = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+    let see = |place: &Place| {
+        let marks = marks(&agent(place, "ai:claude"), &k) == json!(["source_changed"]);
+        let sql = "SELECT body FROM texts WHERE field = 'excerpt'";
+        (rows(place, sql).concat(), marks)
+    };
+    for (body, left) in [
+        (text, masked),
+        (masked, masked),
+        ("鍵は［消去］", "［消去］"),
+    ] {
+        put(body);
+        let [here, there] = [(); 2].map(|()| copied(&first, &wmh));
+        here.with(&[]).ok("backup restore", &back, None);
+        for (place, generation) in [(&here, SECOND), (&there, FIRST)] {
+            assert_eq!(see(place), (left.into(), left != masked), "{body}");
+            wmh.write(|own| own["generation"] = generation.into());
+        }
+    }
+    // 消したと知らされたときは、残しても印を付ける
+    wmh.write(|own| own["log"] = json!([[DOC, "created"], [&doc, "redacted"]]));
+    put(text);
+    assert_eq!(see(&first), (masked.into(), true));
 }
 
 /// 控えから戻った後、一度に照らす上限を超えた分も、値だけは初めに尋ねる。変わったと知らされたものも同じ。値を確かめ終えたものを、何度も
