@@ -148,6 +148,8 @@ pub struct Found {
     pub kind: ActorKind,
     /// 活動を終えていないか
     pub active: bool,
+    /// 管理者の印。`show` で尋ねたときだけ分かる
+    pub admin: Option<bool>,
     /// 尋ねる前に覚えていた状態
     pub before: Option<(Standing, Time)>,
 }
@@ -439,6 +441,7 @@ impl Actors {
             let found = Found {
                 kind: caller.kind,
                 active: true,
+                admin: None,
                 before: None,
             };
             outcome.add_actor(request, Actor::from_wmh(id, found, request));

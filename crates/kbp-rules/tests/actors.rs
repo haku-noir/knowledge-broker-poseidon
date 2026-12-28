@@ -8,7 +8,7 @@ use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{Kind, LARGEST, Obj};
 use kbp_rules::reason::{Code, Reason};
 use kbp_rules::restore::restorer;
-use kbp_rules::setup::{Checked, First, Link, NewActor, add, init, link};
+use kbp_rules::setup::{Checked, First, Link, NewActor, add, init, link, replace};
 use kbp_rules::visibility::Reader;
 
 use ActorKind::{Agent, Automation, Person};
@@ -34,6 +34,7 @@ fn is(kind: ActorKind) -> Answer {
     Ok(Found {
         kind,
         active: true,
+        admin: None,
         before: None,
     })
 }
@@ -42,6 +43,7 @@ fn retired(kind: ActorKind) -> Answer {
     Ok(Found {
         kind,
         active: false,
+        admin: None,
         before: None,
     })
 }
@@ -395,6 +397,30 @@ fn linking_follows_the_order_and_refuses_what_does_not_fit() {
     assert_eq!(Reason::KindUnknown.code(), Code::Unavailable);
 }
 
+/// 付け替え先は、WMHの答えだけで決める。覚えている担当でも、答えがなければ断る
+#[test]
+fn the_automation_is_replaced_only_by_what_wmh_says_now() {
+    let mut world = World::new(&First::Wmh {
+        admin: checked(1, Person),
+        automation: checked(2, Automation),
+    });
+    let mut asked = request(Operation::ActorAutomation, by(&wmh(1)));
+    asked.checked = is(Person).map(|own| Found {
+        admin: Some(true),
+        ..own
+    });
+    for (answer, expected) in [
+        (is(Agent), Some(Reason::CannotReadWmh)),
+        (retired(Automation), Some(Reason::CannotReadWmh)),
+        (NONE, Some(Reason::KindUnknown)),
+        (is(Automation), None),
+    ] {
+        let to = Checked { id: id(2), answer };
+        let done = world.run(&asked, |all, caller| replace(&asked, all, caller, to));
+        assert_eq!(done.err(), expected);
+    }
+}
+
 /// WMHで確かめられない、覚えていない担当は、何も変更できない。権限がないのではなく、確かめられないことを理由に断る
 #[test]
 fn an_unchecked_actor_is_refused_for_the_real_reason() {
@@ -563,6 +589,7 @@ fn kbp_40_every_blocked_reason_has_a_rule() {
         (Reason::AlreadyReviewed, 31),
         (Reason::MarkHeld, 3),
         (Reason::SecretFound, 30),
+        (Reason::NoAutomation, 42),
         (Reason::AlreadyAdded, 40),
         (Reason::AlreadyLinked, 40),
         (Reason::KindDiffers, 40),

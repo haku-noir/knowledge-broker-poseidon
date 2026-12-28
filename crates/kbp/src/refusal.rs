@@ -152,7 +152,9 @@ impl From<Reason> for Refusal {
             Reason::ExamplesFall => vec!["proposal revise".into()],
             Reason::HiddenExamplesFall => vec!["proposal return".into()],
             Reason::NoExamples => vec!["example add".into()],
-            Reason::WmhUnread | Reason::OwnNameHit => vec!["actor link".into()],
+            Reason::WmhUnread | Reason::OwnNameHit | Reason::NoAutomation => {
+                vec!["actor link".into()]
+            }
             Reason::CollectionErased => vec!["collection edit".into()],
             Reason::PersonsProposal => vec!["proposal return".into()],
             Reason::OwnJudged => vec!["proposal withdraw".into()],

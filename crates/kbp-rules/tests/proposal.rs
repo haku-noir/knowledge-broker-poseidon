@@ -1104,6 +1104,7 @@ fn kbp_31_only_the_word_of_a_person_is_recorded() {
         Ok(kbp_rules::actors::Found {
             kind,
             active,
+            admin: None,
             before,
         })
     };

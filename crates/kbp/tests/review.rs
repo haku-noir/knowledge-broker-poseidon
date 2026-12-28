@@ -452,6 +452,7 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
         ("backup restore", vec!["--place", &new], None, "needs_person", json!("KBP-34")),
         ("actor add", vec!["--actor", OTHER], None, "needs_person", none.clone()),
         ("actor link", vec!["--name", "甲", "--actor", OTHER], None, "needs_person", none.clone()),
+        ("actor automation", vec!["--actor", OTHER], None, "needs_person", none.clone()),
         ("init", vec!["--admin-name", "甲"], None, "needs_person", none.clone()),
         ("visibility", vec![&k, "--ai", "allow"], None, "needs_person", json!("KBP-7")),
         ("visibility", vec![&k, "--ai", "deny"], None, "invalid_input", none.clone()),
@@ -526,6 +527,7 @@ fn kbp_35_no_change_is_made_as_a_person_from_an_agent() {
     let cases = [
         ("init", vec!["--admin-name", "甲"]), ("actor add", vec!["--actor", OTHER]),
         ("actor link", vec!["--name", "甲", "--actor", OTHER]),
+        ("actor automation", vec!["--actor", OTHER]),
         ("archive add", vec!["--place", &new, "--ai", "deny"]),
         ("backup create", vec![]), ("backup restore", vec!["--backup", kept]),
         ("capture", sent[..2].to_vec()), ("collection freeze", vec!["甲"]),

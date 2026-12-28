@@ -77,6 +77,11 @@ tests! {
     kbp_39_changes_there_are_told_to_everyone,
     kbp_39_what_changes_there_while_waiting_is_told_too,
     kbp_18_wmh_records_are_found_the_same_in_a_remade_index,
+    kbp_10_a_new_automation_reads_everything_there_again,
+    only_an_administrator_there_replaces_the_automation,
+    kbp_5_replacing_the_automation_is_resent_and_tried,
+    kbp_11_replacing_the_automation_goes_on_when_disturbed,
+    after_kbp_is_restored_the_automation_is_replaced_again,
 }
 
 fn main() -> ExitCode {
@@ -177,11 +182,12 @@ fn answer(world: &Value, args: &[String]) -> Value {
         let at = args.iter().position(|own| own == name)?;
         Some(args[at + 1].as_str())
     };
-    assert_eq!(
-        (option("--as"), option("--for")),
-        (Some(AUTOMATION), Some("index"))
-    );
-    if world["retired"] == true {
+    assert_eq!(option("--for"), Some("index"));
+    let by = actor(world, option("--as").unwrap());
+    if by.is_null() {
+        return refused("not_found");
+    }
+    if world["retired"] == true || by["kind"] != "automation" || by["state"] == "retired" {
         return refused("not_permitted");
     }
     if args[0] == "changes" {
@@ -247,14 +253,30 @@ fn answer(world: &Value, args: &[String]) -> Value {
     told(json!({"items": items}), 0)
 }
 
+/// 担当。`actors` に書いてあれば、そのとおり。いなければ `null`
+fn actor(world: &Value, name: &str) -> Value {
+    let kind = match name {
+        ADMIN => "person",
+        AUTOMATION => "automation",
+        _ => "agent",
+    };
+    let own = world["actors"].get(name).cloned();
+    own.unwrap_or_else(|| json!({"kind": kind, "admin": name == ADMIN}))
+}
+
 fn item(world: &Value, name: &str, whole: bool) -> Value {
     if name.starts_with("wmh:actor/") {
-        let kind = match name {
-            ADMIN => "person",
-            AUTOMATION => "automation",
-            _ => "agent",
-        };
-        return json!({"ref": name, "status": "ok", "actor_kind": kind, "state": "active"});
+        let own = actor(world, name);
+        if own.is_null() {
+            return json!({"ref": name, "status": "not_found"});
+        }
+        let state = own["state"].as_str().unwrap_or("active");
+        let mut item =
+            json!({"ref": name, "status": "ok", "actor_kind": own["kind"], "state": state});
+        if whole {
+            item["detail"] = json!({"admin": own["admin"]});
+        }
+        return item;
     }
     let (id, version) = name.split_once('@').unwrap_or((name, ""));
     let own = &world["records"][id];
@@ -2206,4 +2228,258 @@ fn kbp_18_wmh_records_are_found_the_same_in_a_remade_index() {
     again["indexed_at"] = before["indexed_at"].take();
     before["indexed_at"] = again["indexed_at"].clone();
     assert_eq!(again, before);
+}
+
+// ---- 自動処理の担当の付け替え ----
+
+/// WMHが控えから戻った後に作った担当と、KBPの知らない管理者
+const NEXT: &str = "wmh:actor/01QAP3G1A0NEXTAVT0MAT10N01";
+const THIRD: &str = "wmh:actor/01QAP3G1A0NEXTAVT0MAT10N02";
+const BOSS: &str = "wmh:actor/01QAP3G1A0NEWADM1N1STRAT0R";
+
+fn replace(place: &Place, to: &str, me: &str, more: &[&str]) -> Value {
+    let args = ["--actor", to, "--as", me, "--for", "human"];
+    let args = [&args[..], more].concat();
+    place.with(&[]).call("actor automation", &args, None)
+}
+
+/// 三つの記録を使った知識。DOCからは、抜粋も写す
+fn used(place: &Place) -> [String; 3] {
+    let quoted = json!({"evidence": proof(&format!("{DOC}@1"), Some("甲の文。"))});
+    let far = json!({"basis": [format!("{FAR}@1")]});
+    let report = json!({"basis": [REPORT]});
+    [("抜粋", quoted), ("遠い", far), ("報告", report)].map(|own| known(place, own.0, own.1))
+}
+
+/// 担当 `AUTOMATION` ができる前の控えに戻り、`NEXT` と `THIRD` を作る。戻す前に、DOCの文を消し、FARを codex に送れなくしてあった
+fn before_automation(wmh: &Wmh) {
+    let doc = json!([format!("{DOC}@1"), "redacted", clock()]);
+    wmh.back(SECOND, json!([doc, [FAR, "visibility", clock()]]));
+    let next = json!({"kind": "automation", "admin": false});
+    wmh.write(|own| {
+        own["actors"] = json!({AUTOMATION: null, NEXT: next, THIRD: next});
+        own["records"][DOC]["detail"]["body"] = "［消去］".into();
+        own["records"][FAR]["ai"] = denied(&["codex"]);
+    });
+}
+
+/// codex に送れる知識、AIと人に見える抜粋（どちらも1が真）、知らせ
+fn sees(place: &Place, all: &[String; 3]) -> String {
+    let refs = all.each_ref().map(|own| &**own);
+    let got = agent(place, "ai:codex").ok("resolve", &refs, None);
+    let sent = [0, 1, 2].map(|at| u8::from(got["data"]["items"][at]["status"] == "ok"));
+    let shown = |own: Caller, more: &[&str]| {
+        let args = [&[refs[0], "--level", "4"][..], more].concat();
+        let got = own.ok("open", &args, None).to_string();
+        u8::from(got.contains("甲の文。"))
+    };
+    let (ai, person) = (agent(place, "ai:claude"), place.with(&[]));
+    let shown = [shown(ai, &[]), shown(person, &PERSON)];
+    format!("{sent:?} {shown:?} {}", codes(&got).join(" "))
+}
+
+/// 今の自動処理の担当と、WMHの読んだ所
+fn state(place: &Place) -> [String; 2] {
+    let automation = "SELECT 'wmh:actor/' || automation FROM meta";
+    let back = "SELECT generation || ':' || seq || ifnull(' ' || back, '') FROM positions";
+    [automation, back].map(|sql| rows(place, sql).remove(0))
+}
+
+/// 担当ができる前の控えにWMHが戻っても、付け替えれば、厳しくしたことと消したことが、その操作の中で伝わる。世代が同じでも読み直し、緩めない
+fn kbp_10_a_new_automation_reads_everything_there_again() {
+    let (place, wmh) = place("20");
+    let all = used(&place);
+    before_automation(&wmh);
+    assert_eq!(sees(&place, &all), "[1, 1, 1] [1, 1] stale_source");
+    let actors = "SELECT id || kind || standing || checked_at || op_id FROM actors";
+    let before = rows(&place, actors);
+    wmh.asked();
+    let got = replace(&place, NEXT, ADMIN, &[]);
+    let item = json!({"ref": NEXT, "state": "active", "version": null, "rev": null, "made": true});
+    assert_eq!(got["data"]["items"], json!([item]));
+    assert_eq!(got["warnings"], json!([]));
+    assert_eq!(wmh.asked()[..3], ["show", "changes", "changes"]);
+    assert_eq!(state(&place), [NEXT, &format!("{SECOND}:2")]);
+    // 前の担当の行は、そのまま残る。今確かめた人の日時だけが進む
+    let after = rows(&place, actors);
+    let same = before.iter().filter(|own| after.contains(own)).count();
+    assert_eq!((after.len(), same), (before.len() + 1, before.len() - 1));
+    assert_eq!(sees(&place, &all), "[1, 0, 1] [0, 0] ");
+    let listed = place.with(&[]).ok("actor list", &[], None);
+    let mut listed = listed["data"]["items"].as_array().unwrap().iter();
+    assert!(listed.all(|own| (own["automation"] == true) == (own["ref"] == NEXT)));
+
+    // 知らせのない変化。今と同じ担当を渡しても読み直し、厳しくする方だけを取り込む
+    wmh.write(|own| {
+        own["records"][REPORT]["ai"] = denied(&["codex"]);
+        own["records"][FAR]["ai"] = denied(&[]);
+    });
+    assert_eq!(sees(&place, &all), "[1, 0, 1] [0, 0] ");
+    let got = replace(&place, NEXT, ADMIN, &[]);
+    assert_eq!(got["data"]["items"][0]["made"], false);
+    assert_eq!(sees(&place, &all), "[1, 0, 0] [0, 0] ");
+
+    // 覚えている記録がなければ、読んだ所も残さない。後から初めて使える
+    let (place, wmh) = self::place("20");
+    before_automation(&wmh);
+    assert_eq!(replace(&place, NEXT, ADMIN, &[])["ok"], true);
+    wmh.log(FAR, "created");
+    known(&place, "初めて", json!({"basis": [REPORT]}));
+}
+
+/// 断る組と、KBPの初めの管理者でない、WMHの管理者
+fn only_an_administrator_there_replaces_the_automation() {
+    let (place, wmh) = place("20");
+    used(&place);
+    before_automation(&wmh);
+    let actor = |kind: &str, admin: Value, state: &str| json!({"kind": kind, "admin": admin, "state": state});
+    let boss = actor("person", json!(true), "active");
+    wmh.write(|own| own["actors"][BOSS] = boss.clone());
+    let (before, world) = (state(&place), wmh.read());
+    for (own, given, code) in [
+        ("crash", Value::Null, "unavailable"),
+        ("old", Value::Null, "unsupported"),
+        (NEXT, Value::Null, "not_found"),
+        (NEXT, actor("agent", json!(true), "active"), "invalid_input"),
+        (NEXT, boss, "invalid_input"),
+        (
+            NEXT,
+            actor("automation", json!(false), "retired"),
+            "invalid_input",
+        ),
+        // 操作する人
+        ("", Value::Null, "not_found"),
+        ("", actor("person", json!(false), "active"), "not_permitted"),
+        ("", actor("person", json!(null), "active"), "unavailable"),
+        ("", actor("person", json!(true), "retired"), "not_permitted"),
+    ] {
+        // KBPの知っている人でも、知らない人でも、同じに断る
+        for me in [ADMIN, BOSS] {
+            wmh.write(|now| match own {
+                "crash" | "old" => now["modes"]["all"] = own.into(),
+                "" => now["actors"][me] = given.clone(),
+                _ => now["actors"][own] = given.clone(),
+            });
+            let got = replace(&place, NEXT, me, &[]);
+            assert_eq!(got["error"]["code"], code, "{own} {me} {given}");
+            assert_eq!(state(&place), before);
+            // 担当ごと断られた答えを、操作する人の状態として覚えない
+            let standing = "SELECT standing FROM actors WHERE kind = 'person'";
+            assert!(own.is_empty() || rows(&place, standing) == ["active"]);
+            wmh.write(|now| *now = world.clone());
+        }
+    }
+    // 終えたと覚えていても、今の答えで決める。試すだけでも同じ
+    let got = replace(&place, NEXT, ADMIN, &["--dry-run"]);
+    assert_eq!((&got["ok"], &state(&place)), (&json!(true), &before));
+    let got = replace(&place, NEXT, ADMIN, &["--decided-by", ADMIN]);
+    assert_eq!(got["error"]["code"], "needs_person");
+    let by = |own| place.with(&[("KBP_ACTOR", own), ("KBP_FOR", "ai:claude")]);
+    by(AGENT).refused("actor automation", &["--actor", NEXT], None, "needs_person");
+    assert_eq!(state(&place), before);
+
+    // 今の管理者なら、KBPの知らない人でも行え、一緒に覚える
+    wmh.write(|own| own["actors"][ADMIN] = Value::Null);
+    let input = json!({"actor": NEXT}).to_string();
+    let args = ["--as", BOSS, "--for", "human"];
+    let got = place.with(&[]).ok("actor automation", &args, Some(&input));
+    assert_eq!(got["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(state(&place)[0], NEXT);
+    let id = "SELECT 'wmh:actor/' || id FROM actors";
+    assert!(rows(&place, id).contains(&BOSS.to_owned()));
+
+    let alone = Place::new();
+    alone.init();
+    for me in [ADMIN, &format!("name:{}", common::OWNER)] {
+        let error = replace(&alone, NEXT, me, &[])["error"].take();
+        assert_eq!(
+            (&error["code"], &error["next"][0]),
+            (&json!("blocked"), &json!("actor link"))
+        );
+    }
+}
+
+/// 試すだけなら何も変えない。送り直しには、WMHが止まっていても、新しい担当がいなくなっても、最初の返事を返す
+fn kbp_5_replacing_the_automation_is_resent_and_tried() {
+    let (place, wmh) = place("20");
+    used(&place);
+    before_automation(&wmh);
+    let op = ["--op", "01QAP8QZ00YYPN7BZNJT28ZW04"];
+    let before = state(&place);
+    let dry = replace(&place, NEXT, ADMIN, &["--dry-run"]);
+    assert_eq!(state(&place), before);
+    let first = replace(&place, NEXT, ADMIN, &op);
+    assert_eq!((&first["ok"], &dry["data"]), (&json!(true), &first["data"]));
+    let after = state(&place);
+    for modes in [json!({"all": "crash"}), json!({})] {
+        wmh.write(|own| (own["modes"], own["actors"][NEXT]) = (modes, Value::Null));
+        assert_eq!(replace(&place, NEXT, ADMIN, &op), first);
+    }
+    let other = replace(&place, THIRD, ADMIN, &op);
+    assert_eq!(other["error"]["code"], "op_mismatch");
+    assert_eq!(state(&place), after);
+}
+
+/// 読み直しの途中で届かなくなっても、付け替えは残り、抜粋をAIに出さず、次の操作が続ける。途中で変わったものも落とさない。位置を控えた後に
+/// 別の人が付け替えても、どちらも通り、後に確定した方が今の担当になる
+fn kbp_11_replacing_the_automation_goes_on_when_disturbed() {
+    for case in ["cut", "changed", "other"] {
+        let (place, wmh) = place("20");
+        let all = used(&place);
+        before_automation(&wmh);
+        wmh.write(|own| own["actors"][BOSS] = json!({"kind": "person", "admin": true}));
+        // 1回目は今の位置、2回目は初めから読むもの
+        let at = if case == "changed" { 2 } else { 1 };
+        fs::write(wmh.folder.join("pause"), format!("changes {at}")).unwrap();
+        let got = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| replace(&place, NEXT, ADMIN, &[]));
+            until(|| wmh.folder.join("paused").exists());
+            if case == "other" {
+                assert_eq!(replace(&place, THIRD, BOSS, &[])["ok"], true);
+                assert_eq!(state(&place)[0], THIRD);
+            }
+            wmh.set(REPORT, "ai", denied(&["codex"]), "visibility");
+            wmh.mode("all", if case == "cut" { "crash" } else { "" });
+            fs::write(wmh.folder.join("go"), "").unwrap();
+            slow.join().unwrap()
+        });
+        assert_eq!((&got["ok"], &*state(&place)[0]), (&json!(true), NEXT));
+        if case == "cut" {
+            assert_eq!(codes(&got), ["stale_source"]);
+            assert_eq!(state(&place)[1], format!("{SECOND}:2 0"));
+            assert_eq!(sees(&place, &all), "[1, 1, 1] [0, 1] stale_source");
+            wmh.mode("all", "");
+        }
+        assert_eq!(sees(&place, &all), "[1, 0, 0] [0, 0] ", "{case}");
+    }
+}
+
+/// KBPを控えから戻すと、控えの担当に戻る。その担当がWMHにいなければ、最後に確かめた値で答え、もう一度付け替えられる
+fn after_kbp_is_restored_the_automation_is_replaced_again() {
+    let (place, wmh) = place("20");
+    let all = used(&place);
+    let next = json!({"kind": "automation", "admin": false});
+    wmh.write(|own| own["actors"] = json!({NEXT: next}));
+    let own = place.with(&[]);
+    // 担当としては、控えの前から覚えている
+    own.ok(
+        "actor add",
+        &[&["--actor", NEXT][..], &PERSON].concat(),
+        None,
+    );
+    let kept = own.ok("backup create", &PERSON, None);
+    let kept = kept["data"]["backup"]["id"].as_str().unwrap();
+    replace(&place, NEXT, ADMIN, &[]);
+    before_automation(&wmh);
+    let args = [&["--backup", kept][..], &PERSON, &["--dry-run"]].concat();
+    let dry = own.ok("backup restore", &args, None);
+    assert_eq!(dry["data"]["lost_actors"], json!([NEXT]));
+    own.ok("backup restore", &args[..args.len() - 1], None);
+    assert_eq!(
+        rows(&place, "SELECT automation FROM meta"),
+        [&AUTOMATION[10..]]
+    );
+    assert_eq!(sees(&place, &all), "[1, 1, 1] [0, 1] stale_source");
+    replace(&place, NEXT, ADMIN, &[]);
+    assert_eq!(sees(&place, &all), "[1, 0, 1] [0, 0] ");
 }

@@ -29,6 +29,7 @@ names! {
         Init = "init",
         ActorAdd = "actor add",
         ActorLink = "actor link",
+        ActorAutomation = "actor automation",
         Capture = "capture",
         EntryDrop = "entry drop",
         SourceAdd = "source add",

@@ -244,6 +244,22 @@ impl Call {
         Ok(all)
     }
 
+    /// 担当 `by` として読んだ、WMHの今の位置。読めなければ `None`
+    pub fn wmh_position(&self, store: &Store, by: Ulid) -> Result<Option<Position>, Refusal> {
+        let own = self.asker(store, by, Product::Wmh)?.changes(None, 1);
+        Ok(own.ok().map(|own| own.position))
+    }
+
+    /// WMHを読む担当を `by` に付け替えた後に、WMHの記録を読み直す。もう確定しているので、断らない
+    pub fn read_again(&self, store: &Store, by: Ulid) {
+        let own = self.asker(store, by, Product::Wmh);
+        let own = own.and_then(|own| own.catch_up(false));
+        if self.for_human() && !matches!(own, Ok(Caught::Nothing | Caught::At(_, false))) {
+            let message = "WMHの記録を、まだ読み直し終えていない。AIに返す次の操作が、続きを読む";
+            self.warn(json!({"code": "stale_source", "message": message}));
+        }
+    }
+
     fn asker<'a>(
         &'a self,
         store: &'a Store,

@@ -52,10 +52,12 @@ pub fn check(op: &str, reply: &Value, exit: i32) {
     let known = known.find(|own| own["op"] == op);
     let data = match op {
         // KBPだけの操作。変更の返事は、約束の形にする
-        "actor add" | "actor link" | "source add" | "source version" | "proposal add"
-        | "proposal revise" | "proposal withdraw" | "evidence add" | "example add"
-        | "entry drop" | "mark add" | "mark clear" | "collection add" | "collection edit"
-        | "collection remove" | "collection freeze" | "archive add" => Some("data_changed"),
+        "actor add" | "actor link" | "actor automation" | "source add" | "source version"
+        | "proposal add" | "proposal revise" | "proposal withdraw" | "evidence add"
+        | "example add" | "entry drop" | "mark add" | "mark clear" | "collection add"
+        | "collection edit" | "collection remove" | "collection freeze" | "archive add" => {
+            Some("data_changed")
+        }
         _ => known.map(|own| own["data"].as_str().unwrap()),
     };
     if let (true, Some(data)) = (ok, data) {
