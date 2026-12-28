@@ -13,7 +13,7 @@ use kbp_rules::actors::{self, Actor, Actors, By, Name, Named};
 use kbp_rules::change::Request;
 use kbp_rules::collection::{Back, Collection, restored};
 use kbp_rules::ids::{Time, Ulid};
-use kbp_rules::objects::Obj;
+use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::{Reason, Reject};
 use kbp_rules::redact::whole as erased_whole;
 use kbp_rules::restore::{Contents, Fix, Given, Gone, Later, Plan, Text, fix, plan, restorer};
@@ -38,11 +38,12 @@ use crate::lock::Lock;
 use crate::redact;
 use crate::revs::Revised;
 use crate::schema::tables;
-use crate::scopes::{Saved, Values, whole};
+use crate::scopes::{self, Saved, Values, whole};
 use crate::store::{
     BESIDE, Store, beside, configure, connect, damaged, exists, remove_database, remove_unfinished,
     set_journal_mode, unavailable,
 };
+use crate::value::read_scope;
 use crate::{Backup, ChangeError, Position, StoreError, Warning, documents};
 
 /// 一度に書き戻すページの数。すべて書き終えるまで、読む側には前の内容が見える
@@ -550,6 +551,7 @@ impl Store {
         let copies = self.settle_copies(tx, live, own.kept.lines())?;
         fixed.extend(copies.into_iter().map(|own| (own, Vec::new())));
         let told = tell_erased(tx, op, own, live, fixed, &mut objs)?;
+        tell_shut(tx, op, own, live)?;
         // 番号は、もう引き継いである。失われた分の番号とも、重ならない。控えのファイルをもう直してあるものも、
         // 控えの番号のままでは、消す前に読んだ番号で書き戻せるので、上げる
         let all = values.own().into_iter().chain(objs).collect();
@@ -876,6 +878,59 @@ fn tell_erased(
     }
     changed.extend(told.into_iter().chain(rest.iter().map(|own| own.0)));
     Ok((rest, covers))
+}
+
+/// 控えの後に厳しくしたもののうち、戻した内容にないものを、公開範囲の変化に足す（約束5章）。戻した内容からは分からず、写しを持つ製品が、
+/// 送り続けるため。今のDBが新しいと分かっていて、人が緩め直してあれば、足さない
+fn tell_shut(
+    tx: &Transaction,
+    op: Ulid,
+    own: &Weighed,
+    live: Option<&Connection>,
+) -> Result<(), StoreError> {
+    let mut all = Tightened::new();
+    let mut add = |obj: Obj, denied: &Scope| {
+        let sum = all.entry(obj).or_insert(Scope::OPEN);
+        *sum = sum.combine(denied);
+    };
+    for line in own.kept.lines() {
+        let both = line.tightened.iter().chain(&line.alone);
+        both.for_each(|(obj, denied)| add(*obj, denied));
+    }
+    if let Some(live) = live {
+        let sql = "SELECT key, before, after FROM scope_changes WHERE key GLOB 'kbp:*'";
+        let mut found = live.prepare(sql)?;
+        let mut rows = found.query([])?;
+        while let Some(row) = rows.next()? {
+            let own = |at| Ok::<_, StoreError>(read_scope(&row.get::<_, String>(at)?));
+            let (before, after) = own(1)?.zip(own(2)?).ok_or_else(broken)?;
+            let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
+            add(obj, &after.denied_since(&before));
+        }
+    }
+    let told = |conn: &Connection, obj: Obj| -> Result<bool, StoreError> {
+        let sql = "SELECT 1 FROM events WHERE kind = 'visibility' AND obj = ?1";
+        Ok(conn.prepare_cached(sql)?.exists([obj.to_string()])?)
+    };
+    let kinds = [Kind::Knowledge, Kind::Proposal, Kind::Source, Kind::Entry];
+    for (obj, denied) in all {
+        if !kinds.contains(&obj.kind()) || scopes::value(tx, obj)?.is_some() || told(tx, obj)? {
+            continue;
+        }
+        let tells = match live.filter(|_| own.plan.carried) {
+            None => true,
+            Some(now) => match scopes::value(now, obj)? {
+                Some(now) => now.loosest(&denied) != Scope::OPEN,
+                // 前に戻したときに失われた。そのときに決めたとおりにする
+                None => told(now, obj)?,
+            },
+        };
+        if tells {
+            let sql = "INSERT INTO events(kind, obj, op_id) VALUES ('visibility', ?1, ?2)";
+            write(tx, sql, [obj.to_string(), op.to_string()])?;
+        }
+    }
+    Ok(())
 }
 
 /// ほかの場所へ写したことを、今のDBから引き継ぐ。戻しても、写したファイルは残っている

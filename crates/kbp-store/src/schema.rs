@@ -278,8 +278,9 @@ CREATE TABLE events(
   op_id  TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor  TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
          REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
-  -- 「消した」だけは、控えから戻して失われた対象も指せる
-  own    TEXT AS (CASE WHEN obj GLOB 'kbp:*' AND kind <> 'redacted' THEN obj END)
+  -- 「消した」と公開範囲の変化は、控えから戻して失われた対象も指せる
+  own    TEXT AS (CASE WHEN obj GLOB 'kbp:*' AND kind NOT IN ('redacted', 'visibility')
+                         THEN obj END)
          REFERENCES scopes DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 

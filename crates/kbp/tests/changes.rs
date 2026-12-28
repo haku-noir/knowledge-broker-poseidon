@@ -347,6 +347,62 @@ fn kbp_39_erasing_what_a_restore_lost_is_told_by_reference() {
     }
 }
 
+/// 控えの後に作って送れなくしたものは、控えから戻すと対象ごと失われるが、公開範囲の変化を、発端のない参照で返す。今のDBを読めて、人が
+/// 緩め直したと分かるものは返さない。読めなければ、分からないので返す。何度戻しても重ならない
+#[test]
+fn kbp_39_what_was_shut_and_lost_by_a_restore_is_told_by_reference() {
+    let place = place();
+    let made = place.with(&[]).ok("backup create", &["--as", ADMIN], None);
+    let backup = text(&made["data"]["backup"]["id"]);
+    let own = agent(&place, AGENT, "ai:claude");
+    let entry = capture(&own, "後の投入", &[]);
+    let known = version(&place, None, "後の知識", Impact::Normal);
+    let derived = capture(&own, "元のある投入", &["--basis", &known]);
+    let plan = propose(&own, "new", "後の案", json!({}));
+    let [loose, open] = ["緩め直す", "開いたまま"].map(|body| capture(&own, body, &[]));
+    let set = |of: &str, ai: &str| {
+        let args = [&[of, "--ai", ai, "--reason", "決めた"][..], &PERSON].concat();
+        place.with(&[]).ok("visibility", &args, None);
+    };
+    for own in [&entry, &known, &plan, &loose] {
+        set(own.split('@').next().unwrap(), "allow,codex=deny");
+    }
+    set(&loose, "allow");
+    let restore = || {
+        let args = ["--backup", &backup, "--as", ADMIN, "--accept-loss"];
+        place.with(&[]).ok("backup restore", &args, None);
+        let from = position(&place).split(':').next().unwrap().to_owned() + ":0";
+        let kinds = ["--type", "redacted,visibility"];
+        [("index", &kinds[..]), ("human", &kinds), ("ai:codex", &[])]
+            .map(|(reader, more)| read(&place, reader, &from, more))
+    };
+    let lines = |all: &[&String]| {
+        let mut all: Vec<_> = all.iter().map(|own| line(own, "visibility")).collect();
+        all.sort();
+        all
+    };
+    let mut wanted = vec![&entry, &known, &derived, &plan];
+    for _ in 0..2 {
+        let [index, human, codex] = restore();
+        for got in [&index, &human] {
+            let mut all = told(got);
+            all.sort();
+            assert_eq!(all, lines(&wanted), "{got}");
+            let mut items = got["data"]["items"].as_array().unwrap().iter();
+            assert!(items.all(|own| own["source"].is_null()), "{got}");
+        }
+        assert_eq!(
+            (told(&codex).len(), &codex["more"]["withheld"]),
+            (0, &json!(4))
+        );
+    }
+    world::ruin(&place);
+    wanted.push(&loose);
+    let mut all = told(&restore()[0]);
+    all.sort();
+    assert_eq!(all, lines(&wanted), "{open}");
+}
+
 /// 発端は、どのAIにも送れるときだけ返す。`index` でも `external` は見ない
 #[test]
 fn kbp_11_the_source_is_hidden_when_someone_may_not_see_it() {

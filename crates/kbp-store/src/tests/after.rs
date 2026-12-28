@@ -127,7 +127,7 @@ pub fn values_of(all: &[String]) -> BTreeMap<Obj, [u8; 5]> {
 }
 
 /// KBP-34。使う値が変わらなくても、先へ伝えたものは書く。書くのは新しく不可になった分だけで、
-/// 前からの不可は書かない。初めて読んだ相手の記録は、すべて可からの差を書く
+/// 前からの不可は書かない。初めて読んだ相手の記録は、すべて可からの差を書く。伝わって厳しくなったものの分も書く
 #[test]
 fn kbp_34_only_the_new_denials_are_noted() {
     let dir = TempDir::new("noted");
@@ -135,7 +135,7 @@ fn kbp_34_only_the_new_denials_are_noted() {
     let store = patient(&root);
     let [r, k] = [obj(Kind::WmhReport, 1), version(1)];
     let next = |values: &[Scope]| {
-        let n = lines(&root).len() - values.len();
+        let n = lines(&root).len() - 1;
         let own: Vec<_> = noted(&root, n as u64)
             .into_iter()
             .map(|own| own.1)
@@ -174,12 +174,12 @@ fn kbp_34_only_the_new_denials_are_noted() {
     assert_eq!(lines(&root), before);
     loosen(&root, k, &deny(&[]));
     assert_eq!(resync(deny(&["claude", "codex"])).changed, [k]);
-    next(&[deny(&["claude", "codex"])]);
+    next(&[(); 2].map(|()| deny(&["claude", "codex"])));
     loosen(&root, k, &deny(&[]));
     // 使う値はもう不可。相手が追いついた分だけが、先へ伝わる
     resync(deny(&["codex"]));
     assert_eq!(resync(deny(&["claude", "codex"])).changed, [k]);
-    next(&[deny(&["claude"])]);
+    next(&[(); 2].map(|()| deny(&["claude"])));
     assert_eq!(now(&store, k), Some(deny(&["claude"])));
     let mut to = deny(&["claude", "agy"]);
     to.external = External::Limited;

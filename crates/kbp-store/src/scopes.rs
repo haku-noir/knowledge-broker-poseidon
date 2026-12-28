@@ -758,6 +758,16 @@ impl<'a> Values<'a> {
         if own.is_empty() {
             return Ok((own, self.tightened));
         }
+        // 伝わって厳しくなったものも入れる。当て直しても、きっかけから伝わる分と同じで、戻して失われたときに、知らせる相手が分かる
+        let mut tightened = self.tightened;
+        for obj in &own {
+            let (before, after) = &self.touched[obj];
+            let denied = after.value.denied_since(&before.value);
+            if denied != Scope::OPEN {
+                let sum = tightened.entry(*obj).or_insert(Scope::OPEN);
+                *sum = sum.combine(&denied);
+            }
+        }
         #[cfg(test)]
         crate::stop::part();
         // 対象の発端は、対象を作った操作のもの
@@ -772,6 +782,6 @@ impl<'a> Values<'a> {
         if written != own.len() {
             return Err(internal("変化の記録の数が、変わったものと違う"));
         }
-        Ok((own, self.tightened))
+        Ok((own, tightened))
     }
 }
