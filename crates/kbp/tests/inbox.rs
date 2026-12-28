@@ -258,6 +258,10 @@ fn kbp_31_records_are_shown_to_the_person_named() {
         made
     ]);
     assert_eq!(json!(part), wanted);
+    // 記録した操作は、変更案の判断と同じ
+    let shown = other.ok("proposal show", &[&next], None);
+    let op = &shown["data"]["decisions"][0]["op"];
+    assert_eq!((op.is_string(), op), (true, &theirs[0]["op"]));
     review("cancel", &theirs[0]["record"]);
 
     // 差し戻しでは、変更案の対象を示す。直した版が出ても、判断した版で残る

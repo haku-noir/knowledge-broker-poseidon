@@ -30,6 +30,8 @@ pub struct Unreviewed {
     /// 記録したエージェント
     pub by: By,
     pub at: Time,
+    /// 記録した操作
+    pub op: Ulid,
     pub source: Option<Option<Shown>>,
     /// 採用なら、変えた知識の、作った版か、採用したときの版。ほかは、変更案の対象
     pub target: Option<Option<Shown>>,
@@ -66,7 +68,7 @@ impl View<'_> {
     /// `mine` が選ぶ人の判断として記録され、確かめていないものを、新しい順に
     pub fn unreviewed(&self, mine: impl Fn(By) -> bool) -> Result<Vec<Unreviewed>, StoreError> {
         let sql = "SELECT id, proposal, version, result, by_author, by_kind, by_id, at, source,
-                          knowledge, ifnull(made, before), decided_kind, decided_id
+                          knowledge, ifnull(made, before), decided_kind, decided_id, op_id
                    FROM decisions JOIN operations USING (op_id)
                    WHERE decided_id IS NOT NULL
                      AND id NOT IN (SELECT decision FROM decision_reviews)
@@ -95,6 +97,7 @@ impl View<'_> {
                 by_author: row.get(4)?,
                 by: by(row, 5)?,
                 at: Time(unsigned(row, 7)?),
+                op: id(row, 13)?,
                 source: source.map(|own| self.reference(&own)).transpose()?,
                 target: known.transpose()?.or_else(|| head.target.clone()),
                 head,

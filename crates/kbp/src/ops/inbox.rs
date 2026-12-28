@@ -153,7 +153,7 @@ fn proxy(own: &Unreviewed, actors: &Actors) -> Value {
         "kind": "proxy_review", "ref": own.head.obj.to_string(), "rev": own.head.rev,
         "title": own.head.title, "summary": own.head.about, "record": own.record.to_string(),
         "judgment": judgment, "by_author": own.by_author, "from": writer(own.by, actors),
-        "since": rfc3339(own.at), "source": shown(&own.source),
+        "since": rfc3339(own.at), "source": shown(&own.source), "op": own.op.to_string(),
         "target": shown(&own.target),
     })
 }
