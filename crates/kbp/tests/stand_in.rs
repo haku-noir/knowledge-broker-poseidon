@@ -34,7 +34,7 @@ fn main() -> ExitCode {
     if std::env::args().any(|own| own == "--list") {
         return ExitCode::SUCCESS;
     }
-    let tests: [fn(); 11] = [
+    let tests: [fn(); 12] = [
         a_person_who_decided_is_asked_for_as_they_are_now,
         a_change_asks_for_the_actor_as_it_is_now,
         without_wmh_only_remembered_actors_change_anything,
@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         an_actor_wmh_will_not_accept_is_told_from_no_answer,
         a_wmh_actor_is_added_only_when_the_kind_is_known,
         names_are_linked_one_to_one,
+        actors_match_the_examples,
         only_the_chosen_environment_is_passed,
         an_answer_that_cannot_be_used_is_refused,
         the_program_is_found_only_where_it_is_told,
@@ -696,6 +697,20 @@ fn a_wmh_actor_is_added_only_when_the_kind_is_known() {
         {"ref": AUTOMATION, "actor_kind": "automation", "linked_to": null, "automation": true},
     ]);
     assert_eq!(listed(&alone), kinds);
+}
+
+/// KBPだけを使う領域で担当を足し、後からWMHにつなぐ
+fn actors_match_the_examples() {
+    let place = Place::new();
+    place.init();
+    let own = with_stand_in(&place, "");
+    for name in ["add.automation", "add.taken", "list.alone", "link.first"] {
+        let own_name = [("利用者", OWNER)];
+        same(
+            &own,
+            &replaced(&example(&format!("actor-{name}")), &own_name),
+        );
+    }
 }
 
 fn names_are_linked_one_to_one() {

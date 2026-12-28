@@ -18,6 +18,11 @@ use serde_json::{Value, json};
 const HUMAN: [&str; 4] = ["--as", ADMIN, "--for", "human"];
 const TALK: &str = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=17";
 const DOC: &str = "wmh:doc/01QAP3ZZQ02A706JGGTDZR1KT1";
+/// 例で消す文字列
+const WORD: &str = "架空の合言葉";
+/// 例での、使用中の控え
+#[cfg(windows)]
+const IN_USE: &str = "控え kbp-20300401-0930.sqlite3（使用中）";
 /// 改行、引用符、まとめ方の二つある字を含む、架空の秘密
 const SECRET: &str = "ひみつが\"甲\"\n乙の話";
 
@@ -106,52 +111,73 @@ fn outside<'a>(own: &'a Value, kind: &str) -> Vec<&'a str> {
 
 // ---- 例 ----
 
-/// 例の世界：同じ文字列が、投入と、写しの44行目にある。どちらも7つの控えにあり、別の一つを外へ写してある
-#[test]
-fn looking_and_erasing_match_the_examples() {
-    const SECRET: &str = "架空の合言葉";
-    let place = Place::new();
-    world::connected(&place);
+/// 例の世界：同じ文字列が、投入と、写しの16行目にある。どちらも7つの控えにあり、別の一つを外へ写してある
+fn as_in_the_examples(place: &Place) -> Vec<(&'static str, String)> {
+    world::connected(place);
     let head = "---\narchive: ad-thread\nold: \"ad:thread/0a1b2c3d4e5f\"\ntitle: 相談\n---\n";
     let talk = format!(
         "{head}{}{}",
-        copies::said(1, "user", 0, &["行"; 35].join("\n")),
-        copies::said(2, "user", 1, &format!("鍵は {SECRET}"))
+        copies::said(1, "user", 0, &["行"; 7].join("\n")),
+        copies::said(2, "user", 1, &format!("鍵は {WORD}"))
     );
-    assert!(talk.lines().nth(43).unwrap().contains(SECRET), "{talk}");
-    let copy = copies::put(&place, &[(copies::EXAMPLE_TALK, &talk)], "allow").remove(0);
-    capture(&place, &format!("{SECRET}を貼った"));
-    (0..7).for_each(|_| back_up(&place));
+    assert!(talk.lines().nth(15).unwrap().contains(WORD), "{talk}");
+    let copy = copies::put(place, &[(copies::EXAMPLE_TALK, &talk)], "allow").remove(0);
+    capture(place, &format!("{WORD}を貼った"));
+    (0..7).for_each(|_| back_up(place));
     let to = place.path("外").replace('\\', "/");
     fs::create_dir(&to).unwrap();
     let made = ["--as", ADMIN, "--for", "human", "--to", &to];
     let made = place.with(&[]).ok("backup create", &made, None);
-    world::indexed(&place, &[]);
+    world::indexed(place, &[]);
     let sql = "SELECT id FROM entries";
     let entry = rusqlite::Connection::open(place.db()).unwrap();
     let entry: String = entry.query_row(sql, [], |row| row.get(0)).unwrap();
-    // 例では、写した先はフォルダだけ、写しの元は控えだけを示す
+    // 例では、写した先はフォルダだけを示す
+    let kept = made["data"]["backup"]["place"].as_str().unwrap();
     let pairs = [
         ("01QAP87FN0Q6P07CZBS9Y0ENJE", &*entry),
         (copies::EXAMPLE_COPY, &copy[11..37]),
-        (
-            "外付けの保存場所",
-            made["data"]["backup"]["place"].as_str().unwrap(),
-        ),
-        (
-            "旧版のDBの控え",
-            "廃止した製品のDBとその控え、写しを作ったフォルダ",
-        ),
+        ("外付けの保存場所", kept),
     ];
-    let own = place.with(&[]);
-    same_given(
-        &own,
-        &replaced(&example("redact.look"), &pairs),
-        Some(SECRET),
-    );
-    same_given(&own, &replaced(&example("redact.ok"), &pairs), Some(SECRET));
-    let differ = own.ok("archive verify", &HUMAN, None);
+    pairs.map(|(from, to)| (from, to.to_owned())).into()
+}
+
+fn matches(place: &Place, name: &str, pairs: &[(&str, String)]) {
+    let pairs: Vec<_> = pairs.iter().map(|own| (own.0, &*own.1)).collect();
+    let wanted = replaced(&example(name), &pairs);
+    same_given(&place.with(&[]), &wanted, Some(WORD));
+}
+
+#[test]
+fn looking_and_erasing_match_the_examples() {
+    let place = Place::new();
+    let pairs = as_in_the_examples(&place);
+    matches(&place, "redact.look", &pairs);
+    matches(&place, "redact.ok", &pairs);
+    let differ = place.with(&[]).ok("archive verify", &HUMAN, None);
     assert_eq!(differ["data"]["items"], json!([]), "{differ}");
+}
+
+/// 読めるが、名前を変えられない控えがあるとき
+#[cfg(windows)]
+#[test]
+fn a_backup_in_use_matches_the_example() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let place = Place::new();
+    let mut pairs = as_in_the_examples(&place);
+    let folder = place.db().with_file_name("backups");
+    let names = fs::read_dir(&folder).unwrap();
+    let names = names.map(|own| own.unwrap().file_name().into_string().unwrap());
+    // 一番前のものは、文字列を書く前の控え
+    let last = names.filter(|own| own.ends_with(".sqlite3")).max().unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(folder.join(&last))
+        .unwrap();
+    pairs.push((IN_USE, format!("backups/{last}")));
+    matches(&place, "redact.pending", &pairs);
+    drop(held);
 }
 
 #[test]

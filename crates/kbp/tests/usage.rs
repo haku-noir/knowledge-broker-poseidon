@@ -194,6 +194,7 @@ fn every_other_operation_of_the_contract_is_unsupported() {
         .contains(&op)
             || op.starts_with("backup ")
             || op.starts_with("proposal ")
+            || op.starts_with("actor ")
         {
             continue;
         }

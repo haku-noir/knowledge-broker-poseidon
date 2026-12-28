@@ -355,6 +355,10 @@ impl Store {
         done.outside.sort_by_key(|own| own.kind);
         done.remaining.sort();
         done.remaining.dedup();
+        // まだ直せていない控えは、数えない
+        let left = done.remaining.iter();
+        let left = left.filter(|own| own.starts_with("backups/") && own.ends_with(".sqlite3"));
+        done.backups = done.backups.saturating_sub(left.count() as u64);
         Ok(done)
     }
 }
