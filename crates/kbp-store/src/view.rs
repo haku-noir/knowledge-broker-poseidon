@@ -961,7 +961,7 @@ impl View<'_> {
                         (title(&body), state, None)
                     }
                 };
-                let excerpt = self.apart(excerpt)?.flatten();
+                let excerpt = self.excerpt(excerpt, &raw)?.flatten();
                 let excerpt = excerpt.map_or(0, |own| own.0.len());
                 Ok(Linked {
                     obj,

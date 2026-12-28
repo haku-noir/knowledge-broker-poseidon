@@ -40,7 +40,7 @@ impl View<'_> {
                 role: own.role,
                 depth: own.depth,
                 now: self.still(&own.to)?,
-                excerpt: self.apart(own.excerpt.map(|own| own.id))?,
+                excerpt: self.excerpt(own.excerpt.map(|own| own.id), &own.to)?,
                 note: self.apart(own.note.map(|own| own.id))?,
             });
         }

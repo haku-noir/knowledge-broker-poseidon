@@ -642,6 +642,24 @@ fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError
     Ok(false)
 }
 
+/// `to` から写した抜粋 `text` は、相手が控えから戻る前に消したかもしれず、まだ照らしていないか。初めから読み終えるまでは、どれが挙がるか
+/// 分からないので、照らしていないもののすべて。位置がなければ、まだ読み始めてもいない
+pub(crate) fn waits(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError> {
+    let sql = "SELECT (SELECT back IS NULL FROM positions WHERE product = ?2) IS NOT 1
+               FROM scopes WHERE key = ?1 AND (restored = 1 OR due > 1)";
+    let mut found = conn.prepare_cached(sql)?;
+    for own in Used::all(to) {
+        let Some(product) = Product::of(own.obj) else {
+            break;
+        };
+        let reading = found.query_row([&own.obj.to_string(), product.name()], |row| row.get(0));
+        if let Some(reading) = reading.optional()? {
+            return Ok(reading || is_erased(conn, text, to)?);
+        }
+    }
+    Ok(false)
+}
+
 /// 控えから戻った後に、まだ照らしていない抜粋
 fn unsettled<'a>(
     conn: &Connection,

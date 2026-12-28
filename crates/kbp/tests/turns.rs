@@ -23,6 +23,7 @@ const FAR: &str = "acz:thread/01QAP30VM0SK2MJHHSDZYQQ1XE";
 const FIRST: &str = "01QAP30VM0H4N8P2C6F0Q9D7ZA";
 const SECOND: &str = "01QAP30VM0H4N8P2C6F0Q9D7ZB";
 const PERSON: [&str; 4] = ["--as", ADMIN, "--for", "human"];
+const FOR_AI: [&str; 4] = ["--as", ADMIN, "--for", "ai:claude"];
 /// 代役の返事の題。KBPのどこにも残らない
 const TITLE: &str = "代役の題";
 /// 「届かない」と「まだ確かめていない」を、文で見分ける
@@ -60,6 +61,7 @@ tests! {
     kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
     after_a_restore_there_slow_turns_are_read_over_several_calls,
     kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut,
+    kbp_11_an_excerpt_named_as_erased_is_held_back_until_it_is_compared,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -1470,6 +1472,67 @@ fn kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut() {
         None,
     );
     assert!(got.to_string().contains("遠い話。"), "{got}");
+}
+
+/// 戻した直後のACZが、まだ答えられない間は、消したと挙がった抜粋を、AIにも `index` にも返さない。知識と、挙がらない抜粋は返す。人には見せる。
+/// 答えるようになれば、次の操作で照らし、残っていればまた返し、なければどのファイルからも消す
+fn kbp_11_an_excerpt_named_as_erased_is_held_back_until_it_is_compared() {
+    let (place, acz) = place();
+    let [early, gone, stays] =
+        [(2, 2, 2), (7, 8, 8), (9, 9, 9)].map(|own| quoting(&place, own.0, own.1, own.2));
+    let more = json!({"evidence": proof(&at(8), Some("8番目の答え。"))});
+    let own = agent(&place, "ai:claude");
+    let plan = propose(&own, "new", "案", more);
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+        let all = own["talks"][TALK].as_array_mut().unwrap();
+        all.iter_mut()
+            .for_each(|own| own["status"] = "unavailable".into());
+    });
+    acz.log(TALK, "redacted", 5);
+    let person = place.with(&[]);
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    let ways = [
+        (&own, &[][..]),
+        (&index, &[]),
+        (&person, &PERSON),
+        (&person, &FOR_AI),
+    ];
+    // 抜粋が返るか。伏せたら、その名前が `hidden` にある
+    let shown = |of: &str, (own, more): (&Caller, &[&str])| {
+        let got = own.ok("open", &[&[of, "--level", "4"][..], more].concat(), None);
+        let item = &got["data"]["parts"][0]["items"][0];
+        let hidden = item["hidden"] == json!(["excerpt"]);
+        assert_eq!(item["excerpt"].is_null(), hidden, "{got}");
+        assert_eq!(got["data"]["heading"]["ref"], of);
+        !hidden
+    };
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    let eighth = at(8);
+    for (at, way) in ways.into_iter().enumerate() {
+        let all = [&early, &gone, &stays].map(|of| shown(of, way));
+        assert_eq!(all, [true, at == 2, at == 2], "{at}");
+        let args = [&[&*plan][..], way.1].concat();
+        let got = way.0.ok("proposal show", &args, None).to_string();
+        assert_eq!(got.contains("8番目の答え"), at == 2, "{got}");
+        let args = [&["links", &*eighth][..], way.1, &["--json"]].concat();
+        let got = way.0.reply("links", &args, None).to_string();
+        assert_eq!(got.contains("\"excerpt_bytes\":0"), at != 2, "{got}");
+    }
+
+    acz.write(|own| {
+        let all = own["talks"][TALK].as_array_mut().unwrap();
+        all.iter_mut().for_each(|own| own["status"] = Value::Null);
+        all[7]["status"] = "lost".into();
+    });
+    let all = [&early, &gone, &stays].map(|of| own.ok("open", &[of, "--level", "4"], None));
+    let all = all.map(|got| got.to_string().contains("番目の答え"));
+    assert_eq!(all, [true, false, true]);
+    capture(&own, "次の変更", &[]);
+    let sql = "SELECT body FROM texts WHERE instr(body, '8番目の答え')";
+    assert_eq!(rows(&place, sql), [""; 0]);
 }
 
 /// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない

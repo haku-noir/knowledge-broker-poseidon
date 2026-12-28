@@ -825,7 +825,7 @@ impl View<'_> {
                 ai: value.ai,
                 role: own.role,
                 depth: own.depth,
-                excerpt: self.apart(own.excerpt)?,
+                excerpt: self.excerpt(own.excerpt, &to)?,
                 note: self.apart(own.note)?,
             });
         }
@@ -940,6 +940,17 @@ impl View<'_> {
             Found::Shown(own) => Some(own),
             _ => None,
         }))
+    }
+
+    /// `to` から写した抜粋。相手が控えから戻る前に消したかもしれず、まだ照らしていないものは、人のほかには、送れないものと同じに伏せる
+    pub(crate) fn excerpt(&self, own: Option<Ulid>, to: &Ref) -> Result<Apart, StoreError> {
+        let held = |id| {
+            Ok::<_, StoreError>(*self.reader != Reader::Human && records::waits(self.tx, id, to)?)
+        };
+        match own.map(held).transpose()? {
+            Some(true) => Ok(Some(None)),
+            _ => self.apart(own),
+        }
     }
 
     /// KBPのものは、今の版と、Gitのものは、索引と、ほかの製品の記録は、最後に確かめた様子と比べる

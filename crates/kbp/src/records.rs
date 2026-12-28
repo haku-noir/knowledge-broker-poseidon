@@ -361,7 +361,11 @@ impl Asker<'_> {
         let (known, all) = (read(&told), back.len());
         back.retain(|own| sure && !own.is_unread(&known));
         let unread = back.len() < all;
-        quoted.extend(back.iter().map(|own| (own.text, own.compared(&known))));
+        quoted.extend(back.iter().map(|own| {
+            // 初めから読み終えるまでは、直しただけに見えても、照らし終えたとしない
+            let sure = held.back.is_none() || own.stays(&known);
+            (own.text, own.compared(&known).filter(|own| sure || !own))
+        }));
         let asked = asking.into_iter().map(|own| {
             let all = own.all();
             let told = all
@@ -424,14 +428,14 @@ impl Asker<'_> {
 
     /// 今の位置から始め直し、もう一巡する
     fn restart(&self, from: Option<Position>) -> Result<Halt, Halt> {
-        let to = self.changes(None, 1)?.position;
-        match self.within(|store| store.restart(self.product, from, to)) {
-            Ok(_) => Ok(Halt::Again),
-            Err(error) => {
-                unsaved(error, false)?;
-                Ok(Halt::Unread(Unread::Unreachable))
-            }
+        let to = self.changes(None, 1).map(|own| own.position);
+        // 今の位置を読めなくても、戻ったことは残す。続けると、消したかもしれない抜粋で答えることになるので、保存できなければ断る
+        if let Some(to) = to.ok().or(from) {
+            let saved = self.within(|store| store.restart(self.product, from, to));
+            saved.map_err(Refusal::from)?;
         }
+        to?;
+        Ok(Halt::Again)
     }
 
     /// 相手が控えから戻る前に消したことと、公開範囲を変えたことを、今の世代の初めから読む。今の位置より手前に記録されるため。読んだ所まで

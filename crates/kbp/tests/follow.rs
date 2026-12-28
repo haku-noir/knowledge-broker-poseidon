@@ -1235,6 +1235,9 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
     let [gone, shut, alive] = [1, 2, 3].map(|no| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR1KV{no}"));
     let all = [&gone, &shut, &alive];
     let body = |doc: &str| format!("{}番の文。", &doc[doc.len() - 1..]);
+    let more = json!({"evidence": proof(&format!("{TASK}@1"), Some("要点"))});
+    known(&first, "作業", more);
+    wmh.write(|own| own["records"][TASK]["summary"] = "直した文".into());
     let known = all.map(|doc| {
         wmh.write(|own| own["records"][doc] = record("current", Some(1), &body(doc)));
         let more = proof(&format!("{doc}@1"), Some(&body(doc)));
@@ -1265,9 +1268,19 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
         let erased = "SELECT id FROM texts WHERE field = 'excerpt' AND body = '［消去］'";
         (codes(&got).len(), back, rows(place, erased).len(), shut)
     };
+    // 人には抜粋を出し、AIには出さない知識
+    let held = |place: &Place| {
+        let shown = |of: &String, own: &Caller, more: &[&str]| {
+            let got = own.call("open", &[&[&**of, "--level", "4"][..], more].concat(), None);
+            got.to_string().contains("番の文。")
+        };
+        let (own, person) = (agent(place, "ai:claude"), place.with(&[]));
+        let held = |of| shown(of, &person, &PERSON) && !shown(of, &own, &[]);
+        known.each_ref().map(held)
+    };
     let done = |shuts: bool| (0, "なし".to_owned(), 1, vec![false, shuts, false]);
     let nothing = vec![false; 3];
-    for case in ["crash", "again", "beside", "late", "unread"] {
+    for case in ["down", "crash", "again", "beside", "late", "unread"] {
         fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
         let place = copied(&first, &wmh);
         match case {
@@ -1276,10 +1289,29 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
                 wmh.mode("changes", "late 800");
                 let (told, back, ..) = see(&place);
                 assert!(told == 1 && back != "なし", "{told} {back}");
+                // 直しただけに見えても、読み終えるまでは伏せる
+                let due = "SELECT due || restored FROM scopes WHERE key GLOB 'wmh:task/*'";
+                assert_eq!(rows(&place, due), ["20"]);
+            }
+            "down" => {
+                // 戻ったと答えた直後に、届かなくなる
+                fs::write(wmh.folder.join("pause"), "changes 1").unwrap();
+                std::thread::scope(|scope| {
+                    let slow = scope.spawn(|| see(&place));
+                    until(|| wmh.folder.join("paused").exists());
+                    wmh.mode("changes", "crash");
+                    fs::write(wmh.folder.join("go"), "").unwrap();
+                    assert_eq!(slow.join().unwrap().0, 1);
+                });
+                assert_eq!(held(&place), [true; 3]);
+                for own in ["go", "paused"] {
+                    fs::remove_file(wmh.folder.join(own)).unwrap();
+                }
             }
             "unread" => {
                 wmh.mode("show", "crash");
                 assert_eq!(see(&place), (1, "なし".into(), 0, nothing.clone()));
+                assert_eq!(held(&place), [true, false, true]);
             }
             _ => {
                 // 初めから読む1回目の返事を決めた所で待たせる。前の2回は、戻ったことと、今の位置
@@ -1298,6 +1330,7 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
                         "crash" => assert_eq!(slow, (1, "200".into(), 0, nothing.clone())),
                         _ => assert_eq!(slow, done(case != "again"), "{case}"),
                     }
+                    assert!(case != "crash" || held(&place) == [true; 3]);
                 });
                 for own in ["go", "paused"] {
                     fs::remove_file(wmh.folder.join(own)).unwrap();
@@ -1307,6 +1340,7 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
         wmh.write(|own| own["modes"] = json!({}));
         settings(&place, &program, "20");
         assert_eq!(see(&place), done(case != "again"), "{case}");
+        assert_eq!(held(&place), [false, case != "again", false], "{case}");
     }
 }
 
