@@ -220,6 +220,7 @@ impl Asker<'_> {
                 product: self.product,
                 from,
                 to: from,
+                began: now(),
                 named: BTreeSet::new(),
                 asked: Vec::new(),
                 erased: Vec::new(),

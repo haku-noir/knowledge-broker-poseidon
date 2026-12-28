@@ -88,6 +88,7 @@ tests! {
     kbp_11_an_answer_cut_midway_returns_no_old_text,
     kbp_21_an_excerpt_taken_unread_is_compared_whenever_it_was_erased,
     kbp_21_an_excerpt_taken_unread_waits_for_any_record,
+    kbp_21_what_was_compared_and_kept_survives_an_older_erasure,
     kbp_11_a_first_use_after_a_restore_does_not_vouch_for_the_index,
 }
 
@@ -2882,4 +2883,69 @@ fn kbp_11_an_index_behind_a_new_automation_returns_nothing() {
     assert!(items.is_empty() && codes(&got) == ["index_stale"], "{got}");
     synced(&place);
     assert_eq!(titles(&own).len(), 3);
+}
+
+/// 照らして残した抜粋は、その前の消去がもう一度届き、原本が失われていても残る。照らした後か、尋ねている間に消したものは消える
+fn kbp_21_what_was_compared_and_kept_survives_an_older_erasure() {
+    let (first, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    known(&first, "先に", json!({"basis": [doc]}));
+    let world = wmh.read();
+    for (case, stays) in [
+        ("kept", true),
+        ("down", true),
+        ("later", false),
+        ("beside", false),
+    ] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let (own, person) = (agent(&place, "ai:claude"), place.with(&[]));
+        let cite = || {
+            known(
+                &place,
+                "残す",
+                json!({"evidence": proof(&doc, Some("乙の文。"))}),
+            )
+        };
+        let erase = || {
+            let own = json!([doc, "redacted", clock()]);
+            std::thread::sleep(Duration::from_millis(5));
+            own
+        };
+        let before = (case != "down").then(cite);
+        let mut log = vec![erase()];
+        wmh.write(|own| {
+            own["records"][DOC]["detail"]["body"] = "［消去］\n乙の文。\n".into();
+            own["log"].as_array_mut().unwrap().extend(log.clone());
+        });
+        let known = before.unwrap_or_else(|| {
+            own.ok("changes", &[], None);
+            away(&wmh, true);
+            let known = cite();
+            away(&wmh, false);
+            known
+        });
+        if case == "beside" {
+            // 原本の文を読んだ後、保存する前に消す
+            fs::write(wmh.folder.join("pause"), "show 1").unwrap();
+            std::thread::scope(|scope| {
+                let slow = scope.spawn(|| own.ok("changes", &[], None));
+                until(|| wmh.folder.join("paused").exists());
+                log.push(erase());
+                fs::write(wmh.folder.join("go"), "").unwrap();
+                slow.join().unwrap();
+            });
+        }
+        assert!(proofs(&own, &known).contains("乙の文"), "{case}");
+        log.extend((case == "later").then(erase));
+        wmh.back(SECOND, json!(log));
+        wmh.write(|own| own["records"][DOC] = Value::Null);
+        assert_eq!(proofs(&own, &known).contains("乙の文"), stays, "{case}");
+        let got = person.ok(
+            "open",
+            &[&[&*known, "--level", "4"], &PERSON[..]].concat(),
+            None,
+        );
+        assert_eq!(got.to_string().contains("乙の文"), stays, "{case}");
+    }
 }

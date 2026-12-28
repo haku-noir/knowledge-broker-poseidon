@@ -327,6 +327,7 @@ impl<'a> Work<'a> {
             tx,
             id,
             op,
+            at,
             revised,
             values,
             origin,
@@ -373,7 +374,7 @@ impl<'a> Work<'a> {
             }
             Change::Evidence(own) => {
                 proven.insert(own.knowledge);
-                knowledge::save_evidence(tx, own, op)?;
+                knowledge::save_evidence(tx, own, op, *at)?;
                 let cause = knowledge::pointing(tx, own.id)?;
                 if own.role == Proof::Counter {
                     let causes = std::slice::from_ref(&cause);
@@ -437,7 +438,7 @@ impl<'a> Work<'a> {
                         revised.state(Kind::Proposal, id, State::Open, None);
                     }
                 }
-                proposal::save(tx, own, *state, op)
+                proposal::save(tx, own, *state, op, *at)
             }
             Change::Decide(own) => {
                 revised.state(Kind::Proposal, own.of.id(), own.to, None);

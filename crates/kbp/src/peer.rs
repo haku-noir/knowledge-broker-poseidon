@@ -78,6 +78,9 @@ impl Unread {
     }
 }
 
+/// 後に読む製品に取り置く時間。待つ上限が短ければ、その4割
+const OWN: Duration = Duration::from_millis(800);
+
 /// 相手の製品
 pub struct Peer {
     product: Product,
@@ -163,6 +166,15 @@ impl Peer {
         let start = Instant::now();
         let done = work();
         self.left.set(self.left().saturating_sub(start.elapsed()));
+        done
+    }
+
+    /// 待つ残りから、この製品の分を取り置いて、先に読む製品への `work` を行う
+    pub fn saving<T>(&self, work: impl FnOnce() -> T) -> T {
+        let own = OWN.min(self.wait * 2 / 5).min(self.left());
+        self.left.set(self.left() - own);
+        let done = work();
+        self.left.set(self.left() + own);
         done
     }
 

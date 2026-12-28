@@ -64,6 +64,7 @@ tests! {
     kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased,
     kbp_11_an_excerpt_named_as_erased_is_held_back_until_it_is_compared,
     kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared,
+    kbp_10_a_stuck_wmh_does_not_keep_acz_from_being_read,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -159,6 +160,13 @@ fn refused(code: &str) -> Value {
 /// `wmh` の代役。尋ねられた担当は、最後に渡される
 fn actors() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::current_exe()
+        .unwrap()
+        .with_file_name("stuck")
+        .exists()
+    {
+        std::thread::sleep(Duration::from_secs(5));
+    }
     let own = args.iter().rfind(|own| own.starts_with("wmh:actor/"));
     let kind = match own.map(|own| &**own) {
         Some(ADMIN) => "person",
@@ -1508,6 +1516,29 @@ fn kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased() {
     assert_eq!(rows(&place, sql), [""; 0]);
 }
 
+/// WMHだけが固まっても、ACZの不可が、読む操作でも書く操作でも効く。取り置く時間は短いので、重いときは、何回目かに効けばよい
+fn kbp_10_a_stuck_wmh_does_not_keep_acz_from_being_read() {
+    for operation in ["show", "capture"] {
+        let (place, acz) = place();
+        let own = agent(&place, "ai:codex");
+        let known = quoting(&place, 8, 8, 8);
+        world::read_from_peer(&place, "wmh:report/01QAP85N20TS9V05PV3PMFBCVF", None);
+        let config = place.root_of("APPDATA").join("kbp.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("seconds = 20", "seconds = 2")).unwrap();
+        fs::write(acz.folder.join("stuck"), "").unwrap();
+        acz.deny(8, &["codex"]);
+        let reads = |_| {
+            match operation {
+                "show" => own.ok("show", &[&known], None),
+                _ => own.ok("capture", &["--body", "続き"], None),
+            };
+            value(&place, &at(8)).contains("codex")
+        };
+        assert!((0..10).any(reads), "{operation}");
+    }
+}
+
 /// 発端に使っただけのTurnでも、消したのが覚える前でも後でも、届かない間に渡された抜粋は、照らすまで伏せ、届くようになれば照らす。原本に
 /// あるものは残る
 fn kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared() {
@@ -1536,6 +1567,13 @@ fn kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared() {
         acz.mode("all", None);
         assert_eq!(stays(&own, &all, &[]), [true, false]);
         assert_eq!(stays(&place.with(&[]), &all, &PERSON), [true, false]);
+        // 照らして残したものは、同じ消去がもう一度届き、会話ごと失われていても残る
+        acz.write(|own| {
+            own["generation"] = SECOND.into();
+            own["talks"] = json!({});
+            own["log"][0][2] = 1.into();
+        });
+        assert_eq!(stays(&own, &all, &[]), [true, false]);
     }
 }
 

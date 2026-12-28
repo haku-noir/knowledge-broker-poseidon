@@ -6,7 +6,7 @@ use kbp_rules::actors::By;
 use kbp_rules::cause::Cause;
 use kbp_rules::change::State;
 use kbp_rules::decision::Held;
-use kbp_rules::ids::Ulid;
+use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::knowledge::{
     Current, Depth, Evidence, Impact, Kept, Knowledge, Proof, Relation, Sort, Support, Work,
 };
@@ -229,7 +229,12 @@ pub(crate) fn save(
 }
 
 /// 根拠を足す。抜粋がなくても、指す先のすべての値が分からなければ断る（KBP-8）
-pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Result<(), ChangeError> {
+pub(crate) fn save_evidence(
+    tx: &Transaction,
+    own: &Evidence,
+    op: &str,
+    at: Time,
+) -> Result<(), ChangeError> {
     let to = own.to.clone().map(|own| own.body);
     let basis = to.basis()?.ok_or_else(|| to.unknown_source())?;
     if let Some(own) = basis.unknown(&scopes::known(tx, &basis)?) {
@@ -255,7 +260,7 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
             cause::of(tx, &to)?.column()
         ],
     )?;
-    Ok(records::taken(tx, own, &to)?)
+    Ok(records::taken(tx, own, &to, at)?)
 }
 
 fn refused(reason: Reason, obj: Obj) -> ChangeError {

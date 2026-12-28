@@ -894,12 +894,19 @@ fn tell_shut(
 ) -> Result<(), StoreError> {
     let mut all = Tightened::new();
     let mut add = |obj: Obj, denied: &Scope| {
+        if *denied == Scope::OPEN {
+            return;
+        }
         let sum = all.entry(obj).or_insert(Scope::OPEN);
         *sum = sum.combine(denied);
     };
     for line in own.kept.lines() {
-        let both = line.tightened.iter().chain(&line.alone);
-        both.for_each(|(obj, denied)| add(*obj, denied));
+        line.tightened.iter().for_each(|own| add(*own.0, own.1));
+        // 今のDBを読めずに戻すと、戻した後の値の全部が入る。`external` は、初めから `none` のものと見分けられないので、数えない
+        for (obj, denied) in &line.alone {
+            let ai = denied.ai.clone();
+            add(*obj, &Scope { ai, ..Scope::OPEN });
+        }
     }
     if let Some(live) = live {
         let sql = "SELECT key, before, after FROM scope_changes WHERE key GLOB 'kbp:*'";

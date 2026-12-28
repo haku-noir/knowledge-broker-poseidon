@@ -313,6 +313,7 @@ impl World {
             product,
             from: from.unwrap(),
             to: place(n),
+            began: Time(self.from + n * 1000),
             named: Default::default(),
             asked: asked.collect(),
             erased,

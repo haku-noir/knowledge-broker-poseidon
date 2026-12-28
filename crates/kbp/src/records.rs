@@ -111,6 +111,9 @@ impl Call {
             let unused = asker.peer.is_unused();
             let caught = match unused {
                 true => Caught::Failed(Unread::Unreachable),
+                false if product == Product::Wmh => {
+                    self.saving(store, but, || asker.catch_up(false))??
+                }
                 false => asker.catch_up(false)?,
             };
             // 除いたTurnが、元か根拠にも挙げられていれば、そのときに読む
@@ -145,6 +148,18 @@ impl Call {
             }
         }
         Ok(stale)
+    }
+
+    /// WMHに尋ねる `work` を行う。この後にACZも読むなら、その分の時間を残す。WMHだけが固まっても、ACZの消去と不可が効くように
+    pub fn saving<T>(
+        &self,
+        store: &Store,
+        but: &[Obj],
+        work: impl FnOnce() -> T,
+    ) -> Result<T, Refusal> {
+        let acz = self.peer(Product::Acz)?;
+        let reads = !acz.is_unused() && store.held(Product::Acz, but)?.is_some();
+        Ok(if reads { acz.saving(work) } else { work() })
     }
 
     /// 挙げられた記録を尋ねてから、変更を行う。保存するまでに、別の `kbp` が変化を読んでいれば、尋ね直す
@@ -332,6 +347,7 @@ impl Asker<'_> {
             return Ok(Caught::At(to, held.back.is_some()));
         }
 
+        let began = now();
         // 消された版を指す抜粋の原本を、ほかより先に読む。時間が切れて、残っている抜粋まで消すのを減らすため
         let erased: Vec<Used> = erased.into_iter().collect();
         let quoted = self.store.quoted(&erased)?;
@@ -397,6 +413,7 @@ impl Asker<'_> {
             product: self.product,
             from,
             to,
+            began,
             named,
             asked: asked.collect(),
             erased,

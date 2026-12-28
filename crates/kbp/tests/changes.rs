@@ -512,3 +512,45 @@ fn what_cannot_be_asked_is_refused() {
     );
     assert_eq!(error["next"], json!(["resolve", "changes"]));
 }
+
+/// DBを失って戻すと、控えの後の記録に、戻した後の値の全部が入る。その後に失われても、厳しくしていないものと、人が緩め直したものは返さない
+#[test]
+fn kbp_39_a_restore_without_the_database_does_not_make_everything_look_shut() {
+    for ruined in [false, true] {
+        let place = place();
+        let person = place.with(&[]);
+        let backup = || {
+            let made = person.ok("backup create", &["--as", ADMIN], None);
+            text(&made["data"]["backup"]["id"])
+        };
+        let empty = backup();
+        let own = agent(&place, AGENT, "ai:claude");
+        version(&place, None, "開いた知識", Impact::Normal);
+        let [shut, loose, _open] =
+            ["閉じる", "緩め直す", "開いたまま"].map(|body| capture(&own, body, &[]));
+        let set = |of: &str, ai: &str| {
+            let args = [&[of, "--ai", ai, "--reason", "決めた"][..], &PERSON].concat();
+            person.ok("visibility", &args, None);
+        };
+        set(&shut, "allow,codex=deny");
+        set(&loose, "allow,codex=deny");
+        let full = backup();
+        let restore = |id: &str| {
+            let args = ["--backup", id, "--as", ADMIN, "--accept-loss"];
+            person.ok("backup restore", &args, None);
+        };
+        world::ruin(&place);
+        restore(&full);
+        set(&loose, "allow");
+        ruined.then(|| world::ruin(&place));
+        restore(&empty);
+        // もう一度失えば、緩め直したかは分からない
+        let both = [&shut, &loose].map(|own| line(own, "visibility"));
+        let wanted = if ruined { &both[..] } else { &both[..1] };
+        let from = position(&place).split(':').next().unwrap().to_owned() + ":0";
+        for reader in ["human", "index"] {
+            let got = read(&place, reader, &from, &["--type", "visibility"]);
+            assert_eq!(told(&got), wanted, "{got}");
+        }
+    }
+}

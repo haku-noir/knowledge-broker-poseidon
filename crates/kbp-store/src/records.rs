@@ -274,6 +274,8 @@ pub struct Followed {
     pub product: Product,
     pub from: Position,
     pub to: Position,
+    /// 原本を尋ね始めた日時。照らして残した抜粋に付け、それより前の消去は、済んだものとする
+    pub began: Time,
     /// 変化に挙がった記録のすべて。覚えていないものも入る
     pub named: BTreeSet<Obj>,
     /// 変わったと分かった記録と、まだ尋ね直していなかった記録
@@ -443,8 +445,8 @@ impl Followed {
             })?;
         }
         for (text, _) in self.quoted.iter().filter(|own| *own.1 == Some(true)) {
-            let sql = "UPDATE texts SET waits = 0 WHERE id = ?1 AND waits";
-            tx.prepare_cached(sql)?.execute([text.to_string()])?;
+            let sql = "UPDATE texts SET matched = max(ifnull(matched, 0), ?2) WHERE id = ?1";
+            write(tx, sql, (text.to_string(), millis(self.began)?))?;
         }
         move_to(tx, self.product, self.to)?;
         let lines = match gone.is_empty() {
@@ -678,13 +680,12 @@ fn quoted(conn: &Connection, erased: &[Used]) -> Result<Vec<Quoted>, StoreError>
     Ok(all.into_values().collect())
 }
 
-/// 指すもののどれかを、`text` を写した後に消したか。同じ時刻か、原本と照らせないまま受けたなら、前か後かが分からないので、真
+/// 指すもののどれかを、`text` を写したか、最後に照らして残した後に消したか。同じ時刻か、原本と照らせないまま受けたなら、前か後かが分からないので、真
 fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError> {
-    let sql = "SELECT 1 FROM texts LEFT JOIN operations ON operations.op_id = matched
-               WHERE texts.id = ?1 AND CASE WHEN matched IS NULL
+    let sql = "SELECT 1 FROM texts WHERE id = ?1 AND CASE WHEN matched IS NULL
                  THEN EXISTS (SELECT 1 FROM scopes WHERE key = ?2 AND erased)
                  ELSE EXISTS (SELECT 1 FROM record_versions
-                              WHERE (record, version) = (?2, ?3) AND erased >= at) END";
+                              WHERE (record, version) = (?2, ?3) AND erased >= matched) END";
     let mut found = conn.prepare_cached(sql)?;
     for own in Used::all(to) {
         if found.exists((text.to_string(), own.obj.to_string(), number(own.version)))? {
@@ -694,9 +695,10 @@ fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError
     Ok(false)
 }
 
-/// 照らせないまま受けてから、まだ一度も照らせていないか。もう全体を消したものは除く
+/// ほかの製品の記録の抜粋 `text` を、まだ一度も照らせていないか。もう全体を消したものは除く
 fn is_new(conn: &Connection, text: Ulid) -> Result<bool, StoreError> {
-    let mut found = conn.prepare_cached("SELECT body FROM texts WHERE id = ?1 AND waits")?;
+    let mut found =
+        conn.prepare_cached("SELECT body FROM texts WHERE id = ?1 AND matched IS NULL")?;
     let body = found.query_row([text.to_string()], |row| row.get::<_, String>(0));
     Ok(body.optional()?.is_some_and(|own| own != whole(&own)))
 }
@@ -704,23 +706,24 @@ fn is_new(conn: &Connection, text: Ulid) -> Result<bool, StoreError> {
 /// 根拠を足した後に、抜粋を原本と照らせたかを残す。写した根拠なら、元のものを引き継ぐ。変更案から知識へ、同じ文章のまま移ったものは変えない。
 /// 照らせていなければ、消された後の文かもしれないので、次に読むときに照らすものにする。間に尋ねている読み取りが取り消さないように、
 /// 読んだ回数も進める
-pub(crate) fn taken(tx: &Transaction, own: &Evidence, to: &Ref) -> Result<(), StoreError> {
+pub(crate) fn taken(
+    tx: &Transaction,
+    own: &Evidence,
+    to: &Ref,
+    at: Time,
+) -> Result<(), StoreError> {
     let Some(text) = own.excerpt.map(|own| own.to_string()) else {
         return Ok(());
     };
-    let all = Used::all(to);
-    let sql = "UPDATE texts SET matched = iif(?2, texts.op_id, old.matched),
-                                waits = NOT ?2 AND ifnull(old.waits, ?4)
-               FROM (SELECT 1) LEFT JOIN
-                 (SELECT matched, waits FROM texts WHERE id =
-                    (SELECT excerpt FROM evidence WHERE id = ?3)) AS old
-               WHERE texts.id = ?1 AND texts.waits IS NULL";
+    let sql = "UPDATE texts SET matched = iif(?2, ?4,
+                 (SELECT old.matched FROM evidence JOIN texts AS old ON old.id = excerpt
+                  WHERE evidence.id = ?3)) WHERE id = ?1 AND matched IS NULL";
     let from = own.copied_from.map(|own| own.to_string());
     tx.prepare_cached(sql)?
-        .execute((&text, own.matched, from, !all.is_empty()))?;
+        .execute((&text, own.matched, from, millis(at)?))?;
     let sql = "UPDATE scopes SET due = 3, reads = reads + 1 WHERE key = ?2
-                 AND EXISTS (SELECT 1 FROM texts WHERE id = ?1 AND waits)";
-    for own in all {
+                 AND EXISTS (SELECT 1 FROM texts WHERE id = ?1 AND matched IS NULL)";
+    for own in Used::all(to) {
         tx.prepare_cached(sql)?
             .execute((&text, own.obj.to_string()))?;
     }
@@ -730,7 +733,7 @@ pub(crate) fn taken(tx: &Transaction, own: &Evidence, to: &Ref) -> Result<(), St
 /// `to` から写した抜粋 `text` は、照らせないまま受けたか、相手が控えから戻る前に消したかもしれず、まだ照らしていないか。初めから読み終えるまでは、どれが挙がるか
 /// 分からないので、照らしていないもののすべて。位置がなければ、まだ読み始めてもいない
 pub(crate) fn waits(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError> {
-    if is_new(conn, text)? {
+    if !Used::all(to).is_empty() && is_new(conn, text)? {
         return Ok(true);
     }
     let sql = "SELECT (SELECT back IS NULL FROM positions WHERE product = ?2) IS NOT 1

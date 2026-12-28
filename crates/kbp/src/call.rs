@@ -180,16 +180,21 @@ impl Call {
         let (source, during) = (self.source()?, self.during());
         // 食い違う名乗りでは、尋ねない（KBP-35）
         given.named()?;
-        let checked = match actors {
-            Some(own) => self.now_of(claim(&given), "操作する人", at, own)?,
-            None => Err(Reason::KindUnknown),
-        };
+        let mut checked = Err(Reason::KindUnknown);
         if let Some(own) = actors {
             // 書く操作でも、似た知識や、断る文を返す
             // 今書いている発端のTurnは、尋ねない。応答の途中のTurnを、ACZと待ち合わないため
             let turns = source.iter().chain(&during).flatten();
             let turns: Vec<_> = turns.flat_map(Used::all).map(|own| own.obj).collect();
-            self.follow(&self.store()?, own, &given.named()?.reader, &turns)?;
+            let (store, reader) = (self.store()?, given.named()?.reader);
+            let ask = || self.now_of(claim(&given), "操作する人", at, own);
+            checked = match reader {
+                Reader::AnyAi | Reader::Provider(_) if own.connected() => {
+                    self.saving(&store, &turns, ask)??
+                }
+                _ => ask()?,
+            };
+            self.follow(&store, own, &reader, &turns)?;
         }
         let mut ids = NewIds::new(at)?;
         let worded = |body| Worded {

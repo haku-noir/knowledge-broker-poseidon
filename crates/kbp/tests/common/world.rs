@@ -103,8 +103,8 @@ pub fn connected(place: &Place) {
         .init(fresh(), &mut fresh, &init, &json!({}), &first, made)
         .unwrap();
     // 相手の実行ファイルがない場所では、抜粋を照らせず、AIに伏せたままになる。値や件数を見る試験のために、受けたときに照らし終えたものとする
-    let sql = "CREATE TRIGGER compared AFTER UPDATE OF waits ON texts WHEN NEW.waits
-               BEGIN UPDATE texts SET waits = 0 WHERE id = NEW.id; END";
+    let sql = "CREATE TRIGGER compared AFTER UPDATE OF matched ON texts WHEN NEW.matched IS NULL
+               BEGIN UPDATE texts SET matched = 1 WHERE id = NEW.id; END";
     execute(place, sql);
     joined(place, AGENT);
 }

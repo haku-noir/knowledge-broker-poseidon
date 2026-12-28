@@ -185,6 +185,7 @@ pub(crate) fn save(
     new: &Version,
     state: State,
     op: &str,
+    at: Time,
 ) -> Result<(), StoreError> {
     let own = &new.own;
     let version = new.obj.part().ok_or_else(|| internal("版のない変更案"))?;
@@ -225,7 +226,7 @@ pub(crate) fn save(
         let row = (&id, version, field.name(), at, text(body), topic, work);
         write(tx, sql, row)?;
     }
-    for (own, at) in new.evidence.iter().zip(1_u32..) {
+    for (own, n) in new.evidence.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, ref, role, depth,
                                                  excerpt, note, cause)
                    VALUES (?1, ?2, 'add', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
@@ -233,7 +234,7 @@ pub(crate) fn save(
         let row = params![
             id,
             version,
-            at,
+            n,
             text(&own.id),
             own.to.column(),
             own.role.name(),
@@ -243,7 +244,7 @@ pub(crate) fn save(
             cause::of(tx, &to)?.column()
         ];
         write(tx, sql, row)?;
-        records::taken(tx, own, &to)?;
+        records::taken(tx, own, &to, at)?;
     }
     for ((own, reason), at) in new.cancel.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, reason, cause)
