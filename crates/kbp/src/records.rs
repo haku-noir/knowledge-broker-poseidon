@@ -397,6 +397,7 @@ impl Asker<'_> {
             product: self.product,
             from,
             to,
+            named,
             asked: asked.collect(),
             erased,
             quoted,
@@ -446,8 +447,8 @@ impl Asker<'_> {
     fn restart(&self, from: Option<Position>) -> Result<Halt, Halt> {
         let to = self.changes(None, 1).map(|own| own.position);
         // 今の位置を読めなくても、戻ったことは残す。続けると、消したかもしれない抜粋で答えることになるので、保存できなければ断る
-        if let Some(to) = to.ok().or(from) {
-            let saved = self.within(|store| store.restart(self.product, from, to));
+        if to.is_ok() || from.is_some() {
+            let saved = self.within(|store| store.restart(self.product, from, to.ok()));
             saved.map_err(Refusal::from)?;
         }
         to?;

@@ -364,7 +364,8 @@ impl Asked {
         };
         let documents = store.documents()?;
         let held = documents.as_ref().map(Documents::wmh).transpose()?;
-        let held = held.unwrap_or_default();
+        let mut held = held.unwrap_or_default();
+        view.withhold(&mut held)?;
         if let Some(done) = done.filter(|own| own.unread.is_some()) {
             let told = unfinished(view, reader, &held, done)?;
             told.into_iter().for_each(|own| call.warn(own));

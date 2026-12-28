@@ -241,6 +241,8 @@ CREATE TABLE texts(
   body     TEXT NOT NULL,
   erasures INTEGER NOT NULL DEFAULT 0 CHECK (erasures >= 0),
   op_id    TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
+  -- 抜粋を、書いたときに原本と照らした操作。写したものでは、写した元のもの。照らせないまま受けたなら空
+  matched  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   actor    TEXT AS (CASE WHEN obj GLOB 'actor/*' THEN substr(obj, 7) END)
            REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
   own      TEXT AS (CASE WHEN obj GLOB 'kbp:*' THEN obj END)
@@ -303,6 +305,8 @@ CREATE TABLE scopes(
   due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3)),
   -- 相手が控えから戻る前に、公開範囲を変えたと分かり、まだ尋ね直していないか
   shut           INTEGER NOT NULL DEFAULT 0 CHECK (shut IN (0, 1)),
+  -- 本文を消したと、一度でも読んだか
+  erased         INTEGER NOT NULL DEFAULT 0 CHECK (erased IN (0, 1)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
@@ -311,7 +315,7 @@ CREATE TABLE scopes(
   CHECK ((side = 'peer') = (their_external IS NOT NULL)),
   CHECK ((key GLOB 'wmh:*' OR key GLOB 'acz:*') = (generation IS NOT NULL)),
   CHECK ((side = 'peer') = (reads IS NOT NULL)),
-  CHECK (side = 'peer' OR (restored = 0 AND due = 0)),
+  CHECK (side = 'peer' OR (restored = 0 AND due = 0 AND erased = 0)),
   CHECK ((side = 'peer') = (checked_at IS NOT NULL))
 ) STRICT;
 
@@ -1037,8 +1041,16 @@ CREATE TABLE positions(
   generation TEXT NOT NULL CHECK (length(generation) = 26),
   seq        INTEGER NOT NULL CHECK (seq >= 0),
   -- 相手が控えから戻った後、消したことと公開範囲の変化を、初めからどこまで読んだか。読み終えたら空
-  back       INTEGER CHECK (back >= 0)
+  back       INTEGER CHECK (back >= 0),
+  -- 相手かKBPが控えから戻った後か、WMHを読む担当を付け替えた後に、読み始めた所。それより手前の変化は、すべては読んでいない
+  since      INTEGER NOT NULL DEFAULT 0 CHECK (since >= 0)
 ) STRICT;
+
+-- `since` の後の変化に挙がったWMHの記録と、最後に挙がった変化を読み終えた所。索引が、それより手前までしか読んでいなければ、返さない
+CREATE TABLE named_records(
+  obj TEXT PRIMARY KEY CHECK (obj GLOB 'wmh:*'),
+  seq INTEGER NOT NULL CHECK (seq >= 0)
+) STRICT, WITHOUT ROWID;
 
 -- 元か根拠に使った記録の、版ごとの、最後に確かめた様子。版のない種類は0。題は持たない
 CREATE TABLE record_versions(

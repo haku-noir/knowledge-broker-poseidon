@@ -82,6 +82,11 @@ tests! {
     kbp_5_replacing_the_automation_is_resent_and_tried,
     kbp_11_replacing_the_automation_goes_on_when_disturbed,
     after_kbp_is_restored_the_automation_is_replaced_again,
+    kbp_11_an_index_behind_a_new_automation_returns_nothing,
+    kbp_11_what_is_known_to_have_changed_is_not_returned_while_wmh_is_away,
+    kbp_11_an_index_older_than_a_known_restore_returns_nothing,
+    kbp_11_an_answer_cut_midway_returns_no_old_text,
+    kbp_21_an_excerpt_taken_unread_is_compared_whenever_it_was_erased,
 }
 
 fn main() -> ExitCode {
@@ -1286,7 +1291,9 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
         let got = agent(place, "ai:claude").ok("resolve", &refs, None);
         let items = got["data"]["items"].as_array().unwrap().iter();
         let shut: Vec<bool> = items.map(|own| own["status"] == "withheld").collect();
-        let back = rows(place, "SELECT ifnull(back, 'なし') || '' FROM positions").remove(0);
+        // 戻ったと分かっただけで、今の位置を読めていなければ、行がない
+        let back = rows(place, "SELECT ifnull(back, 'なし') || '' FROM positions");
+        let back = back.concat();
         let erased = "SELECT id FROM texts WHERE field = 'excerpt' AND body = '［消去］'";
         (codes(&got).len(), back, rows(place, erased).len(), shut)
     };
@@ -2005,7 +2012,7 @@ fn a_report_whose_task_cannot_be_read_again_is_not_returned() {
     wmh.mode("show", "crash");
     // 同じ作業の題を借りる二つの報告が、どちらも返らない
     assert_eq!(titles(&own), ["林檎の文書"]);
-    assert_eq!(codes(&found(&own).1), ["stale_source"]);
+    assert_eq!(codes(&found(&own).1), ["stale_source", "index_stale"]);
     own.refused("open", &[REPORT], None, "not_found");
     wmh.mode("show", "");
     let got = found(&own).1.to_string();
@@ -2228,6 +2235,251 @@ fn kbp_18_wmh_records_are_found_the_same_in_a_remade_index() {
     again["indexed_at"] = before["indexed_at"].take();
     before["indexed_at"] = again["indexed_at"].clone();
     assert_eq!(again, before);
+}
+
+/// WMHを、答えないか（真）、答えるものにする
+fn away(wmh: &Wmh, own: bool) {
+    let modes = if own {
+        json!({"all": "crash"})
+    } else {
+        json!({})
+    };
+    wmh.write(|own| own["modes"] = modes);
+}
+
+/// 変わったとDBが読み終えた記録は、ほかの操作が読んで、索引がまだ知らなくても、索引が読み直すまで、だれにも返さない。挙がっていない記録は、
+/// 届かなくても返す
+fn kbp_11_what_is_known_to_have_changed_is_not_returned_while_wmh_is_away() {
+    let (first, wmh) = library();
+    synced(&first);
+    let world = wmh.read();
+    let all = ["林檎の文書", "表題乙", "表題甲"];
+    let erased = json!({"body": "［消去］林檎。\n"});
+    let retitled = [all[0], all[1], "［消去］"];
+    // 変わる記録、その項目、変化の種類。届かない間に残るものと、また届いた後に出るもの
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Value,
+        &'a str,
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    let cases: [Case; 5] = [
+        (DOC, "detail", erased.clone(), "redacted", &all[1..], &all),
+        (
+            DOC,
+            "state",
+            json!("replaced"),
+            "replaced",
+            &all[1..],
+            &all[1..],
+        ),
+        (
+            REPORT,
+            "state",
+            json!("returned"),
+            "acceptance",
+            &all[..2],
+            &all[..2],
+        ),
+        // 作業だけが挙がっても、題を借りている報告は、どちらも返さない
+        (
+            REPORT,
+            "title",
+            json!("［消去］"),
+            "redacted",
+            &all[..1],
+            &retitled,
+        ),
+        (FAR, "detail", erased, "version", &all, &all),
+    ];
+    for (name, item, value, kind, left, after) in cases {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let own = agent(&place, "ai:claude");
+        wmh.write(|own| own["records"][name][item] = value);
+        wmh.log(if item == "title" { TASK } else { name }, kind);
+        own.ok("changes", &[], None);
+        away(&wmh, true);
+        let (person, index) = (place.with(&[]), place_as(&place, AUTOMATION, "index"));
+        for (reader, args) in [(&own, &[][..]), (&index, &[]), (&person, &PERSON)] {
+            let got = reader.ok("search", &[&["林檎"], args].concat(), None);
+            let items = got["data"]["documents"]["items"].to_string();
+            let shown = all.iter().copied().filter(|own| items.contains(own));
+            assert_eq!(shown.collect::<Vec<_>>(), left, "{name} {kind}");
+            assert_eq!(
+                codes(&got).contains(&"index_stale"),
+                left.len() < 3,
+                "{got}"
+            );
+            assert!(codes(&got).contains(&"stale_source"), "{got}");
+            for (to, title) in [DOC, FAILED, REPORT].iter().zip(all) {
+                let got = reader.call("open", &[&[*to, "--level", "1"], args].concat(), None);
+                assert_eq!(got["ok"], left.contains(&title), "{got}");
+            }
+        }
+        away(&wmh, false);
+        assert_eq!(titles(&own), after, "{name} {kind}");
+        // 索引を消して作り直した後も、読み終えたものは、届かなくても返る
+        fs::remove_file(place.db().with_file_name("index.sqlite3")).unwrap();
+        synced(&place);
+        away(&wmh, true);
+        assert_eq!(titles(&own), after, "{name} {kind}");
+    }
+
+    // 送れない記録だけが待つなら、待っていることは知らせない。索引が変化を読んでから、読み直せなかったときも同じ
+    fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+    wmh.set(DOC, "ai", denied(&["codex"]), "visibility");
+    let [claude, codex] = ["ai:claude", "ai:codex"].map(|own| agent(&first, own));
+    assert_eq!(titles(&codex), all[1..]);
+    wmh.log(DOC, "redacted");
+    codex.ok("changes", &[], None);
+    for operation in ["all", "show"] {
+        away(&wmh, false);
+        wmh.mode(operation, "crash");
+        for (own, told) in [(&codex, false), (&claude, true)] {
+            let got = found(own).1;
+            assert_eq!(codes(&got).contains(&"index_stale"), told, "{got}");
+        }
+    }
+}
+
+/// 相手が戻ったか、KBPが戻って、どこまで読んだかが分からなければ、索引が今の相手から読むまで、どれも返さない。読めば、また届かなくなっても返す
+fn kbp_11_an_index_older_than_a_known_restore_returns_nothing() {
+    let (first, wmh) = library();
+    synced(&first);
+    // 戻る前に挙がったことは、戻った後の通し番号とは比べない
+    (0..9).for_each(|_| wmh.log(FAILED, "edited"));
+    assert_eq!(titles(&agent(&first, "ai:claude")).len(), 3);
+    let made = first.with(&[]).ok("backup create", &PERSON, None);
+    let backup = made["data"]["backup"]["id"].as_str().unwrap();
+    let args = [&["--backup", backup][..], &PERSON].concat();
+    let world = wmh.read();
+    for (case, left) in [("lost", 2), ("kept", 3), ("kbp", 3), ("kbp read", 3)] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let own = agent(&place, "ai:claude");
+        wmh.write(|own| own["records"][DOC]["detail"]["body"] = "［消去］林檎。\n".into());
+        if case.starts_with("kbp") {
+            wmh.log(DOC, "redacted");
+            own.ok("changes", &[], None);
+            place.with(&[]).ok("backup restore", &args, None);
+        } else {
+            wmh.back(SECOND, json!([[DOC, "redacted", clock()]]));
+        }
+        if case == "lost" {
+            wmh.write(|own| drop(own["records"].as_object_mut().unwrap().remove(DOC)));
+        }
+        if case != "kbp" {
+            own.ok("changes", &[], None);
+        }
+        away(&wmh, true);
+        let (items, got) = found(&own);
+        assert!(items.is_empty(), "{case} {got}");
+        assert!(codes(&got).contains(&"index_stale"), "{case} {got}");
+        own.refused("open", &[FAILED], None, "not_found");
+        away(&wmh, false);
+        // KBPだけが戻ったなら、続きを読めば足りる。相手が戻ったなら、並べ直す
+        if !case.starts_with("kbp") {
+            synced(&place);
+        }
+        for down in [false, true] {
+            away(&wmh, down);
+            let (items, got) = found(&own);
+            assert_eq!(items.len(), left, "{case} {got}");
+            assert!(!got.to_string().contains("林檎の甲"), "{case} {got}");
+        }
+    }
+}
+
+/// 答えの途中で届かなくなっても、それまでに知ったことが効く。何回目の `changes` の後でも、消した文は出ない
+fn kbp_11_an_answer_cut_midway_returns_no_old_text() {
+    let (first, wmh) = library();
+    synced(&first);
+    let world = wmh.read();
+    for (restored, time) in [
+        (false, 1),
+        (false, 2),
+        (false, 3),
+        (true, 1),
+        (true, 2),
+        (true, 4),
+    ] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        wmh.write(|own| own["records"][DOC]["detail"]["body"] = "［消去］林檎。\n".into());
+        match restored {
+            true => wmh.back(SECOND, json!([[DOC, "redacted", clock()]])),
+            false => wmh.log(DOC, "redacted"),
+        }
+        fs::write(wmh.folder.join("pause"), format!("changes {time}")).unwrap();
+        let got = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| found(&agent(&place, "ai:claude")).1.to_string());
+            until(|| wmh.folder.join("paused").exists());
+            away(&wmh, true);
+            fs::write(wmh.folder.join("go"), "").unwrap();
+            slow.join().unwrap()
+        });
+        let shown = ["林檎の甲", "表題甲"].map(|own| got.contains(own));
+        assert_eq!(shown, [false, !restored], "{restored} {time} {got}");
+        let clear = |own| fs::remove_file(wmh.folder.join(own)).unwrap();
+        ["go", "paused"].into_iter().for_each(clear);
+    }
+}
+
+/// WMHに届かない間に渡された抜粋は、原本と照らせていないので、消したことを読んだのが前でも後でも、届くようになれば照らす。照らして写したものは、
+/// 消した後に写したものなら残る
+fn kbp_21_an_excerpt_taken_unread_is_compared_whenever_it_was_erased() {
+    let (first, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    let with = |text: &str| json!({"evidence": proof(&doc, Some(text))});
+    let old = known(&first, "元", with("甲の文。"));
+    let world = wmh.read();
+    for case in ["unread", "known", "back", "back known", "copied"] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        let (own, person) = (agent(&place, "ai:claude"), place.with(&[]));
+        let erased = json!("# 甲\n［消去］\n# 乙\n乙の文。\n");
+        wmh.write(|own| own["records"][DOC]["detail"]["body"] = erased);
+        let log = json!([[doc, "redacted", clock()]]);
+        std::thread::sleep(Duration::from_millis(5));
+        let stays = known(&place, "後で写した", with("乙の文。"));
+        if case.contains("known") || case == "unread" {
+            wmh.log(&doc, "redacted");
+        }
+        if !["unread", "known"].contains(&case) {
+            wmh.back(SECOND, log);
+            wmh.write(|own| own["records"][DOC] = Value::Null);
+        }
+        // 写す場合は、消したことは読んだが、まだ照らせていない
+        wmh.mode("show", if case == "copied" { "crash" } else { "" });
+        if case.contains("known") || case == "copied" {
+            own.ok("changes", &[], None);
+        }
+        away(&wmh, true);
+        let p = match case {
+            "copied" => known(&place, "写し", json!({"replaces": [old]})),
+            _ => propose(&own, "new", "案", with("甲の文。")),
+        };
+        let see = |own: &Caller, more: &[&str]| {
+            let args = [&[&*p, "--level", "4"], more].concat();
+            let rows = own.call("open", &args, None).to_string();
+            rows + &own
+                .call("proposal show", &[&args[..1], more].concat(), None)
+                .to_string()
+        };
+        // 消したと知っていれば、照らすまで、人にだけ見せる
+        assert!(see(&person, &PERSON).contains("甲の文"), "{case}");
+        let shown = see(&own, &[]).contains("甲の文");
+        assert_eq!(shown, ["unread", "back"].contains(&case), "{case}");
+        away(&wmh, false);
+        let got = see(&own, &[]) + &see(&person, &PERSON);
+        assert!(!got.contains("甲の文"), "{case} {got}");
+        own.ok("capture", &["--body", "次の変更"], None);
+        assert_eq!(left(&place, "甲の文"), Vec::<PathBuf>::new(), "{case}");
+        assert!(proofs(&own, &stays).contains("乙の文"), "{case}");
+    }
 }
 
 // ---- 自動処理の担当の付け替え ----
@@ -2496,4 +2748,42 @@ fn after_kbp_is_restored_the_automation_is_replaced_again() {
     assert_eq!(sees(&place, &all), "[1, 1, 1] [0, 1] stale_source");
     replace(&place, NEXT, ADMIN, &[]);
     assert_eq!(sees(&place, &all), "[1, 0, 1] [0, 0] ");
+}
+
+/// 索引は、付け替えた時の位置まで変化を読むまで、どれも返さない。DBが飛ばした変化に、何が挙がっていたか分からないため。世代が同じなら、届いた次の
+/// `search` が追いつき、`sync` は要らない。世代が変わっていれば、`sync` で並べ直すまで返さない
+fn kbp_11_an_index_behind_a_new_automation_returns_nothing() {
+    let (place, wmh) = library();
+    synced(&place);
+    let own = agent(&place, "ai:claude");
+    let next = json!({"kind": "automation", "admin": false});
+    let gone = json!({"kind": "automation", "admin": false, "state": "retired"});
+    wmh.write(|own| {
+        own["actors"] = json!({AUTOMATION: gone, NEXT: next});
+        own["records"][DOC]["newest"] = 2.into();
+    });
+    wmh.set(
+        DOC,
+        "detail",
+        json!({"body": "林檎の第二版。\n"}),
+        "version",
+    );
+    assert_eq!(titles(&own).len(), 3);
+    for (case, returned) in [("手前", 0), ("追いついた後", 3)] {
+        assert_eq!(replace(&place, NEXT, ADMIN, &[])["warnings"], json!([]));
+        wmh.mode("all", "crash");
+        let (items, got) = found(&own);
+        assert_eq!(items.len(), returned, "{case} {got}");
+        assert_eq!(codes(&got).contains(&"index_stale"), returned == 0, "{got}");
+        wmh.mode("all", "");
+        let (items, got) = found(&own);
+        assert_eq!((items.len(), codes(&got).len()), (3, 0), "{case} {got}");
+        assert!(got.to_string().contains("第二版"), "{got}");
+    }
+    wmh.back(SECOND, json!([]));
+    assert_eq!(replace(&place, NEXT, ADMIN, &[])["warnings"], json!([]));
+    let (items, got) = found(&own);
+    assert!(items.is_empty() && codes(&got) == ["index_stale"], "{got}");
+    synced(&place);
+    assert_eq!(titles(&own).len(), 3);
 }

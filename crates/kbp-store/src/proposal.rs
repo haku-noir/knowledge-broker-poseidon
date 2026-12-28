@@ -243,6 +243,7 @@ pub(crate) fn save(
             cause::of(tx, &to)?.column()
         ];
         write(tx, sql, row)?;
+        records::taken(tx, own, &to)?;
     }
     for ((own, reason), at) in new.cancel.iter().zip(1_u32..) {
         let sql = "INSERT INTO proposal_evidence(id, version, act, n, evidence, reason, cause)
@@ -419,6 +420,7 @@ pub(crate) fn version(conn: &Connection, obj: Obj) -> Result<Version, StoreError
             depth: Depth::from_name(&depth).ok_or_else(broken)?,
             excerpt: id_or_none(row, 4)?,
             note: id_or_none(row, 5)?,
+            matched: false,
             copied_from: None,
         };
         let text = |own: Option<Ulid>| own.map(|own| words(conn, own)).transpose();

@@ -190,6 +190,7 @@ pub fn dump(store: &Store) -> Vec<String> {
             "refs",
             "review_marks",
             "positions",
+            "named_records",
             "record_versions",
         ] {
             let columns = match table {

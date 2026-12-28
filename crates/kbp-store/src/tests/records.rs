@@ -116,6 +116,7 @@ fn read(
         product: PRODUCT,
         from,
         to,
+        named,
         asked: asked.collect(),
         erased: Vec::new(),
         quoted: Default::default(),
@@ -185,7 +186,7 @@ fn talks(store: &Store) {
         let asked = request(Operation::Capture, Some(by));
         applied(store.change(&asked, &json!({}), |_| Ok::<_, Reason>(outcome)));
     }
-    assert!(store.restart(Product::Acz, None, at(3)).unwrap());
+    assert!(store.restart(Product::Acz, None, Some(at(3))).unwrap());
     let read = store.look_back(Product::Acz, at(0), None, (&[], &[]));
     assert!(read.unwrap());
 }
@@ -215,6 +216,7 @@ fn heard(store: &Store) -> Followed {
         product: Product::Acz,
         from: at(3),
         to: at(9),
+        named: BTreeSet::new(),
         asked: asked.collect(),
         erased: Vec::new(),
         quoted: Default::default(),
@@ -437,9 +439,9 @@ fn kbp_34_erased_excerpts_stay_erased_after_a_restore() {
     assert_eq!((held.position, held.due), (None, true));
 
     // 間に別のものが始め直していれば、何もしない
-    assert!(store.restart(PRODUCT, None, at(4)).unwrap());
+    assert!(store.restart(PRODUCT, None, Some(at(4))).unwrap());
     let after = dump(&store);
-    assert!(!store.restart(PRODUCT, None, at(2)).unwrap());
+    assert!(!store.restart(PRODUCT, None, Some(at(2))).unwrap());
     assert!(dump(&store) == after);
     assert!(follow(
         &store,
@@ -455,7 +457,7 @@ fn kbp_11_what_could_not_be_compared_waits_for_a_change() {
     let dir = TempDir::new("follow-waits");
     let store = patient(&made(&dir, "root"));
     let known = cites(&store, doc(1), at(3)).unwrap();
-    assert!(store.restart(PRODUCT, Some(at(3)), at(3)).unwrap());
+    assert!(store.restart(PRODUCT, Some(at(3)), Some(at(3))).unwrap());
     let sql = "SELECT restored || ' ' || due FROM scopes WHERE key GLOB 'wmh:*'";
     let due = || rows(&store, sql);
     let own = |named: &[Obj], answer: Option<(&[&str], u64)>, kept: Option<bool>| {
@@ -513,7 +515,7 @@ fn kbp_11_what_was_read_from_the_start_is_kept_until_it_is_applied() {
     let root = made(&dir, "root");
     let store = patient(&root);
     cites(&store, doc(1), at(3)).unwrap();
-    assert!(store.restart(PRODUCT, Some(at(3)), at(300)).unwrap());
+    assert!(store.restart(PRODUCT, Some(at(3)), Some(at(300))).unwrap());
     let lost = |store: &Store| {
         let mut own = read(store, at(300), at(300), &[(doc(1), Some((deny(&[]), 1)))]);
         for told in own.asked.iter_mut().flat_map(|own| &mut own.told) {
@@ -636,7 +638,7 @@ fn kbp_4_a_reading_stopped_before_it_is_kept_changes_nothing() {
     assert!(follow(&store, &own));
     let after = dump(&store);
     assert!(after != before);
-    let restart = || store.restart(PRODUCT, Some(at(8)), at(1)).unwrap();
+    let restart = || store.restart(PRODUCT, Some(at(8)), Some(at(1))).unwrap();
     assert!(crash_at("light:applied", || {
         restart();
     }));

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use crate::change::{broken, by_kind, cited, id, id_or_none, internal, read_by, words, write};
 use crate::changes::unsigned;
-use crate::{ChangeError, StoreError, cause, examples, scopes};
+use crate::{ChangeError, StoreError, cause, examples, records, scopes};
 
 pub(crate) fn object(id: Ulid, version: u64) -> Result<Obj, StoreError> {
     Obj::new(Kind::Knowledge, id, Some(version)).ok_or_else(broken)
@@ -255,7 +255,7 @@ pub(crate) fn save_evidence(tx: &Transaction, own: &Evidence, op: &str) -> Resul
             cause::of(tx, &to)?.column()
         ],
     )?;
-    Ok(())
+    Ok(records::taken(tx, own, &to)?)
 }
 
 fn refused(reason: Reason, obj: Obj) -> ChangeError {

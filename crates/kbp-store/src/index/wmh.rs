@@ -62,10 +62,12 @@ pub struct WmhHeld {
 }
 
 impl WmhHeld {
-    /// `tasks` から題を借りている報告
-    pub fn reports_of<'a>(&'a self, tasks: &'a BTreeSet<Obj>) -> impl Iterator<Item = Obj> + 'a {
+    /// `named` に、それか、題を借りている作業があるもの
+    pub fn records_of<'a>(&'a self, named: &'a BTreeSet<Obj>) -> impl Iterator<Item = Obj> + 'a {
         let all = self.records.iter();
-        let all = all.filter(|own| own.task.is_some_and(|task| tasks.contains(&task)));
+        let all = all.filter(|own| {
+            named.contains(&own.obj) || own.task.is_some_and(|task| named.contains(&task))
+        });
         all.map(|own| own.obj)
     }
 }
