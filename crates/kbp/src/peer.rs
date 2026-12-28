@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use kbp_rules::archive::time;
-use kbp_rules::ids::Ulid;
+use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::objects::{self, Kind, Obj};
 use kbp_rules::quote::Words;
 use kbp_rules::reason::Reason;
@@ -226,8 +226,10 @@ pub struct Page {
     pub position: Position,
     /// 変わった記録。知らない種類の変化も、対象を尋ね直す合図とみなす。会話なら、変わった最初のTurnで、そこから後の全部を指す
     pub changed: Vec<Obj>,
-    /// 本文を消した記録と版。会話なら、同じく最初のTurn
-    pub erased: Vec<Used>,
+    /// 本文を消した記録と版と、消した日時。会話なら、同じく最初のTurn。日時を読めなければ、いつまでも後とみなす
+    pub erased: Vec<(Used, Time)>,
+    /// 公開範囲を変えた記録
+    pub shut: Vec<Obj>,
     pub more: bool,
     /// 続きを読むときに渡す位置
     pub next: String,
@@ -237,7 +239,7 @@ pub struct Page {
 pub fn page(own: &Value) -> Result<Page, Unread> {
     let read = || {
         let position = Position::parse(own["data"]["position"].as_str()?)?;
-        let (mut changed, mut erased) = (Vec::new(), Vec::new());
+        let (mut changed, mut erased, mut shut) = (Vec::new(), Vec::new(), Vec::new());
         for item in own["data"]["items"].as_array()? {
             let kind = item["type"].as_str()?;
             // 値を持たないものと、知らない種類の対象は、覚えていることがない
@@ -250,8 +252,13 @@ pub fn page(own: &Value) -> Result<Page, Unread> {
                 continue;
             };
             changed.push(obj);
-            if kind == "redacted" {
-                erased.push(Used { obj, version });
+            match kind {
+                "redacted" => {
+                    let at = item["at"].as_str().and_then(time);
+                    erased.push((Used { obj, version }, at.unwrap_or(Time(i64::MAX as u64))));
+                }
+                "visibility" => shut.push(obj),
+                _ => {}
             }
         }
         let next = own["more"]["next"].as_str().map(String::from);
@@ -259,6 +266,7 @@ pub fn page(own: &Value) -> Result<Page, Unread> {
             position,
             changed,
             erased,
+            shut,
             more: own["more"]["limited"].as_u64()? > 0,
             next: next.unwrap_or_else(|| position.to_string()),
         })
@@ -507,7 +515,7 @@ mod tests {
         let own = page(&example("changes.redacted")).unwrap();
         let from = "acz:thread/01QAP30VM0P3WHJWZ8S2GTZJ0Y#turn=7";
         let changed: Vec<_> = own.changed.iter().map(ToString::to_string).collect();
-        let erased: Vec<_> = own.erased.iter().map(ToString::to_string).collect();
+        let erased: Vec<_> = own.erased.iter().map(|own| own.0.to_string()).collect();
         assert_eq!((changed, erased), (vec![from.into()], vec![from.into()]));
         assert!(!own.more && own.next == own.position.to_string());
         let own = page(&example("changes.limited")).unwrap();

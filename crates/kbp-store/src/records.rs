@@ -82,6 +82,8 @@ pub struct Quoted {
     pub text: Ulid,
     pub to: Ref,
     body: String,
+    /// 相手が控えから戻る前に消したと分かり、その前に写したものか。前か後かが分からないものも含む
+    erased: bool,
 }
 
 impl Quoted {
@@ -121,7 +123,9 @@ impl Quoted {
 
     /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`。
     ///
-    /// 題と要点は、版を増やさずに直せる。消した跡がなければ、直しただけのものとみなし、照らし終えたものとして残す
+    /// 題と要点は、版を増やさずに直せる。消した跡がなければ、直しただけのものとみなし、照らし終えたものとして残す。
+    ///
+    /// 控えから戻る前に消したと分かっていれば、失われていても偽。送れなくて読めないときだけは、分からないものとする
     pub fn compared(&self, records: &Records) -> Option<bool> {
         let original = records.original(&self.to);
         let versioned = |own: &Used| {
@@ -131,6 +135,7 @@ impl Quoted {
         let marked = |own: &Original| matches!(own, Original::Open(own) if own.others.iter().any(|own| is_marked(own)));
         match self.meets(&original) {
             Match::Same => Some(true),
+            _ if self.erased && original != Original::Unread => Some(false),
             Match::Unlike => {
                 Some(!(marked(&original) || Used::all(&self.to).iter().any(versioned)))
             }
@@ -143,6 +148,8 @@ impl Quoted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     pub position: Option<Position>,
+    /// 相手が控えから戻った後、消したことと公開範囲の変化を、初めからどこまで読んだか。読み終えていれば `None`
+    pub back: Option<u64>,
     /// 変化を読んだか、相手かKBPが控えから戻ったのに、まだ尋ね直していない記録があるか
     pub due: bool,
 }
@@ -161,6 +168,8 @@ pub struct Asking {
     waits: bool,
     /// 変わったと知らされたか
     named: bool,
+    /// 相手が控えから戻る前に、公開範囲を変えたと分かったか
+    shut: bool,
     /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
     pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
@@ -176,7 +185,7 @@ impl Asking {
 
     /// 控えから戻った後の値はもう確かめ、変わったとも知らされていず、抜粋を照らすのを待つだけか
     pub fn only_waits(&self) -> bool {
-        self.waits && !self.restored && !self.named
+        self.waits && !self.restored && !self.named && !self.shut
     }
 
     /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
@@ -222,15 +231,25 @@ impl Asked {
 
     /// 一度も値が分からないまま、失われたか、ないと答えたか
     fn is_blank(&self) -> bool {
-        let told = !self.told.is_empty() && self.told.iter().all(|own| own.1.value.is_none());
-        !self.own.confirmed && told
+        !self.own.confirmed && !self.own.shut && self.is_gone()
+    }
+
+    /// 値の付かない「ない」か「失われた」だけが返ったか
+    fn is_gone(&self) -> bool {
+        !self.told.is_empty() && self.told.iter().all(|own| own.1.value.is_none())
+    }
+
+    /// 相手が控えから戻る前に公開範囲を変えたのに、もう開けないか。だれに送れないかは分からないので、どのAIにも送らない
+    fn is_shut(&self) -> bool {
+        self.own.shut && self.sure && self.is_gone()
     }
 
     /// 厳しくなったか。使う値が変わらなくても、元にしたものへ伝わる
     fn tightens(&self) -> bool {
         let now = self.value();
         let same = |own: &Scope| own.combine(&now) == *own;
-        !(same(&self.own.theirs) && same(&self.own.ours))
+        let shuts = self.is_shut() && self.own.ours.ai.readable_by(&Reader::Index);
+        shuts || !(same(&self.own.theirs) && same(&self.own.ours))
     }
 
     /// 確かめられた様子の、前と後
@@ -284,7 +303,7 @@ impl Followed {
                 let marked = |(used, before, now): (Used, &Condition, Condition)| {
                     now.mark(before, used.version).is_some()
                 };
-                own.value() != own.own.theirs || own.conditions().any(marked)
+                own.value() != own.own.theirs || own.tightens() || own.conditions().any(marked)
             })
     }
 
@@ -311,8 +330,12 @@ impl Followed {
         }
         for own in self.asked.iter().filter(|own| own.is_blank() && own.sure) {
             // もう尋ねない。値は分からないままなので、確かめた日時は入れない
-            let sql = "UPDATE scopes SET restored = 0, reads = reads + 1 WHERE key = ?1";
-            write(tx, sql, [own.own.obj.to_string()])?;
+            let sql = "UPDATE scopes SET restored = 0, reads = reads + 1
+                       WHERE key = ?1 AND reads = ?2";
+            let key = (own.own.obj.to_string(), own.own.reads.count);
+            if tx.prepare_cached(sql)?.execute(key)? == 0 {
+                return Err(ChangeError::Again);
+            }
         }
         let told = self.asked.iter();
         let told = told.filter(|own| !own.told.is_empty() && !own.is_blank());
@@ -324,6 +347,7 @@ impl Followed {
                 after: self.to.generation,
             }),
             value: own.value(),
+            shut: own.is_shut(),
         });
         if !work.values.reread(&read.collect::<Vec<_>>())?.is_empty() {
             return Err(ChangeError::Again);
@@ -359,8 +383,11 @@ impl Followed {
                 false => waits.get(&own.own.obj).copied().unwrap_or(0),
             };
             let due = if own.own.late { left & 2 } else { left };
-            tx.prepare_cached("UPDATE scopes SET due = ?2 WHERE key = ?1 AND due <> ?2")?
-                .execute((&key, due))?;
+            // 尋ねられなかったものは、間に別の `kbp` が足した分も残す
+            let sql = "UPDATE scopes SET due = iif(?3, due | ?2, ?2), shut = shut AND ?3
+                       WHERE key = ?1 AND (due <> ?2 OR shut)";
+            tx.prepare_cached(sql)?
+                .execute((&key, due, own.told.is_empty() || !own.sure))?;
             if !own.told.is_empty() && !own.sure && own.own.restored {
                 flag(tx, "key = ?1", [&key])?;
             }
@@ -456,6 +483,14 @@ fn position(conn: &Connection, own: Product) -> Result<Option<Position>, StoreEr
     let mut found = conn.prepare_cached(sql)?;
     let found = found.query_row([own.name()], |row| Ok(read(row)));
     found.optional()?.transpose()
+}
+
+/// 相手が控えから戻った後、変化を初めからどこまで読んだか
+fn back(conn: &Connection, own: Product) -> Result<Option<u64>, StoreError> {
+    let sql = "SELECT back FROM positions WHERE product = ?1";
+    let mut found = conn.prepare_cached(sql)?;
+    let back = found.query_row([own.name()], |row| row.get(0));
+    Ok(back.optional()?.flatten())
 }
 
 fn move_to(tx: &Transaction, own: Product, to: Position) -> Result<(), StoreError> {
@@ -581,10 +616,30 @@ fn quoted(conn: &Connection, erased: &[Used]) -> Result<Vec<Quoted>, StoreError>
                 continue;
             }
             let to = cited(conn, &column)?.map(|own| own.body);
-            all.insert(text, Quoted { text, to, body });
+            let erased = is_erased(conn, text, &to)?;
+            let own = Quoted {
+                text,
+                to,
+                body,
+                erased,
+            };
+            all.insert(text, own);
         }
     }
     Ok(all.into_values().collect())
+}
+
+/// 指すもののどれかを、`text` を写した後に消したか。同じ時刻なら、前か後かが分からないので、真
+fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM record_versions WHERE (record, version) = (?2, ?3) AND erased >=
+                 (SELECT at FROM texts JOIN operations USING (op_id) WHERE texts.id = ?1)";
+    let mut found = conn.prepare_cached(sql)?;
+    for own in Used::all(to) {
+        if found.exists((text.to_string(), own.obj.to_string(), number(own.version)))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 控えから戻った後に、まだ照らしていない抜粋
@@ -700,8 +755,13 @@ impl Store {
             let Some(due) = due.optional()? else {
                 return Ok(None);
             };
-            let position = position(tx, own)?;
-            Ok(Some(Held { position, due }))
+            let (position, back) = (position(tx, own)?, back(tx, own)?);
+            let due = due || back.is_some();
+            Ok(Some(Held {
+                position,
+                back,
+                due,
+            }))
         })
     }
 
@@ -714,7 +774,7 @@ impl Store {
         but: &[Obj],
     ) -> Result<Vec<Asking>, StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, due FROM scopes WHERE key >= ?1 AND key < ?2
+            let sql = "SELECT key, due, shut FROM scopes WHERE key >= ?1 AND key < ?2
                          AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
             let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
@@ -736,7 +796,7 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
                 all.extend(once.insert(obj).then_some(obj));
-                dues.insert(obj, row.get::<_, i64>(1)?);
+                dues.insert(obj, (row.get::<_, i64>(1)?, row.get::<_, bool>(2)?));
             }
             let generation = changes::position(tx)?.generation;
             let mut asking = Vec::new();
@@ -747,7 +807,7 @@ impl Store {
                 if !own.confirmed && but.contains(&obj) {
                     continue;
                 }
-                let due = dues.get(&obj).copied().unwrap_or(0);
+                let (due, shut) = dues.get(&obj).copied().unwrap_or_default();
                 asking.push(Asking {
                     obj,
                     reads: Reads {
@@ -759,6 +819,7 @@ impl Store {
                     restored: own.restored,
                     waits: due > 1,
                     named: at < first,
+                    shut,
                     late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,
@@ -774,11 +835,12 @@ impl Store {
         self.read_until(self.deadline(), |tx| {
             let sql = format!(
                 "SELECT key FROM scopes WHERE key >= ?1 AND key < ?2 AND {BUT}
-                 AND checked_at = 0 AND (restored = 1 OR due & 1)"
+                 AND checked_at = 0 AND (restored = 1 OR due & 1 OR ?4)"
             );
             let [first, last] = range(own);
             let mut found = tx.prepare_cached(&sql)?;
-            let mut rows = found.query([first, last, keys(but)])?;
+            let back = back(tx, own)?.is_some();
+            let mut rows = found.query((first, last, keys(but), back))?;
             let mut all = Vec::new();
             while let Some(row) = rows.next()? {
                 all.push(Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?);
@@ -798,13 +860,14 @@ impl Store {
         cited: bool,
     ) -> Result<(Option<Time>, Option<Time>), StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, checked_at, restored = 1 OR due & 1 FROM scopes
+            let sql = "SELECT key, checked_at, restored = 1 OR due & 1 OR ?4 FROM scopes
                        WHERE key >= ?1 AND key < ?2 AND checked_at > 0
                          AND (NOT ?3 OR EXISTS (SELECT 1 FROM record_versions WHERE record = key))";
             let view = View::new(tx, reader);
             let mut found = tx.prepare_cached(sql)?;
             let [first, end] = range(own);
-            let mut rows = found.query(params![first, end, cited])?;
+            let back = back(tx, own)?.is_some();
+            let mut rows = found.query(params![first, end, cited, back])?;
             let (mut due, mut last) = (None::<Time>, None::<Time>);
             while let Some(row) = rows.next()? {
                 let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
@@ -823,7 +886,7 @@ impl Store {
     }
 
     /// 相手が控えから戻ったか、読んだ所が分からないときに、今の位置 `to` から始め直す。覚えている記録のすべてを、まだ尋ね直していない
-    /// ものにする。`from` から動いていれば、何も変えずに偽を返す
+    /// ものにし、手前にある、消したことと公開範囲の変化は、初めから読むものにする（[`Self::look_back`]）。`from` から動いていれば、何も変えずに偽を返す
     pub fn restart(
         &self,
         own: Product,
@@ -837,6 +900,59 @@ impl Store {
             let [first, last] = range(own);
             flag(tx, "key >= ?1 AND key < ?2", [&first, &last])?;
             move_to(tx, own, to)?;
+            let sql = "UPDATE positions SET back = 0 WHERE product = ?1";
+            write(tx, sql, [own.name()])?;
+            Ok(true)
+        })
+    }
+
+    /// 相手が控えから戻った後、初めから読んだ変化の、`from` の後の一続きを取り込む。`shut` は公開範囲を変えた記録、`erased` は本文を消した
+    /// 記録と版と日時。どちらも尋ね直すものにするだけで、値と抜粋は、[`Self::follow`] が変える。`next` は、次に読む所。読み終えたら `None`。
+    /// 間に別の読み取りが進んだか、相手がまた戻っていれば、何も変えずに偽を返す
+    pub fn look_back(
+        &self,
+        own: Product,
+        from: Position,
+        next: Option<u64>,
+        (shut, erased): (&[Obj], &[(Used, Time)]),
+    ) -> Result<bool, ChangeError> {
+        self.light(|tx| {
+            let now = position(tx, own)?.map(|own| own.generation);
+            if (now, back(tx, own)?) != (Some(from.generation), Some(from.seq)) {
+                return Ok(false);
+            }
+            // 会話なら、そのTurnから後の全部
+            let of = |key: &str| {
+                format!(
+                    "({key} = ?1 OR {key} >= ?1 || '#' AND {key} < ?1 || 'A')
+                     AND CAST(substr({key}, instr({key}, '=') + 1) AS INTEGER) >= ?2"
+                )
+            };
+            let mark = |own: Obj, what: &str| {
+                let sql = format!(
+                    "UPDATE scopes SET reads = reads + 1, {what} WHERE {}",
+                    of("key")
+                );
+                let mut found = tx.prepare_cached(&sql)?;
+                found.execute((target(own), own.part().unwrap_or(0)))
+            };
+            for own in shut {
+                mark(*own, "due = due | 1, shut = 1")?;
+            }
+            for (own, at) in erased {
+                mark(own.obj, "due = 3")?;
+                let sql = format!(
+                    "UPDATE record_versions SET erased = max(ifnull(erased, 0), ?4)
+                     WHERE {} AND (?3 IS NULL OR version = ?3)",
+                    of("record")
+                );
+                let from = own.obj.part().unwrap_or(0);
+                let row = (target(own.obj), from, own.version, millis(*at)?);
+                tx.prepare_cached(&sql)?.execute(row)?;
+            }
+            let sql = "UPDATE positions SET back = ?2 WHERE product = ?1";
+            let next = next.map(i64::try_from).transpose().map_err(|_| broken())?;
+            write(tx, sql, (own.name(), next))?;
             Ok(true)
         })
     }

@@ -80,6 +80,7 @@ fn the_first_change_of_a_day_is_backed_up_before() {
     back_up(&store, 2, fresh(), owner(), None).unwrap();
     use_on(&store, 2);
     let first = [crate::Reading {
+        shut: false,
         obj: obj(Kind::Document, 1),
         reads: note(&store, obj(Kind::Document, 1)),
         seen: None,

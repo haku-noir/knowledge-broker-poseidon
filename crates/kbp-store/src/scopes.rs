@@ -43,6 +43,8 @@ pub struct Reading {
     /// 世代のない種類（Gitの文書）では `None`
     pub seen: Option<Seen>,
     pub value: Scope,
+    /// 送れなくしたのに、もう開けないか。読んだ値のほかに、どのAIにも送らないものにする
+    pub shut: bool,
 }
 
 /// 読み直しの結果
@@ -551,10 +553,12 @@ impl<'a> Values<'a> {
             let count = own.reads.count.map(|reads| i64::try_from(reads).ok());
             own.reads.generation == generation && count == reads(own.obj).map(Some)
         });
-        let update = ledger.apply(fresh.iter().map(|own| match restored(own) {
+        let shut = fresh.iter().filter(|own| own.shut);
+        let read = fresh.iter().map(|own| match restored(own) {
             true => Event::Resync(own.obj, own.value.clone()),
             false => Event::Reread(own.obj, own.value.clone()),
-        }));
+        });
+        let update = ledger.apply(read.chain(shut.map(|own| Event::Shut(own.obj))));
         let mut update = update.map_err(|_| broken())?;
         self.spread(std::mem::take(&mut update.spread));
 

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, plan, propose};
+use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, clock, plan, propose};
 use common::{Caller, Place, copy_folder};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -52,6 +52,8 @@ tests! {
     after_a_restore_there_only_stricter_values_are_taken,
     kbp_11_what_was_erased_before_a_restore_is_gone_too,
     after_a_restore_there_nothing_unread_is_erased,
+    kbp_11_after_a_restore_there_what_was_erased_or_shut_is_read_from_the_start,
+    kbp_11_reading_from_the_start_is_continued_until_it_is_done,
     after_a_restore_a_reworded_summary_erases_nothing,
     after_a_restore_an_excerpt_masked_here_stays,
     an_excerpt_of_a_section_with_an_erased_heading_stays,
@@ -195,14 +197,28 @@ fn answer(world: &Value, args: &[String]) -> Value {
             return refused("resync");
         }
         let limit: usize = option("--limit").unwrap().parse().unwrap();
-        let end = log.len().min(seq + limit);
+        let kinds = option("--type").map(|own| own.split(',').collect::<Vec<_>>());
+        let asked = |own: &Value| {
+            kinds
+                .iter()
+                .all(|all| all.iter().any(|kind| own[1] == *kind))
+        };
+        let all: Vec<usize> = (seq..log.len()).filter(|at| asked(&log[*at])).collect();
+        let some = &all[..all.len().min(limit)];
+        let end = match some.len() < all.len() {
+            true => some.last().unwrap() + 1,
+            false => log.len(),
+        };
         // どこにも送れないものの変化は、公開範囲と消去のほかは、件数だけになる
-        let items = log[seq..end].iter().filter(|own| !own[0].is_null());
-        let items = items.map(|own| json!({"ref": own[0], "type": own[1]}));
+        let items = some
+            .iter()
+            .map(|at| &log[*at])
+            .filter(|own| !own[0].is_null());
+        let items = items.map(|own| json!({"ref": own[0], "type": own[1], "at": own[2]}));
         let items: Vec<Value> = items.collect();
         return told(
             json!({"position": place(end), "items": items}),
-            log.len() - end,
+            all.len() - some.len(),
         );
     }
     if args[0] == "list" {
@@ -305,12 +321,19 @@ impl Wmh {
     fn set(&self, id: &str, name: &str, value: Value, kind: &str) {
         self.write(|own| {
             own["records"][id][name] = value;
-            own["log"].as_array_mut().unwrap().push(json!([id, kind]));
+            let row = json!([id, kind, clock()]);
+            own["log"].as_array_mut().unwrap().push(row);
         });
     }
 
     fn log(&self, name: &str, kind: &str) {
-        self.write(|own| own["log"].as_array_mut().unwrap().push(json!([name, kind])));
+        let row = json!([name, kind, clock()]);
+        self.write(|own| own["log"].as_array_mut().unwrap().push(row));
+    }
+
+    /// 控えから戻る。変化は、初めからの全部を替える
+    fn back(&self, generation: &str, log: Value) {
+        self.write(|own| (own["generation"], own["log"]) = (generation.into(), log));
     }
 
     fn mode(&self, operation: &str, mode: &str) {
@@ -1128,6 +1151,162 @@ fn kbp_11_what_was_erased_before_a_restore_is_gone_too() {
             own["generation"] = SECOND.into();
             own["log"] = json!([]);
         });
+    }
+}
+
+/// WMHの控えの後に作ったものを、消すか、送れなくしてから、KBPが読む前に戻ると、原本はもう開けない。変化を初めから読み、消したものの抜粋は
+/// 消し、送れなくしたものは、どのAIにも送らない。失われただけのもの、消した後に写したもの、原本に残るもの、KBPで伏せたものは残す
+fn kbp_11_after_a_restore_there_what_was_erased_or_shut_is_read_from_the_start() {
+    let (place, wmh) = place("20");
+    let docs = [1, 2, 3, 4, 5, 6].map(|no| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR1KV{no}"));
+    let text = |no: usize| format!("写した{no}番の文。");
+    let cite = |no: usize| {
+        let body = record("current", Some(1), &text(no));
+        wmh.write(|own| own["records"][&docs[no]] = body);
+        let more = proof(&format!("{}@1", docs[no]), Some(&text(no)));
+        known(&place, &format!("知識{no}"), json!({"evidence": more}))
+    };
+    let mut all: Vec<String> = [0, 1, 2, 4, 5].map(cite).into();
+    let between = clock();
+    std::thread::sleep(Duration::from_millis(5));
+    all.insert(3, cite(3));
+    let person = place.with(&[]);
+    let args = ["redact", "--match", "-", "--reason", "誤り", "--json"];
+    person.reply("redact", &[&args[..], &PERSON].concat(), Some("した5番の"));
+
+    let named = |no: usize, kind: &str, at: &str| json!([format!("{}@1", docs[no]), kind, at]);
+    let now = &*clock();
+    let mut log = [0, 4, 5].map(|no| named(no, "redacted", now)).to_vec();
+    log.extend([
+        named(3, "redacted", &between),
+        json!([docs[1], "visibility", now]),
+    ]);
+    wmh.write(|own| {
+        docs[..4]
+            .iter()
+            .for_each(|doc| own["records"][doc] = Value::Null)
+    });
+    wmh.back(SECOND, json!(log));
+    let refs: Vec<&str> = all.iter().map(|own| &**own).collect();
+    let shut = |reader: &str| {
+        let got = agent(&place, reader).ok("resolve", &refs, None);
+        let got = got["data"]["items"].as_array().unwrap().clone();
+        let shut = got.iter().map(|own| own["status"] == "withheld");
+        shut.collect::<Vec<_>>()
+    };
+    let only = [false, true, false, false, false, false];
+    let got = agent(&place, "ai:claude").ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(
+        (shut("ai:claude"), shut("ai:codex")),
+        (only.into(), only.into())
+    );
+    let kept = |no: usize| {
+        let args = [&[refs[no], "--level", "4"][..], &PERSON].concat();
+        let text = text(no).replace("した5番の", "［消去］");
+        person.ok("open", &args, None).to_string().contains(&text)
+    };
+    let all_kept: Vec<bool> = (0..6).map(kept).collect();
+    assert_eq!(all_kept, [false, true, true, true, true, true]);
+    let own = agent(&place, "ai:claude");
+    assert!(marks(&own, refs[0]).to_string().contains("source_changed"));
+    for no in [4, 5] {
+        assert_eq!(marks(&own, refs[no]), json!([]), "{no}");
+    }
+    capture(&own, "次の変更", &format!("{DOC}@1"));
+    assert_eq!(left(&place, &text(0)), Vec::<PathBuf>::new());
+
+    // 送れなくしたものが、WMHに戻っても、自動では緩まない。前に済ませたものをまた読んでも、変わらない
+    let open = record("current", Some(1), &text(1));
+    wmh.write(|own| own["records"][&docs[1]] = open);
+    wmh.back(FIRST, json!(log));
+    for _ in 0..2 {
+        assert_eq!(shut("ai:claude"), only);
+        wmh.log(&docs[1], "visibility");
+    }
+    let all_kept: Vec<bool> = (0..6).map(kept).collect();
+    assert_eq!(all_kept, [false, true, true, true, true, true]);
+}
+
+/// 初めから読む変化が何回分もあり、途中で届かない、遅い、相手がまた戻る、別の `kbp` が同時に読む、原本だけを読めない、のどれでも、読み
+/// 終えるまで知らせて続ける。読んだ所は残り、読めないだけの抜粋は消さない
+fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
+    let (first, wmh) = place("20");
+    let [gone, shut, alive] = [1, 2, 3].map(|no| format!("wmh:doc/01QAP3ZZQ02A706JGGTDZR1KV{no}"));
+    let all = [&gone, &shut, &alive];
+    let body = |doc: &str| format!("{}番の文。", &doc[doc.len() - 1..]);
+    let known = all.map(|doc| {
+        wmh.write(|own| own["records"][doc] = record("current", Some(1), &body(doc)));
+        let more = proof(&format!("{doc}@1"), Some(&body(doc)));
+        known(&first, doc, json!({"evidence": more}))
+    });
+    let row = |doc: &String, kind: &str| json!([doc, kind, clock()]);
+    let mut log = vec![row(&gone, "redacted")];
+    log.extend((0..1000).map(|_| json!([null, "visibility", clock()])));
+    log.extend([row(&alive, "redacted"), row(&shut, "visibility")]);
+    wmh.write(|own| {
+        for doc in [&gone, &shut] {
+            own["records"][doc] = Value::Null;
+        }
+    });
+    wmh.back(SECOND, json!(log));
+    let world = wmh.read();
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+
+    // 知らせ、読んだ所、消した抜粋の数、送れない知識
+    let see = |place: &Place| {
+        let refs = known.each_ref().map(|own| &**own);
+        let got = agent(place, "ai:claude").ok("resolve", &refs, None);
+        let items = got["data"]["items"].as_array().unwrap().iter();
+        let shut: Vec<bool> = items.map(|own| own["status"] == "withheld").collect();
+        let back = rows(place, "SELECT ifnull(back, 'なし') || '' FROM positions").remove(0);
+        let erased = "SELECT id FROM texts WHERE field = 'excerpt' AND body = '［消去］'";
+        (codes(&got).len(), back, rows(place, erased).len(), shut)
+    };
+    let done = |shuts: bool| (0, "なし".to_owned(), 1, vec![false, shuts, false]);
+    let nothing = vec![false; 3];
+    for case in ["crash", "again", "beside", "late", "unread"] {
+        fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
+        let place = copied(&first, &wmh);
+        match case {
+            "late" => {
+                settings(&place, &program, "8");
+                wmh.mode("changes", "late 800");
+                let (told, back, ..) = see(&place);
+                assert!(told == 1 && back != "なし", "{told} {back}");
+            }
+            "unread" => {
+                wmh.mode("show", "crash");
+                assert_eq!(see(&place), (1, "なし".into(), 0, nothing.clone()));
+            }
+            _ => {
+                // 初めから読む1回目の返事を決めた所で待たせる。前の2回は、戻ったことと、今の位置
+                fs::write(wmh.folder.join("pause"), "changes 3").unwrap();
+                std::thread::scope(|scope| {
+                    let slow = scope.spawn(|| see(&place));
+                    until(|| wmh.folder.join("paused").exists());
+                    match case {
+                        "crash" => wmh.mode("changes", "crash"),
+                        "again" => wmh.back(FIRST, json!([row(&gone, "redacted")])),
+                        _ => assert_eq!(see(&place), done(true)),
+                    }
+                    fs::write(wmh.folder.join("go"), "").unwrap();
+                    let slow = slow.join().unwrap();
+                    match case {
+                        "crash" => assert_eq!(slow, (1, "200".into(), 0, nothing.clone())),
+                        _ => assert_eq!(slow, done(case != "again"), "{case}"),
+                    }
+                });
+                for own in ["go", "paused"] {
+                    fs::remove_file(wmh.folder.join(own)).unwrap();
+                }
+            }
+        }
+        wmh.write(|own| own["modes"] = json!({}));
+        settings(&place, &program, "20");
+        assert_eq!(see(&place), done(case != "again"), "{case}");
     }
 }
 

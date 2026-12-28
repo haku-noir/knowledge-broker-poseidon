@@ -105,6 +105,7 @@ pub fn reading_in(obj: Obj, reads: Reads, value: Scope, seen: [u128; 2]) -> Read
         .has_generation()
         .then_some(Seen { before, after });
     Reading {
+        shut: false,
         obj,
         reads,
         seen,
@@ -289,10 +290,12 @@ fn kbp_9_a_late_answer_changes_nothing_and_is_asked_again() {
     let doc = reading(doc, unread, open.clone());
     let swapped = [
         Reading {
+            shut: false,
             seen: None,
             ..twice.clone()
         },
         Reading {
+            shut: false,
             seen: twice.seen,
             ..doc
         },

@@ -267,6 +267,7 @@ pub fn read_from_peer(place: &Place, obj: &str, denied: Option<&str>) {
     let denied = denied.map(|own| (Provider::new(own).unwrap(), Permit::Deny));
     let seen = Ulid::from_bits(1);
     let read = Reading {
+        shut: false,
         obj,
         reads: store.reads(&[obj]).unwrap()[&obj],
         seen: Some(Seen {
@@ -376,4 +377,9 @@ pub fn teach(place: &Place, topic: &str, words: &[&str]) {
 /// [`plan`] の変更案を出す
 pub fn propose(own: &Caller, action: &str, mark: &str, more: Value) -> String {
     add(own, &[], &plan(action, mark, more))
+}
+
+/// 今の時刻。ほかの製品の、変化の1件に入れる
+pub fn clock() -> String {
+    format!("{:.3}", jiff::Timestamp::now())
 }

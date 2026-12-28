@@ -59,6 +59,7 @@ tests! {
     an_excerpt_seen_before_the_time_ran_out_is_kept,
     kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
     after_a_restore_there_slow_turns_are_read_over_several_calls,
+    kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -174,7 +175,7 @@ fn spot(own: &str) -> (&str, usize, usize) {
 
 fn answer(world: &Value, args: &[String]) -> Value {
     // 本物の `acz` は、読む操作で担当を受けない
-    let known = ["--for", "--space", "--json", "--after", "--limit"];
+    let known = ["--for", "--space", "--json", "--after", "--limit", "--type"];
     let mut flags = args.iter().filter(|own| own.starts_with("--"));
     assert!(flags.all(|own| known.contains(&&**own)), "{args:?}");
     let option = |name: &str| {
@@ -198,9 +199,15 @@ fn answer(world: &Value, args: &[String]) -> Value {
             }
             let limit: usize = option("--limit").unwrap().parse().unwrap();
             let end = log.len().min(seq + limit);
-            let items = log[seq..end].iter();
+            let kinds = option("--type").map(|own| own.split(',').collect::<Vec<_>>());
+            let asked = |own: &&Value| {
+                kinds
+                    .iter()
+                    .all(|all| all.iter().any(|kind| own[1] == *kind))
+            };
+            let items = log[seq..end].iter().filter(asked);
             let items = items.map(
-                |own| json!({"ref": own[0], "type": own[1], "first_turn": own[2], "source": null}),
+                |own| json!({"ref": own[0], "type": own[1], "first_turn": own[2], "source": null, "at": own[3]}),
             );
             let items: Vec<Value> = items.collect();
             let next = (end < log.len()).then(|| place(end));
@@ -288,7 +295,7 @@ impl Acz {
     }
 
     fn log(&self, talk: &str, kind: &str, first: impl Into<Option<usize>>) {
-        let row = json!([talk, kind, first.into()]);
+        let row = json!([talk, kind, first.into(), world::clock()]);
         self.write(|own| own["log"].as_array_mut().unwrap().push(row));
     }
 
@@ -935,7 +942,9 @@ fn writing_does_not_wait_for_its_own_turn() {
     // 6番目だけを尋ねる。今書いている7番目は、尋ねず、知らせない
     let got = during(&place, 7).ok("capture", &["--body", "続き"], None);
     assert_eq!(codes(&got), [""; 0], "{got}");
-    assert_eq!(acz.asked(), ["changes", "changes", "resolve 1", "changes"]);
+    // 初めて読むので、消したことと公開範囲の変化を、初めからも読む
+    let first = ["changes", "changes", "changes", "resolve 1", "changes"];
+    assert_eq!(acz.asked(), first);
     let due = "SELECT key FROM scopes WHERE due = 1 OR restored = 1";
     assert_eq!(rows(&place, due), [at(7)]);
     // 元に挙げれば、書いているTurnでも尋ねる
@@ -1426,6 +1435,41 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
         assert_eq!(masked(), left);
         acz.put(1, "said", json!(["［消去］"]));
     }
+}
+
+/// 会話ごと失われても、消したTurnから後の抜粋は消し、送れなくしたTurnを元にしたものは、発端に使っただけでも、どのAIにも送らない。
+/// `first_turn` がなければ、会話の全部に当たる
+fn kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut() {
+    let (place, acz) = place();
+    let [early, late] = [(1, 2, 2), (6, 7, 7)].map(|own| quoting(&place, own.0, own.1, own.2));
+    let far = format!("{FAR}#turn=1");
+    let far = known(
+        &place,
+        "遠い",
+        json!({"evidence": proof(&far, Some("遠い話。"))}),
+    );
+    let written = capture(&during(&place, 9), "書いた話", &[]);
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+        own["talks"] = json!({});
+    });
+    acz.log(TALK, "redacted", 5);
+    acz.log(TALK, "visibility", 9);
+    acz.log(FAR, "visibility", None);
+    let own = agent(&place, "ai:claude");
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    let all = [&*early, &late, &far, &written];
+    assert_eq!(statuses(&own, &all), ["ok", "ok", "withheld", "withheld"]);
+    assert_eq!(stays(&own, &[&early, &late], &[]), [true, false]);
+    let person = place.with(&[]);
+    let got = person.ok(
+        "open",
+        &[&[&*far, "--level", "4"][..], &PERSON].concat(),
+        None,
+    );
+    assert!(got.to_string().contains("遠い話。"), "{got}");
 }
 
 /// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない

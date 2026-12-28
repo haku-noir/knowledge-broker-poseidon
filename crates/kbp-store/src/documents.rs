@@ -70,6 +70,7 @@ pub(crate) fn readings(conn: &Connection, of: Ulid) -> Result<Vec<Reading>, Stor
     for (obj, _, path) in all(conn)?.into_iter().filter(|own| own.1 == of) {
         let count = reads(conn, obj)?;
         read.push(Reading {
+            shut: false,
             obj,
             reads: Reads { generation, count },
             seen: None,

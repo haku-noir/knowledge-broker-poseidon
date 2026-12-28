@@ -337,6 +337,16 @@ impl Mirror {
         self.replace_theirs(now)
     }
 
+    /// 相手で送れなくしたのに、もう開けず、だれに送れないかが分からないとき。どのAIにも送らない。相手から読んだ値ではないので、使う値だけを
+    /// 変える。相手の値も変えると、相手に戻って可と読めたときに、可に変わったとみなして緩む
+    fn shut(&mut self) -> Tightening {
+        let mut now = self.ours.clone();
+        now.ai = Ai::new(Permit::Deny, []);
+        let change = Tightening::between(&self.ours, &now);
+        self.ours = now;
+        change
+    }
+
     /// 伝える変化は、相手の値の前と後の差。使う値が変わらなくても、差があれば伝える
     fn replace_theirs(&mut self, now: Scope) -> Tightening {
         let change = Tightening::between(&self.theirs, &now);
@@ -352,6 +362,8 @@ pub enum Event<K> {
     Reread(K, Scope),
     /// 相手が控えから戻った（`resync`）ので、読み直した
     Resync(K, Scope),
+    /// 相手で送れなくした記録が、もう開けない
+    Shut(K),
     /// KBPの中のものを、直に厳しくする。渡した値を、今の値に合わせる
     Tighten(K, Scope),
 }
@@ -560,6 +572,10 @@ impl<K: Ord + Clone> Ledger<K> {
             }
             Event::Resync(key, now) => {
                 let change = self.record(&key)?.resync(now);
+                (key, change)
+            }
+            Event::Shut(key) => {
+                let change = self.record(&key)?.shut();
                 (key, change)
             }
         };

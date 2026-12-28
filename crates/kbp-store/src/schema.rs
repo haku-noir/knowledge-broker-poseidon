@@ -298,6 +298,8 @@ CREATE TABLE scopes(
   -- 1は、相手で変わったと読んだのに、まだ尋ね直していない。2は、値は読み直したが、控えから戻った後に、写した抜粋を原本と
   -- 照らせていない。3は、その両方
   due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3)),
+  -- 相手が控えから戻る前に、公開範囲を変えたと分かり、まだ尋ね直していないか
+  shut           INTEGER NOT NULL DEFAULT 0 CHECK (shut IN (0, 1)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   text           TEXT AS (CASE WHEN key GLOB 'kbp:text/*' THEN substr(key, 10) END)
                  REFERENCES texts DEFERRABLE INITIALLY DEFERRED,
@@ -1028,7 +1030,9 @@ CREATE TABLE document_commits(
 CREATE TABLE positions(
   product    TEXT PRIMARY KEY CHECK (product IN ('wmh', 'acz')),
   generation TEXT NOT NULL CHECK (length(generation) = 26),
-  seq        INTEGER NOT NULL CHECK (seq >= 0)
+  seq        INTEGER NOT NULL CHECK (seq >= 0),
+  -- 相手が控えから戻った後、消したことと公開範囲の変化を、初めからどこまで読んだか。読み終えたら空
+  back       INTEGER CHECK (back >= 0)
 ) STRICT;
 
 -- 元か根拠に使った記録の、版ごとの、最後に確かめた様子。版のない種類は0。題は持たない
@@ -1041,6 +1045,8 @@ CREATE TABLE record_versions(
   newest  INTEGER CHECK (newest >= 1),
   -- 後の記録で訂正されたか
   corrected INTEGER NOT NULL CHECK (corrected IN (0, 1)),
+  -- 相手が控えから戻った後に、初めから読んで分かった、最後に消した日時
+  erased    INTEGER CHECK (erased >= 0),
   PRIMARY KEY (record, version)
 ) STRICT, WITHOUT ROWID;
 ";

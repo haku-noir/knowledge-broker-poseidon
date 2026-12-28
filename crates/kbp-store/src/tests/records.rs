@@ -186,6 +186,8 @@ fn talks(store: &Store) {
         applied(store.change(&asked, &json!({}), |_| Ok::<_, Reason>(outcome)));
     }
     assert!(store.restart(Product::Acz, None, at(3)).unwrap());
+    let read = store.look_back(Product::Acz, at(0), None, (&[], &[]));
+    assert!(read.unwrap());
 }
 
 /// 初めて尋ねた答え：送れない、ない、まだ答えない
@@ -501,6 +503,43 @@ fn kbp_11_what_could_not_be_compared_waits_for_a_change() {
     assert!(follow(&store, &own(&[], open, Some(false))));
     assert_eq!((due(), there()), (vec!["0 0".into()], [gone(), gone()]));
     assert_eq!(marks(&store, late), ["source_changed", "scope"]);
+}
+
+/// 相手が戻った後に初めから読んだことは、開き直しても残り、二度は取り込まない。読む前に尋ねた答えでは、済んだことにしない。もう開けないものは、
+/// 使う値だけをすべて不可にし、相手から読んだ値は変えないので、相手に戻って可と読めても緩まない
+#[test]
+fn kbp_11_what_was_read_from_the_start_is_kept_until_it_is_applied() {
+    let dir = TempDir::new("follow-back");
+    let root = made(&dir, "root");
+    let store = patient(&root);
+    cites(&store, doc(1), at(3)).unwrap();
+    assert!(store.restart(PRODUCT, Some(at(3)), at(300)).unwrap());
+    let lost = |store: &Store| {
+        let mut own = read(store, at(300), at(300), &[(doc(1), Some((deny(&[]), 1)))]);
+        for told in own.asked.iter_mut().flat_map(|own| &mut own.told) {
+            told.1 = Told {
+                condition: Condition::only(Status::Missing),
+                value: None,
+                words: None,
+            };
+        }
+        own
+    };
+    let early = lost(&store);
+    let look = |store: &Store| store.look_back(PRODUCT, at(0), Some(200), (&[doc(1)], &[]));
+    assert_eq!((look(&store), look(&store)), (Ok(true), Ok(false)));
+    assert!(!follow(&store, &early));
+    drop(store);
+    let store = patient(&root);
+    let held = store.held(PRODUCT, &[]).unwrap().unwrap();
+    assert_eq!((held.back, held.due), (Some(200), true));
+    assert!(follow(&store, &lost(&store)));
+    let nobody = |own: Option<Scope>| !own.unwrap().ai.readable_by(&Reader::Index);
+    assert!(nobody(now(&store, doc(1))));
+    for _ in 0..2 {
+        let own = read(&store, at(300), at(300), &[(doc(1), Some((deny(&[]), 1)))]);
+        assert!(follow(&store, &own) && nobody(now(&store, doc(1))));
+    }
 }
 
 /// 値も印も変わらなければ、操作も変化も残さず、控えの後の記録も書かない

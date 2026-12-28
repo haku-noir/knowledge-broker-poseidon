@@ -299,6 +299,11 @@ impl Asker<'_> {
         let Some(from) = held.position else {
             return Err(self.restart(None)?);
         };
+        if let Some(seq) = held.back
+            && self.look_back(from, seq)?
+        {
+            return Err(Halt::Again);
+        }
         let (to, named, erased) = match self.pages(from) {
             Err(Unread::Resync) => return Err(self.restart(Some(from))?),
             pages => pages?,
@@ -308,7 +313,7 @@ impl Asker<'_> {
             false => self.store.asking(self.product, &named, self.but)?,
         };
         if asking.is_empty() && to == from {
-            return Ok(Caught::At(to, false));
+            return Ok(Caught::At(to, held.back.is_some()));
         }
 
         // 消された版を指す抜粋の原本を、ほかより先に読む。時間が切れて、残っている抜粋まで消すのを減らすため
@@ -394,7 +399,9 @@ impl Asker<'_> {
             }
         };
         *urgent = false;
-        let left = unread || own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
+        let left = held.back.is_some()
+            || unread
+            || own.asked.iter().any(|own| own.told.is_empty() || !own.sure);
         Ok(failed.map_or(Caught::At(at, left), Caught::Failed))
     }
 
@@ -427,6 +434,42 @@ impl Asker<'_> {
         }
     }
 
+    /// 相手が控えから戻る前に消したことと、公開範囲を変えたことを、今の世代の初めから読む。今の位置より手前に記録されるため。読んだ所まで
+    /// 保存し、読み終えたら真。値を尋ねる時間を残すため、残りの半分を使ったら、続きは次の操作にする
+    fn look_back(&self, from: Position, seq: u64) -> Result<bool, Halt> {
+        let half = self.peer.left() / 2;
+        let mut back = Position { seq, ..from };
+        let mut after = back.to_string();
+        loop {
+            let kinds = "redacted,visibility";
+            let more = ["--after", &after, "--type", kinds, "--limit", "200"];
+            let own = match self.ask(&["changes"], &more).and_then(|own| page(&own)) {
+                Err(Unread::Resync) => return Err(self.restart(Some(from))?),
+                own => own?,
+            };
+            let next = own.more.then_some(own.position.seq);
+            if next.is_some_and(|next| next <= back.seq) {
+                return Err(Unread::Unreachable.into());
+            }
+            let read = (&*own.shut, &*own.erased);
+            match self.within(|store| store.look_back(self.product, back, next, read)) {
+                Ok(true) => {}
+                Ok(false) => return Err(Halt::Again),
+                Err(error) => {
+                    unsaved(error, false)?;
+                    return Ok(false);
+                }
+            }
+            let Some(next) = next else {
+                return Ok(true);
+            };
+            if self.peer.left() < half {
+                return Ok(false);
+            }
+            (back.seq, after) = (next, own.next);
+        }
+    }
+
     /// `work` の間に過ぎた時間も、待つ残りから引く
     fn within<T>(&self, work: impl FnOnce(&Store) -> T) -> T {
         let store = self.store.within(self.peer.left());
@@ -444,7 +487,7 @@ impl Asker<'_> {
                 return Err(Unread::Unreachable);
             }
             named.extend(page.changed);
-            erased.extend(page.erased);
+            erased.extend(page.erased.into_iter().map(|own| own.0));
             (to, after) = (page.position, page.next);
             if !page.more {
                 return Ok((to, named, erased));

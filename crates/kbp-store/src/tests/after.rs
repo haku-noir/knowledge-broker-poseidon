@@ -159,6 +159,7 @@ fn kbp_34_only_the_new_denials_are_noted() {
         let reads = store.reads(&[r]).unwrap()[&r];
         let (obj, seen) = (r, seen());
         let read = [crate::Reading {
+            shut: false,
             obj,
             reads,
             seen,
