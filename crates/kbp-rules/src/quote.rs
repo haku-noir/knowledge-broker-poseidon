@@ -155,6 +155,13 @@ impl Original {
         }
     }
 
+    /// `to` の見出しで、節を選べないか。見出しの文字が、原本か参照の方で消されると、こうなる
+    pub fn misses(&self, to: &Ref) -> bool {
+        let Self::Open(own) = self else { return false };
+        let name = to.section().filter(|_| !own.partial);
+        name.is_some_and(|name| own.body.section(&name).is_none())
+    }
+
     /// 行か見出しの指定があれば、その箇所を、抜粋の長さまで写す。見出しは除く。鍵の形の文字列があれば写さない。切った後には
     /// 鍵に見えないことがあるので、切る前に見る
     pub(crate) fn copy(&self, to: &Ref) -> Option<String> {

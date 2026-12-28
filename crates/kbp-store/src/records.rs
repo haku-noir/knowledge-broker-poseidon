@@ -92,9 +92,14 @@ impl Quoted {
         whole && self.meets(&records.original(&self.to)) == Match::Same
     }
 
-    /// KBPで一部を伏せた抜粋は、原本とそのままでは合わないので、伏せた所で区切った残りの文が、どれもあるかを見る
+    /// KBPで一部を伏せた抜粋は、原本とそのままでは合わないので、伏せた所で区切った残りの文が、どれもあるかを見る。指した節が
+    /// なくなっていれば、原本の全体と照らす
     fn meets(&self, original: &Original) -> Match {
-        let same = |text: &str| original.matches(&self.to, text);
+        let to = match original.misses(&self.to) {
+            true => &self.to.whole(),
+            false => &self.to,
+        };
+        let same = |text: &str| original.matches(to, text);
         match same(&self.body) {
             Match::Same => Match::Same,
             _ if is_marked(&self.body) => {
