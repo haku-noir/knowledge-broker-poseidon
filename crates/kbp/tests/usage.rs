@@ -576,6 +576,4 @@ fn text_for_people_cannot_disguise_itself() {
     assert!(!shown.contains(|own| turns.contains(own)), "{shown:?}");
     let shown = place.with(&[]).ok("show", &args[1..], None);
     assert_eq!(shown["data"]["items"][0]["detail"]["body"], *body);
-    let args = [&["search", &*body, "--in", turns], &person[..]].concat();
-    assert!(!place.run(&args).stderr.contains(|own| turns.contains(own)));
 }

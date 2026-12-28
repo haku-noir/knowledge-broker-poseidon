@@ -211,6 +211,7 @@ reasons! {
     OtherReader,
     ReaderNotAllowed,
     PersonByEnvironment,
+    PersonFromAgent,
     NeedsPerson,
     ThreadOnlyCaptures,
     NotConnected,
@@ -679,6 +680,11 @@ impl Reason {
             ),
             Self::ReaderNotAllowed => (NotPermitted, Some(11), "操作する人には使えない読む相手"),
             Self::PersonByEnvironment => (InvalidInput, None, "人は、環境変数では渡せない"),
+            Self::PersonFromAgent => (
+                NeedsPerson,
+                None,
+                "環境変数の読む相手が人でないので、人を名乗って変更できない。エージェントとして名乗り、人の判断は代わりに記録する",
+            ),
             Self::NeedsPerson => (NeedsPerson, None, "人が本人として行うときだけできる"),
             Self::ThreadOnlyCaptures => {
                 (NotPermitted, None, "担当のない会話にできるのは、投入だけ")

@@ -488,78 +488,89 @@ fn kbp_7_what_only_the_person_does_is_never_done_for_them() {
     assert!(!place.dir.join("新しい").exists());
 }
 
-/// 人だけが行うことのある操作の名前。`--decided-by` を断るためだけに受けるもの（`--help` に出ない）と、使い方にそうあるもの
-fn for_people_only(place: &Place) -> BTreeSet<String> {
+/// 変更の操作の名前。操作の一覧（`--help`）のうち、`--op` を受けるもの
+fn changing(place: &Place) -> BTreeSet<String> {
     let whole = place.run(&["--help"]).stdout;
-    let lines: Vec<&str> = whole.lines().collect();
-    let people = lines.windows(2).filter_map(|own| {
-        let all = own[0].strip_prefix("  kbp ")?.split(' ');
-        let name: Vec<&str> = all.filter(|own| !own.contains('<')).collect();
-        let out = |more| place.run(&[&name[..], more].concat());
-        let hidden = || !out(&["--help"]).stdout.contains("--decided-by");
-        let taken = || {
-            !out(&["--decided-by", ADMIN])
-                .stderr
-                .contains("合わない: --decided-by")
-        };
-        let only = own[1].contains("人だけができる") || hidden() && taken();
-        only.then(|| name.join(" "))
-    });
-    people.collect()
+    let named = whole.lines().filter_map(|own| own.strip_prefix("  kbp "));
+    let named = named.map(|own| own.split([' ', '<', '[']).take(2).collect::<Vec<_>>());
+    let named = named.map(|own| own.join(" ").trim().to_owned());
+    let help = |own: &str| place.run(&own.split(' ').chain(["--help"]).collect::<Vec<_>>());
+    named
+        .filter(|own| help(own).stdout.contains("  --op "))
+        .collect()
 }
 
-/// KBP-7、19、35、37。`KBP_FOR` が `human` のほかなら、人を渡しても、`--for ai` で狭めても、人だけの操作はできない。人だけの操作を足したら、
-/// ここにも足す
+/// KBP-7、19、31、35、37。`KBP_FOR` が `human` のほかなら、人を渡した変更は、`--for ai` で狭めても、`--dry-run` でも、送り直しでも、
+/// すべて断る。変更の操作を足したら、ここにも足す
 #[test]
-fn kbp_35_a_narrowed_reader_does_not_become_a_person() {
+fn kbp_35_no_change_is_made_as_a_person_from_an_agent() {
     let place = place();
     let (person, k) = (place.with(&[]), known(&place, "元"));
-    let made = person.ok("capture", &[&["--body", "話"], &PERSON[..]].concat(), None);
-    let entry = made["data"]["items"][0]["ref"].as_str().unwrap();
+    let first = |done: Value| done["data"]["items"][0]["ref"].as_str().unwrap().to_owned();
+    #[rustfmt::skip]
+    let sent = ["--body", "話", "--as", ADMIN, "--op", "01QAP8QZ00YYPN7BZNJT28ZW04"];
+    let entry = first(person.ok("capture", &sent, None));
     let kept = person.ok("backup create", &PERSON, None);
     let kept = kept["data"]["backup"]["id"].as_str().unwrap();
     let new = place.path("新しい");
     #[rustfmt::skip]
     let tool = ["--class", "tool", "--title", "道具", "--summary", "用途", "--place", "tool"];
-    let made = person.ok("source add", &[&tool[..], &PERSON].concat(), None);
-    let source = made["data"]["items"][0]["ref"].as_str().unwrap();
-    let loose = [&[source], &tool[..], &["--external", "public"]].concat();
+    let source = first(person.ok("source add", &[&tool[..], &PERSON].concat(), None));
+    let loose = [&[&*source], &tool[..], &["--external", "public"]].concat();
     let confirm = asked(&["01QAP89A800HNWAYHQNJND7EWF"], "confirm");
+    let plan = plan("new", "案", json!({}));
+    let (p, plan) = (add(&person, &PERSON, &plan), plan.to_string());
+    let judge = vec![&*p, "--expect", "1", "--reason", "訳"];
+    let marked = vec![&*k, "--reason", "訳"];
     #[rustfmt::skip]
     let cases = [
-        ("init", vec!["--admin-name", "甲"]),
-        ("actor add", vec!["--actor", OTHER]),
+        ("init", vec!["--admin-name", "甲"]), ("actor add", vec!["--actor", OTHER]),
         ("actor link", vec!["--name", "甲", "--actor", OTHER]),
         ("archive add", vec!["--place", &new, "--ai", "deny"]),
-        ("backup create", vec!["--to", &new]),
-        ("backup restore", vec!["--backup", kept]),
+        ("backup create", vec![]), ("backup restore", vec!["--backup", kept]),
+        ("capture", sent[..2].to_vec()), ("collection freeze", vec!["甲"]),
         ("collection add", vec!["--name", "甲", "--place", &new, "--ai", "deny"]),
         ("collection edit", vec!["甲", "--ai", "allow"]),
-        ("collection freeze", vec!["甲"]),
-        ("collection remove", vec!["甲"]),
-        ("export", vec!["--to", &new]),
-        ("inbox", vec![]),
-        ("redact", vec!["--target", &k, "--reason", "訳"]),
-        ("review", vec![]),
-        ("source version", loose.clone()),
-        ("visibility", vec![entry, "--external", "public"]),
+        ("collection remove", vec!["甲"]), ("entry drop", vec![&entry, "--reason", "訳"]),
+        ("evidence add", vec![&k, "--ref", &entry, "--role", "由来", "--depth", "未照合"]),
+        ("example add", vec![&k, "--show", "話"]), ("export", vec!["--to", &new]),
+        ("mark add", marked.clone()), ("mark clear", marked),
+        ("proposal accept", judge[..3].to_vec()), ("proposal add", vec![]),
+        ("proposal reject", judge.clone()), ("proposal return", judge),
+        ("proposal revise", vec![&p]), ("proposal withdraw", vec![&p]),
+        ("redact", vec!["--target", &k, "--reason", "訳"]), ("review", vec![]),
+        ("source add", tool.to_vec()), ("source version", loose.clone()),
+        ("visibility", vec![&entry, "--ai", "deny"]),
     ];
-    let all: BTreeSet<String> = cases.iter().map(|own| own.0.into()).collect();
-    assert_eq!(for_people_only(&place), all);
-    for reader in ["ai:claude", "ai", "index"] {
+    assert_eq!(
+        changing(&place),
+        cases.iter().map(|own| own.0.into()).collect()
+    );
+    for (reader, more) in [
+        ("ai:claude", &[][..]),
+        ("ai:claude", &["--for", "ai"]),
+        ("ai", &["--dry-run"]),
+        ("index", &[]),
+        ("index", &["--for", "ai"]),
+    ] {
         let own = place.with(&[("KBP_FOR", reader)]);
         for (op, args) in &cases {
-            let input = (*op == "review").then_some(&*confirm);
-            for more in [&[][..], &["--for", "ai"]] {
-                let args = [&args[..], &PERSON[..2], more].concat();
-                own.refused(op, &args, input, "needs_person");
+            if *op == "init" && more == ["--dry-run"] {
+                continue;
             }
+            let input = match *op {
+                "review" => Some(&*confirm),
+                "proposal add" | "proposal revise" => Some(&*plan),
+                _ => None,
+            };
+            let args = [&args[..], &PERSON[..2], more].concat();
+            own.refused(op, &args, input, "needs_person");
         }
+        own.refused("capture", &sent, None, "needs_person");
+        // 読む操作は変えない。`index` で読めるのは、自動処理だけ
+        let read = own.call("show", &[&k, "--as", ADMIN], None);
+        assert_eq!(read["ok"], reader != "index", "{read}");
     }
-    assert!(!place.dir.join("新しい").exists());
-    // `index` の読む操作は、人を渡せば、今までどおり断る
-    let index = place.with(&[("KBP_FOR", "index")]);
-    index.refused("show", &[&k, "--as", ADMIN], None, "not_permitted");
     // 環境変数がなければ、引数で `ai` にしても、本人の端末とみなす
     let args = [&loose[..], &PERSON[..2], &["--for", "ai"]].concat();
     person.ok("source version", &args, None);
