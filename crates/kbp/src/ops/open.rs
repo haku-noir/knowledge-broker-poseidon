@@ -374,9 +374,20 @@ impl Asked {
             let mut all = search::answerable(&held, done);
             all.find(|own| own.obj == obj)
         });
+        // 送れると分かっていて、読み直しを待つだけのものは、後で開ける。送れないものは、値で先に断ってある
+        let waits = value.is_some() && held.records.iter().any(|own| own.obj == obj);
         let (Some(value), Some(found), Some(documents)) = (value, found, &documents) else {
             let to = self.to.clone().without_words();
-            let message = format!("索引にないか、読み直し終えていない。wmh show {to} で開ける");
+            if waits {
+                let message = format!(
+                    "読み直し終えていない。WMHに届くようになってから開き直すか、wmh show {to} で開ける。相手が控えから戻った後なら、sync も要る"
+                );
+                return Err(Refusal {
+                    next: vec!["open".into(), "sync".into()],
+                    ..Refusal::new("unavailable", message)
+                });
+            }
+            let message = format!("索引に、開けるものがない。wmh show {to} で開ける");
             return Err(Refusal::new("not_found", message));
         };
         let name = search::record_name(found);

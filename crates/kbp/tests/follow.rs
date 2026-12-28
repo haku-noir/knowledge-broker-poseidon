@@ -1993,7 +1993,7 @@ fn a_report_whose_task_cannot_be_read_again_is_not_returned() {
     // 同じ作業の題を借りる二つの報告が、どちらも返らない
     assert_eq!(titles(&own), ["林檎の文書"]);
     assert_eq!(codes(&found(&own).1), ["stale_source", "index_stale"]);
-    own.refused("open", &[REPORT], None, "not_found");
+    own.refused("open", &[REPORT], None, "unavailable");
     wmh.mode("show", "");
     let got = found(&own).1.to_string();
     assert!(got.contains("次の題") && !got.contains("表題甲"), "{got}");
@@ -2045,7 +2045,7 @@ fn after_wmh_is_restored_nothing_is_returned_until_sync() {
     let (items, got) = found(&own);
     assert!(items.is_empty(), "{got}");
     assert!(codes(&got).contains(&"index_stale"), "{got}");
-    own.refused("open", &[FAILED], None, "not_found");
+    own.refused("open", &[FAILED], None, "unavailable");
     let row = synced(&place);
     assert_eq!(
         (&row["changed"], &row["removed"]),
@@ -2297,7 +2297,13 @@ fn kbp_11_what_is_known_to_have_changed_is_not_returned_while_wmh_is_away() {
             for (to, title) in [DOC, FAILED, REPORT].iter().zip(all) {
                 let got = reader.call("open", &[&[*to, "--level", "1"], args].concat(), None);
                 assert_eq!(got["ok"], left.contains(&title), "{got}");
+                assert!(
+                    got["ok"] == true || got["error"]["code"] == "unavailable",
+                    "{got}"
+                );
             }
+            // 索引にないものは、届かなくても、ない
+            reader.refused("open", &[&[DONE], args].concat(), None, "not_found");
         }
         away(&wmh, false);
         assert_eq!(titles(&own), after, "{name} {kind}");
@@ -2318,6 +2324,7 @@ fn kbp_11_what_is_known_to_have_changed_is_not_returned_while_wmh_is_away() {
     for operation in ["all", "show"] {
         away(&wmh, false);
         wmh.mode(operation, "crash");
+        codex.refused("open", &[DOC], None, "withheld");
         for (own, told) in [(&codex, false), (&claude, true)] {
             let got = found(own).1;
             assert_eq!(codes(&got).contains(&"index_stale"), told, "{got}");
@@ -2358,7 +2365,7 @@ fn kbp_11_an_index_older_than_a_known_restore_returns_nothing() {
         let (items, got) = found(&own);
         assert!(items.is_empty(), "{case} {got}");
         assert!(codes(&got).contains(&"index_stale"), "{case} {got}");
-        own.refused("open", &[FAILED], None, "not_found");
+        own.refused("open", &[FAILED], None, "unavailable");
         away(&wmh, false);
         // KBPだけが戻ったなら、続きを読めば足りる。相手が戻ったなら、並べ直す
         if !case.starts_with("kbp") {
@@ -2537,7 +2544,7 @@ fn kbp_11_a_first_use_after_a_restore_does_not_vouch_for_the_index() {
     capture(&own, "投入", &format!("{DOC}@1"));
     away(&wmh, true);
     assert_eq!(titles(&own), [""; 0]);
-    own.refused("open", &[DOC], None, "not_found");
+    own.refused("open", &[DOC], None, "unavailable");
     for down in [false, true] {
         away(&wmh, down);
         let (items, got) = found(&own);
