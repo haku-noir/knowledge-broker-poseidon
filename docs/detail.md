@@ -1494,7 +1494,7 @@ WMHかACZから `redacted` を読んだら、消された版を指す抜粋を�
 - `collection add` の入力は、`name`、`place`、`branch`（省くと `main`）、`ai`（必ず要る）、`external`（省くと `none`）、`repo_id`、`rules`。`rules` は、`pattern`、`class` と、要れば `ai`、`external` を持つものの並びで、`--input` でだけ渡せる。`collection edit` は同じ項目を受け、省いたものは変えない。`collection freeze` は、名前と `undo` だけを受ける。
   - 返事の `data.items` の `ref` は `collection:<名前>`、版と更新番号は `null`、状態は `active` か `removed`。`collection list` が返す、登録の項目も入れる。
   - 人のほかが行おうとしたときは、リポジトリを調べる前に断る。渡された場所で、`git` を動かさないため。
-- `backup restore --dry-run` は、控え、今のDBが読めるか、番号の扱い、当て直すもの、失われるもの、当て直せないものを返す。文章は、件数だけにする。対象の参照を出せない相手にも、失われる数（`lost_count`）と当て直せない数（`unknown_count`）は必ず返す。当て直せないものがあることに、気づけるようにするため。
+- `backup restore --dry-run` は、控え、今のDBが読めるか（`readable` と、`database` の `readable`・`broken`・`missing`）、番号の扱い、当て直すもの、失われるもの、当て直せないものを返す。戻すまで決まらない `position` と `previous_place` は `null`、`resync` は真とする。もう済んだ操作のIDと、そのときと同じ引数（`--accept-loss` も）を渡せば、最初の返事を返すので、`position` があることで、済んだと分かる。文章は、件数だけにする。対象の参照を出せない相手にも、失われる数（`lost_count`）と当て直せない数（`unknown_count`）は必ず返す。当て直せないものがあることに、気づけるようにするため。
 - 断る返事の `refs` に出すのは、操作する人が渡した参照と、読む相手に送れる対象の参照だけ。ほかがあれば、示していない対象があることだけを、文に書く。件数から、使われている数などが分かるため。送れるかは、断る返事を作る前に、保存の側の一か所で確かめる。`human` には、全部を出す。
   - 渡した版が、送れない今の版でないときは、渡した版で示し、今の版の番号は示さない。
 - 一覧で、送れない対象の参照を出すのは、読む相手が `human` のときだけ。ほかでは件数だけにする。

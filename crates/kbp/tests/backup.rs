@@ -436,6 +436,7 @@ fn kbp_34_a_dry_run_tells_what_a_restore_would_do() {
     rest.as_object_mut().unwrap().remove("backup");
     let mut wanted = json!({
         "readable": true, "numbers": "carried", "reapplied": {"visibility": 1, "redacted": 0},
+        "position": null, "previous_place": null, "database": "readable", "resync": true,
         "lost": [lost], "lost_count": 1, "lost_actors": ["name:係"],
         "unknown": [], "unknown_count": 0, "unknown_texts": 0,
     });
@@ -458,8 +459,16 @@ fn kbp_34_a_dry_run_tells_what_a_restore_would_do() {
     let done = own.ok("backup restore", &args, None);
     assert_eq!(done["data"]["reapplied"]["visibility"], 1);
     assert_eq!(done["data"]["backup"]["by"], me);
-    // KBP-5
+    // KBP-5。試すときも、済んだと分かる
     assert_eq!(own.ok("backup restore", &args, None), done);
+    let after = fs::read(place.db()).unwrap();
+    let again = [&args[..], &["--dry-run"]].concat();
+    assert_eq!(own.ok("backup restore", &again, None), done);
+    let more = [&again[..], &["--accept-loss"]].concat();
+    own.refused("backup restore", &more, None, "op_mismatch");
+    let agent = [&again[..], &["--for", "ai:claude"]].concat();
+    own.refused("backup restore", &agent, None, "op_mismatch");
+    assert_eq!(fs::read(place.db()).unwrap(), after);
     let agent = [&dry[..], &["--for", "ai:claude"]].concat();
     let error = own.refused("backup restore", &agent, None, "needs_person");
     assert_eq!(error["rule"], "KBP-34");
@@ -478,6 +487,20 @@ fn kbp_34_a_dry_run_tells_what_a_restore_would_do() {
         None,
         "not_found",
     );
+    // 今のDBが壊れているときと、ないとき
+    fs::write(place.db(), "壊れた").unwrap();
+    for (database, op) in [
+        ("broken", "01QAP8QZ00YYPN7BZNJT28ZW05"),
+        ("missing", "01QAP8QZ00YYPN7BZNJT28ZW06"),
+    ] {
+        let args = ["--as", &me, "--backup", &old, "--dry-run", "--op", op];
+        let shown = own.ok("backup restore", &args, None);
+        assert_eq!(shown["data"]["database"], database, "{shown}");
+        assert_eq!(shown["data"]["readable"], false);
+        for end in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{end}", place.db().display()));
+        }
+    }
 }
 
 /// 途中で止まった写しは、残った名前だけを示して断る。渡されたフォルダは出さない（KBP-11）

@@ -102,9 +102,15 @@ pub fn restore(call: &Call) -> Result<Reply, Refusal> {
         }
         own
     };
-    if !call.args.dry_run() {
-        let generation = NewIds::new(request.at)?.next();
-        let done = store.restore(&request, generation, which, accept_loss == Some(true))?;
+    let accept_loss = accept_loss == Some(true);
+    let done = match call.args.dry_run() {
+        true => store.restored(&request, which, accept_loss)?,
+        false => {
+            let generation = NewIds::new(request.at)?.next();
+            Some(store.restore(&request, generation, which, accept_loss)?)
+        }
+    };
+    if let Some(done) = done {
         let previous = done.previous.as_deref().map(|own| place_of(&store, own));
         return Ok(Reply {
             warnings: [warnings(&done.warnings), too_strict(&done.names)].concat(),
@@ -130,11 +136,18 @@ pub fn restore(call: &Call) -> Result<Reply, Refusal> {
     let actors = actors.unwrap_or_default();
     let lost_actors = own.lost_actors.iter().map(|own| actor(&actors, own.id()));
     let tightened = own.tightened.iter().filter(|own| own.kind().is_own());
+    let database = match (own.readable, own.missing) {
+        (true, _) => "readable",
+        (_, true) => "missing",
+        _ => "broken",
+    };
     Ok(Reply {
         withheld,
         warnings: too_strict(&own.spread),
         ..Reply::new(json!({
             "backup": shown(&store, &(&own.backup).into()), "readable": own.readable,
+            // 戻すまで決まらないもの
+            "position": null, "previous_place": null, "database": database, "resync": true,
             "numbers": numbers(own.carried),
             "reapplied": counts(tightened.count() as u64, own.redacted.len() as u64, &own.spread),
             "lost": lost, "lost_count": own.lost.len(),

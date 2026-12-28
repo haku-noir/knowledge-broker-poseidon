@@ -63,6 +63,8 @@ pub struct Preview {
     pub backup: Backup,
     /// 今のDBを読めるか。読めなければ、失われるものは分からない
     pub readable: bool,
+    /// 今のDBのファイルがないか
+    pub missing: bool,
     /// 失われる、KBPのもの
     pub lost: Vec<Obj>,
     /// 失われる設定：控えにないか、控えではまだ結んでいない担当と、自動処理の担当
@@ -223,7 +225,12 @@ impl Store {
     pub fn preview_restore(&self, request: &Request, which: Which) -> Result<Preview, ChangeError> {
         let current = self.current(self.deadline())?;
         let all = self.backups_in(&self.backups)?;
+        let missing =
+            current.is_none() && self.position().is_err_and(|own| own == StoreError::Missing);
         let own = self.weigh(request, request.given.named()?, which, current, &all)?;
+        if own.kept.passed(request.op) {
+            return Err(Reason::MayBeRestored.into());
+        }
         let mut lost_actors = Vec::new();
         if let Some(now) = &own.current {
             let held = &own.held.actors;
@@ -249,6 +256,7 @@ impl Store {
         Ok(Preview {
             spread: own.spread().map(|own| own.name.clone()).collect(),
             readable: own.current.is_some(),
+            missing,
             lost_actors,
             tightened: tightened.map(|(obj, _)| *obj).collect(),
             redacted: own.plan.texts.keys().copied().collect(),
@@ -258,6 +266,19 @@ impl Store {
             unknown_texts: own.plan.unknown_texts,
             carried: own.plan.carried,
         })
+    }
+
+    /// 同じ操作で、もう戻してあれば、最初の返事。何も変えない。試すときも、済んだかが分かるようにする
+    pub fn restored(
+        &self,
+        request: &Request,
+        which: Which,
+        accept_loss: bool,
+    ) -> Result<Option<Restored>, ChangeError> {
+        let (named, input) = (request.given.named()?, given(which, accept_loss)?);
+        let readable = self.current(self.deadline())?.is_some();
+        let all = self.backups_in(&self.backups)?;
+        self.replayed(request, &named, &input, readable, &all)
     }
 
     /// 控えから戻す。人が本人として行う。`generation` は、新しい世代で、送り直しでも毎回新しく作る。
@@ -271,11 +292,7 @@ impl Store {
         accept_loss: bool,
     ) -> Result<Restored, ChangeError> {
         let named = request.given.named()?;
-        let (id, file) = match which {
-            Which::Id(id) => (Some(id.to_string()), None),
-            Which::File(path) => (None, Some(path.to_str().ok_or(Reason::BackupNotFound)?)),
-        };
-        let input = json!({"backup": id, "place": file, "accept_loss": accept_loss});
+        let input = given(which, accept_loss)?;
         fs::create_dir_all(&self.folder)?;
         let deadline = self.deadline();
         let _lock = Lock::acquire(&self.folder.join("lock"), deadline)?;
@@ -787,6 +804,15 @@ impl Store {
         }
         Ok(None)
     }
+}
+
+/// 同じ内容の送り直しかを比べる、入力
+fn given(which: Which, accept_loss: bool) -> Result<Value, Reason> {
+    let (id, file) = match which {
+        Which::Id(id) => (Some(id.to_string()), None),
+        Which::File(path) => (None, Some(path.to_str().ok_or(Reason::BackupNotFound)?)),
+    };
+    Ok(json!({"backup": id, "place": file, "accept_loss": accept_loss}))
 }
 
 /// 文章の対象。文章がなければ `None`
