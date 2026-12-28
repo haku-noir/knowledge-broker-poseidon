@@ -44,6 +44,8 @@ tests! {
     kbp_10_an_earlier_version_reaches_the_next_as_in_proposals,
     kbp_10_a_given_source_does_not_untie_the_turn_it_is_written_in,
     kbp_10_a_broken_turn_stops_only_what_would_be_tied,
+    kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before,
+    kbp_10_what_was_denied_before_a_revision_stays_on_what_is_given_again,
     writing_does_not_wait_for_its_own_turn,
     without_acz_nothing_is_called_or_told,
     a_known_denial_of_the_turn_is_applied_at_once,
@@ -53,6 +55,7 @@ tests! {
     quotes_and_excerpts_are_compared_with_what_was_said,
     an_undone_or_lost_turn_marks_what_cites_it,
     an_erased_turn_takes_only_the_excerpts_that_are_gone,
+    changes_from_several_turns_of_a_talk_are_read_at_once,
     an_excerpt_seen_before_the_time_ran_out_is_kept,
     kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
     after_a_restore_there_slow_turns_are_read_over_several_calls,
@@ -821,6 +824,78 @@ fn kbp_10_a_broken_turn_stops_only_what_would_be_tied() {
     assert_eq!(rows(&place, tied), [""; 0]);
 }
 
+/// 変更案を直すときに渡し直した補足、抜粋、根拠を取り消す理由にも、前の版を書いたTurnの、後の不可が伝わる。だれが直しても同じ。原本から
+/// 写した抜粋には、伝わらない
+fn kbp_10_what_is_given_again_in_a_revised_proposal_follows_the_version_before() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let (person, inside) = (place.with(&[]), during(&place, 5));
+    let codex = agent(&place, "ai:codex");
+    let given = ["書いた補足", "書いた抜粋", "書いた取り消す訳"];
+    let mut all = Vec::new();
+    for (by, more) in [(&person, &PERSON[..]), (&inside, &[])] {
+        let old = json!({"evidence": proof(&at(1), Some("1番目の問い。"))});
+        let k = known(&place, &format!("土台{}", all.len()), old);
+        let id = rows(&place, "SELECT max(id) FROM evidence").remove(0);
+        let evidence = json!([
+            {"ref": at(2), "role": "case", "depth": "unchecked", "excerpt": "2番目の問い。", "note": given[0]},
+            {"ref": at(6), "role": "case", "depth": "unchecked", "excerpt": given[1]}]);
+        let cancel = json!([{"id": id, "reason": given[2]}]);
+        let input = json!({"target": k, "evidence": evidence, "cancel_evidence": cancel});
+        let input = plan("link", "", input).to_string();
+        let p = first(&during(&place, 3).ok("proposal add", &[], Some(&input)));
+        let args = [&[&*p][..], more].concat();
+        let next = first(&by.ok("proposal revise", &args, Some(&input)));
+        let args = [&[&*next, "--expect", "2"][..], &PERSON].concat();
+        person.ok("proposal accept", &args, None);
+        all.push(k);
+    }
+    let seen = || {
+        let all = all.iter().map(|k: &String| {
+            let got = codex.ok("open", &[k, "--level", "4"], None).to_string();
+            [given[0], given[1], "2番目の問い。"].map(|own| got.contains(own))
+        });
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(seen(), [[true; 3]; 2]);
+    deny_one(&acz, 3);
+    assert_eq!(seen(), [[false, false, true]; 2]);
+    // 直す前と後の版の、どの文章も
+    let sql = "SELECT body FROM texts JOIN scopes ON text = texts.id
+               WHERE body GLOB '書いた*' AND ai NOT GLOB '*codex*'";
+    assert_eq!(rows(&place, sql), [""; 0]);
+}
+
+/// 直す前に、もう分かっていた前の版の不可は、渡し直した補足と抜粋にも付く。採用した知識の根拠にも出ない
+fn kbp_10_what_was_denied_before_a_revision_stays_on_what_is_given_again() {
+    let (place, acz) = place();
+    acz.put(6, "said", json!(["鍵は token=[伏せた値] です。"]));
+    let person = place.with(&[]);
+    let codex = agent(&place, "ai:codex");
+    let k = known(&place, "土台", json!({}));
+    let evidence = json!([{"ref": at(6), "role": "case", "depth": "unchecked",
+                           "excerpt": "書いた抜粋", "note": "書いた補足"}]);
+    let input = plan("link", "", json!({"target": k, "evidence": evidence})).to_string();
+    let p = first(&during(&place, 3).ok("proposal add", &[], Some(&input)));
+    deny_one(&acz, 3);
+    assert_eq!(statuses(&codex, &[&p]), ["withheld"]);
+    let args = [&[&*p][..], &PERSON].concat();
+    let made = person.ok("proposal revise", &args, Some(&input));
+    let (next, rev) = (first(&made), made["data"]["items"][0]["rev"].to_string());
+    let args = [&[&*next, "--expect", &rev][..], &PERSON].concat();
+    person.ok("proposal accept", &args, None);
+    assert_eq!(statuses(&codex, &[&next, &k]), ["withheld", "ok"]);
+    let got = codex.ok("open", &[&k, "--level", "4"], None).to_string();
+    assert!(!got.contains("書いた"), "{got}");
+    // 人には見える
+    let args = [&[&*k, "--level", "4"][..], &PERSON].concat();
+    let got = person.ok("open", &args, None).to_string();
+    assert!(
+        got.contains("書いた補足") && got.contains("書いた抜粋"),
+        "{got}"
+    );
+}
+
 /// 書く操作では、発端のためにACZを呼ばず、知らせもしない。同じTurnで続けて書いても、同じ。読む操作と、次のTurnで、初めて尋ねる
 fn writing_does_not_wait_for_its_own_turn() {
     let (place, acz) = place();
@@ -1222,6 +1297,47 @@ fn an_erased_turn_takes_only_the_excerpts_that_are_gone() {
     }
 }
 
+/// 同じ会話の、違うTurnから始まる変化がいくつたまっても、種類が混ざっても、一度に読める。どのTurnも、一度だけ尋ねる
+fn changes_from_several_turns_of_a_talk_are_read_at_once() {
+    let (place, acz) = place();
+    let all = [(3, 3, 3), (8, 8, 8), (10, 12, 11)];
+    let all = all.map(|own| quoting(&place, own.0, own.1, own.2));
+    let all: Vec<&String> = all.iter().collect();
+    let own = agent(&place, "ai:claude");
+    // 本物のACZは、Turnごとに変化を出す
+    (1..=12).for_each(|no| acz.log(TALK, "visibility", no));
+    acz.asked();
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(acz.asked(), ["changes", "resolve 5", "changes"]);
+
+    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+    acz.put(11, "said", json!(["11番目の問い。", "［消去］"]));
+    acz.deny(9, &["codex"]);
+    let mixed = [("redacted", 8), ("visibility", 5), ("redacted", 11)];
+    let mixed = mixed.into_iter().chain([("redacted", 8), ("undone", 9)]);
+    mixed.for_each(|(kind, no)| acz.log(TALK, kind, no));
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(stays(&own, &all, &[]), [true, false, false]);
+    assert_eq!(marks(&own, all[0]), json!([]));
+    assert_eq!(marks(&own, all[1]), json!(["source_changed"]));
+    let codex = agent(&place, "ai:codex");
+    let all: Vec<&str> = all.into_iter().map(|own| &**own).collect();
+    assert_eq!(statuses(&codex, &all), ["ok", "ok", "withheld"]);
+
+    // ACZが戻った後の、まだ尋ね直していないものと重なるとき
+    acz.mode("thread", Some("crash"));
+    acz.write(|own| own["generation"] = SECOND.into());
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), ["stale_source"], "{got}");
+    acz.write(|own| own["modes"] = json!({}));
+    acz.log(TALK, "visibility", 5);
+    acz.log(TALK, "visibility", 2);
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+}
+
 /// 混んで時間が切れても、残っていると確かめた抜粋は消さない。確かめられなかったものだけを消し、位置は進める
 fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
     let (place, acz) = place();
@@ -1257,6 +1373,19 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
     let all = all.map(|own| quoting(&place, own.0, own.1, own.2));
     let all: Vec<&String> = all.iter().collect();
     let own = agent(&place, "ai:claude");
+    // KBPで一部を伏せた抜粋は、残りの文が今の発言にある間は残す
+    let kept = quoting(&place, 1, 1, 1);
+    let person = place.with(&[]);
+    let args = ["redact", "--match", "-", "--reason", "誤り", "--json"];
+    person.reply("redact", &[&args[..], &PERSON].concat(), Some("1番目の"));
+    let backup = person.ok("backup create", &PERSON, None)["data"]["backup"]["id"].clone();
+    let masked = || {
+        rows(
+            &place,
+            "SELECT body FROM texts WHERE body = '［消去］答え。'",
+        )
+        .len()
+    };
     for (no, said) in [(4, "［消去］"), (12, "[伏せた値]"), (14, "［消去］")] {
         acz.put(no, "said", json!([format!("{no}番目の問い。"), said]));
     }
@@ -1277,11 +1406,20 @@ fn kbp_11_after_a_restore_there_only_what_is_gone_is_erased() {
     assert_eq!(stays(&own, &all, &[]), [false, true, true, true]);
     assert_eq!(marks(&own, all[0]), json!(["source_changed"]));
     assert_eq!(marks(&own, all[1]), json!([]));
+    assert_eq!((masked(), marks(&own, &kept)), (1, json!([])));
     // 失われたTurnと伏せられたTurnは、変化があったときに、また照らす
     acz.put(12, "said", json!(["12番目の問い。", "［消去］"]));
     acz.log(FAR, "state", None);
     own.ok("changes", &[], None);
     assert_eq!(stays(&own, &all, &[]), [false, true, false, true]);
+    // KBPが戻ったとき
+    let args = [&["--backup", backup.as_str().unwrap()][..], &PERSON].concat();
+    for left in [1, 0] {
+        person.ok("backup restore", &args, None);
+        own.ok("changes", &[], None);
+        assert_eq!(masked(), left);
+        acz.put(1, "said", json!(["［消去］"]));
+    }
 }
 
 /// 一度に読み切れなくても、読めた分は済み、続きは次の操作で読む。値は済んでいるので、間に相手で緩めば、不可は残らない

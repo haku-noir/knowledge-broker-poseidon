@@ -12,7 +12,7 @@ use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::quote::{Match, Original, Words};
 use kbp_rules::record::{Answer, Condition, Product, Status, Still, Told, Used};
-use kbp_rules::redact::whole;
+use kbp_rules::redact::{ERASED, is_marked, whole};
 use kbp_rules::refs::{Ref, Role};
 use kbp_rules::visibility::{Reader, Scope};
 use kbp_rules::written::Basis;
@@ -89,7 +89,21 @@ impl Quoted {
     pub fn stays(&self, records: &Records) -> bool {
         let asked = |own: &Used| records.answers.contains_key(own);
         let whole = Used::all(&self.to).iter().all(asked);
-        whole && records.original(&self.to).matches(&self.to, &self.body) == Match::Same
+        whole && self.meets(&records.original(&self.to)) == Match::Same
+    }
+
+    /// KBPで一部を伏せた抜粋は、原本とそのままでは合わないので、伏せた所で区切った残りの文が、どれもあるかを見る
+    fn meets(&self, original: &Original) -> Match {
+        let same = |text: &str| original.matches(&self.to, text);
+        match same(&self.body) {
+            Match::Same => Match::Same,
+            _ if is_marked(&self.body) => {
+                let mut left = self.body.split(ERASED).filter(|own| !own.trim().is_empty());
+                left.find_map(|own| Some(same(own)).filter(|own| *own != Match::Same))
+                    .unwrap_or(Match::Same)
+            }
+            other => other,
+        }
     }
 
     /// 続きを読めば照らせるか。失われたか送れないものは、相手が変わるまで照らせないので、偽
@@ -100,11 +114,21 @@ impl Quoted {
         })
     }
 
-    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`
+    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`。
+    ///
+    /// 題と要点は、版を増やさずに直せる。消した跡がなければ、直しただけのものとみなし、照らし終えたものとして残す
     pub fn compared(&self, records: &Records) -> Option<bool> {
-        match records.original(&self.to).matches(&self.to, &self.body) {
+        let original = records.original(&self.to);
+        let versioned = |own: &Used| {
+            let kind = own.obj.kind();
+            matches!(kind, Kind::WmhDoc | Kind::WmhReport | Kind::Turn)
+        };
+        let marked = |own: &Original| matches!(own, Original::Open(own) if own.others.iter().any(|own| is_marked(own)));
+        match self.meets(&original) {
             Match::Same => Some(true),
-            Match::Unlike => Some(false),
+            Match::Unlike => {
+                Some(!(marked(&original) || Used::all(&self.to).iter().any(versioned)))
+            }
             Match::Withheld | Match::Lost | Match::Unread => None,
         }
     }
@@ -130,6 +154,8 @@ pub struct Asking {
     restored: bool,
     /// 写した抜粋を、原本と照らせていないか
     waits: bool,
+    /// 変わったと知らされたか
+    named: bool,
     /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
     pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
@@ -141,6 +167,11 @@ impl Asking {
     /// 元か根拠に使った記録か
     pub fn is_used(&self) -> bool {
         !self.conditions.is_empty()
+    }
+
+    /// 控えから戻った後の値はもう確かめ、変わったとも知らされていず、抜粋を照らすのを待つだけか
+    pub fn only_waits(&self) -> bool {
+        self.waits && !self.restored && !self.named
     }
 
     /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
@@ -679,13 +710,16 @@ impl Store {
                          AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
             let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
+            // 一つの会話に、違うTurnから始まる変化がいくつもあれば、一番前のもので、ほかにも当たる
+            let mut named: Vec<Obj> = named.iter().copied().collect();
+            named.dedup_by_key(|own| (own.kind(), own.id()));
             for own in named {
                 if own.kind() != Kind::Turn {
-                    all.push(*own);
+                    all.push(own);
                     continue;
                 }
-                let turns = scopes::values_of(tx, &target(*own))?.into_iter();
-                all.extend(turns.map(|turn| turn.0).filter(|turn| after(*own, *turn)));
+                let turns = scopes::values_of(tx, &target(own))?.into_iter();
+                all.extend(turns.map(|turn| turn.0).filter(|turn| after(own, *turn)));
             }
             let mut once: BTreeSet<Obj> = all.iter().copied().collect();
             let first = all.len();
@@ -716,6 +750,7 @@ impl Store {
                     ours: own.ours,
                     restored: own.restored,
                     waits: due > 1,
+                    named: at < first,
                     late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,

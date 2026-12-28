@@ -813,7 +813,7 @@ fn tell_erased(
     let lines = own.kept.lines();
     let all = erasures::known(live, lines)?;
     let heir = [by_kind(own.by).to_owned(), own.by.id().to_string()];
-    let told = erasures::carry(tx, live, &all, &heir)?;
+    let told = erasures::carry(tx, live, &all, &heir, &own.gone)?;
     let mut covers = Vec::new();
     // 今のDBが新しいと分かっていれば、そこに記録のない消去は、確定していない
     let unsure = live.is_none() || !own.plan.carried;

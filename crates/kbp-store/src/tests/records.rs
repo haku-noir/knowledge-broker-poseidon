@@ -487,6 +487,12 @@ fn kbp_11_what_could_not_be_compared_waits_for_a_change() {
         assert_eq!(due(), [expected]);
     }
     assert_eq!(now(&store, doc(1)), Some(deny(&[])));
+    // 照らすのを待つだけでも、変わったと知らされれば、そうとはみなさない
+    let calm = |named: &[Obj]| {
+        let named = named.iter().copied().collect();
+        store.asking(PRODUCT, &named, &[]).unwrap()[0].only_waits()
+    };
+    assert_eq!((calm(&[]), calm(&[doc(1)])), (true, false));
     // 届かないときに、別の版を初めて使っても同じ
     let next = [Ref::parse(&format!("{}@2", doc(1))).unwrap()];
     let used = |now: &crate::Now| now.use_records(&next, &Records::default());

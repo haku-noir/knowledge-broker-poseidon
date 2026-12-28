@@ -9,7 +9,7 @@ use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::reason::Reason;
 use kbp_rules::redact::{ERASED, Words, is_marked, whole};
 use kbp_rules::refs::Ref;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::clean::{ERASING, tasks};
@@ -427,7 +427,7 @@ fn tell_apart(conn: &Connection, words: &Words, hits: &mut [Hit]) -> Result<(), 
     Ok(())
 }
 
-/// 担当と取り込み元の今の名前と、示す対象のない発端。当たる部分を伏せる。今のDBになければ、跡だけ
+/// 担当と取り込み元の今の名前と、示す対象のない発端か、消去が残した場所。当たる部分を伏せる。今のDBになければ、跡だけ
 pub(super) fn name(
     conn: &Connection,
     words: Option<&Words>,
@@ -445,20 +445,24 @@ pub(super) fn name(
                  ORDER BY version DESC LIMIT 1"
             }
             Kind::Operation if own.near.is_empty() => {
-                "SELECT source FROM operations WHERE op_id = ?1"
+                "SELECT source FROM operations WHERE op_id = ?1 UNION ALL
+                 SELECT value ->> 0 FROM operations, json_each(reply, '$.redacted.indexed')
+                 WHERE op_id = ?1"
             }
             _ => continue,
         };
         let key = [own.obj.id().to_string()];
         // 控えから戻した操作には、発端がない
-        let body: Option<Option<String>> = conn.query_row(sql, key, |row| row.get(0)).optional()?;
-        let body = body.flatten();
+        let all: Vec<Option<String>> = gather(conn, sql, key, |row| Ok(row.get(0)?))?;
+        let mut all: Vec<String> = all.into_iter().flatten().collect();
         let is_source = own.obj.kind() == Kind::Operation;
-        let body = match body {
-            Some(own) if is_source => source(conn, &own),
-            own => own,
-        };
-        let mut body = body.unwrap_or_else(|| ERASED.into());
+        if is_source {
+            all = all.iter().filter_map(|own| source(conn, own)).collect();
+            // 当たったものか、もう消した跡のあるもの
+            let hit = |own: &String| words.is_some_and(|words| words.is_in(own));
+            all.sort_by_key(|own| (!hit(own), !is_marked(own)));
+        }
+        let mut body = all.into_iter().next().unwrap_or_else(|| ERASED.into());
         if let Some(words) = words {
             body = words.erase(&body).0;
         }
