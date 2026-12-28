@@ -8,6 +8,7 @@ use kbp_rules::cause::Cause;
 use kbp_rules::change::{Change, State};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::in_git::InGit;
+use kbp_rules::knowledge::Evidence;
 use kbp_rules::mark::Mark;
 use kbp_rules::objects::{Kind, Obj};
 use kbp_rules::quote::{Match, Original, Words};
@@ -26,7 +27,8 @@ use crate::redact;
 use crate::scopes::{self, Values};
 use crate::store::{Noted, Now};
 use crate::{
-    ChangeError, Position, Reading, Reads, Seen, Store, StoreError, View, Warning, knowledge,
+    ChangeError, Position, Reading, Reads, Seen, Store, StoreError, View, Warning, WmhHeld,
+    knowledge,
 };
 
 /// 変更の鍵を取る前か、読む前に、外で調べた結果
@@ -82,7 +84,7 @@ pub struct Quoted {
     pub text: Ulid,
     pub to: Ref,
     body: String,
-    /// 相手が控えから戻る前に消したと分かり、その前に写したものか。前か後かが分からないものも含む
+    /// 消したと分かっていて、その前に写したものか。前か後かが分からないものも含む
     erased: bool,
 }
 
@@ -269,6 +271,8 @@ pub struct Followed {
     pub product: Product,
     pub from: Position,
     pub to: Position,
+    /// 変化に挙がった記録のすべて。覚えていないものも入る
+    pub named: BTreeSet<Obj>,
     /// 変わったと分かった記録と、まだ尋ね直していなかった記録
     pub asked: Vec<Asked>,
     /// 本文を消したと知らされた記録と版。版がなければ、どの版でも当たる。会話なら、そのTurnから後の全部
@@ -392,7 +396,18 @@ impl Followed {
                 flag(tx, "key = ?1", [&key])?;
             }
         }
+        if self.product == Product::Wmh {
+            let sql = "INSERT INTO named_records(obj, seq) VALUES (?1, ?2)
+                       ON CONFLICT DO UPDATE SET seq = excluded.seq";
+            let seq = i64::try_from(self.to.seq).map_err(|_| broken())?;
+            for own in &self.named {
+                tx.prepare_cached(sql)?.execute((own.to_string(), seq))?;
+            }
+        }
         for own in &self.erased {
+            let sql = format!("UPDATE scopes SET erased = 1 WHERE {}", from_part("key"));
+            let from = (target(own.obj), own.obj.part().unwrap_or(0));
+            tx.prepare_cached(&sql)?.execute(from)?;
             let all = erased_versions(tx, own)?.into_iter();
             marks.extend(all.map(|own| (own, Mark::SourceChanged)));
         }
@@ -450,6 +465,14 @@ fn after(from: Obj, own: Obj) -> bool {
 /// 参照の列の `target` と同じ、版もTurnも付けない鍵
 fn target(own: Obj) -> String {
     format!("{}/{}", own.kind().name(), own.id())
+}
+
+/// 列 `key` が、`?1` の記録か、`?1` の会話の、`?2` のTurnから後のもの
+fn from_part(key: &str) -> String {
+    format!(
+        "({key} = ?1 OR {key} >= ?1 || '#' AND {key} < ?1 || 'A')
+         AND CAST(substr({key}, instr({key}, '=') + 1) AS INTEGER) >= ?2"
+    )
 }
 
 /// 消された記録と版。会話なら、元か根拠に使ったTurnのうち、そこから後のもの
@@ -629,10 +652,13 @@ fn quoted(conn: &Connection, erased: &[Used]) -> Result<Vec<Quoted>, StoreError>
     Ok(all.into_values().collect())
 }
 
-/// 指すもののどれかを、`text` を写した後に消したか。同じ時刻なら、前か後かが分からないので、真
+/// 指すもののどれかを、`text` を写した後に消したか。同じ時刻か、原本と照らせないまま受けたなら、前か後かが分からないので、真
 fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError> {
-    let sql = "SELECT 1 FROM record_versions WHERE (record, version) = (?2, ?3) AND erased >=
-                 (SELECT at FROM texts JOIN operations USING (op_id) WHERE texts.id = ?1)";
+    let sql = "SELECT 1 FROM texts LEFT JOIN operations ON operations.op_id = matched
+               WHERE texts.id = ?1 AND CASE WHEN matched IS NULL
+                 THEN EXISTS (SELECT 1 FROM scopes WHERE key = ?2 AND erased)
+                 ELSE EXISTS (SELECT 1 FROM record_versions
+                              WHERE (record, version) = (?2, ?3) AND erased >= at) END";
     let mut found = conn.prepare_cached(sql)?;
     for own in Used::all(to) {
         if found.exists((text.to_string(), own.obj.to_string(), number(own.version)))? {
@@ -640,6 +666,27 @@ fn is_erased(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, StoreError
         }
     }
     Ok(false)
+}
+
+/// 根拠を足した後に、抜粋を原本と照らせたかを残す。写した根拠なら、元のものを引き継ぐ。照らせていず、消したと読んだことのある記録のものなら、
+/// その変化はもう読まないので、次に読むときに照らすものにする。間に尋ねている読み取りが取り消さないように、読んだ回数も進める
+pub(crate) fn taken(tx: &Transaction, own: &Evidence, to: &Ref) -> Result<(), StoreError> {
+    let Some(text) = own.excerpt.map(|own| own.to_string()) else {
+        return Ok(());
+    };
+    let sql = "UPDATE texts SET matched = iif(?2, op_id,
+                 (SELECT old.matched FROM evidence JOIN texts AS old ON old.id = excerpt
+                  WHERE evidence.id = ?3)) WHERE id = ?1 AND matched IS NULL";
+    let from = own.copied_from.map(|own| own.to_string());
+    tx.prepare_cached(sql)?
+        .execute((&text, own.matched, from))?;
+    let sql = "UPDATE scopes SET due = 3, reads = reads + 1 WHERE key = ?2 AND erased
+                 AND EXISTS (SELECT 1 FROM texts WHERE id = ?1 AND matched IS NULL)";
+    for own in Used::all(to) {
+        tx.prepare_cached(sql)?
+            .execute((&text, own.obj.to_string()))?;
+    }
+    Ok(())
 }
 
 /// `to` から写した抜粋 `text` は、相手が控えから戻る前に消したかもしれず、まだ照らしていないか。初めから読み終えるまでは、どれが挙がるか
@@ -712,6 +759,34 @@ fn citing(conn: &Connection, used: &Used) -> Result<BTreeSet<Ulid>, StoreError> 
         }
     }
     Ok(all)
+}
+
+impl View<'_> {
+    /// 索引 `held` が読んだ所より後の変化に挙がったと、DBが知っている記録を、索引が読み直すまで返さないものにする。題を借りている作業が
+    /// 挙がった報告も入る。読み始めた所より手前か、ほかの世代か、読み終えた所が分からなければ、どれも返さない
+    pub fn withhold(&self, held: &mut WmhHeld) -> Result<(), StoreError> {
+        let Some(state) = held.state.as_mut().filter(|_| !held.records.is_empty()) else {
+            return Ok(());
+        };
+        let (generation, seq) = (state.position.generation, state.position.seq);
+        let seq = i64::try_from(seq).map_err(|_| broken())?;
+        let sql =
+            "SELECT 1 FROM positions WHERE product = 'wmh' AND generation = ?1 AND since <= ?2";
+        let mut found = self.tx.prepare_cached(sql)?;
+        if !found.exists((generation.to_string(), seq))? {
+            state.reload = true;
+            return Ok(());
+        }
+        let mut found = (self.tx).prepare_cached("SELECT obj FROM named_records WHERE seq > ?1")?;
+        let mut rows = found.query([seq])?;
+        let mut named = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            named.insert(Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?);
+        }
+        let all: Vec<Obj> = held.records_of(&named).collect();
+        held.due.extend(all.into_iter().map(|own| (own, false)));
+        Ok(())
+    }
 }
 
 impl Store {
@@ -903,13 +978,14 @@ impl Store {
         })
     }
 
-    /// 相手が控えから戻ったか、読んだ所が分からないときに、今の位置 `to` から始め直す。覚えている記録のすべてを、まだ尋ね直していない
-    /// ものにし、手前にある、消したことと公開範囲の変化は、初めから読むものにする（[`Self::look_back`]）。`from` から動いていれば、何も変えずに偽を返す
+    /// 相手が控えから戻ったか、読んだ所が分からないときに、今の位置 `to` から始め直す。今の位置を読めていなければ、読んだ所をなくす。覚えて
+    /// いる記録のすべてを、まだ尋ね直していないものにし、手前にある、消したことと公開範囲の変化は、初めから読むものにする
+    /// （[`Self::look_back`]）。`from` から動いていれば、何も変えずに偽を返す
     pub fn restart(
         &self,
         own: Product,
         from: Option<Position>,
-        to: Position,
+        to: Option<Position>,
     ) -> Result<bool, ChangeError> {
         self.light(|tx| {
             if position(tx, own)? != from {
@@ -917,8 +993,15 @@ impl Store {
             }
             let [first, last] = range(own);
             flag(tx, "key >= ?1 AND key < ?2", [&first, &last])?;
-            move_to(tx, own, to)?;
-            let sql = "UPDATE positions SET back = 0 WHERE product = ?1";
+            let sql = "DELETE FROM named_records WHERE obj >= ?1 AND obj < ?2";
+            tx.execute(sql, [first, last])?;
+            let sql = match to {
+                Some(to) => {
+                    move_to(tx, own, to)?;
+                    "UPDATE positions SET back = 0, since = seq WHERE product = ?1"
+                }
+                None => "DELETE FROM positions WHERE product = ?1",
+            };
             write(tx, sql, [own.name()])?;
             Ok(true)
         })
@@ -939,17 +1022,10 @@ impl Store {
             if (now, back(tx, own)?) != (Some(from.generation), Some(from.seq)) {
                 return Ok(false);
             }
-            // 会話なら、そのTurnから後の全部
-            let of = |key: &str| {
-                format!(
-                    "({key} = ?1 OR {key} >= ?1 || '#' AND {key} < ?1 || 'A')
-                     AND CAST(substr({key}, instr({key}, '=') + 1) AS INTEGER) >= ?2"
-                )
-            };
             let mark = |own: Obj, what: &str| {
                 let sql = format!(
                     "UPDATE scopes SET reads = reads + 1, {what} WHERE {}",
-                    of("key")
+                    from_part("key")
                 );
                 let mut found = tx.prepare_cached(&sql)?;
                 found.execute((target(own), own.part().unwrap_or(0)))
@@ -958,11 +1034,11 @@ impl Store {
                 mark(*own, "due = due | 1, shut = 1")?;
             }
             for (own, at) in erased {
-                mark(own.obj, "due = 3")?;
+                mark(own.obj, "due = 3, erased = 1")?;
                 let sql = format!(
                     "UPDATE record_versions SET erased = max(ifnull(erased, 0), ?4)
                      WHERE {} AND (?3 IS NULL OR version = ?3)",
-                    of("record")
+                    from_part("record")
                 );
                 let from = own.obj.part().unwrap_or(0);
                 let row = (target(own.obj), from, own.version, millis(*at)?);

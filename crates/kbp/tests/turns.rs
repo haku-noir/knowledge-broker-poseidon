@@ -63,6 +63,7 @@ tests! {
     kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut,
     kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased,
     kbp_11_an_excerpt_named_as_erased_is_held_back_until_it_is_compared,
+    kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
     a_turn_that_never_existed_is_asked_for_once,
@@ -1500,6 +1501,26 @@ fn kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased() {
     capture(&own, "次の変更", &[]);
     let sql = "SELECT body FROM texts WHERE instr(body, '8番目の答え')";
     assert_eq!(rows(&place, sql), [""; 0]);
+}
+
+/// 発端に使っただけのTurnでも、消したと読んだ後、届かない間に渡された抜粋は、届くようになれば照らす。消したTurnより前のものは残る
+fn kbp_21_an_excerpt_of_a_turn_taken_unread_is_compared() {
+    let (place, acz) = place();
+    let own = agent(&place, "ai:claude");
+    for no in [2, 8] {
+        capture(&during(&place, no), "書いた話", &[]);
+    }
+    own.ok("changes", &[], None);
+    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+    acz.log(TALK, "redacted", 5);
+    own.ok("changes", &[], None);
+    acz.mode("all", Some("crash"));
+    let all = [2, 8].map(|no| quoting(&place, no, no, no));
+    let all = all.each_ref();
+    assert!(!proofs(&own, all[1]).contains("8番目の答え"));
+    acz.mode("all", None);
+    assert_eq!(stays(&own, &all, &[]), [true, false]);
+    assert_eq!(stays(&place.with(&[]), &all, &PERSON), [true, false]);
 }
 
 /// 戻した直後のACZが、まだ答えられない間は、消したと挙がった抜粋を、AIにも `index` にも返さない。知識と、挙がらない抜粋は返す。人には見せる。

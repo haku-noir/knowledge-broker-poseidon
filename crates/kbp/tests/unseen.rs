@@ -141,9 +141,13 @@ impl World {
         let [one, two] = [Place::new(), Place::new()];
         world::connected(&one);
         world::joined(&one, OTHER);
-        let begun = store(&one).restart(Product::Wmh, None, place(1)).unwrap();
+        let begun = store(&one)
+            .restart(Product::Wmh, None, Some(place(1)))
+            .unwrap();
         assert!(begun);
-        let begun = store(&one).restart(Product::Acz, None, place(1)).unwrap();
+        let begun = store(&one)
+            .restart(Product::Acz, None, Some(place(1)))
+            .unwrap();
         assert!(begun);
         for own in [REPORT, SPOKEN] {
             world::read_from_peer(&one, own, None);
@@ -309,6 +313,7 @@ impl World {
             product,
             from: from.unwrap(),
             to: place(n),
+            named: Default::default(),
             asked: asked.collect(),
             erased,
             begun: vec![],

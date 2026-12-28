@@ -392,6 +392,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 続きの番号の始まりと、世代は、記録を新しく始めるときにも使う
         let clear = "DELETE FROM backup; DELETE FROM unwritten; DELETE FROM positions;
+                     DELETE FROM named_records;
                      DELETE FROM erasing; DELETE FROM copying; DELETE FROM unpacked;
                      UPDATE meta SET note_lost = 0, note_gap = NULL;";
         tx.execute_batch(clear)?;

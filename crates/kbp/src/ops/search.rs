@@ -324,7 +324,9 @@ impl Looking<'_> {
         let held = match self.wmh.filter(|_| broken.is_none()) {
             Some(done) => {
                 let held = index.as_ref().map(Documents::wmh).transpose()?;
-                Some((held.unwrap_or_default(), done))
+                let mut held = held.unwrap_or_default();
+                view.withhold(&mut held)?;
+                Some((held, done))
             }
             None => None,
         };

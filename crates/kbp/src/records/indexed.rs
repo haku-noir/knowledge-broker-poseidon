@@ -118,7 +118,7 @@ fn records(held: &WmhHeld, named: &BTreeSet<Obj>) -> BTreeSet<Obj> {
     let mut all: BTreeSet<Obj> = records
         .filter(|own| matches!(own.kind(), Kind::WmhReport | Kind::WmhDoc))
         .collect();
-    all.extend(held.reports_of(named));
+    all.extend(held.records_of(named));
     all
 }
 
@@ -220,6 +220,7 @@ impl Asker<'_> {
                 product: self.product,
                 from,
                 to: from,
+                named: BTreeSet::new(),
                 asked: Vec::new(),
                 erased: Vec::new(),
                 quoted: BTreeMap::new(),
@@ -303,29 +304,32 @@ pub fn unfinished(
     reader: &Reader,
     held: &WmhHeld,
     done: &Refreshed,
-) -> Result<Option<Value>, StoreError> {
+) -> Result<Vec<Value>, StoreError> {
     let stale =
-        |message: &str| Some(json!({"code": "index_stale", "message": message, "next": ["sync"]}));
+        |message: &str| json!({"code": "index_stale", "message": message, "next": ["sync"]});
     let Some(state) = &held.state else {
-        return Ok(stale(
+        return Ok(vec![stale(
             "WMHの報告と文書は、まだ読んでいないので、探せていない。sync で読める",
-        ));
+        )]);
     };
-    let waiting =
-        state.reload || !held.due.is_empty() || done.all_hidden || !done.hidden.is_empty();
-    let own = match done.unread {
-        Some(why) => {
-            let (code, told) = why.about_records(Product::Wmh);
-            let at = rfc3339(state.read_at);
-            let message = format!("{told}。WMHの報告と文書は、{at} に確かめた文と値で答えた");
-            Some(json!({"code": code, "message": message}))
-        }
-        None if waiting => stale(
+    let mut own = Vec::new();
+    if let Some(why) = done.unread {
+        let (code, told) = why.about_records(Product::Wmh);
+        let at = rfc3339(state.read_at);
+        let message = format!("{told}。WMHの報告と文書は、{at} に確かめた文と値で答えた");
+        own.push(json!({"code": code, "message": message}));
+    }
+    let mut waiting = state.reload || done.all_hidden;
+    for obj in held.due.keys().chain(&done.hidden) {
+        // 送れないと分かっているものは、待っていることも知らせない
+        waiting |= !matches!(view.record(*obj)?, Found::Withheld);
+    }
+    if waiting {
+        own.push(stale(
             "WMHの報告と文書に、読み直し終えていないものがあり、それは返していない。sync で読める",
-        ),
-        None => None,
-    };
-    if own.is_none() || *reader == Reader::Human {
+        ));
+    }
+    if own.is_empty() || *reader == Reader::Human {
         return Ok(own);
     }
     let records = held.records.iter().map(|own| own.obj);
@@ -334,5 +338,5 @@ pub fn unfinished(
             return Ok(own);
         }
     }
-    Ok(None)
+    Ok(Vec::new())
 }

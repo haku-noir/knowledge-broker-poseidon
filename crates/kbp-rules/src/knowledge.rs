@@ -519,6 +519,8 @@ pub struct Evidence {
     pub depth: Depth,
     pub excerpt: Option<Ulid>,
     pub note: Option<Ulid>,
+    /// 抜粋が原本にあると、この操作で確かめたか
+    pub matched: bool,
     /// 統合か取り消しで写したなら、写した元の根拠
     pub copied_from: Option<Ulid>,
 }
@@ -603,6 +605,7 @@ pub fn copy_evidence(ids: &mut dyn FnMut() -> Ulid, of: Obj, own: &Kept) -> Vec<
         depth: own.depth,
         excerpt,
         note,
+        matched: false,
         copied_from: Some(own.id),
     }));
     changes
@@ -700,6 +703,7 @@ pub(crate) fn evidence(
             depth: own.depth,
             excerpt,
             note,
+            matched: own.excerpt.as_ref().is_some_and(|own| own.copied),
             copied_from: None,
         });
     }

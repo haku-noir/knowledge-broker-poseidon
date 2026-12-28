@@ -302,10 +302,13 @@ pub fn indexed(place: &Place, all: &[[&str; 5]]) {
         })
         .collect();
     let mut index = store(place).index().unwrap().unwrap();
-    let position = Position {
-        generation: fresh(),
-        seq: 1,
-    };
+    // DBと同じ所まで読んでいる。DBがまだ読んでいなければ、そこから読み始めたものとする
+    let db = rusqlite::Connection::open(place.db()).unwrap();
+    let sql = "INSERT OR IGNORE INTO positions(product, generation, seq) VALUES ('wmh', ?1, 1)";
+    db.execute(sql, [fresh().to_string()]).unwrap();
+    let sql = "SELECT generation || ':' || seq FROM positions WHERE product = 'wmh'";
+    let position: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
+    let position = Position::parse(&position).unwrap();
     let listed = files.iter().map(|own| own.obj).collect();
     // 読んだ日時は、二つの領域を比べられるように、決まったもの
     let at = time("2030-04-02T00:00:00.000Z").unwrap();
