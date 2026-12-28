@@ -1087,6 +1087,14 @@ pub fn write<E: From<Reject>>(
         changes.extend(more);
         cancel.push((*id, reason));
     }
+    // 渡し直した補足、抜粋、理由も、この版と同じに、前の版の値を合わせてつなぐ。原本から写した抜粋は、原本だけに従う
+    for change in &mut changes {
+        if let (Change::Create(all), Some(before)) = (change, before) {
+            let all = all.values_mut();
+            let all = all.filter(|own| own.conversation != Conversation::Copied);
+            all.for_each(|own| own.basis.push(Basis::one(before)));
+        }
+    }
 
     // 対象と置き換える知識も、中身を見せるので、元にした資料に入る。初めの並びは、`links` で返すもの
     let mut cited = own.basis.clone();

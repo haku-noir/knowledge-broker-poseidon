@@ -18,6 +18,8 @@ pub enum Basis {
     Objects { first: Obj, last: Option<u64> },
     /// Gitの文書。IDは、使うときに保存の側で付ける
     Document(Document),
+    /// 中身を継いだ前の版。今の値は合わせず、後から厳しくなった分だけを伝える
+    Before(Obj),
 }
 
 /// 値の分からない元。対象を決められないこともある
@@ -47,6 +49,7 @@ impl Basis {
         let (first, last) = match self {
             Self::Objects { first, last } => (Some(*first), *last),
             Self::Document(_) => (None, None),
+            Self::Before(own) => (Some(*own), None),
         };
         let next = move |own: &Obj| match own.part() < last {
             true => Obj::new(own.kind(), own.id(), own.part().map(|own| own + 1)),
@@ -65,7 +68,7 @@ impl Basis {
     /// 初めのもの。Gitの文書では `None`
     pub fn first(&self) -> Option<Obj> {
         match self {
-            Self::Objects { first, .. } => Some(*first),
+            Self::Objects { first, .. } | Self::Before(first) => Some(*first),
             Self::Document(_) => None,
         }
     }
@@ -123,6 +126,10 @@ pub fn written<E: From<Reject>>(
     for (obj, own) in new {
         let (mut sources, mut values) = (BTreeSet::new(), Vec::new());
         for basis in &own.basis {
+            if let Basis::Before(own) = basis {
+                sources.insert(*own);
+                continue;
+            }
             if let Some(first) = basis.first().filter(|own| new.contains_key(own)) {
                 sources.insert(first);
                 continue;

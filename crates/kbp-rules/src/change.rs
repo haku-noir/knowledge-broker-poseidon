@@ -153,6 +153,8 @@ pub struct Request {
     pub source: Option<Source>,
     /// 発端を読めなかった理由。送り直しに最初の返事を返した後で断る
     pub source_failed: Option<Reason>,
+    /// `--source` を渡したときの、`KBP_SOURCE` の発端か、それを読めなかった理由。エージェントが書いたものに結ぶだけで、残さない
+    pub during: Option<Result<Ref, Reason>>,
     pub at: Time,
     /// 秘密らしい文字列を、秘密ではないと確かめたか
     pub secret_checked: bool,

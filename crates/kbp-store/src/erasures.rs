@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params_from_iter};
 use serde_json::{Value, json};
 
 use crate::StoreError;
-use crate::after::Line;
+use crate::after::{Line, Redacted};
 use crate::change::{broken, gather, id, write};
 use crate::redact::kept;
 
@@ -106,12 +106,17 @@ impl Erasure {
         })
     }
 
-    /// 控えの後の記録に書く形。戻す操作の返事にある、場所は書かない
+    /// 控えの後の記録に書く形。戻す操作の返事にある、場所は書かない。索引で当たった所は、`texts` のIDの代わりに、コミットまでを書く。
+    /// 記録の行は、後から直せないため
     pub(crate) fn json(&self) -> Value {
         let mut own = self.0.clone();
         if let Some(restored) = own["reply"]["restored"].as_object_mut() {
             restored["backup"]["path"] = "".into();
             restored["previous"] = Value::Null;
+        }
+        let indexed = own.pointer_mut("/reply/redacted/indexed");
+        for own in indexed.and_then(Value::as_array_mut).into_iter().flatten() {
+            *own = json!([own[2], own[1]]);
         }
         own
     }
@@ -214,12 +219,13 @@ pub(crate) fn shown(tx: &Transaction, obj: Obj, of: &[Obj]) -> Result<Vec<Obj>, 
 }
 
 /// 控えから戻す写しに、消去の操作と、「消した」という変化を、元の操作のまま足す。控えのファイルも直して
-/// あるので、戻した内容からは分からない。何度戻しても、重ならない。新しく知らせた対象を返す
+/// あるので、戻した内容からは分からない。何度戻しても、重ならない。新しく知らせた対象を返す。`gone` は、記録と控えにある、消した文章
 pub(crate) fn carry(
     tx: &Transaction,
     now: Option<&Connection>,
     all: &BTreeMap<Ulid, Erasure>,
     heir: &[String; 2],
+    gone: &Redacted,
 ) -> Result<BTreeSet<Obj>, StoreError> {
     let mut order: Vec<_> = all.iter().collect();
     order.sort_by_key(|own| own.1.0["at"].as_i64());
@@ -227,7 +233,7 @@ pub(crate) fn carry(
     for (op, own) in order {
         own.keep(tx, *op, heir)?;
         if let Some(now) = now {
-            carry_reasons(tx, now, *op)?;
+            carry_texts(tx, now, *op, gone)?;
         }
         for (obj, of) in own.marks()? {
             for obj in shown(tx, obj, &of)? {
@@ -240,24 +246,38 @@ pub(crate) fn carry(
     Ok(told)
 }
 
-/// 消した理由。戻す写しに、対象があるときだけ引き継ぐ
-fn carry_reasons(tx: &Transaction, now: &Connection, op: Ulid) -> Result<(), StoreError> {
-    let sql = "SELECT id, obj, body, erasures, op_id FROM texts
-               WHERE op_id = ?1 AND field = 'reason'
+/// 消した理由と、返事が指す場所の文字。戻す写しに、対象か、指す返事があるときだけ引き継ぐ。今のDBが古い写しに替わっていて、もう
+/// 消した文字が戻っていれば、引き継がない
+fn carry_texts(
+    tx: &Transaction,
+    now: &Connection,
+    op: Ulid,
+    gone: &Redacted,
+) -> Result<(), StoreError> {
+    let sql = "SELECT id, obj, body, erasures, op_id, field FROM texts
+               WHERE op_id = ?1 AND field IN ('reason', 'reference')
                  AND EXISTS (SELECT 1 FROM operations WHERE op_id = ?1 AND name = 'redact')";
     let mut found = now.prepare(sql)?;
     let mut rows = found.query([op.to_string()])?;
     while let Some(row) = rows.next()? {
-        let own = (0..5).map(|at| row.get::<_, Cell>(at));
+        let erasures: u32 = row.get(3)?;
+        if gone
+            .get(&id(row, 0)?)
+            .is_some_and(|own| own.erasures > erasures)
+        {
+            continue;
+        }
+        let own = (0..6).map(|at| row.get::<_, Cell>(at));
         let own = own.collect::<Result<Vec<_>, _>>()?;
-        let sql = "SELECT EXISTS (SELECT 1 FROM scopes WHERE key = ?2)
+        let sql = "SELECT (EXISTS (SELECT 1 FROM scopes WHERE key = ?2) OR EXISTS (
+                        SELECT 1 FROM operations WHERE op_id = ?3 AND instr(reply, ?1)))
                       AND NOT EXISTS (SELECT 1 FROM texts WHERE id = ?1)";
         let fits: Option<bool> = tx
-            .query_row(sql, [&own[0], &own[1]], |row| row.get(0))
+            .query_row(sql, [&own[0], &own[1], &own[4]], |row| row.get(0))
             .optional()?;
         if fits == Some(true) {
-            let sql = "INSERT INTO texts(id, obj, field, body, erasures, op_id)
-                       VALUES (?1, ?2, 'reason', ?3, ?4, ?5)";
+            let sql = "INSERT INTO texts(id, obj, body, erasures, op_id, field)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
             write(tx, sql, params_from_iter(own))?;
         }
     }

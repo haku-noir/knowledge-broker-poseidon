@@ -54,7 +54,8 @@ impl Store {
                     &index.parts(&own)?,
                 ) {
                     let place = file(&of.repo, commit, &own.path);
-                    let place = place.unwrap_or_else(|| format!("collection:{}", of.settings.name));
+                    let whole = || format!("git:{}@{commit}", of.repo.as_str());
+                    let place = place.unwrap_or_else(whole);
                     found.push(outside(place, Some(at.0)));
                 }
             }

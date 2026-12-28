@@ -28,7 +28,7 @@ pub(crate) struct Who {
     /// 人が本人として行ったか
     pub(crate) itself: bool,
     /// エージェントが書いたものに結ぶ、発端の会話のTurn
-    pub(crate) origin: Option<Basis>,
+    pub(crate) origin: Vec<Basis>,
 }
 
 /// 知識の行の、置き換え先、有効性、人が認めた範囲

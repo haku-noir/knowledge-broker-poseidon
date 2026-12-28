@@ -12,7 +12,7 @@ use crate::reason::{Place, Reason, Reject};
 use crate::refs::decoded;
 use crate::secrets;
 use crate::visibility::{Ai, Conversation, External, Permit, Scope, written_value};
-use crate::written::New;
+use crate::written::{Basis, New};
 
 names! {
     /// `source add` で足せる種類
@@ -287,7 +287,7 @@ pub fn add(
         external: External::None,
     };
     let (id, value) = (ids(), given.scope(first));
-    Ok(write(ids, (id, 1), own, value, conversation, true))
+    Ok(write(ids, (id, 1), own, value, conversation, None))
 }
 
 /// 新しい版を作る。`version` は、書き手が見ていた版。`now` は、資料がなければ `None`
@@ -322,16 +322,18 @@ pub fn revise(
             other => other.into(),
         })?;
     }
-    Ok(write(ids, (id, now.next), own, value, conversation, false))
+    let before = Obj::new(Kind::Source, id, Some(now.version));
+    Ok(write(ids, (id, now.next), own, value, conversation, before))
 }
 
+/// 版を書く。`before` は、改訂する前の版。値は合わせずにつなぐ。人が、改訂で緩められるようにするため
 pub(crate) fn write(
     ids: &mut dyn FnMut() -> Ulid,
     (id, version): (Ulid, u64),
     own: Material,
     value: Scope,
     conversation: Conversation,
-    made: bool,
+    before: Option<Obj>,
 ) -> Outcome {
     let mut outcome = Outcome::default();
     // 番号は1から始まる
@@ -351,7 +353,7 @@ pub(crate) fn write(
     let new = New {
         own: value,
         conversation,
-        basis: Vec::new(),
+        basis: before.map(Basis::Before).into_iter().collect(),
     };
     outcome.changes.push(Change::Create([(obj, new)].into()));
     let Ok(own) = own.try_map(|place, body| {
@@ -372,7 +374,7 @@ pub(crate) fn write(
         obj,
         state: Some(State::Available),
         rev: None,
-        made,
+        made: before.is_none(),
         ai: Some(written.ai),
         restored_from: None,
     });

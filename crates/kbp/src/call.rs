@@ -7,7 +7,7 @@ use std::io::Read;
 use std::rc::Rc;
 
 use kbp_rules::actors::{ActorKind, Actors, Answer, By, Claim, Found, Given, Named, standing};
-use kbp_rules::change::{self, Channel, Request, Source};
+use kbp_rules::change::{self, Channel, Request};
 use kbp_rules::ids::{Time, Ulid};
 use kbp_rules::reason::Reason;
 use kbp_rules::record::{Product, Used};
@@ -148,31 +148,21 @@ impl Call {
         })
     }
 
-    /// 発端。`@<ファイル>` なら、操作のたびにファイルを読む
+    /// 渡された発端。`@<ファイル>` なら、操作のたびにファイルを読む
     /// 読めなければ、その理由を返す。送り直しでは発端を使わないので、断るのは、その照合の後にする
-    fn source(&self, ids: &mut NewIds) -> Result<Result<Option<Source>, Reason>, Refusal> {
+    fn source(&self) -> Result<Option<Result<Ref, Reason>>, Refusal> {
         let given = match self.args.value("source") {
             Some(own) => Some(own.to_owned()),
             None => variable("KBP_SOURCE")?,
         };
-        let Some(mut own) = given else {
-            return Ok(Ok(None));
-        };
-        if let Some(path) = own.strip_prefix('@') {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                return Ok(Err(Reason::SourceUnreadable));
-            };
-            own = text.trim_end_matches(['\r', '\n']).into();
-        }
-        let Some(own) = Ref::parse(&own) else {
-            return Ok(Err(Reason::BadSource));
-        };
-        let own = self.kept(own);
-        let worded = |body| Worded {
-            id: ids.next(),
-            body,
-        };
-        Ok(Ok(Some(own.map(worded))))
+        Ok(given.map(|own| spoken(own).map(|own| self.kept(own))))
+    }
+
+    /// `--source` を渡したときの、`KBP_SOURCE` の発端
+    fn during(&self) -> Option<Result<Ref, Reason>> {
+        self.args.value("source")?;
+        let given = variable("KBP_SOURCE").map_err(|_| Reason::BadSource);
+        given.transpose().map(|own| spoken(own?))
     }
 
     /// 参照を保存する形にする。登録を読めなければ、どの名前も文字にする
@@ -187,7 +177,7 @@ impl Call {
     pub fn request(&self, actors: Option<&Actors>) -> Result<Request, Refusal> {
         let internal = || Refusal::new("internal", "変更の操作ではない");
         let (given, at) = (self.given()?, now());
-        let source = self.source(&mut NewIds::new(at)?)?;
+        let (source, during) = (self.source()?, self.during());
         // 食い違う名乗りでは、尋ねない（KBP-35）
         given.named()?;
         let checked = match actors {
@@ -197,12 +187,15 @@ impl Call {
         if let Some(own) = actors {
             // 書く操作でも、似た知識や、断る文を返す
             // 今書いている発端のTurnは、尋ねない。応答の途中のTurnを、ACZと待ち合わないため
-            let turns = source.as_ref().ok().and_then(Option::as_ref);
-            let turns = turns.map(|own| own.clone().map(|own| own.body));
-            let turns = turns.map(|own| Used::all(&own)).unwrap_or_default();
-            let turns: Vec<_> = turns.into_iter().map(|own| own.obj).collect();
+            let turns = source.iter().chain(&during).flatten();
+            let turns: Vec<_> = turns.flat_map(Used::all).map(|own| own.obj).collect();
             self.follow(&self.store()?, own, &given.named()?.reader, &turns)?;
         }
+        let mut ids = NewIds::new(at)?;
+        let worded = |body| Worded {
+            id: ids.next(),
+            body,
+        };
         Ok(Request {
             op: self.op.ok_or_else(internal)?,
             op_given: self.args.value("op").is_some(),
@@ -214,8 +207,9 @@ impl Call {
                 .args
                 .read("channel", Channel::from_name)?
                 .unwrap_or(Channel::Cli),
-            source_failed: source.as_ref().err().copied(),
-            source: source.ok().flatten(),
+            source_failed: source.as_ref().and_then(|own| own.as_ref().err().copied()),
+            source: source.and_then(Result::ok).map(|own| own.map(worded)),
+            during,
             at,
             secret_checked: self.args.has(SECRET_CHECKED),
             dry_run: self.args.dry_run(),
@@ -469,6 +463,15 @@ impl Call {
 
 pub fn claim(given: &Given) -> Option<&Claim> {
     given.actor_env.as_ref().or(given.actor_arg.as_ref())
+}
+
+/// 発端を読む。`@<ファイル>` なら、その中身
+fn spoken(mut own: String) -> Result<Ref, Reason> {
+    if let Some(path) = own.strip_prefix('@') {
+        let text = std::fs::read_to_string(path).map_err(|_| Reason::SourceUnreadable)?;
+        own = text.trim_end_matches(['\r', '\n']).into();
+    }
+    Ref::parse(&own).ok_or(Reason::BadSource)
 }
 
 /// 挙げられたWMHのActor。つないでいない領域では、尋ねる先がないので `None`
