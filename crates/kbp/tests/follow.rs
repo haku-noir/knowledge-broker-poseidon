@@ -83,6 +83,7 @@ tests! {
     kbp_11_replacing_the_automation_goes_on_when_disturbed,
     after_kbp_is_restored_the_automation_is_replaced_again,
     kbp_11_an_index_behind_a_new_automation_returns_nothing,
+    kbp_11_what_was_read_while_replacing_the_automation_is_not_forgotten,
     kbp_11_what_is_known_to_have_changed_is_not_returned_while_wmh_is_away,
     kbp_11_an_index_older_than_a_known_restore_returns_nothing,
     kbp_11_an_answer_cut_midway_returns_no_old_text,
@@ -2853,6 +2854,35 @@ fn after_kbp_is_restored_the_automation_is_replaced_again() {
     assert_eq!(sees(&place, &all), "[1, 1, 1] [0, 1] stale_source");
     replace(&place, NEXT, ADMIN, &[]);
     assert_eq!(sees(&place, &all), "[1, 0, 1] [0, 0] ");
+}
+
+/// 付け替えが今の位置を控えた後に、別の `kbp` が消したことを読めば、控え直す。届かなくなって控え直せなければ、替えずに断る。どちらも、消した文は出ない
+fn kbp_11_what_was_read_while_replacing_the_automation_is_not_forgotten() {
+    for cut in [false, true] {
+        let (place, wmh) = library();
+        synced(&place);
+        let own = agent(&place, "ai:claude");
+        let next = json!({"kind": "automation", "admin": false});
+        wmh.write(|own| own["actors"] = json!({NEXT: next}));
+        fs::write(wmh.folder.join("pause"), "changes 1").unwrap();
+        let got = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| replace(&place, NEXT, ADMIN, &[]));
+            until(|| wmh.folder.join("paused").exists());
+            wmh.write(|own| own["records"][DOC]["detail"]["body"] = "［消去］林檎。\n".into());
+            wmh.log(DOC, "redacted");
+            own.ok("changes", &[], None);
+            away(&wmh, cut);
+            fs::write(wmh.folder.join("go"), "").unwrap();
+            slow.join().unwrap()
+        });
+        assert_eq!(got["ok"], !cut, "{got}");
+        let now = if cut { AUTOMATION } else { NEXT };
+        assert_eq!(state(&place)[0], now);
+        away(&wmh, true);
+        let (_, got) = found(&own);
+        assert!(!got.to_string().contains("林檎の甲"), "{cut} {got}");
+        assert!(codes(&got).contains(&"stale_source"), "{cut} {got}");
+    }
 }
 
 /// 索引は、付け替えた時の位置まで変化を読むまで、どれも返さない。DBが飛ばした変化に、何が挙がっていたか分からないため。世代が同じなら、届いた次の

@@ -1108,12 +1108,21 @@ impl Store {
 }
 
 impl Now<'_> {
-    /// 相手の世代が同じでも、[`Store::restart`] と同じに、位置 `to` から始め直す。この操作と一緒に確定する。覚えている記録がなければ、何もしない
-    pub fn restart(&self, own: Product, to: Position) -> Result<(), StoreError> {
-        match holds(self.tx, own)? {
-            true => begin_again(self.tx, own, Some(to)),
-            false => Ok(()),
+    /// 相手の世代が同じでも、[`Store::restart`] と同じに、位置 `to` から始め直す。この操作と一緒に確定する。覚えている記録がなければ、何もしない。
+    /// `to` を尋ねる前に読んでいた `from` から動いていれば、間に読んだことを忘れるので、[`ChangeError::Again`] で返す
+    pub fn restart(
+        &self,
+        own: Product,
+        from: Option<Position>,
+        to: Position,
+    ) -> Result<(), ChangeError> {
+        if !holds(self.tx, own)? {
+            return Ok(());
         }
+        if position(self.tx, own)? != from {
+            return Err(ChangeError::Again);
+        }
+        Ok(begin_again(self.tx, own, Some(to))?)
     }
 
     /// 挙げられた記録を、この操作で使うものとして覚える。初めて使うものは、尋ねた値で入れる。使えるかは、見ない。断る操作では、一緒に

@@ -658,12 +658,21 @@ fn actor_automation(call: &Call) -> Result<Reply, Refusal> {
     let to = to.ok_or_else(|| Refusal::lacking("actor", "新しい担当の指定がない"))?;
     let store = call.store()?;
     let (request, to) = call.handover(&store, to)?;
-    let at = call.wmh_position(&store, to.id)?;
-    let done = store.change(&request, &input, |now| {
-        let own = setup::replace(&request, &now.actors, &now.caller, to)?;
-        now.restart(Product::Wmh, at.ok_or(Reason::KindUnknown)?)?;
-        Ok::<_, ChangeError>(own)
-    })?;
+    let done = loop {
+        let held = store.held(Product::Wmh, &[])?;
+        let from = held.and_then(|own| own.position);
+        let at = call.wmh_position(&store, to.id)?;
+        let done = store.change(&request, &input, |now| {
+            let own = setup::replace(&request, &now.actors, &now.caller, to)?;
+            let at = at.ok_or(Reason::KindUnknown)?;
+            now.restart(Product::Wmh, from, at)?;
+            Ok::<_, ChangeError>(own)
+        });
+        // 間に別の `kbp` が変化を読んでいれば、位置から控え直す。待つ時間がなくなれば、位置を読めずに断る
+        if !matches!(done, Err(ChangeError::Again)) {
+            break done?;
+        }
+    };
     if matches!(done, Done::Applied(_)) && !request.dry_run {
         call.read_again(&store, to.id);
     }
