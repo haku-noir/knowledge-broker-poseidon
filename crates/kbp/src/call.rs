@@ -236,6 +236,7 @@ impl Call {
             Err(Reason::CannotReadWmh) => Ok(Found {
                 kind: ActorKind::Automation,
                 active: false,
+                admin: None,
                 before: seen,
             }),
             own => own.map(|own| Found {
@@ -268,7 +269,7 @@ impl Call {
 
     fn one(&self, id: Ulid, actors: &Actors) -> Result<Answer, Refusal> {
         let answers = match actors.automation {
-            Some(by) => self.ask(by, &[id])?,
+            Some(by) => self.ask("resolve", by, &[id])?,
             None => Answers::new(),
         };
         Ok(answer(&answers, id))
@@ -290,7 +291,7 @@ impl Call {
         let asked = ids.into_iter().filter(|id| !actors.all.contains_key(id));
         let asked: Vec<Ulid> = asked.collect();
         let answers = match by {
-            Some(by) if !asked.is_empty() => self.ask(by, &asked)?,
+            Some(by) if !asked.is_empty() => self.ask("resolve", by, &asked)?,
             _ => Answers::new(),
         };
         Ok(ids.map(|id| Checked {
@@ -299,11 +300,40 @@ impl Call {
         }))
     }
 
-    /// WMHに尋ねる。答えのないものは入れない
-    fn ask(&self, by: Ulid, ids: &[Ulid]) -> Result<Answers, Refusal> {
+    /// WMHを読む担当を `to` に付け替える頼みと、`to` の答え。今の担当はWMHにいないことがあるので、`to` を名乗って、操作する人も一緒に尋ねる
+    pub fn handover(&self, store: &Store, to: Ulid) -> Result<(Request, Checked), Refusal> {
+        let (mut request, actors) = (self.request(None)?, store.actors()?);
+        if !actors.connected() {
+            return Err(Reason::NoAutomation.into());
+        }
+        let me = claimed(claim(&request.given), &actors);
+        let ids: Vec<Ulid> = [to].into_iter().chain(me).collect();
+        let answers = self.ask("show", to, &ids)?;
+        let own = Checked {
+            id: to,
+            answer: answer(&answers, to),
+        };
+        if let Some(me) = me {
+            let before = actors.all.get(&me).and_then(|own| own.seen);
+            request.checked = answer(&answers, me).map(|own| Found { before, ..own });
+            // `to` が断られたときの答えは、操作する人のものではないので、覚えない
+            if let (Some(before), Some(now), Ok(_), false) = (
+                before,
+                standing(request.checked),
+                own.answer,
+                request.dry_run,
+            ) {
+                store.saw(me, before, now, request.at)?;
+            }
+        }
+        Ok((request, own))
+    }
+
+    /// `resolve` か `show` で、WMHに尋ねる。答えのないものは入れない
+    fn ask(&self, operation: &str, by: Ulid, ids: &[Ulid]) -> Result<Answers, Refusal> {
         let refs: Vec<String> = ids.iter().map(|id| wmh_actor(*id)).collect();
         let named = wmh_actor(by);
-        let mut args = vec!["resolve", "--as", &named, "--for", "index"];
+        let mut args = vec![operation, "--as", &named, "--for", "index"];
         args.extend(refs.iter().map(String::as_str));
         let own = match self.peer(Product::Wmh)?.ask(&args) {
             Ok(own) => own,
@@ -335,6 +365,7 @@ impl Call {
                         "retired" => false,
                         _ => return None,
                     },
+                    admin: own["detail"]["admin"].as_bool(),
                     before: None,
                 }),
                 "not_found" => Err(Reason::NotFound),

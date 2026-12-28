@@ -84,6 +84,7 @@ fn checked(actor: &str, kind: ActorKind) -> Checked {
         answer: Ok(Found {
             kind,
             active: true,
+            admin: None,
             before: None,
         }),
     }

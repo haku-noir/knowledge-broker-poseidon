@@ -553,6 +553,22 @@ fn flag<const N: usize>(tx: &Transaction, which: &str, given: [&str; N]) -> Resu
     Ok(())
 }
 
+/// [`Store::restart`] の、位置を確かめた後
+fn begin_again(tx: &Transaction, own: Product, to: Option<Position>) -> Result<(), StoreError> {
+    let [first, last] = range(own);
+    flag(tx, "key >= ?1 AND key < ?2", [&first, &last])?;
+    let sql = "DELETE FROM named_records WHERE obj >= ?1 AND obj < ?2";
+    tx.execute(sql, [first, last])?;
+    let sql = match to {
+        Some(to) => {
+            move_to(tx, own, to)?;
+            "UPDATE positions SET back = 0, since = seq WHERE product = ?1"
+        }
+        None => "DELETE FROM positions WHERE product = ?1",
+    };
+    write(tx, sql, [own.name()])
+}
+
 /// 版のない種類は0とする
 fn number(version: Option<u64>) -> u64 {
     version.unwrap_or(0)
@@ -1016,18 +1032,7 @@ impl Store {
             if position(tx, own)? != from {
                 return Ok(false);
             }
-            let [first, last] = range(own);
-            flag(tx, "key >= ?1 AND key < ?2", [&first, &last])?;
-            let sql = "DELETE FROM named_records WHERE obj >= ?1 AND obj < ?2";
-            tx.execute(sql, [first, last])?;
-            let sql = match to {
-                Some(to) => {
-                    move_to(tx, own, to)?;
-                    "UPDATE positions SET back = 0, since = seq WHERE product = ?1"
-                }
-                None => "DELETE FROM positions WHERE product = ?1",
-            };
-            write(tx, sql, [own.name()])?;
+            begin_again(tx, own, to)?;
             Ok(true)
         })
     }
@@ -1100,6 +1105,14 @@ impl Store {
 }
 
 impl Now<'_> {
+    /// 相手の世代が同じでも、[`Store::restart`] と同じに、位置 `to` から始め直す。この操作と一緒に確定する。覚えている記録がなければ、何もしない
+    pub fn restart(&self, own: Product, to: Position) -> Result<(), StoreError> {
+        match holds(self.tx, own)? {
+            true => begin_again(self.tx, own, Some(to)),
+            false => Ok(()),
+        }
+    }
+
     /// 挙げられた記録を、この操作で使うものとして覚える。初めて使うものは、尋ねた値で入れる。使えるかは、見ない。断る操作では、一緒に
     /// 取り消される。
     ///

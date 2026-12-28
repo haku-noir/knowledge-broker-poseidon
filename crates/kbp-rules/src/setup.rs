@@ -190,6 +190,30 @@ pub fn link(
     Ok(outcome)
 }
 
+/// WMHを読む自動処理の担当を付け替える。今の担当と同じでもよい。`to` と操作する人は、`to` を名乗って `show` で尋ねた、今の答えで決める
+pub fn replace(
+    request: &Request,
+    actors: &Actors,
+    caller: &Caller,
+    to: Checked,
+) -> Result<Outcome, Reason> {
+    caller.person()?;
+    if !actors.connected() {
+        return Err(Reason::NoAutomation);
+    }
+    let found = to.answer?;
+    if (found.kind, found.active) != (ActorKind::Automation, true) {
+        return Err(Reason::CannotReadWmh);
+    }
+    if !request.checked?.admin.ok_or(Reason::KindUnknown)? {
+        return Err(Reason::NotAdmin);
+    }
+    let mut outcome = Outcome::default();
+    connect(&mut outcome, request, actors, to.id);
+    outcome.reply_actor(to.id, !actors.all.contains_key(&to.id));
+    Ok(outcome)
+}
+
 /// WMHを読む自動処理の担当を決める
 fn connect(outcome: &mut Outcome, request: &Request, actors: &Actors, automation: Ulid) {
     if !actors.all.contains_key(&automation) {
@@ -197,6 +221,7 @@ fn connect(outcome: &mut Outcome, request: &Request, actors: &Actors, automation
         let found = Found {
             kind: ActorKind::Automation,
             active: true,
+            admin: None,
             before: None,
         };
         outcome.add_actor(request, Actor::from_wmh(automation, found, request));

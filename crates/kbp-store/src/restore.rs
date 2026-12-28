@@ -246,7 +246,10 @@ impl Store {
             let kept = |own: &&Actor| held.all.get(&own.id).is_some_and(|was| same(own, was));
             let changed = changed.filter(|own| !kept(own));
             lost_actors.extend(changed.map(|own| Obj::actor(own.id)));
-            let automation = now.actors.automation.filter(|_| held.automation.is_none());
+            let automation = now
+                .actors
+                .automation
+                .filter(|own| held.automation != Some(*own));
             lost_actors.extend(automation.map(Obj::actor));
             lost_actors.sort();
             lost_actors.dedup();

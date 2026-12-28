@@ -508,9 +508,8 @@ impl<'a> Work<'a> {
                 "UPDATE actors SET linked_to = ?2 WHERE id = ?1",
                 [name.to_string(), to.to_string()],
             ),
-            Change::Automation(id) => {
-                write(tx, "UPDATE meta SET automation = ?1", [id.to_string()])
-            }
+            // [`apply`] が、操作の行の後に書く。替えてよい操作かを、DBが見るため
+            Change::Automation(_) => Ok(()),
             Change::Collection { own, .. } => {
                 crate::collection::save(tx, own, op)?;
                 // 値は、いつも今の登録と同じなので、尋ね直すものはない
@@ -718,6 +717,10 @@ pub(crate) fn apply(
             && *denied != Scope::OPEN
         {
             tightened.insert(Obj::collection(own.id), denied.clone());
+        }
+        if let Change::Automation(id) = change {
+            let sql = "UPDATE meta SET automation = ?1, automation_op = ?2";
+            write(tx, sql, [id.to_string(), request.op.to_string()])?;
         }
     }
     for item in &reply.items {

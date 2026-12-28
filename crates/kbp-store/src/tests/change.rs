@@ -29,6 +29,7 @@ pub fn is(kind: ActorKind) -> Answer {
     Ok(Found {
         kind,
         active: true,
+        admin: None,
         before: None,
     })
 }
@@ -630,6 +631,7 @@ fn a_connected_space_takes_wmh_actors_only() {
     let gone = Ok(Found {
         kind: ActorKind::Agent,
         active: false,
+        admin: None,
         before: None,
     });
     for checked in [unknown, gone, Err(Reason::NotFound)] {
@@ -694,6 +696,7 @@ fn a_late_answer_does_not_bring_an_actor_back() {
         let found = Found {
             kind: ActorKind::Person,
             active: true,
+            admin: None,
             before,
         };
         let own = Request {
@@ -770,11 +773,16 @@ fn kbp_2_kept_rows_cannot_be_rewritten() {
     let store = patient(&root);
     applied(add_by(&store, owner(), "別の担当"));
     applied(first_link(&store, id(OP), owner()));
+    // 自動処理の担当は、`actor automation` の操作だけが付け替えられる
+    let conn = raw(&root);
+    let swap = "INSERT INTO operations(op_id, name, who, input, reply, by_kind, by_id, at)
+                SELECT ?1, 'actor automation', who, input, reply, by_kind, by_id, at
+                FROM operations WHERE op_id = ?2";
+    conn.execute(swap, [AGENT_OP, OP]).unwrap();
     let before = dump(&store);
     for row in &before {
         assert!(row.is_ascii() || row.starts_with("texts "), "{row}");
     }
-    let conn = raw(&root);
     let mut wrong = vec![
         "UPDATE texts SET body = '別の本文'".to_owned(),
         "UPDATE texts SET body = '別の本文', erasures = erasures + 1".into(),
@@ -786,6 +794,9 @@ fn kbp_2_kept_rows_cannot_be_rewritten() {
         format!("UPDATE actors SET linked_to = '{OWNER_AT_WMH}' WHERE kind = 'agent'"),
         format!("UPDATE actors SET linked_to = '{AUTOMATION}' WHERE kind = 'agent'"),
         format!("UPDATE meta SET automation = '{OWNER_AT_WMH}'"),
+        format!("UPDATE meta SET automation = '{AUTOMATION}'"),
+        "UPDATE meta SET automation_op = (SELECT op_id FROM operations WHERE name = 'init')".into(),
+        format!("UPDATE meta SET automation_op = '{AGENT_OP}', automation = '{OWNER_AT_WMH}'"),
         "UPDATE events SET kind = 'x'".into(),
     ];
     for table in ["operations", "texts", "actors", "events"] {
@@ -805,6 +816,8 @@ fn kbp_2_kept_rows_cannot_be_rewritten() {
     }
     assert!(dump(&store) == before);
 
+    let swap = format!("UPDATE meta SET automation_op = '{AGENT_OP}', automation = automation");
+    assert_eq!(conn.execute(&swap, []), Ok(1));
     let erase = "UPDATE texts SET body = '［消去］', erasures = erasures + 1";
     assert_eq!(conn.execute(erase, []), Ok(2));
     let actors = store.actors().unwrap();

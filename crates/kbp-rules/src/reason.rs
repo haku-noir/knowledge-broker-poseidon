@@ -218,6 +218,9 @@ reasons! {
     NameAfterConnect,
     FirstLinkNotSelf,
     AutomationAlreadySet,
+    /// WMHにつないでいないので、付け替える自動処理の担当がない
+    NoAutomation,
+    NotAdmin,
     NotFound,
     AlreadyAdded,
     AlreadyLinked,
@@ -707,6 +710,12 @@ impl Reason {
             Self::AutomationAlreadySet => {
                 (InvalidInput, None, "自動処理の担当は、もう決まっている")
             }
+            Self::NoAutomation => (
+                Blocked,
+                Some(42),
+                "WMHにつないでいないので、付け替える自動処理の担当がない",
+            ),
+            Self::NotAdmin => (NotPermitted, Some(42), "WMHの今の管理者だけができる"),
             Self::NotFound => (NotFound, None, "その担当はいない"),
             Self::AlreadyAdded => (Blocked, Some(40), "同じ担当がもういる"),
             Self::AlreadyLinked => (Blocked, Some(40), "どちらかが、もう結ばれている"),

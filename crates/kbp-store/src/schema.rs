@@ -124,7 +124,9 @@ CREATE TABLE meta(
   schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
   generation     TEXT NOT NULL
                  CHECK (length(generation) = 26 AND generation NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),
+  -- WMHを読む自動処理の担当と、それを決めた操作
   automation     TEXT REFERENCES actors DEFERRABLE INITIALLY DEFERRED,
+  automation_op  TEXT REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
   -- KBPのものに使った最も大きい番号と、控えの後の記録で、ディスクに届いたと確かめた所まで
   number         INTEGER NOT NULL DEFAULT 0 CHECK (number BETWEEN 0 AND 9007199254740991),
   -- `numbers` にない対象では、ここまでの番号を、もう使ったものとする。控えから戻したときに決める
@@ -957,8 +959,10 @@ BEGIN SELECT RAISE(ABORT, '最後に使った番号は、小さくならない')
 CREATE TRIGGER meta_number BEFORE UPDATE OF number, floor, note_limit ON meta
 WHEN NEW.number < OLD.number OR NEW.floor < OLD.floor OR NEW.note_limit < OLD.note_limit
 BEGIN SELECT RAISE(ABORT, '使った番号と上限は、小さくならない'); END;
-CREATE TRIGGER meta_automation BEFORE UPDATE OF automation ON meta
-WHEN OLD.automation IS NOT NULL
+CREATE TRIGGER meta_automation BEFORE UPDATE OF automation, automation_op ON meta
+WHEN NEW.automation_op IS OLD.automation_op
+  OR NOT EXISTS (SELECT 1 FROM operations WHERE op_id = NEW.automation_op
+                 AND (OLD.automation IS NULL OR name = 'actor automation'))
   OR NOT EXISTS (SELECT 1 FROM actors
                  WHERE id = NEW.automation AND home = 'wmh' AND kind = 'automation')
 BEGIN SELECT RAISE(ABORT, '自動処理の担当にできない'); END;
@@ -1040,7 +1044,7 @@ CREATE TABLE positions(
   seq        INTEGER NOT NULL CHECK (seq >= 0),
   -- 相手が控えから戻った後、消したことと公開範囲の変化を、初めからどこまで読んだか。読み終えたら空
   back       INTEGER CHECK (back >= 0),
-  -- 読み始めた所。それより手前の変化は、すべては読んでいない
+  -- 読み始めた所。初めて読んだ所か、控えから戻った後か担当を付け替えた後に始め直した所。それより手前の変化は、すべては読んでいない
   since      INTEGER NOT NULL CHECK (since >= 0)
 ) STRICT;
 

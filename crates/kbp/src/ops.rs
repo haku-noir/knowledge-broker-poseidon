@@ -24,8 +24,11 @@ mod written;
 use kbp_rules::actors::{ActorKind, Actors, Name, Origin};
 use kbp_rules::change::Change;
 use kbp_rules::reason::{Reason, Reject};
+use kbp_rules::record::Product;
 use kbp_rules::setup::{self, First, Link, NewActor};
-use kbp_store::{CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root};
+use kbp_store::{
+    ChangeError, CosmosFile, Done, SCHEMA_VERSION, Store, StoreError, claim_data_root,
+};
 use serde_json::{Value, json};
 
 use crate::call::Call;
@@ -119,6 +122,14 @@ pub const OPERATIONS: &[Operation] = &[
         run: Run::Change(actor_link),
         alone: true,
         texts: &["name", "actor", "automation"],
+        ..PLAIN
+    },
+    Operation {
+        name: "actor automation",
+        about: "WMHを読む自動処理の担当を付け替え、WMHの記録をすべて読み直す。WMHを、担当のいない控えに戻したときに使う。WMHの今の管理者だけができる",
+        run: Run::Change(actor_automation),
+        alone: true,
+        texts: &["actor"],
         ..PLAIN
     },
     Operation {
@@ -635,6 +646,27 @@ fn actor_link(call: &Call) -> Result<Reply, Refusal> {
     let done = store.change(&request, &input, |now| {
         setup::link(&request, &now.actors, &now.caller, &link)
     })?;
+    changed(&store, done, &[])
+}
+
+fn actor_automation(call: &Call) -> Result<Reply, Refusal> {
+    let mut fields = call.fields()?;
+    fields.alone(Reason::NeedsPerson)?;
+    let input = fields.value();
+    let to = fields.actor("actor")?;
+    fields.finish()?;
+    let to = to.ok_or_else(|| Refusal::lacking("actor", "新しい担当の指定がない"))?;
+    let store = call.store()?;
+    let (request, to) = call.handover(&store, to)?;
+    let at = call.wmh_position(&store, to.id)?;
+    let done = store.change(&request, &input, |now| {
+        let own = setup::replace(&request, &now.actors, &now.caller, to)?;
+        now.restart(Product::Wmh, at.ok_or(Reason::KindUnknown)?)?;
+        Ok::<_, ChangeError>(own)
+    })?;
+    if matches!(done, Done::Applied(_)) && !request.dry_run {
+        call.read_again(&store, to.id);
+    }
     changed(&store, done, &[])
 }
 
