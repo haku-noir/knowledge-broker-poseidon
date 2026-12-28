@@ -251,17 +251,19 @@ fn kbp_7_only_a_person_sets_up_actors() {
         assert_eq!(refused, Err(Reason::NeedsPerson));
         assert_eq!(world.add(given, new.clone()), Err(Reason::NeedsPerson));
     }
-    // プロバイダを示さない `ai` は、人が読む相手を省いたときと同じ
-    for (at, reader_env) in [Some(Reader::AnyAi), Some(Reader::Human)]
-        .into_iter()
-        .enumerate()
-    {
-        let person = Given {
+    // 環境変数が `human` のほかなら断り、なければ、引数の `ai` は本人の端末とみなす
+    for (reader_env, refused) in [
+        (Some(Reader::AnyAi), true),
+        (Some(Reader::Index), true),
+        (None, false),
+        (Some(Reader::Human), false),
+    ] {
+        let given = narrowed(Given {
             reader_env,
             ..by(&named("人"))
-        };
-        let new = NewActor::Name(name(["三", "四"][at]), Agent);
-        assert!(world.add(person, new).is_ok());
+        });
+        let added = world.clone().add(given, new.clone());
+        assert_eq!(added.err(), refused.then_some(Reason::NeedsPerson));
     }
     let thread = by(&Claim::Thread(id(7)));
     assert_eq!(
@@ -787,11 +789,8 @@ fn permitted(
     };
     let usable = usable && !(matches!(who, Claim::Wmh(_)) && refused);
     // 担当を足せるのは、人が本人として行うときだけ
-    let told = [&given.reader_env, &given.reader_arg];
-    let from_agent = by_env
-        || told
-            .iter()
-            .any(|own| matches!(own, Some(Reader::Provider(_))));
+    let by_agent = !matches!(given.reader_env, None | Some(Reader::Human));
+    let from_agent = by_env || by_agent || matches!(reader, Reader::Provider(_));
     let may_act = operation == Operation::Capture || (person && !from_agent);
     let fits = same_actor && same_reader && usable && !(person && by_env) && may_read && may_act;
     fits.then_some(reader)

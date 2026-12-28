@@ -101,7 +101,8 @@ impl Given {
 impl Named {
     /// 人が本人として行う操作とみなせるか。エージェントが動かしたと分かるものは、みなさない
     pub(crate) fn may_be_person(&self) -> Result<(), Reason> {
-        let by_agent = matches!(self.reader_env, Some(Reader::Provider(_)));
+        // 環境変数がなければ、本人の端末とみなす
+        let by_agent = !matches!(self.reader_env, None | Some(Reader::Human));
         match self.by_env || by_agent || matches!(self.reader, Reader::Provider(_)) {
             true => Err(Reason::NeedsPerson),
             false => Ok(()),

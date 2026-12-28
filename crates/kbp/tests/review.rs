@@ -508,7 +508,7 @@ fn for_people_only(place: &Place) -> BTreeSet<String> {
     people.collect()
 }
 
-/// KBP-7、19、35、37。`KBP_FOR` で `ai:<プロバイダ>` を渡されたら、`--for ai` で狭めても、人だけの操作はできない。人だけの操作を足したら、
+/// KBP-7、19、35、37。`KBP_FOR` が `human` のほかなら、人を渡しても、`--for ai` で狭めても、人だけの操作はできない。人だけの操作を足したら、
 /// ここにも足す
 #[test]
 fn kbp_35_a_narrowed_reader_does_not_become_a_person() {
@@ -546,18 +546,23 @@ fn kbp_35_a_narrowed_reader_does_not_become_a_person() {
     ];
     let all: BTreeSet<String> = cases.iter().map(|own| own.0.into()).collect();
     assert_eq!(for_people_only(&place), all);
-    let claude = place.with(&[("KBP_FOR", "ai:claude")]);
-    for (op, args) in &cases {
-        let input = (*op == "review").then_some(&*confirm);
-        for more in [&[][..], &["--for", "ai"]] {
-            let args = [&args[..], &PERSON[..2], more].concat();
-            claude.refused(op, &args, input, "needs_person");
+    for reader in ["ai:claude", "ai", "index"] {
+        let own = place.with(&[("KBP_FOR", reader)]);
+        for (op, args) in &cases {
+            let input = (*op == "review").then_some(&*confirm);
+            for more in [&[][..], &["--for", "ai"]] {
+                let args = [&args[..], &PERSON[..2], more].concat();
+                own.refused(op, &args, input, "needs_person");
+            }
         }
     }
     assert!(!place.dir.join("新しい").exists());
-    // プロバイダを示していなければ、今までどおり
-    let any = place.with(&[("KBP_FOR", "ai")]);
-    any.ok("source version", &[&loose[..], &PERSON[..2]].concat(), None);
+    // `index` の読む操作は、人を渡せば、今までどおり断る
+    let index = place.with(&[("KBP_FOR", "index")]);
+    index.refused("show", &[&k, "--as", ADMIN], None, "not_permitted");
+    // 環境変数がなければ、引数で `ai` にしても、本人の端末とみなす
+    let args = [&loose[..], &PERSON[..2], &["--for", "ai"]].concat();
+    person.ok("source version", &args, None);
 }
 
 /// KBP-31。確かめられるのは、本人だけ。一つでも断れば、どれも行わない。本人が決めた判断は、確かめる記録ではない

@@ -107,6 +107,12 @@ impl Call {
                 Some(Reason::RefWithheld | Reason::ReviewNeedsPerson) if self.may_be_human() => {
                     own.message += "。人が本人として行うなら、--for human を付ける";
                 }
+                // 人だけの操作では、読む相手の誤りより、人の操作とみなさないことを示す
+                Some(Reason::ReaderNotAllowed)
+                    if self.args.operation.alone && self.is_person_for_index() =>
+                {
+                    own = Reason::NeedsPerson.into();
+                }
                 _ => {}
             }
             own
@@ -118,14 +124,22 @@ impl Call {
         let Ok(given) = self.given() else {
             return false;
         };
-        let person = |own: &Claim| {
-            let actors = self.store().and_then(|own| Ok(own.actors()?));
-            actors.is_ok_and(|all| all.is_person(own))
-        };
         let fixed = given.actor_env.is_some() || given.reader_env.is_some();
         !fixed
             && given.reader_arg != Some(Reader::Human)
-            && given.actor_arg.is_some_and(|own| person(&own))
+            && given.actor_arg.is_some_and(|own| self.is_person(&own))
+    }
+
+    /// 環境変数の読む相手が `index` なのに、人を渡したか
+    fn is_person_for_index(&self) -> bool {
+        let given = self.given().unwrap_or_default();
+        given.reader_env == Some(Reader::Index)
+            && given.actor_arg.is_some_and(|own| self.is_person(&own))
+    }
+
+    fn is_person(&self, own: &Claim) -> bool {
+        let actors = self.store().and_then(|own| Ok(own.actors()?));
+        actors.is_ok_and(|all| all.is_person(own))
     }
 
     /// 読む相手が人か。送れない対象の参照を出してよいのは、このときだけ（KBP-11）
