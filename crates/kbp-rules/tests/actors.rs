@@ -237,15 +237,15 @@ fn kbp_7_only_a_person_sets_up_actors() {
         ..Given::default()
     };
     let new = NewActor::Name(name("次"), Agent);
-    for given in [
-        by(&named("係")),
-        by_env(&named("係")),
-        from_agent(by(&named("人"))),
+    for (given, reason) in [
+        (by(&named("係")), Reason::NeedsPerson),
+        (by_env(&named("係")), Reason::NeedsPerson),
+        (from_agent(by(&named("人"))), Reason::PersonFromAgent),
     ] {
         let to = checked(1, Person);
         let refused = world.link(given.clone(), "人", to, Some(checked(2, Automation)));
-        assert_eq!(refused, Err(Reason::NeedsPerson));
-        assert_eq!(world.add(given, new.clone()), Err(Reason::NeedsPerson));
+        assert_eq!(refused, Err(reason));
+        assert_eq!(world.add(given, new.clone()), Err(reason));
     }
     let thread = by(&Claim::Thread(id(7)));
     assert_eq!(
@@ -607,7 +607,7 @@ fn kbp_34_only_a_person_known_to_the_backup_restores() {
         assert_eq!(run(&by(&named("人")), now), person);
         assert_eq!(run(&by(&named("係")), now), Err(Reason::RestoreNeedsPerson));
         let mut agent = by(&named("人"));
-        agent.reader_env = Some(Reader::parse("ai:claude").unwrap());
+        agent.reader_arg = Some(Reader::parse("ai:claude").unwrap());
         assert_eq!(run(&agent, now), Err(Reason::RestoreNeedsPerson));
     }
     let after = by(&named("後の人"));
@@ -770,9 +770,12 @@ fn permitted(
     };
     let usable = usable && !(matches!(who, Claim::Wmh(_)) && refused);
     // 担当を足せるのは、人が本人として行うときだけ
+    let by_agent = !matches!(given.reader_env, None | Some(Reader::Human));
     let from_agent = by_env || matches!(reader, Reader::Provider(_));
     let may_act = operation == Operation::Capture || (person && !from_agent);
-    let fits = same_actor && same_reader && usable && !(person && by_env) && may_read && may_act;
+    // 環境変数の読む相手が人のほかなら、人を名乗る変更は、投入も、できない
+    let named = !(person && (by_env || by_agent));
+    let fits = same_actor && same_reader && usable && named && may_read && may_act;
     fits.then_some(reader)
 }
 

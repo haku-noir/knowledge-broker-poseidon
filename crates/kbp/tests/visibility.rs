@@ -339,6 +339,167 @@ fn a_given_version_and_loosening_change_only_one_version() {
     }
 }
 
+/// 直した版のある変更案の採用でできた第1版、同じく代理の採用でできた第2版、その取り消しで前の中身に戻した第3版と、第1版、第2版を
+/// 作った変更案の、2つずつの版
+fn thrice(place: &Place) -> [String; 7] {
+    let own = agent(place, AGENT, "ai:claude");
+    let made = |done: Value| {
+        let mut all = refs(&done).into_iter();
+        all.find(|own| own.contains("knowledge"))
+            .unwrap()
+            .to_owned()
+    };
+    let adopted = |action: &str, mark: &str, more: Value| {
+        let first = propose(&own, action, &format!("{mark}の下書き"), more.clone());
+        let next = world::plan(action, mark, more).to_string();
+        own.ok("proposal revise", &[&first], Some(&next));
+        let second = first.replace("@1", "@2");
+        let turn = "acz:thread/01QAP30VM0NM418HTA2QJPQM4A#turn=10";
+        let args = [
+            &second,
+            "--expect",
+            "2",
+            "--decided-by",
+            ADMIN,
+            "--source",
+            turn,
+        ];
+        let known = made(own.ok("proposal accept", &args, None));
+        (known, first, second)
+    };
+    let (one, p, q) = adopted("new", "極秘", json!({}));
+    let (two, r, s) = adopted("revise", "極秘の次", json!({"target": one}));
+    let shown = own.ok("proposal show", &[&s], None);
+    let record = &shown["data"]["decisions"][0]["record"];
+    let input = json!({"items": [{"record": record, "action": "cancel", "reason": "まだ"}]});
+    let input = input.to_string();
+    let three = made(place.with(&[]).ok("review", &PERSON, Some(&input)));
+    [one, two, three, p, q, r, s]
+}
+
+/// [`thrice`] のそれぞれが、codex に送れなければ1
+fn digits(place: &Place, all: &[String]) -> String {
+    let all = denied(place, all).into_iter();
+    all.map(|own| if own { '1' } else { '0' }).collect()
+}
+
+/// KBP-10、11。知識を直に伏せると、その版を作った変更案の、直す前の版も含むすべての版が、同じ操作で同じだけ伏せられ、返事に並ぶ。
+/// 送り直しでも、控えから戻した後も同じ。知識を緩めても、変更案は緩まない
+#[test]
+fn kbp_10_hiding_knowledge_hides_the_proposals_that_made_it() {
+    let place = place();
+    let all = thrice(&place);
+    let (person, codex) = (place.with(&[]), agent(&place, OTHER, "ai:codex"));
+    let apart = propose(&codex, "new", "別", json!({}));
+    let kept = person.ok("backup create", &PERSON, None);
+    let kept = kept["data"]["backup"]["id"].as_str().unwrap();
+    let op = world::fresh().to_string();
+    let args = [bare(&all[0]), "--ai", CODEX, "--reason", "訳", "--op", &op];
+    let args = [&args[..], &PERSON].concat();
+    let mut done = Value::Null;
+    let mut moved = world::narrowed(&place, || done = person.ok("visibility", &args, None));
+    let mut told = vec![&*all[2], &all[4], &all[6]];
+    told[1..].sort();
+    assert_eq!((refs(&done), &done["more"]["withheld"]), (told, &json!(0)));
+    assert_eq!(person.ok("visibility", &args, None), done);
+    let mut each = all.clone();
+    each.sort();
+    moved.sort();
+    assert_eq!(moved, each);
+    for own in &all[3..] {
+        for op in ["show", "proposal show"] {
+            let got = codex.call(op, &[own], None).to_string();
+            assert!(got.contains("withheld") && !got.contains("極秘"), "{got}");
+        }
+    }
+    for state in ["accepted", "returned"] {
+        let got = codex.ok("proposal list", &["--state", state], None);
+        assert!(!got.to_string().contains("極秘"), "{got}");
+    }
+    codex.ok("show", &[&apart], None);
+
+    let args = [&["--backup", kept][..], &PERSON].concat();
+    person.ok("backup restore", &args, None);
+    assert_eq!(digits(&place, &all), "1111111");
+    world::loosen(&place, &all[2]);
+    assert_eq!(digits(&place, &all), "1101111");
+}
+
+/// 版を付けて伏せれば、その版を作った変更案だけに効く。取り消しで戻した版は、採用で作ったものではないので、変更案には効かない。
+/// 前に知識だけを伏せたものも、もう一度伏せれば、変更案に効く。緩いだけの値は、変更案も変えない
+#[test]
+fn a_given_version_hides_only_the_proposal_that_made_it() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let all = thrice(&place);
+    for (of, after) in [(2, "0010000"), (1, "0110011"), (0, "1111111")] {
+        own.ok("visibility", &[&all[of], "--ai", CODEX], None);
+        assert_eq!(digits(&place, &all), after);
+    }
+    let all = thrice(&place);
+    for k in &all[..3] {
+        world::deny_codex(&place, ADMIN, k);
+    }
+    let loose = [bare(&all[0]), "--ai", "allow"];
+    own.refused("visibility", &loose, None, "needs_person");
+    // ほかのものを緩める操作でも、変更案は変えない
+    let made = own.ok("capture", &["--body", "話", "--ai", "deny"], None);
+    let args = [&[refs(&made)[0], bare(&all[0]), "--ai", CODEX][..], &PERSON].concat();
+    place.with(&[]).ok("visibility", &args, None);
+    // 改訂の変更案は、対象の第1版から伝わっている
+    assert_eq!(digits(&place, &all), "1110011");
+    own.ok("visibility", &[bare(&all[0]), "--ai", CODEX], None);
+    assert_eq!(digits(&place, &all), "1111111");
+}
+
+/// KBP-11。変更案を送れない担当が知識を伏せても、断らずに変更案まで伏せ、返事では件数だけにする
+#[test]
+fn kbp_11_a_proposal_that_cannot_be_sent_is_only_counted() {
+    let place = place();
+    let all = thrice(&place);
+    let codex = agent(&place, OTHER, "ai:codex");
+    codex.ok("visibility", &[bare(&all[3]), "--ai", CODEX], None);
+    world::loosen(&place, &all[2]);
+    let args = [bare(&all[0]), "--ai", "allow,agy=deny"];
+    let mut done = Value::Null;
+    let moved = world::narrowed(&place, || done = codex.ok("visibility", &args, None));
+    assert!(all.iter().all(|own| moved.contains(own)), "{moved:?}");
+    let told = (refs(&done), &done["more"]["withheld"]);
+    assert_eq!(told, (vec![&*all[2]], &json!(2)));
+}
+
+/// 知識を直に伏せて、ほかの知識へ伝わったときのきっかけは、伏せた知識だけ。一緒に伏せた変更案からだけ伝わった知識では、その変更案
+#[test]
+fn what_is_derived_from_a_hidden_knowledge_names_that_knowledge() {
+    let place = place();
+    let (own, person) = (agent(&place, AGENT, "ai:claude"), place.with(&[]));
+    let adopted = |mark: &str, basis: &[&str]| {
+        let more = json!({"impact": "大", "basis": basis});
+        let plan = propose(&own, "new", mark, more);
+        let args = [&[&*plan, "--expect", "1"], &PERSON[..]].concat();
+        let done = person.ok("proposal accept", &args, None);
+        [plan, refs(&done)[1].to_owned()]
+    };
+    let [plan, k] = adopted("元", &[]);
+    let [_, one] = adopted("知識から", &[&k]);
+    let [_, two] = adopted("変更案から", &[&plan]);
+    let args = [&*k, "--ai", CODEX, "--reason", "外の話"];
+    let done = own.ok("visibility", &args, None);
+    let made = items(&done).into_iter().filter(|own| own.1 == "open");
+    let shown = made.map(|made| own.ok("proposal show", &[made.0], None)["data"].take());
+    let told: Vec<_> = shown
+        .map(|own| json!([own["target"]["ref"], own["reason"]]))
+        .collect();
+    let from = |of: &str| format!("元にした {of} が厳しくなった。理由：外の話");
+    let wanted = [
+        json!([k, "外の話"]),
+        json!([one, from(&k)]),
+        json!([two, from(&plan)]),
+    ];
+    assert_eq!(told.len(), 3, "{done}");
+    assert!(wanted.iter().all(|own| told.contains(own)), "{told:?}");
+}
+
 /// KBP-11。送れない前の版は、返事にも件数にも出ない。厳しくする操作か、緩める操作かも、送れる版だけで決める
 #[test]
 fn kbp_11_an_earlier_version_that_cannot_be_sent_is_not_told() {
@@ -531,7 +692,7 @@ fn kbp_11_a_marked_knowledge_is_listed_or_counted_once() {
         }
         done
     };
-    // 投入、二つの変更案、二つの知識
+    // 投入、二つの変更案、二つの知識。伏せてある知識の変更案も、一緒に伏せてある
     let all = |own: &Value| {
         let listed = refs(own);
         let count = |k: &str| listed.iter().filter(|own| **own == k).count();
@@ -539,7 +700,7 @@ fn kbp_11_a_marked_knowledge_is_listed_or_counted_once() {
         ([count(&hidden), count(&open)], listed.len(), withheld)
     };
     let codex = run(OTHER, "ai:codex");
-    assert_eq!(all(&codex), ([0, 1], 4, 1));
+    assert_eq!(all(&codex), ([0, 1], 3, 2));
     assert!(!codex.to_string().contains(bare(&hidden)));
     for (who, reader) in [(OTHER, "ai:claude"), (ADMIN, "human")] {
         assert_eq!(all(&run(who, reader)), ([1, 1], 5, 0), "{reader}");

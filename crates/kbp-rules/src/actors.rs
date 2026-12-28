@@ -69,6 +69,8 @@ pub struct Given {
 pub struct Named {
     claim: Option<Claim>,
     by_env: bool,
+    /// 環境変数で渡された読む相手。引数で狭めても、忘れない
+    reader_env: Option<Reader>,
     pub reader: Reader,
 }
 
@@ -88,6 +90,7 @@ impl Given {
         }
         let reader = self.reader_arg.as_ref().or(self.reader_env.as_ref());
         Ok(Named {
+            reader_env: self.reader_env.clone(),
             claim: self.actor_env.as_ref().or(self.actor_arg.as_ref()).cloned(),
             by_env: self.actor_env.is_some(),
             reader: reader.unwrap_or(&Reader::AnyAi).clone(),
@@ -98,10 +101,15 @@ impl Given {
 impl Named {
     /// 人が本人として行う操作とみなせるか。エージェントが動かしたと分かるものは、みなさない
     pub(crate) fn may_be_person(&self) -> Result<(), Reason> {
-        match self.by_env || matches!(self.reader, Reader::Provider(_)) {
+        match self.by_env || self.is_agent() || matches!(self.reader, Reader::Provider(_)) {
             true => Err(Reason::NeedsPerson),
             false => Ok(()),
         }
+    }
+
+    /// 環境変数の読む相手から、人のほかが動かしたと分かるか。環境変数がなければ、本人の端末とみなす
+    fn is_agent(&self) -> bool {
+        !matches!(self.reader_env, None | Some(Reader::Human))
     }
 
     /// `init` で確かめること。まだ担当がいないので、名乗りは受けない
@@ -365,8 +373,14 @@ impl Actors {
         Ok((Caller { behalf, ..own }, outcome))
     }
 
-    /// 誰の操作かを決める。`checked` は、名乗ったActorについての、WMHの答え。答えがなければ、覚えているもので決める
+    /// 誰の変更の操作かを決める。`checked` は、名乗ったActorについての、WMHの答え。答えがなければ、覚えているもので決める。
+    /// 人のほかが動かしたと分かれば、人を名乗る変更は、どれも断る
     pub fn caller(&self, named: Named, checked: Answer) -> Result<Caller, Reason> {
+        self.identified(named, checked, true)
+    }
+
+    /// `changes` は、変更の操作か
+    fn identified(&self, named: Named, checked: Answer, changes: bool) -> Result<Caller, Reason> {
         let claim = named.claim.as_ref().ok_or(Reason::MissingActor)?;
         let (by, known) = self.claimed(claim)?;
         let found = known.or(checked.ok().map(|own| own.kind));
@@ -375,6 +389,9 @@ impl Actors {
         let unsure = doubt.filter(|_| found.is_none());
         if named.by_env && kind == ActorKind::Person {
             return Err(Reason::PersonByEnvironment);
+        }
+        if changes && kind == ActorKind::Person && named.is_agent() {
+            return Err(Reason::PersonFromAgent);
         }
         match (&named.reader, kind, unsure) {
             // 環境変数では人を渡せないので、種別が分かっても `human` は使えない
@@ -399,7 +416,10 @@ impl Actors {
     pub fn reader(&self, named: Named, checked: Answer) -> Result<Reader, Reason> {
         match (&named.claim, &named.reader) {
             (None, Reader::Provider(_) | Reader::AnyAi) => Ok(named.reader),
-            _ => self.caller(named, checked).map(|own| own.named.reader),
+            _ => {
+                let own = self.identified(named, checked, false);
+                own.map(|own| own.named.reader)
+            }
         }
     }
 

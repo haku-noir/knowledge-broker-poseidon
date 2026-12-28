@@ -222,8 +222,7 @@ fn kbp_2_only_a_person_can_redact() {
     narrowed.given.reader_arg = Some(Reader::AnyAi);
     let claude = kbp_rules::visibility::Provider::new("claude").unwrap();
     let mut ai = asked(fresh());
-    ai.given.reader_env = Some(Reader::Provider(claude));
-    ai.given.reader_arg = None;
+    ai.given.reader_arg = Some(Reader::Provider(claude));
     for own in [narrowed, ai] {
         let why = Reason::RedactNeedsPerson;
         assert_eq!(refused(store.redact(&own, &what, None)), why);

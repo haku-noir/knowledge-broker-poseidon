@@ -145,7 +145,10 @@ pub(crate) fn settling(
                 let sources = ledger.as_ref().map(|own| own.sources_of(&obj));
                 let sources = sources.unwrap_or_default();
                 let roots = roots.iter().filter(|own| sources.contains(own));
-                Why::Derived(roots.copied().collect())
+                // 知識と一緒に厳しくした変更案は、それだけがきっかけのときだけ示す
+                let (direct, along): (Vec<Obj>, _) =
+                    roots.copied().partition(|own| values.is_direct(*own));
+                Why::Derived(if direct.is_empty() { along } else { direct })
             }
             (_, Some((of, adopted)), _)
                 if !replaced.is_empty()

@@ -460,8 +460,8 @@ fn kbp_34_a_dry_run_tells_what_a_restore_would_do() {
     assert_eq!(done["data"]["backup"]["by"], me);
     // KBP-5
     assert_eq!(own.ok("backup restore", &args, None), done);
-    let agent = place.with(&[("KBP_FOR", "ai:claude")]);
-    let error = agent.refused("backup restore", &dry, None, "needs_person");
+    let agent = [&dry[..], &["--for", "ai:claude"]].concat();
+    let error = own.refused("backup restore", &agent, None, "needs_person");
     assert_eq!(error["rule"], "KBP-34");
     for args in [
         vec![],

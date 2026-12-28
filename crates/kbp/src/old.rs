@@ -104,13 +104,12 @@ impl<'a> Table<'a> {
         self.indexed.get(&id)
     }
 
-    /// 旧いID `key` の報告のうち、読む相手に送れるものの、参照と値。同じ中身は、凍結していない方の一つにする。
-    /// 二つ目は、送れないものも含めて、当たるものがあるか
-    fn reports(&self, key: &str) -> Result<(Vec<(String, Ai)>, bool), StoreError> {
+    /// 旧いID `key` の報告のうち、読む相手に送れるものの、参照と値。同じ中身は、凍結していない方の一つにする
+    fn reports(&self, key: &str) -> Result<Vec<(String, Ai)>, StoreError> {
         let Some(index) = &self.index else {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         };
-        let (mut found, mut any) = (Vec::new(), false);
+        let mut found = Vec::new();
         for own in index.reports(key)? {
             let mut all = self.collections.iter();
             let of = all.find(|one| one.active && one.id == own.collection);
@@ -121,7 +120,6 @@ impl<'a> Table<'a> {
             if of.settings.indexed(&own.path, nfc) != Some(Class::Report) {
                 continue;
             }
-            any = true;
             let mainline = self.states.get(&of.id).and_then(|own| own.commit.as_ref());
             let commit = own.tip.as_ref().or(mainline.map(|own| &own.0));
             let value = of.settings.scope_of(&own.path, nfc).ai;
@@ -135,7 +133,7 @@ impl<'a> Table<'a> {
         found.dedup_by(|one, first| one.0 == first.0);
         let mut found: Vec<_> = found.into_iter().map(|own| (own.2, own.3)).collect();
         found.sort_by(|one, other| one.0.cmp(&other.0));
-        Ok((found, any))
+        Ok(found)
     }
 
     /// `given` は、旧い参照
@@ -187,11 +185,12 @@ impl<'a> Table<'a> {
         let key = tail(body);
         let run = key.starts_with("x-");
         let reported = (bare || body.starts_with("wp:")) && (run || key.starts_with("w-"));
-        let (mut reports, more) = match reported {
+        let mut reports = match reported {
             true => self.reports(key)?,
-            false => (Vec::new(), false),
+            false => Vec::new(),
         };
-        let any = !hits.is_empty() || more;
+        // 印と報告は、終わりのIDだけで当たる
+        let whole = !bare && hits.iter().any(|own| own.1.is_none());
         hits.retain(|own| sent(own.0));
         if hits.len() > 1 {
             let mut all: Vec<_> = hits
@@ -214,8 +213,8 @@ impl<'a> Table<'a> {
             }
             return Ok(match () {
                 () if unread => Old::Unread,
-                // 短いIDを並べて試し、送れないものがあるかを言い当てられないようにする
-                () if any && !bare => Old::Withheld,
+                // 短いIDを並べて試し、送れないものがあるかを言い当てられないように、全体が合ったときだけ示す
+                () if whole => Old::Withheld,
                 () if talk => Old::Missing("この会話は、写しに入れていない"),
                 () => Old::Missing(NOT_COPIED),
             });

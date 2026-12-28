@@ -328,7 +328,7 @@ fn kbp_11_what_cannot_be_sent_goes_without_a_word() {
 fn kbp_10_a_cut_word_keeps_the_denial_of_its_proposal() {
     let place = place();
     let own = agent(&place, AGENT, "ai:claude").set("KBP_AI", "@run/thread-K/ai.jsonl");
-    known(&place, "撮影日", Impact::Normal);
+    let k = known(&place, "撮影日", Impact::Normal);
     let source = adopt(&place, put("撮影日", "撮った日"));
     deny_codex(&place, ADMIN, &source);
     let codex = json!({"all": "allow", "except": {"codex": "deny"}});
@@ -343,11 +343,46 @@ fn kbp_10_a_cut_word_keeps_the_denial_of_its_proposal() {
             let made = got["data"]["items"][0]["ref"].as_str().unwrap();
             assert_eq!(got["data"]["items"][0]["ai"], codex);
             let shown = own.ok("proposal show", &[made], None);
-            assert_eq!(shown["data"]["basis"], json!([line]));
+            let user = json!({"ref": k, "ai": {"all": "allow", "except": {}}});
+            assert_eq!(shown["data"]["basis"], json!([line, user]));
             let codex = agent(&place, OTHER, "ai:codex");
             codex.refused("proposal show", &[made], None, "withheld");
         }
     }
+}
+
+/// KBP-10。対象の語の文は、それを使う知識から来ているので、書き手が挙げなくても、元につながる。いくつもの知識が使っていれば、最も緩い
+/// 一つにつながり、その知識を伏せると、語の変更案も伏せられる
+#[test]
+fn kbp_10_a_topic_keeps_the_denial_of_the_knowledge_that_uses_it() {
+    let place = place();
+    let own = agent(&place, AGENT, "ai:claude");
+    let codex = agent(&place, OTHER, "ai:codex");
+    let closed = known(&place, "Exif", Impact::Normal);
+    deny_codex(&place, ADMIN, &closed);
+    let open = known(&place, "exif", Impact::Normal);
+    known(&place, "並び順", Impact::Normal);
+    adopt(&place, put("EXIF", "撮影情報"));
+    let both =
+        json!([{"topic": "EXIF", "add": ["撮った日"]}, {"topic": "EXIF", "remove": ["撮影情報"]}]);
+    let all = [put("EXIF", "日付"), cut("EXIF", "撮影情報"), words(both)];
+    let all = all.map(|edits| propose(&own, "words", "", edits));
+    let other = propose(&own, "words", "", put("並び順", "順番"));
+    for made in &all {
+        let shown = codex.ok("proposal show", &[made], None);
+        let basis = shown["data"]["basis"].to_string();
+        assert!(basis.contains(&open) && !basis.contains(&closed), "{shown}");
+        assert_eq!(basis.matches("kbp:knowledge/").count(), 1, "{shown}");
+    }
+    let args = [&[&*open, "--ai", "allow,codex=deny"][..], &PERSON].concat();
+    place.with(&[]).ok("visibility", &args, None);
+    for made in &all {
+        codex.refused("proposal show", &[made], None, "withheld");
+    }
+    codex.ok("proposal show", &[&other], None);
+    // 使う知識がどれも送れなければ、出したときから送れない
+    let late = propose(&own, "words", "", put("exif", "日時"));
+    codex.refused("proposal show", &[&late], None, "withheld");
 }
 
 /// KBP-14。通っていた例が外れる語の変更は、出すときも採用のときも断る。取り消しで外れた例には、印が付く

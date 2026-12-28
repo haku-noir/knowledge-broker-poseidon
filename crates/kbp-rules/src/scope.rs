@@ -78,6 +78,8 @@ pub struct Pointed {
     pub state: State,
     /// 厳しくするものと、今の値。版を省いて指したものでは、すべての版。緩めるのは `head` だけ
     pub all: BTreeMap<Obj, Scope>,
+    /// 知識なら、`all` の版を採用で作った変更案の、すべての版と、今の値
+    pub makers: BTreeMap<Obj, Scope>,
 }
 
 /// 渡した値を、対象ごとに今の値と合わせる。新しく不可になる所がなく、緩い所だけがあれば、緩める。どちらかは、操作する人に
@@ -147,6 +149,12 @@ pub fn set(
         true => Change::Loosen { to, reason },
         false => Change::Tighten { to, reason },
     });
+    // 知識を作った変更案にも、同じ文が残っている
+    let makers = known().filter(|_| !loosening).flat_map(|own| &own.makers);
+    let makers: BTreeMap<Obj, Scope> = makers.map(|(obj, now)| (*obj, wanted.on(now))).collect();
+    if !makers.is_empty() {
+        changes.push(Change::Along(makers));
+    }
     let mut once = BTreeSet::new();
     let heads = known().filter(|own| once.insert(own.head));
     Ok(Outcome {

@@ -895,7 +895,7 @@ fn kbp_34_an_old_backup_then_a_newer_one_keeps_denials_and_numbers() {
         let refused = |own: &Request| store.restore(own, fresh(), Which::Id(old.id), true);
         assert_eq!(refused(&other), Err(Reason::RestorerNotInBackup.into()));
         let mut agent = asked(fresh());
-        agent.given.reader_env = Some(Reader::parse("ai:claude").unwrap());
+        agent.given.reader_arg = Some(Reader::parse("ai:claude").unwrap());
         assert_eq!(refused(&agent), Err(Reason::RestoreNeedsPerson.into()));
 
         let (peer, first) = (obj(Kind::WmhReport, 1), fresh());
@@ -1912,7 +1912,7 @@ fn kbp_34_a_refused_restore_does_not_clear_the_way_for_init() {
             false
         ))));
         let mut agent = asked(fresh());
-        agent.given.reader_env = Some(Reader::parse("ai:claude").unwrap());
+        agent.given.reader_arg = Some(Reader::parse("ai:claude").unwrap());
         for (asked, which) in [
             (asked(fresh()), Which::Id(fresh())),
             (agent, Which::Id(own.id)),

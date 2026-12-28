@@ -198,6 +198,8 @@ pub enum Change {
         to: BTreeMap<Obj, Scope>,
         reason: Option<Ulid>,
     },
+    /// 知識と一緒に、それを作った変更案を厳しくする。直に変えたものではなく、伝わったものとして残す
+    Along(BTreeMap<Obj, Scope>),
     /// KBPのものを、人が決めた値に緩める。元にしたものへは伝えない
     Loosen {
         to: BTreeMap<Obj, Scope>,

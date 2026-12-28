@@ -159,13 +159,10 @@ impl Seen {
         all.filter(move |one| one.0 == to).map(|own| &own.1)
     }
 
-    /// 結び付きを足した変更案の版のうち、最も緩いもの。互いに比べられなければ、会話の値 `now` を厳しくしない方、それも同じなら、
-    /// IDの順。初めからある語なら `None`
+    /// 結び付きを足した変更案の版のうち、最も緩いもの。初めからある語なら `None`
     fn source(&self, own: (&Axis, &str), now: &Ai) -> Option<&(Obj, Ai)> {
         let all: Option<Vec<_>> = self.bound(own).map(Option::as_ref).collect();
-        // 緩い方は、どちらの数も小さい
-        let key = |own: &&(Obj, Ai)| (now.lost_by(&own.1), Ai::OPEN.lost_by(&own.1), own.0);
-        all?.into_iter().min_by_key(key)
+        loosest(all?, now)
     }
 
     /// 対象の語を使っている知識があるか
@@ -173,6 +170,13 @@ impl Seen {
         let mut all = self.tied(topic).iter();
         all.find(|own| own.topic.even == self.even(topic))
     }
+}
+
+/// 最も緩いもの。互いに比べられなければ、会話の値 `now` を厳しくしない方、それも同じなら、IDの順
+fn loosest<'a>(all: impl IntoIterator<Item = &'a (Obj, Ai)>, now: &Ai) -> Option<&'a (Obj, Ai)> {
+    // 緩い方は、どちらの数も小さい
+    let key = |own: &&(Obj, Ai)| (now.lost_by(&own.1), Ai::OPEN.lost_by(&own.1), own.0);
+    all.into_iter().min_by_key(key)
 }
 
 /// 検査の結果
@@ -369,6 +373,14 @@ impl Proposal {
         all.flat_map(|own| own.cut.iter().map(|word| (&own.to, &**word)))
     }
 
+    /// `words` の、語を結ぶ対象の語
+    fn ends(&self) -> impl Iterator<Item = &str> {
+        self.edits.iter().filter_map(|own| match &own.to {
+            Axis::Topic(own) => Some(&**own),
+            Axis::Work(_) => None,
+        })
+    }
+
     /// 挙げた参照と、場所
     pub fn cited(&self) -> impl Iterator<Item = (Place, &Ref)> {
         let basis = self.basis.iter().zip(1..);
@@ -485,10 +497,7 @@ impl Proposal {
             (Check::Examples, tried.is_none()),
         ];
         let skipped = skipped.into_iter().filter(|own| own.1);
-        let topics = self.edits.iter().filter_map(|own| match &own.to {
-            Axis::Topic(own) => seen.user(own),
-            Axis::Work(_) => None,
-        });
+        let topics = self.ends().filter_map(|own| seen.user(own));
         let cuts = self.cuts().filter_map(|own| seen.source(own, &Ai::OPEN));
         let told = topics.flat_map(|own| &own.told).chain(cuts);
         Examined {
@@ -1093,10 +1102,13 @@ pub fn write<E: From<Reject>>(
         let obj = Ref::parse(&obj.to_string());
         cited.extend(obj.filter(|own| !cited.contains(own)));
     }
-    // 外す語の文は、足した変更案から来ている。書き手が挙げ忘れても、送れない相手に、その文が届かないようにする（KBP-10）
+    // 外す語の文は、足した変更案から、対象の語の文は、それを使う知識から来ている。書き手が挙げ忘れても、送れない相手に、その文が
+    // 届かないようにする（KBP-10）
     let now = conversation.now().unwrap_or(Ai::OPEN);
-    for cut in own.cuts().filter_map(|own| seen.source(own, &now)) {
-        let obj = Ref::parse(&cut.0.to_string());
+    let cuts = own.cuts().filter_map(|own| seen.source(own, &now));
+    let ends = own.ends().filter_map(|own| seen.user(own));
+    for from in cuts.chain(ends.filter_map(|own| loosest(&own.users, &now))) {
+        let obj = Ref::parse(&from.0.to_string());
         cited.extend(obj.filter(|own| !cited.contains(own)));
     }
     let mut basis = Vec::new();
