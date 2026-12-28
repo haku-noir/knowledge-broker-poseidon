@@ -61,6 +61,7 @@ tests! {
     kbp_11_after_a_restore_there_only_what_is_gone_is_erased,
     after_a_restore_there_slow_turns_are_read_over_several_calls,
     kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut,
+    kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased,
     kbp_11_an_excerpt_named_as_erased_is_held_back_until_it_is_compared,
     kbp_20_one_unanswered_turn_stops_nothing,
     kbp_20_without_acz_the_last_known_values_are_used,
@@ -1472,6 +1473,33 @@ fn kbp_11_after_a_restore_there_a_lost_talk_is_erased_or_shut() {
         None,
     );
     assert!(got.to_string().contains("遠い話。"), "{got}");
+}
+
+/// 文を消し、その会話も削除し、KBPが読む前に、ACZが控えから戻る。開くと値の付いた `lost` でも、抜粋は消す。値は、覚えている値との厳しい方に
+/// するだけで、すべて不可にはしない
+fn kbp_11_after_a_restore_there_a_talk_erased_and_deleted_is_erased() {
+    let (place, acz) = place();
+    acz.deny(1, &["agy"]);
+    let known = quoting(&place, 7, 8, 8);
+    acz.put(8, "said", json!(["8番目の問い。", "［消去］"]));
+    acz.log(TALK, "redacted", 8);
+    erased_talk(&acz, left(&["codex"]));
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+    });
+    acz.log(TALK, "redacted", None);
+    acz.log(TALK, "visibility", None);
+    let own = agent(&place, "ai:claude");
+    let got = own.ok("changes", &[], None);
+    assert_eq!(codes(&got), [""; 0], "{got}");
+    assert_eq!(stays(&own, &[&known], &[]), [false]);
+    let all = ["claude", "codex", "agy"].map(|name| agent(&place, &format!("ai:{name}")));
+    let all = all.map(|own| statuses(&own, &[&known]).remove(0));
+    assert_eq!(all, ["ok", "withheld", "withheld"]);
+    capture(&own, "次の変更", &[]);
+    let sql = "SELECT body FROM texts WHERE instr(body, '8番目の答え')";
+    assert_eq!(rows(&place, sql), [""; 0]);
 }
 
 /// 戻した直後のACZが、まだ答えられない間は、消したと挙がった抜粋を、AIにも `index` にも返さない。知識と、挙がらない抜粋は返す。人には見せる。
