@@ -508,6 +508,11 @@ example("changes.wait-timeout", "待っても変化がなかったとき", ["--a
         actor="U", env={"WMH_FOR": "human"})
 example("changes.resync", "控えから復元した後。全体を読み直す", ["--after", ulid("old-generation", 0) + ":350"],
         error=err("resync", "渡された位置は、復元する前のもの。全体を読み直してください", nxt=["list", "changes"]), actor="U", env={"WMH_FOR": "human"})
+example("changes.after-restore", "控えから戻した後に、初めから読む。控えの後に作って、消したものと厳しくしたものは、もう開けないが、参照だけが出る。控えより前の、もう済んだ変化も一緒に返る", ["--after", ulid("restored-generation", 0) + ":0", "--type", "redacted,visibility"], {
+    "position": ulid("restored-generation", 0) + ":414", "items": [
+        {"ref": r("R8"), "type": "visibility", "source": W["R8"]["source"], "actor": r("U"), "op": ulid("h-loosen-R8", 60), "at": at(60)},
+        {"ref": "wmh:doc/" + ulid("lost-doc-1", 90) + "@1", "type": "redacted", "source": None, "actor": r("U"), "op": ulid("h15", 104), "at": at(104)},
+        {"ref": "wmh:doc/" + ulid("lost-doc-2", 91), "type": "visibility", "source": None, "actor": r("U"), "op": ulid("h16", 105), "at": at(105)}]}, actor="X", env=INDEX, more=UNTOLD)
 example("project-list.ok", "Projectの一覧", [], {"items": [item("P")]}, env=CLAUDE)
 example("actor-list.ok", "Actorの一覧。種別は後から変わらない", [], {"items": [item(k) for k in ("U", "D", "L", "K", "X", "Y")]}, env=CLAUDE)
 
@@ -518,6 +523,16 @@ def grant(g):
             "at": at(m), "proxy": None, "on_behalf_of": r(frm) if right == "answer" else None}
 
 
+def told(g):
+    """`history` に示す、権利の中身。いま効いているかは入れない。"""
+    return {k: v for k, v in grant(g).items() if k in ("id", "right", "to", "may_delegate", "on_behalf_of")}
+
+
+# T1は、起票した20分に依頼して第1版になり、60分の直しで第2版になった。
+G1 = next(g for g in GRANTS if g[0] == "g1")
+example("history.rights", "任せて、後で取り消した権利の履歴。取り消した後でも、何をだれに任せたかを、中身で返す", [r(G1[1])], {"ref": r(G1[1]), "events": [
+    dict(event(G1[6], "rights", r(G1[1], 1), G1[3], "hg1", None, None, ulid("g1", G1[6])), grant=told(G1)),
+    dict(event(100, "rights", r(G1[1], 2), G1[3], "hg2", None, ulid("g1", G1[6]), None, "担当を替える"), grant=told(G1))]}, env=CLAUDE)
 example("grant-list.ok", "任せた権利の一覧", ["--to", r("L")], {"grants": sorted((grant(g) for g in GRANTS if g[4] == "L"), key=lambda g: g["id"])}, env=CLAUDE, more=UNTOLD)
 
 # ==== 変更の操作（成功） ====

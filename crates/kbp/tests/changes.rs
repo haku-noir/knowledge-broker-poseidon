@@ -69,6 +69,31 @@ fn capture(own: &Caller, body: &str, more: &[&str]) -> String {
     text(&made["data"]["items"][0]["ref"])
 }
 
+/// 控えの後に作った知識を一つは消し、もう一つは送れなくしてから戻す。
+#[test]
+fn changes_after_a_restore_match_the_example() {
+    let place = place();
+    let own = place.with(&[]);
+    let made = own.ok("backup create", &PERSON, None);
+    let backup = text(&made["data"]["backup"]["id"]);
+    let [erased, shut] = ["消す", "伏せる"].map(|mark| version(&place, None, mark, Impact::Normal));
+    let args = ["--target", &erased, "--reason", "消す"];
+    own.ok("redact", &[&args[..], &PERSON].concat(), None);
+    let args = [&[shut.split('@').next().unwrap()][..], &DENY, &PERSON].concat();
+    own.ok("visibility", &args, None);
+    let args = [&["--backup", &backup, "--accept-loss"][..], &PERSON].concat();
+    own.ok("backup restore", &args, None);
+
+    let end = position(&place);
+    let pairs = [
+        ("01QAP8QZ00Z9EXTKHHWNB2ME8J", end.split(':').next().unwrap()),
+        ("kbp:knowledge/01QAP8QZ00F7GYYMP8TE468D6E@1", &erased),
+        ("kbp:knowledge/01QAP8QZ001XD2JMD6Y5HRFVEP@1", &shut),
+    ];
+    let got = same(&own, &replaced(&example("changes.after-restore"), &pairs));
+    assert_eq!(got["data"]["position"], end);
+}
+
 /// 約束の8件。消した変化だけは、直に残す
 #[test]
 fn changes_match_the_examples() {
