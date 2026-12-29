@@ -4,12 +4,13 @@
 
 A command-line tool that turns knowledge gained from experience and source material into a form that can be reused when it is needed. It can be used by people alone or together with AI agents. It shows the knowledge that applies to the task at hand, and lets you go from a short summary down to the evidence and the original source.
 
-**Under development. For now it can only create a space, register actors, capture notes and read them back, keep a ledger of sources, tools and skills, register Git repositories as collections of documents and index them, create and change knowledge by accepting proposals, show the knowledge that applies to a task, search knowledge, sources and documents by words, open what it finds step by step, make, check and restore backups, and tell other products when sharing settings or the state of proposals change. It can put copies of the records of retired products into the ledger, check their files, search them by words, open them and resolve old references to them. It can also search and open the reports and documents of WMH.**
+**The minimal version is complete. All planned features—including `redact`, `export`, and `actor automation`—are implemented, and contract bundle `0.9-r17` (all 155 cross-product scenarios) passes on Windows. Linux and macOS have not been verified yet.**
 
 ```sh
 kbp version
 kbp init --admin-name "<your name>"
 kbp actor add --as "name:<your name>" --name "<actor name>" --kind agent
+kbp actor automation --actor wmh:actor/<new automation id> --as wmh:actor/<administrator id> --for human
 kbp actor list
 kbp capture --as "name:<your name>" --body "<note>" --basis <entry or source it is based on>
 kbp entry list
@@ -55,6 +56,7 @@ kbp collection list --as "name:<your name>" --for human
 kbp sync
 kbp search <words>
 kbp open <reference> --level 3
+kbp changes
 ```
 
 `kbp --help` lists the operations, and `kbp <operation> --help` shows the options of one (in Japanese).
