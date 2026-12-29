@@ -13,11 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use common::example::{draft_of, example, replaced, same, same_with_file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, plan, propose};
 use common::{Caller, Place, copy_folder};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+const K2: &str = "kbp:knowledge/01QAP6P1M0F3AADN9MSQ0EH7WR@1";
 const TALK: &str = "acz:thread/01QAP30VM0P3WHJWZ8S2GTZJ0Y";
 const FAR: &str = "acz:thread/01QAP30VM0SK2MJHHSDZYQQ1XE";
 const FIRST: &str = "01QAP30VM0H4N8P2C6F0Q9D7ZA";
@@ -37,6 +39,8 @@ macro_rules! tests {
 
 tests! {
     kbp_11_links_does_not_reveal_pending_evidence_of_withheld_knowledge,
+    kbp_11_pending_source_matches_examples,
+    kbp_11_pending_excerpt_matches_example,
     kbp_11_pending_range,
     kbp_11_pending_cycles,
     kbp_10_what_was_written_in_a_turn_follows_it,
@@ -2049,6 +2053,83 @@ fn kbp_11_links_does_not_reveal_pending_evidence_of_withheld_knowledge() {
     );
     assert_eq!(got["more"]["withheld"], 1, "{got}");
     assert!(!codes(&got).contains(&"stale_source"), "{got}");
+}
+
+/// 公開範囲の変更を知ったTurnに基づく知識だけを、AIにも索引にも返さない。
+fn kbp_11_pending_source_matches_examples() {
+    use kbp_rules::knowledge::Proof;
+    use kbp_rules::visibility::Ai;
+
+    let (place, acz) = place();
+    let k2 = known(&place, "確認待ち", json!({"basis": [at(13)]}));
+
+    // 索引に一緒に返す知識は、変更の対象より前のTurnを根拠にする。
+    let shown = example("show.index-source-pending");
+    let method = draft_of(&shown["stdout"]["data"]["items"][1]);
+    let old = draft_of(&example("show.superseded")["stdout"]["data"]["items"][0]);
+    let k4 = world::knows(&place, None, &world::write(&old, Ai::OPEN, &[]));
+    for no in 1..=4 {
+        world::read_from_peer(&place, &at(no), None);
+    }
+    let k1 = world::knows(&place, None, &world::write(&method, Ai::OPEN, &[]));
+    let revised = world::write(&method, Ai::OPEN, &[&at(1), &at(2)]);
+    let k1 = world::knows(&place, Some(&k1), &revised);
+    for no in 1..=2 {
+        world::prove(&place, &k1, &[(&at(no), Proof::Origin, "", None)]);
+    }
+    let cases = [
+        (&*at(3), Proof::Case, "", None),
+        (&*at(4), Proof::Case, "", None),
+    ];
+    world::prove(&place, &k1, &cases);
+    world::supersede(&place, &k1, &k4);
+
+    acz.put(13, "status", json!("unavailable"));
+    acz.log(TALK, "visibility", 13);
+    let own = place.with(&[]);
+    let ids = [
+        (K2, k2.as_str()),
+        ("kbp:knowledge/01QAP6EQ80VG2FJF7161CT8TCR@2", &k1),
+        ("kbp:knowledge/01QAP5K8B07FB7RC9R9TR25VVN@1", &k4),
+    ];
+    same_with_file(
+        &own,
+        &replaced(&example("resolve.source-pending"), &ids[..1]),
+    );
+    same(&own, &replaced(&shown, &ids));
+}
+
+/// 消去の通知を受け、原本を読み直せない間は、根拠の抜粋だけを伏せる。
+fn kbp_11_pending_excerpt_matches_example() {
+    let (place, acz) = place();
+    let wanted = example("open.level4-excerpt-pending");
+    let heading = &wanted["stdout"]["data"]["heading"];
+    let excerpt = "1000枚のうち34枚だった。";
+    acz.put(13, "said", json!([excerpt]));
+    let more = json!({
+        "title": heading["title"], "summary": heading["summary"],
+        "topics": heading["topics"], "applies_when": heading["applies_when"], "exceptions": [],
+        "evidence": [{"ref": at(13), "role": "由来", "depth": "原文と照合", "excerpt": excerpt}],
+    });
+    let k2 = known(&place, "撮影日", more);
+    assert!(proofs(&agent(&place, "ai:claude"), &k2).contains(excerpt));
+
+    // ACZが控えから戻り、消去だけを知らせた。通常の消去通知と違い、原本を確かめるまでは印が付かない。
+    acz.write(|own| {
+        own["generation"] = SECOND.into();
+        own["log"] = json!([]);
+    });
+    acz.put(13, "status", json!("unavailable"));
+    acz.log(TALK, "redacted", 13);
+    let ids = [
+        (K2, k2.as_str()),
+        ("acz:thread/01QAP30VM0NM418HTA2QJPQM4A", TALK),
+    ];
+    let got = same_with_file(&place.with(&[]), &replaced(&wanted, &ids));
+    assert_eq!(
+        got["data"]["parts"][0]["bytes"],
+        wanted["stdout"]["data"]["parts"][0]["bytes"]
+    );
 }
 
 fn kbp_11_pending_range() {
