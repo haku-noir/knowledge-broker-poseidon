@@ -994,19 +994,19 @@ impl View<'_> {
             if role == Role::Source.name() && !sources.insert((obj, raw.to_string())) {
                 continue;
             }
-            // 知識は読めて、根拠だけを送れないこともある
-            let pointed = match row.get(4)? {
-                true => self.evidence(&raw)?,
-                false => Some(Scope::OPEN),
-            };
-            let shown = self.pass(obj, Ok)?;
-            if matches!(shown, Found::Pending)
-                || (self.has_pending()? && !self.hides(&raw)? && self.pending_ref(&raw)?)
-            {
-                continue;
-            }
-            let sent = match (pointed, shown) {
-                (Some(pointed), Found::Shown(value)) => Some((pointed, value)),
+            let sent = match self.pass(obj, Ok)? {
+                Found::Pending => continue,
+                Found::Shown(value) => {
+                    // 送れない知識の根拠を調べると、確認待ちの知らせから結び付きが分かる
+                    if self.has_pending()? && !self.hides(&raw)? && self.pending_ref(&raw)? {
+                        continue;
+                    }
+                    let pointed = match row.get(4)? {
+                        true => self.evidence(&raw)?,
+                        false => Some(Scope::OPEN),
+                    };
+                    pointed.map(|own| (own, value))
+                }
                 _ => None,
             };
             let sent = sent.map(|(pointed, value)| {

@@ -36,6 +36,7 @@ macro_rules! tests {
 }
 
 tests! {
+    kbp_11_links_does_not_reveal_pending_evidence_of_withheld_knowledge,
     kbp_11_pending_range,
     kbp_11_pending_cycles,
     kbp_10_what_was_written_in_a_turn_follows_it,
@@ -2014,6 +2015,40 @@ fn kbp_10_an_erased_talk_never_loosens_a_turn() {
         assert_eq!(statuses(&codex, &all), ["withheld"; 3], "{given}");
         assert_eq!(statuses(&claude, &all), ["ok"; 3], "{given}");
     }
+}
+
+fn kbp_11_links_does_not_reveal_pending_evidence_of_withheld_knowledge() {
+    use kbp_rules::knowledge::Proof;
+
+    let (place, acz) = place();
+    let ai = agent(&place, "ai:claude");
+    let k = known(&place, "送れない知識", json!({}));
+    let range = format!("{TALK}#turn=2-4");
+    for no in 2..=4 {
+        world::read_from_peer(&place, &at(no), None);
+    }
+    world::prove(&place, &k, &[(&range, Proof::Support, "", None)]);
+    let args = [&[&*k, "--ai", "allow,claude=deny"][..], &PERSON].concat();
+    place.with(&[]).ok("visibility", &args, None);
+    assert_eq!(statuses(&ai, &[&k]), ["withheld"]);
+
+    // links 自身は変化なしの答えを受ける。別の操作で4番を確認待ちにし、再照会の失敗による知らせと区別する
+    fs::write(acz.folder.join("pause"), "changes").unwrap();
+    let got = std::thread::scope(|scope| {
+        let links = scope.spawn(|| agent(&place, "ai:claude").ok("links", &[&at(2)], None));
+        until(|| acz.folder.join("paused").exists());
+        acz.put(4, "status", json!("unavailable"));
+        acz.log(TALK, "visibility", 4);
+        ai.ok("changes", &[], None);
+        fs::write(acz.folder.join("go"), "").unwrap();
+        links.join().unwrap()
+    });
+    assert_eq!(
+        rows(&place, "SELECT key FROM scopes WHERE pending"),
+        [at(4)]
+    );
+    assert_eq!(got["more"]["withheld"], 1, "{got}");
+    assert!(!codes(&got).contains(&"stale_source"), "{got}");
 }
 
 fn kbp_11_pending_range() {
