@@ -3005,7 +3005,14 @@
      "$ref": "#/$defs/backup"
     },
     "position": {
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
     },
     "numbers": {
      "enum": [
@@ -3040,6 +3047,16 @@
        "type": "null"
       }
      ]
+    },
+    "database": {
+     "enum": [
+      "readable",
+      "broken",
+      "missing"
+     ]
+    },
+    "resync": {
+     "const": true
     }
    },
    "required": [
@@ -3517,6 +3534,19 @@
    "required": [
     "actor",
     "name"
+   ],
+   "additionalProperties": true
+  },
+  "input_actor_automation": {
+   "type": "object",
+   "properties": {
+    "actor": {
+     "type": "string",
+     "pattern": "^wmh:actor/[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+   },
+   "required": [
+    "actor"
    ],
    "additionalProperties": true
   },
