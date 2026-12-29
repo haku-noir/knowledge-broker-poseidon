@@ -301,8 +301,8 @@ CREATE TABLE scopes(
   -- 控えから戻した後、まだ読み直していないか
   restored       INTEGER NOT NULL DEFAULT 0 CHECK (restored IN (0, 1)),
   -- 1は、相手で変わったと読んだのに、まだ尋ね直していない。2は、値は読み直したが、控えから戻った後に、写した抜粋を原本と
-  -- 照らせていない。3は、その両方
-  due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3)),
+  -- 照らせていない。3は、その両方。5は、3のうち、通常の消去通知で照らす版が限られるもの
+  due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3, 5)),
   -- 相手が控えから戻る前に、公開範囲を変えたと分かり、まだ尋ね直していないか
   shut           INTEGER NOT NULL DEFAULT 0 CHECK (shut IN (0, 1)),
   -- 通常の変化で公開範囲が変わったと知り、まだ尋ね直していないか

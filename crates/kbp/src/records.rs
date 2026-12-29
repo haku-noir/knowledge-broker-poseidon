@@ -354,9 +354,15 @@ impl Asker<'_> {
         }
 
         let began = now();
-        // 消された版を指す抜粋の原本を、ほかより先に読む。時間が切れて、残っている抜粋まで消すのを減らすため
+        // 消したと知らされた版を先に読む。照らせなければ、ほかの照合待ちと同じに残す
         let erased: Vec<Used> = erased.into_iter().collect();
-        let quoted = self.store.quoted(&erased)?;
+        let mut quoted = self.store.quoted(&erased)?;
+        // 消した後に写した分も、照合中に増えたものと区別するため、IDは残す
+        let mut results = BTreeMap::new();
+        for own in &quoted {
+            results.insert(own.text, None);
+        }
+        quoted.retain(|own| own.erased);
         let first: BTreeSet<Used> = quoted.iter().flat_map(|own| Used::all(&own.to)).collect();
         let (mut told, mut failed) = self.ask_all(first.iter().map(|own| (*own, true)), false);
         let mut sure = first.is_empty() || self.is_sure(from, to, &mut failed)?;
@@ -364,12 +370,9 @@ impl Asker<'_> {
             answers: (told.iter().map(|own| (*own.0, Answer::Told(own.1.clone())))).collect(),
             ..Records::default()
         };
-        let known = read(&told);
-        let quoted = quoted.iter().map(|own| (own.text, Some(own.stays(&known))));
-        let mut quoted: BTreeMap<Ulid, Option<bool>> = quoted.collect();
-        // 控えから戻った記録を指す抜粋は、値と一緒に、原本の文も読む
         let mut back = self.store.unsettled(&asking)?;
-        back.retain(|own| !quoted.contains_key(&own.text));
+        let notified: BTreeSet<_> = quoted.iter().map(|own| own.text).collect();
+        back.retain(|own| !notified.contains(&own.text));
         if failed.is_none() {
             // 前にも照らせなかったものは、ほかを待たせないように、後にする
             let late = asking.iter().filter(|own| own.late).map(|own| own.obj);
@@ -396,14 +399,22 @@ impl Asker<'_> {
             }
             told.extend(more);
         }
-        let (known, all) = (read(&told), back.len());
-        back.retain(|own| sure && !own.is_unread(&known));
-        let unread = back.len() < all;
-        quoted.extend(back.iter().map(|own| {
-            // 初めから読み終えるまでは、直しただけに見えても、照らし終えたとしない
-            let sure = held.back.is_none() || own.stays(&known);
-            (own.text, own.compared(&known).filter(|own| sure || !own))
-        }));
+        let known = read(&told);
+        let mut unread = false;
+        let compare = |own: &kbp_store::Quoted| {
+            let value = own.compared(&known);
+            let seen = held.back.is_none() || own.stays(&known);
+            (own.text, value.filter(|keep| !keep || seen))
+        };
+        for own in quoted.iter().chain(&back) {
+            if !sure || own.is_unread(&known) {
+                unread = true;
+            } else {
+                let (id, value) = compare(own);
+                results.insert(id, value);
+            }
+        }
+        let quoted = results;
         let asked = asking.into_iter().map(|own| {
             let all = own.all();
             let told = all
@@ -534,8 +545,10 @@ impl Asker<'_> {
                 // 進まない続きを、いつまでも読まない
                 return Err(Unread::Unreachable.into());
             }
-            if note && !page.shut.is_empty() {
-                match self.within(|store| store.note_page(self.product, from, &page.shut)) {
+            if note && !(page.shut.is_empty() && page.erased.is_empty()) {
+                match self
+                    .within(|store| store.note_page(self.product, from, (&page.shut, &page.erased)))
+                {
                     Ok(true) => {}
                     Ok(false) => return Err(Halt::Again),
                     Err(error) => unsaved(error, true)?,

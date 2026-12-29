@@ -945,15 +945,22 @@ impl View<'_> {
         }))
     }
 
-    /// `to` から写した抜粋。相手が控えから戻る前に消したかもしれず、まだ照らしていないものは、人のほかには、送れないものと同じに伏せる
+    /// 公開範囲で送れる抜粋でも、原本との照合を待つ間は伏せて知らせる
     pub(crate) fn excerpt(&self, own: Option<Ulid>, to: &Ref) -> Result<Apart, StoreError> {
-        let held = |id| {
-            Ok::<_, StoreError>(*self.reader != Reader::Human && records::waits(self.tx, id, to)?)
-        };
-        match own.map(held).transpose()? {
-            Some(true) => Ok(Some(None)),
-            _ => self.apart(own),
+        let shown = self.apart(own)?;
+        if let Some(id) = own
+            && matches!(shown, Some(Some(_)))
+            && *self.reader != Reader::Human
+            && records::waits(self.tx, id, to)?
+        {
+            if let Some(store) = self.store {
+                store
+                    .pending_excerpt
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(Some(None));
         }
+        Ok(shown)
     }
 
     /// KBPのものは、今の版と、Gitのものは、索引と、ほかの製品の記録は、最後に確かめた様子と比べる

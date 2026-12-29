@@ -85,7 +85,7 @@ pub struct Quoted {
     pub to: Ref,
     body: String,
     /// 消したと分かっていて、その前に写したものか。前か後かが分からないものも含む
-    erased: bool,
+    pub erased: bool,
     /// 照らせないまま受けてから、まだ一度も照らせていないか
     new: bool,
 }
@@ -119,18 +119,21 @@ impl Quoted {
 
     /// 続きを読めば照らせるか。失われたか送れないものは、相手が変わるまで照らせないので、偽
     pub fn is_unread(&self, records: &Records) -> bool {
+        if self.erased && records.original(&self.to) == Original::Lost {
+            return false;
+        }
         Used::all(&self.to).iter().any(|own| {
             let told = records.answers.get(own).and_then(Answer::told);
             told.is_none_or(|own| own.words.is_none() && own.condition.status == Status::Ok)
         })
     }
 
-    /// 消したと知らされていないときの [`Self::stays`]。原本の全部を読めて、もうないときだけ偽。分からなければ `None`。
+    /// 消去の通知と、控えから戻った後の照合に共通の判断。照らせなければ `None`。
     ///
     /// 題と要点は、版を増やさずに直せる。消した跡がなければ、直しただけのものとみなし、照らし終えたものとして残す。一度も原本に
     /// あると確かめていないものには、当てない。
     ///
-    /// 控えから戻る前に消したと分かっていれば、失われていても偽。送れなくて読めないときだけは、分からないものとする
+    /// 消去の通知がある版は、記録が失われたときも消す。伏せられた所に残っているかもしれなければ待つ
     pub fn compared(&self, records: &Records) -> Option<bool> {
         let original = records.original(&self.to);
         let versioned = |own: &Used| {
@@ -140,7 +143,7 @@ impl Quoted {
         let marked = |own: &Original| matches!(own, Original::Open(own) if own.others.iter().any(|own| is_marked(own)));
         match self.meets(&original) {
             Match::Same => Some(true),
-            _ if self.erased && original != Original::Unread => Some(false),
+            Match::Lost | Match::Unlike if self.erased => Some(false),
             Match::Unlike => {
                 Some(!(self.new || marked(&original) || Used::all(&self.to).iter().any(versioned)))
             }
@@ -171,6 +174,8 @@ pub struct Asking {
     restored: bool,
     /// 写した抜粋を、原本と照らせていないか
     waits: bool,
+    /// 通常の消去通知で、その版だけを照らすか
+    only_erased: bool,
     /// 変わったと知らされたか
     named: bool,
     /// 相手が控えから戻る前に、公開範囲を変えたと分かったか
@@ -374,8 +379,13 @@ impl Followed {
                     marks.extend(used.map(|own| (own, Mark::SourceChanged)));
                 }
                 Some(Some(_)) => {}
-                own => {
-                    let left = if own.is_some() { 2 } else { 3 };
+                result => {
+                    // 通知を読んだものは、新しい変化がなくても次の操作で照らす
+                    let left = if result.is_some() && !own.erased {
+                        2
+                    } else {
+                        3
+                    };
                     used.for_each(|own| *waits.entry(own.obj).or_default() |= left);
                 }
             }
@@ -389,10 +399,14 @@ impl Followed {
             }
             let key = own.own.obj.to_string();
             let left = match own.told.is_empty() || !own.sure {
-                true => 1 + 2 * i64::from(own.own.waits),
+                true => 1,
                 false => waits.get(&own.own.obj).copied().unwrap_or(0),
             };
-            let due = if own.own.late { left & 2 } else { left };
+            let due = match left {
+                3 if own.own.only_erased => 5,
+                _ if own.own.late => left & 2,
+                _ => left,
+            };
             // 尋ねられなかったものは、間に別の `kbp` が足した分も残す
             let sql = "UPDATE scopes SET due = iif(?3, due | ?2, ?2), shut = shut AND ?3, pending = pending AND ?3
                        WHERE key = ?1 AND (due <> ?2 OR shut OR pending)";
@@ -411,18 +425,15 @@ impl Followed {
             }
         }
         for own in &self.erased {
-            let sql = format!("UPDATE scopes SET erased = 1 WHERE {}", from_part("key"));
-            let from = (target(own.obj), own.obj.part().unwrap_or(0));
-            tx.prepare_cached(&sql)?.execute(from)?;
             let all = erased_versions(tx, own)?.into_iter();
             marks.extend(all.map(|own| (own, Mark::SourceChanged)));
         }
         for own in erased {
             match self.quoted.get(&own.text) {
-                Some(Some(true)) => {}
                 Some(Some(false)) => gone.push(own.text),
+                Some(_) => {}
                 // 照らした後に増えた
-                _ => return Err(ChangeError::Again),
+                None => return Err(ChangeError::Again),
             }
         }
         // 会話の範囲を挙げた知識には、Turnの数だけ重ねず、一つの印にする
@@ -570,6 +581,48 @@ fn begin_again(tx: &Transaction, own: Product, to: Option<Position>) -> Result<(
         None => "DELETE FROM positions WHERE product = ?1",
     };
     write(tx, sql, [own.name()])
+}
+
+/// 通常と、控えから戻った後に初めから読んだ変化に共通の印。本文の消去は版と日時を区別する
+fn mark_page(
+    tx: &Transaction,
+    changed: &[Obj],
+    erased: &[(Used, Time)],
+    back: bool,
+) -> Result<(), StoreError> {
+    let mark = |own: Obj, what: &str| {
+        let sql = format!(
+            "UPDATE scopes SET reads = reads + 1, {what} WHERE {}",
+            from_part("key")
+        );
+        let mut found = tx.prepare_cached(&sql)?;
+        found.execute((target(own), own.part().unwrap_or(0)))
+    };
+    for own in changed {
+        let what = if back {
+            "due = due | 1, shut = 1"
+        } else {
+            "due = due | 1, pending = 1"
+        };
+        mark(*own, what)?;
+    }
+    for (own, at) in erased {
+        let what = if back {
+            "due = 3, erased = 1"
+        } else {
+            "due = iif(restored OR due IN (2, 3), 3, 5), erased = 1"
+        };
+        mark(own.obj, what)?;
+        let sql = format!(
+            "UPDATE record_versions SET erased = max(ifnull(erased, 0), ?4)
+                     WHERE {} AND (?3 IS NULL OR version = ?3)",
+            from_part("record")
+        );
+        let from = own.obj.part().unwrap_or(0);
+        let row = (target(own.obj), from, own.version, millis(*at)?);
+        tx.prepare_cached(&sql)?.execute(row)?;
+    }
+    Ok(())
 }
 
 /// 版のない種類は0とする
@@ -752,14 +805,14 @@ pub(crate) fn waits(conn: &Connection, text: Ulid, to: &Ref) -> Result<bool, Sto
     Ok(false)
 }
 
-/// 控えから戻った後に、まだ照らしていない抜粋
+/// 消去を知らされた後か、控えから戻った後に、まだ照らしていない抜粋
 fn unsettled<'a>(
     conn: &Connection,
     asking: impl Iterator<Item = &'a Asking>,
 ) -> Result<Vec<Quoted>, StoreError> {
     let back = asking.filter(|own| own.restored || own.waits);
-    let back: BTreeSet<Obj> = back.map(|own| own.obj).collect();
-    let used = back.iter().map(|own| Used {
+    let back: BTreeMap<_, _> = back.map(|own| (own.obj, own.only_erased)).collect();
+    let used = back.keys().map(|own| Used {
         obj: *own,
         version: None,
     });
@@ -767,7 +820,11 @@ fn unsettled<'a>(
     let mut used: Vec<Used> = used.collect();
     used.dedup_by_key(|own| (own.obj.kind(), own.obj.id()));
     let mut all = quoted(conn, &used)?;
-    all.retain(|own| (Used::all(&own.to).iter()).any(|own| back.contains(&own.obj)));
+    all.retain(|own| {
+        Used::all(&own.to)
+            .iter()
+            .any(|used| back.get(&used.obj).is_some_and(|only| !only || own.erased))
+    });
     Ok(all)
 }
 
@@ -963,6 +1020,7 @@ impl Store {
                     ours: own.ours,
                     restored: own.restored,
                     waits: due > 1,
+                    only_erased: due == 5 && !own.restored,
                     named: at < first,
                     shut,
                     pending,
@@ -1054,20 +1112,13 @@ impl Store {
         &self,
         own: Product,
         from: Position,
-        shut: &[Obj],
+        (pending, erased): (&[Obj], &[(Used, Time)]),
     ) -> Result<bool, ChangeError> {
         self.light(|tx| {
             if position(tx, own)? != Some(from) {
                 return Ok(false);
             }
-            let sql = format!(
-                "UPDATE scopes SET reads=reads+1, pending=1, due=due|1 WHERE {}",
-                from_part("key")
-            );
-            let mut mark = tx.prepare_cached(&sql)?;
-            for obj in shut {
-                mark.execute((target(*obj), obj.part().unwrap_or(0)))?;
-            }
+            mark_page(tx, pending, erased, false)?;
             Ok(true)
         })
     }
@@ -1087,28 +1138,7 @@ impl Store {
             if (now, back(tx, own)?) != (Some(from.generation), Some(from.seq)) {
                 return Ok(false);
             }
-            let mark = |own: Obj, what: &str| {
-                let sql = format!(
-                    "UPDATE scopes SET reads = reads + 1, {what} WHERE {}",
-                    from_part("key")
-                );
-                let mut found = tx.prepare_cached(&sql)?;
-                found.execute((target(own), own.part().unwrap_or(0)))
-            };
-            for own in shut {
-                mark(*own, "due = due | 1, shut = 1")?;
-            }
-            for (own, at) in erased {
-                mark(own.obj, "due = 3, erased = 1")?;
-                let sql = format!(
-                    "UPDATE record_versions SET erased = max(ifnull(erased, 0), ?4)
-                     WHERE {} AND (?3 IS NULL OR version = ?3)",
-                    from_part("record")
-                );
-                let from = own.obj.part().unwrap_or(0);
-                let row = (target(own.obj), from, own.version, millis(*at)?);
-                tx.prepare_cached(&sql)?.execute(row)?;
-            }
+            mark_page(tx, shut, erased, true)?;
             let sql = "UPDATE positions SET back = ?2 WHERE product = ?1";
             let next = next.map(i64::try_from).transpose().map_err(|_| broken())?;
             write(tx, sql, (own.name(), next))?;

@@ -49,7 +49,8 @@ tests! {
     kbp_11_marks_from_unsendable_records_do_not_show,
     a_lost_or_missing_record_is_only_a_basis,
     erased_text_is_gone_from_every_file,
-    an_excerpt_that_cannot_be_checked_is_erased,
+    an_excerpt_that_cannot_be_checked_is_kept,
+    kbp_21_pending_excerpts,
     quotes_and_excerpts_are_compared_with_the_record,
     after_a_restore_there_only_stricter_values_are_taken,
     kbp_11_what_was_erased_before_a_restore_is_gone_too,
@@ -986,9 +987,8 @@ fn left(place: &Place, text: &str) -> Vec<PathBuf> {
     found
 }
 
-/// 送れない、失われた、ない、一部が伏せられた、読めない原本の抜粋は、確かめられないので、全体を消す。変化そのものを読めなければ、何も
-/// 消さず、位置も進めない。読んだ後に相手が控えから戻っていれば、消さずに始め直す
-fn an_excerpt_that_cannot_be_checked_is_erased() {
+/// 送れない、一部が伏せられた、読めない原本の抜粋は待つ。失われたもの、ないものだけを消す
+fn an_excerpt_that_cannot_be_checked_is_kept() {
     let (place, wmh) = place("20");
     let own = agent(&place, "ai:claude");
     let docs: Vec<String> = (1..=6)
@@ -1037,7 +1037,7 @@ fn an_excerpt_that_cannot_be_checked_is_erased() {
         all[&docs[5]]["detail"]["body"] = "始め\n［消去］\n".into();
     });
     own.ok("show", &[&k], None);
-    assert_eq!(there(), [true, false, false, false, false, false]);
+    assert_eq!(there(), [true, true, false, false, true, false]);
 
     // もう一つの領域では、原本を読む間に、相手が控えから戻る
     fs::write(wmh.folder.join("world.json"), world.to_string()).unwrap();
@@ -1058,7 +1058,7 @@ fn an_excerpt_that_cannot_be_checked_is_erased() {
     wmh.mode("show", "crash");
     let got = agent(&other, "ai:claude").ok("show", &[&k], None);
     assert_eq!(codes(&got), ["stale_source"], "{got}");
-    assert_eq!(rows(&other, sql).len(), 1);
+    assert!(rows(&other, sql).is_empty());
     assert!(
         rows(&other, POSITION)[0].ends_with(":8"),
         "{:?}",
@@ -3055,5 +3055,79 @@ fn kbp_11_pending_busy() {
         ai.refused("show", &[&k], None, "busy");
         lock.unlock().unwrap();
         assert_eq!(shown(&ai, &k)["status"], "ok");
+    }
+}
+
+fn kbp_21_pending_excerpts() {
+    let (place, wmh) = place("20");
+    let doc = format!("{DOC}@1");
+    let [a, b] = ["甲の文。", "乙の文。"]
+        .map(|text| known(&place, text, json!({"evidence":proof(&doc,Some(text))})));
+    let safe = known(
+        &place,
+        "無関係",
+        json!({"evidence":proof(&format!("{FAR}@1"),Some("遠い文。"))}),
+    );
+    let ai = agent(&place, "ai:claude");
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    let sql = "SELECT body FROM texts WHERE field='excerpt' ORDER BY body";
+    let before = rows(&place, sql);
+    wmh.write(|w| w["records"][DOC]["detail"]["body"] = "［消去］\n乙の文。".into());
+    wmh.log(&doc, "redacted");
+    let program = wmh
+        .folder
+        .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+    // 時間は原本を尋ねる方だけが必ず使い切る
+    settings(&place, &program, "4");
+    wmh.mode("show", "late 30000");
+    wmh.asked();
+    let got = ai.ok("open", &[&a, "--level", "4"], None);
+    assert!(wmh.asked().contains(&"show".to_owned()));
+    assert_eq!(rows(&place, sql), before);
+    assert!(
+        got["data"]["parts"][0]["items"][0]["excerpt"].is_null(),
+        "{got}"
+    );
+    settings(&place, &program, "20");
+    wmh.mode("show", "");
+    wmh.write(|w| w["records"][DOC]["unavailable"] = true.into());
+    for reader in [&index, &ai] {
+        for k in [&a, &b] {
+            let got = reader.ok("open", &[k, "--level", "4"], None);
+            let item = &got["data"]["parts"][0]["items"][0];
+            assert!(
+                item["excerpt"].is_null() && item["hidden"] == json!(["excerpt"]),
+                "{got}"
+            );
+            assert!(
+                got["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["code"] == "stale_source"
+                        && w["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("原本を確かめ直している")),
+                "{got}"
+            );
+        }
+        assert!(proofs(reader, &safe).contains("遠い文"));
+        let got = reader.ok("links", &[&doc], None);
+        assert!(
+            got["data"]["results"][0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["excerpt_bytes"] == 0)
+        );
+    }
+    assert_eq!(rows(&place, sql), before);
+    wmh.write(|w| w["records"][DOC]["unavailable"] = false.into());
+    for _ in 0..2 {
+        assert!(proofs(&ai, &a).contains("［消去］"));
+        assert!(proofs(&index, &b).contains("乙の文"));
+        assert!(proofs(&ai, &b).contains("乙の文"));
+        assert!(!rows(&place, sql).contains(&"甲の文。".to_owned()));
     }
 }

@@ -1307,7 +1307,7 @@ fn stays(own: &Caller, all: &[&String], more: &[&str]) -> Vec<bool> {
 }
 
 /// 消したと読んだTurnから後を指す抜粋は、そのTurnだけを、続いたTurnごとにまとめて読んで照らし、もうないものだけを消す。残ったものにも
-/// 印は付く。伏せられた所は確かめられないので消す
+/// 印は付く。伏せられた所は、原本を読めるまで待つ
 fn an_erased_turn_takes_only_the_excerpts_that_are_gone() {
     let (place, acz) = place();
     let [before, across, gone, masked] = [(1, 3, 2), (3, 5, 4), (7, 8, 8), (12, 12, 12)]
@@ -1331,8 +1331,12 @@ fn an_erased_turn_takes_only_the_excerpts_that_are_gone() {
     }
     let person = place.with(&[]);
     for (caller, more) in [(&own, &[][..]), (&person, &PERSON[..])] {
-        assert_eq!(stays(caller, &all, more), [true, true, false, false]);
+        assert_eq!(stays(caller, &all[..3], more), [true, true, false]);
     }
+    assert!(proofs(&own, &masked).contains("hidden"));
+    assert_eq!(stays(&person, &[&masked], &PERSON), [true]);
+    acz.put(12, "said", json!(["12番目の答え。"]));
+    assert_eq!(stays(&own, &[&masked], &[]), [true]);
 }
 
 /// 同じ会話の、違うTurnから始まる変化がいくつたまっても、種類が混ざっても、一度に読める。どのTurnも、一度だけ尋ねる
@@ -1376,7 +1380,7 @@ fn changes_from_several_turns_of_a_talk_are_read_at_once() {
     assert_eq!(codes(&got), [""; 0], "{got}");
 }
 
-/// 混んで時間が切れても、残っていると確かめた抜粋は消さない。確かめられなかったものだけを消し、位置は進める
+/// 時間が切れても、残っていると確かめた抜粋と照合を待つ抜粋を残し、位置を進める
 fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
     let (place, acz) = place();
     let [seen, late] = [(2, 2, 2), (8, 8, 8)].map(|own| quoting(&place, own.0, own.1, own.2));
@@ -1393,7 +1397,7 @@ fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
     let got = own.ok("show", &[&seen], None);
     assert_eq!(codes(&got), ["stale_source"], "{got}");
     let sql = "SELECT body FROM texts WHERE field = 'excerpt' ORDER BY body";
-    assert_eq!(rows(&place, sql), ["2番目の答え。", "［消去］"]);
+    assert_eq!(rows(&place, sql), ["2番目の答え。", "8番目の答え。"]);
     let position = rows(
         &place,
         "SELECT seq || '' FROM positions WHERE product = 'acz'",
@@ -1401,7 +1405,7 @@ fn an_excerpt_seen_before_the_time_ran_out_is_kept() {
     assert_eq!(position, ["1"]);
     // 次に届けば、残りを尋ね直すだけで、もう何も消さない
     acz.put(8, "slow", json!(0));
-    assert_eq!(stays(&own, &[&seen, &late], &[]), [true, false]);
+    assert_eq!(stays(&own, &[&seen, &late], &[]), [true, true]);
 }
 
 /// ACZが控えから戻った後は、写した抜粋を照らし、範囲の全部を読めて、もうないものだけを消す

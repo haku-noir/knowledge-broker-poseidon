@@ -219,6 +219,7 @@ pub struct Store {
     pub(crate) backups: PathBuf,
     /// この呼び出しで、確認待ちのために返さなかったものがあるか
     pub pending_scope: Arc<AtomicBool>,
+    pub pending_excerpt: Arc<AtomicBool>,
     pub(crate) wait: Duration,
     pub(crate) keep_days: u32,
     pub(crate) local: fn(Time) -> Local,
@@ -256,6 +257,7 @@ impl Store {
             backups: folder.join("backups"),
             folder,
             pending_scope: Arc::default(),
+            pending_excerpt: Arc::default(),
             wait: settings.lock_wait.min(MAX_WAIT),
             keep_days: settings.backup_keep_days,
             local,

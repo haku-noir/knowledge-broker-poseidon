@@ -46,6 +46,7 @@ pub struct Call {
     /// 相手に届かなかったことなど、読んだ所で分かった知らせ
     stale: RefCell<Vec<Value>>,
     pending_scope: Arc<AtomicBool>,
+    pending_excerpt: Arc<AtomicBool>,
     /// 相手の製品
     peers: OnceCell<Vec<(Product, Peer)>>,
     /// 変化を読み終えた所
@@ -81,6 +82,7 @@ impl Call {
             unread: Cell::new(None),
             stale: RefCell::default(),
             pending_scope: Arc::default(),
+            pending_excerpt: Arc::default(),
             peers: OnceCell::new(),
             caught: RefCell::default(),
         })
@@ -97,17 +99,27 @@ impl Call {
         };
         let done = done.map(|mut own| {
             own.warnings.append(&mut self.stale.borrow_mut());
-            if self.pending_scope.load(Ordering::Relaxed) {
+            let notices = [
+                (&self.pending_scope, PENDING),
+                (
+                    &self.pending_excerpt,
+                    "抜粋は原本を確かめ直している途中なので、一時的に伏せている",
+                ),
+            ];
+            for (flag, message) in notices {
+                if !flag.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Some(w) = own
                     .warnings
                     .iter_mut()
                     .find(|w| w["code"] == "stale_source")
                 {
                     w["message"] =
-                        format!("{}。{PENDING}", w["message"].as_str().unwrap_or_default()).into();
+                        format!("{}。{message}", w["message"].as_str().unwrap_or_default()).into();
                 } else {
                     own.warnings
-                        .push(json!({"code":"stale_source","message":PENDING}));
+                        .push(json!({"code":"stale_source","message":message}));
                 }
             }
             own
@@ -516,6 +528,7 @@ impl Call {
         let (root, settings) = (data_root(&places)?, settings(&places.config_dir)?);
         let mut store = Store::new(&root, &self.space, &settings, local);
         store.pending_scope = Arc::clone(&self.pending_scope);
+        store.pending_excerpt = Arc::clone(&self.pending_excerpt);
         Ok(store)
     }
 }
