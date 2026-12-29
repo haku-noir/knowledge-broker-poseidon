@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use common::example::{example, replaced, same};
+use common::example::{example, replaced, same, same_after};
 use common::world::{self, ADMIN, connected, deny_codex, knowledge, ruin};
 use common::{Caller, OWNER, Place};
 use kbp_rules::knowledge::Impact;
@@ -277,6 +277,19 @@ fn restoring_matches_the_examples() {
     connected(&place);
     let own = place.with(&[]);
     let first = id(&backups(&own)[0]).to_owned();
+    let tried = for_backup("backup-restore.tried", &first);
+    same_after(&own, &tried, None, |reply| {
+        // 試すだけでも、控えから戻す返事の形に合う。控えの後に足した担当だけが失われる。
+        common::shape::check("backup restore", reply, 0);
+        let extra = json!({
+            "readable": true, "lost": [], "lost_count": 0, "lost_actors": [world::AGENT],
+            "unknown": [], "unknown_count": 0, "unknown_texts": 0,
+        });
+        let data = reply["data"].as_object_mut().unwrap();
+        for (name, value) in extra.as_object().unwrap() {
+            assert_eq!(data.remove(name).as_ref(), Some(value), "{name}");
+        }
+    });
     same(&own, &for_backup("backup-restore.ok", &first));
     ruin(&place);
     same(&own, &for_backup("backup-restore.database-broken", &first));

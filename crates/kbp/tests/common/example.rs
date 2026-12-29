@@ -85,6 +85,16 @@ pub fn same(own: &Caller, example: &Value) -> Value {
 
 /// 標準入力に、例の `input` でなく、`given` を渡す
 pub fn same_given(own: &Caller, example: &Value, given: Option<&str>) -> Value {
+    same_after(own, example, given, |_| {})
+}
+
+/// KBPだけが返す項目を試験側で確かめてから、残りを例と比べる。
+pub fn same_after(
+    own: &Caller,
+    example: &Value,
+    given: Option<&str>,
+    check: impl FnOnce(&mut Value),
+) -> Value {
     let mut own = own.clone();
     for (name, value) in example["env"].as_object().unwrap() {
         own = own.set(name, value.as_str().unwrap());
@@ -94,7 +104,9 @@ pub fn same_given(own: &Caller, example: &Value, given: Option<&str>) -> Value {
     let input = Some(&example["input"]).filter(|own| !own.is_null());
     let input = given.map(String::from).or(input.map(Value::to_string));
     let got = own.reply(example["op"].as_str().unwrap(), &argv, input.as_deref());
-    let (mut even, mut wanted) = (even(got.clone()), even(example["stdout"].clone()));
+    let mut compared = got.clone();
+    check(&mut compared);
+    let (mut even, mut wanted) = (even(compared), even(example["stdout"].clone()));
     if example["op"] == "proposal show" {
         plan(&mut even["data"], &mut wanted["data"]);
     }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use common::example::{example, replaced, same, same_with_file};
 use common::world::{self, ADMIN, AGENT, AUTOMATION, OTHER, add, clock, plan, propose};
 use common::{Caller, Place, copy_folder};
 use rusqlite::Connection;
@@ -64,6 +65,7 @@ tests! {
     a_dry_run_keeps_what_was_read_but_not_the_change,
     the_index_is_filled_by_sync_and_then_searched,
     what_is_in_the_index_is_opened_by_levels,
+    opening_a_document_waiting_to_be_read_again_matches_the_example,
     what_changes_there_is_gone_or_new_in_the_next_search,
     what_is_tightened_or_erased_there_is_gone_from_the_next_search,
     a_document_that_is_no_longer_current_leaves_the_index,
@@ -78,6 +80,7 @@ tests! {
     kbp_39_what_changes_there_while_waiting_is_told_too,
     kbp_18_wmh_records_are_found_the_same_in_a_remade_index,
     kbp_10_a_new_automation_reads_everything_there_again,
+    replacing_the_automation_matches_the_examples,
     only_an_administrator_there_replaces_the_automation,
     kbp_5_replacing_the_automation_is_resent_and_tried,
     kbp_11_replacing_the_automation_goes_on_when_disturbed,
@@ -1804,6 +1807,18 @@ fn library() -> (Place, Wmh) {
     (place, wmh)
 }
 
+/// 変化は届いたが、文書を読み直せない。会話の値も変わらない。
+fn opening_a_document_waiting_to_be_read_again_matches_the_example() {
+    let (place, wmh) = library();
+    wmh.write(|own| own["records"][DOC]["newest"] = 2.into());
+    synced(&place);
+    wmh.log(DOC, "edited");
+    wmh.mode("show", "crash");
+    let wanted = example("open.reread-pending");
+    let ids = [("wmh:doc/01QAP5DRJ0PYFMEZVD8D8HC5AV", DOC)];
+    same_with_file(&place.with(&[]), &replaced(&wanted, &ids));
+}
+
 fn synced(place: &Place) -> Value {
     place.with(&[]).ok("sync", &PERSON, None)["data"]["items"][0].clone()
 }
@@ -2591,14 +2606,50 @@ fn kbp_11_a_first_use_after_a_restore_does_not_vouch_for_the_index() {
 // ---- 自動処理の担当の付け替え ----
 
 /// WMHが控えから戻った後に作った担当と、KBPの知らない管理者
-const NEXT: &str = "wmh:actor/01QAP3G1A0NEXTAVT0MAT10N01";
+const NEXT: &str = "wmh:actor/01QAP3BV6033TKGKARQJRVQ85W";
 const THIRD: &str = "wmh:actor/01QAP3G1A0NEXTAVT0MAT10N02";
-const BOSS: &str = "wmh:actor/01QAP3G1A0NEWADM1N1STRAT0R";
+const BOSS: &str = "wmh:actor/01QAP3FGC033DJHY4GZRWFNGQX";
 
 fn replace(place: &Place, to: &str, me: &str, more: &[&str]) -> Value {
     let args = ["--actor", to, "--as", me, "--for", "human"];
     let args = [&args[..], more].concat();
     place.with(&[]).call("actor automation", &args, None)
+}
+
+fn replacing_the_automation_matches_the_examples() {
+    let alone = Place::new();
+    alone.init();
+    let wanted = example("actor-automation.not-connected");
+    same(
+        &alone.with(&[]),
+        &replaced(&wanted, &[("利用者", common::OWNER)]),
+    );
+
+    // 二つの成功例は、それぞれ新しい担当を初めて覚える。
+    for name in ["actor-automation.ok", "actor-automation.other-admin"] {
+        let (place, wmh) = place("20");
+        used(&place);
+        before_automation(&wmh);
+        wmh.write(|own| own["actors"][BOSS] = json!({"kind": "person", "admin": true}));
+        same(&place.with(&[]), &example(name));
+        assert_eq!(state(&place), [NEXT, &format!("{SECOND}:2")]);
+    }
+
+    let (place, wmh) = place("20");
+    before_automation(&wmh);
+    wmh.write(|own| {
+        let actors = &mut own["actors"];
+        actors["wmh:actor/01QAP3HAZ0GXF8B26JGK3VNXZK"] = json!({"kind": "person", "admin": false});
+        actors["wmh:actor/01QAP3DNS0CE1B7K482G9BEYZW"] = Value::Null;
+    });
+    for name in [
+        "actor-automation.needs-person",
+        "actor-automation.not-admin",
+        "actor-automation.not-automation",
+        "actor-automation.unknown",
+    ] {
+        same(&place.with(&[]), &example(name));
+    }
 }
 
 /// 三つの記録を使った知識。DOCからは、抜粋も写す
