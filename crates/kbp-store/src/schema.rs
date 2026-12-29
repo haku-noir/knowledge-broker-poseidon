@@ -305,6 +305,8 @@ CREATE TABLE scopes(
   due            INTEGER NOT NULL DEFAULT 0 CHECK (due IN (0, 1, 2, 3)),
   -- 相手が控えから戻る前に、公開範囲を変えたと分かり、まだ尋ね直していないか
   shut           INTEGER NOT NULL DEFAULT 0 CHECK (shut IN (0, 1)),
+  -- 通常の変化で公開範囲が変わったと知り、まだ尋ね直していないか
+  pending        INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0, 1)),
   -- 本文を消したと、一度でも読んだか
   erased         INTEGER NOT NULL DEFAULT 0 CHECK (erased IN (0, 1)),
   op_id          TEXT NOT NULL REFERENCES operations DEFERRABLE INITIALLY DEFERRED,
@@ -318,6 +320,8 @@ CREATE TABLE scopes(
   CHECK (side = 'peer' OR (restored = 0 AND due = 0 AND erased = 0)),
   CHECK ((side = 'peer') = (checked_at IS NOT NULL))
 ) STRICT;
+
+CREATE INDEX pending_scope ON scopes(key) WHERE pending OR shut;
 
 CREATE TABLE basis(
   item   TEXT NOT NULL CHECK (item GLOB 'kbp:*')

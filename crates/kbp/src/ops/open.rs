@@ -277,6 +277,7 @@ impl Asked {
                 refs,
                 ..Reason::RefWithheld.into()
             },
+            Found::Pending => Refusal::new("unavailable", crate::call::PENDING),
             Found::Missing => Refusal::new("not_found", "見つからない"),
             Found::Lost(now) => {
                 let message = format!("控えから戻したときに失われた版。今の版は第{now}版");
@@ -359,6 +360,7 @@ impl Asked {
         // 索引にあるかによらず、値で先に決める
         let value = match view.record(obj)? {
             Found::Withheld => return Err(self.closed(&Closed::Withheld)),
+            Found::Pending => return Err(Refusal::new("unavailable", crate::call::PENDING)),
             Found::Shown(own) => Some(own),
             _ => None,
         };

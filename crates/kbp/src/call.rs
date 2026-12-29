@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use kbp_rules::actors::{ActorKind, Actors, Answer, By, Claim, Found, Given, Named, standing};
 use kbp_rules::change::{self, Channel, Request};
@@ -27,6 +31,8 @@ use crate::refusal::Refusal;
 use crate::reply::{Reply, SPACE, wmh_actor};
 use crate::stamp::{NewIds, local, now, rfc3339};
 
+pub const PENDING: &str = "元の記録の公開範囲を確かめ直しているため、確認待ちのものは返していない";
+
 /// WMHに尋ねたものの答え
 type Answers = BTreeMap<Ulid, Answer>;
 
@@ -39,6 +45,7 @@ pub struct Call {
     unread: Cell<Option<Unread>>,
     /// 相手に届かなかったことなど、読んだ所で分かった知らせ
     stale: RefCell<Vec<Value>>,
+    pending_scope: Arc<AtomicBool>,
     /// 相手の製品
     peers: OnceCell<Vec<(Product, Peer)>>,
     /// 変化を読み終えた所
@@ -73,6 +80,7 @@ impl Call {
             space,
             unread: Cell::new(None),
             stale: RefCell::default(),
+            pending_scope: Arc::default(),
             peers: OnceCell::new(),
             caught: RefCell::default(),
         })
@@ -89,6 +97,19 @@ impl Call {
         };
         let done = done.map(|mut own| {
             own.warnings.append(&mut self.stale.borrow_mut());
+            if self.pending_scope.load(Ordering::Relaxed) {
+                if let Some(w) = own
+                    .warnings
+                    .iter_mut()
+                    .find(|w| w["code"] == "stale_source")
+                {
+                    w["message"] =
+                        format!("{}。{PENDING}", w["message"].as_str().unwrap_or_default()).into();
+                } else {
+                    own.warnings
+                        .push(json!({"code":"stale_source","message":PENDING}));
+                }
+            }
             own
         });
         done.map_err(|mut own| {
@@ -493,7 +514,9 @@ impl Call {
     pub fn store(&self) -> Result<Store, Refusal> {
         let places = places(self.args.value("data"))?;
         let (root, settings) = (data_root(&places)?, settings(&places.config_dir)?);
-        Ok(Store::new(&root, &self.space, &settings, local))
+        let mut store = Store::new(&root, &self.space, &settings, local);
+        store.pending_scope = Arc::clone(&self.pending_scope);
+        Ok(store)
     }
 }
 

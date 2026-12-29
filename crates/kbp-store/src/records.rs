@@ -175,6 +175,7 @@ pub struct Asking {
     named: bool,
     /// 相手が控えから戻る前に、公開範囲を変えたと分かったか
     shut: bool,
+    pending: bool,
     /// 残るのは抜粋だけで、変わったとも知らされていないか。急いで尋ねても、また照らせないことが多い
     pub late: bool,
     /// 値を一度でも確かめたか。発端に使っただけのTurnでは偽から始まる
@@ -190,7 +191,7 @@ impl Asking {
 
     /// 控えから戻った後の値はもう確かめ、変わったとも知らされていず、抜粋を照らすのを待つだけか
     pub fn only_waits(&self) -> bool {
-        self.waits && !self.restored && !self.named && !self.shut
+        self.waits && !self.restored && !self.named && !self.shut && !self.pending
     }
 
     /// 使っている版ごとの、尋ねる記録。失われたかは、版ごとに決まる
@@ -393,8 +394,8 @@ impl Followed {
             };
             let due = if own.own.late { left & 2 } else { left };
             // 尋ねられなかったものは、間に別の `kbp` が足した分も残す
-            let sql = "UPDATE scopes SET due = iif(?3, due | ?2, ?2), shut = shut AND ?3
-                       WHERE key = ?1 AND (due <> ?2 OR shut)";
+            let sql = "UPDATE scopes SET due = iif(?3, due | ?2, ?2), shut = shut AND ?3, pending = pending AND ?3
+                       WHERE key = ?1 AND (due <> ?2 OR shut OR pending)";
             tx.prepare_cached(sql)?
                 .execute((&key, due, own.told.is_empty() || !own.sure))?;
             if !own.told.is_empty() && !own.sure && own.own.restored {
@@ -911,7 +912,7 @@ impl Store {
         but: &[Obj],
     ) -> Result<Vec<Asking>, StoreError> {
         self.read_until(self.deadline(), |tx| {
-            let sql = "SELECT key, due, shut FROM scopes WHERE key >= ?1 AND key < ?2
+            let sql = "SELECT key, due, shut, pending FROM scopes WHERE key >= ?1 AND key < ?2
                          AND (restored = 1 OR due > 0) ORDER BY checked_at, key";
             let mut dues = BTreeMap::new();
             let mut all: Vec<Obj> = Vec::new();
@@ -933,7 +934,14 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let obj = Obj::parse(&row.get::<_, String>(0)?).ok_or_else(broken)?;
                 all.extend(once.insert(obj).then_some(obj));
-                dues.insert(obj, (row.get::<_, i64>(1)?, row.get::<_, bool>(2)?));
+                dues.insert(
+                    obj,
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ),
+                );
             }
             let generation = changes::position(tx)?.generation;
             let mut asking = Vec::new();
@@ -944,7 +952,7 @@ impl Store {
                 if !own.confirmed && but.contains(&obj) {
                     continue;
                 }
-                let (due, shut) = dues.get(&obj).copied().unwrap_or_default();
+                let (due, shut, pending) = dues.get(&obj).copied().unwrap_or_default();
                 asking.push(Asking {
                     obj,
                     reads: Reads {
@@ -957,6 +965,7 @@ impl Store {
                     waits: due > 1,
                     named: at < first,
                     shut,
+                    pending,
                     late: due == 2 && !own.restored && at >= first,
                     confirmed: own.confirmed,
                     conditions: conditions(tx, obj)?,
@@ -1036,6 +1045,29 @@ impl Store {
                 return Ok(false);
             }
             begin_again(tx, own, to)?;
+            Ok(true)
+        })
+    }
+
+    /// 通常の変化も、続きや値を尋ねる前に印を残す。位置は、値と一緒に進める
+    pub fn note_page(
+        &self,
+        own: Product,
+        from: Position,
+        shut: &[Obj],
+    ) -> Result<bool, ChangeError> {
+        self.light(|tx| {
+            if position(tx, own)? != Some(from) {
+                return Ok(false);
+            }
+            let sql = format!(
+                "UPDATE scopes SET reads=reads+1, pending=1, due=due|1 WHERE {}",
+                from_part("key")
+            );
+            let mut mark = tx.prepare_cached(&sql)?;
+            for obj in shut {
+                mark.execute((target(*obj), obj.part().unwrap_or(0)))?;
+            }
             Ok(true)
         })
     }

@@ -43,6 +43,7 @@ pub enum Found<T> {
     Shown(T),
     /// 読む相手に送れない
     Withheld,
+    Pending,
     Missing,
     /// 控えから戻したときに失われた版。値も分からない。今の版の番号だけを返す
     Lost(u64),
@@ -53,6 +54,7 @@ impl<T> Found<T> {
         match self {
             Self::Shown(own) => Found::Shown(to(own)),
             Self::Withheld => Found::Withheld,
+            Self::Pending => Found::Pending,
             Self::Missing => Found::Missing,
             Self::Lost(now) => Found::Lost(now),
         }
@@ -190,6 +192,7 @@ pub struct View<'a> {
     pub(crate) reader: &'a Reader,
     /// 返している1件の値。`index` のときだけ入る
     item: RefCell<Option<Scope>>,
+    pending: OnceCell<BTreeSet<Obj>>,
     /// 読んだ辞書。返している1件の値ごと
     pub(crate) words: RefCell<BTreeMap<Option<Scope>, Rc<Dictionary>>>,
     /// 変更の鍵を取る前か、読む前に、Gitとほかの製品で調べた結果
@@ -210,6 +213,7 @@ impl<'a> View<'a> {
             tx,
             reader,
             item: RefCell::default(),
+            pending: OnceCell::new(),
             words: RefCell::default(),
             looked: Looked::default(),
             store: None,
@@ -269,6 +273,83 @@ fn named(input: &Value, all: &mut BTreeSet<Obj>) {
 }
 
 impl View<'_> {
+    /// changes の件は参照だけで、受け取る製品が変化を追うために必要
+    pub(crate) fn for_changes(self) -> Self {
+        let _ = self.pending.set(BTreeSet::new());
+        self
+    }
+
+    /// 値を変えず、確認待ちの記録から、版と独立した文章を含む派生先を一度だけたどる。
+    /// 印がなければ部分索引だけで終わる。changes はこの判定を使わない。
+    fn pending_set(&self) -> Result<&BTreeSet<Obj>, StoreError> {
+        if self.pending.get().is_none() {
+            let mut all = BTreeSet::new();
+            if *self.reader != Reader::Human && self.tx.prepare_cached("SELECT 1 FROM scopes INDEXED BY pending_scope WHERE pending OR shut LIMIT 1")?.exists([])? {
+                let sql = "WITH RECURSIVE waiting(key) AS (
+                    SELECT key FROM scopes WHERE pending OR shut
+                    UNION SELECT item FROM basis JOIN waiting ON source=key)
+                    SELECT key FROM waiting";
+                let mut found = self.tx.prepare_cached(sql)?;
+                let mut rows = found.query([])?;
+                while let Some(row) = rows.next()? {
+                    all.insert(
+                        Obj::parse(row.get_ref(0)?.as_str().map_err(|_| broken())?)
+                            .ok_or_else(broken)?,
+                    );
+                }
+            }
+            let _ = self.pending.set(all);
+        }
+        self.pending.get().ok_or_else(broken)
+    }
+
+    pub fn has_pending(&self) -> Result<bool, StoreError> {
+        Ok(!self.pending_set()?.is_empty())
+    }
+
+    pub(crate) fn pending(&self, obj: Obj) -> Result<bool, StoreError> {
+        let pending = self.pending_set()?.contains(&obj);
+        if pending && let Some(store) = self.store {
+            store
+                .pending_scope
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(pending)
+    }
+
+    /// 指した版（省けば今の版）か、範囲の一部が確認待ちか。送れないものを先に除いてから呼ぶ
+    pub(crate) fn pending_ref(&self, to: &Ref) -> Result<bool, StoreError> {
+        if self.pending_set()?.is_empty() {
+            return Ok(false);
+        }
+        let Some((target, id, version)) = to.object() else {
+            return Ok(false);
+        };
+        if let Some(kind) = Kind::from_name(target.name()).filter(|k| k.is_own()) {
+            let obj = Obj::new(kind, id, None).or_else(|| Obj::new(kind, id, version));
+            let obj = match obj {
+                Some(obj) => Some(obj),
+                None => visible::current(self.tx, kind, id)?,
+            };
+            return obj
+                .map(|obj| self.pending(obj))
+                .transpose()
+                .map(Option::unwrap_or_default);
+        }
+        let all = match to.basis() {
+            Ok(Some(basis)) => scopes::known(self.tx, &basis)?,
+            _ => scopes::values_of(self.tx, &format!("{}/{id}", target.name()))?
+                .into_iter()
+                .collect(),
+        };
+        for obj in all.keys() {
+            if self.pending(*obj)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// 送れなければ、`load` を呼ばない。`load` の中で読むものは、この対象を1件とみて決める
     pub(crate) fn pass<T>(
         &self,
@@ -278,6 +359,7 @@ impl View<'_> {
         match scopes::value(self.tx, obj)? {
             None => Ok(Found::Missing),
             Some(own) if !self.readable(&own) => Ok(Found::Withheld),
+            Some(_) if self.pending(obj)? => Ok(Found::Pending),
             Some(own) => self.within(&own.clone(), || load(own)).map(Found::Shown),
         }
     }
@@ -374,7 +456,8 @@ impl View<'_> {
         let own = self.pointed(to)?;
         Ok(match own {
             None if *self.reader == Reader::Human => Some(Scope::OPEN),
-            own => own.filter(|own| self.readable(own)),
+            Some(own) if self.readable(&own) && !self.pending_ref(to)? => Some(own),
+            _ => None,
         })
     }
 
@@ -611,6 +694,7 @@ impl View<'_> {
                 Found::Shown(Some(own)) => page.items.push(own),
                 Found::Shown(None) => page.limited += usize::from(asked),
                 Found::Withheld => page.withheld += 1,
+                Found::Pending => {}
                 Found::Missing | Found::Lost(_) => return Err(broken()),
             }
         }
@@ -734,7 +818,7 @@ impl View<'_> {
     /// どの相手にも送れるときだけ返す
     pub(crate) fn send(&self, own: Ref) -> Result<Option<Shown>, StoreError> {
         self.within(&Scope::OPEN, || {
-            Ok(match self.hides(&own)? {
+            Ok(match self.hides(&own)? || self.pending_ref(&own)? {
                 true => None,
                 false => Some(self.given(own)?),
             })
@@ -743,7 +827,9 @@ impl View<'_> {
 
     /// 値のない所（断る文とその `refs`、`note`、知らせ）に `own` を出せるか。`index` では、どの相手にも送れるときだけ
     pub fn shows_bare(&self, own: &Ref) -> Result<bool, StoreError> {
-        self.within(&Scope::OPEN, || Ok(!self.hides(own)?))
+        self.within(&Scope::OPEN, || {
+            Ok(!self.hides(own)? && !self.pending_ref(own)?)
+        })
     }
 
     /// 指す先に、読む相手に送れないと分かっているものがあるか。人では、いつも偽
@@ -861,6 +947,9 @@ impl View<'_> {
         asked: &Ref,
         same_version: bool,
     ) -> Result<(Vec<Linked>, usize), StoreError> {
+        if self.pending_ref(asked)? {
+            return Ok((Vec::new(), 0));
+        }
         let sql = "SELECT obj, role, ref, NULL AS excerpt, 0 AS proof, n FROM refs
                    WHERE target IN (?1, ?2) AND role <> 'cited'
                    UNION ALL
@@ -911,6 +1000,11 @@ impl View<'_> {
                 false => Some(Scope::OPEN),
             };
             let shown = self.pass(obj, Ok)?;
+            if matches!(shown, Found::Pending)
+                || (self.has_pending()? && !self.hides(&raw)? && self.pending_ref(&raw)?)
+            {
+                continue;
+            }
             let sent = match (pointed, shown) {
                 (Some(pointed), Found::Shown(value)) => Some((pointed, value)),
                 _ => None,

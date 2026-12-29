@@ -422,6 +422,7 @@ pub fn template(call: &Call) -> Result<Reply, Refusal> {
         let found = match found {
             Found::Shown(own) => own,
             Found::Withheld => return Err(Reason::RefWithheld.into()),
+            Found::Pending => return Err(Refusal::new("unavailable", crate::call::PENDING)),
             Found::Missing | Found::Lost(_) => return Err(Reason::RefMissing.into()),
         };
         let (name, ai) = (target.to_string(), &found.value.ai);
@@ -584,6 +585,7 @@ pub fn test(call: &Call) -> Result<Reply, Refusal> {
     })?;
     match found.0 {
         Some(Found::Withheld) => return Err(Reason::RefWithheld.into()),
+        Some(Found::Pending) => return Err(Refusal::new("unavailable", crate::call::PENDING)),
         Some(Found::Missing | Found::Lost(_)) => return Err(Reason::NoKnowledge.into()),
         Some(Found::Shown(own)) if own.state != State::Current => {
             let message = "有効な知識ではないので、照合に出ず、照合例を試せない";
@@ -721,6 +723,7 @@ fn save(
             let (caller, ids) = (&now.caller, &mut || ids.next());
             let known = |own: &Basis| Ok::<_, ChangeError>(now.known(own)?);
             let made = proposal::write(ids, &request, caller, own, last, &seen, talk, known)?;
+            now.check_sources(own.basis.iter().chain(&own.quoted()))?;
             let new = decision::unsaved(&made, &request, caller).filter(|_| accept);
             let Some((state, saved)) = new else {
                 return Ok(made);

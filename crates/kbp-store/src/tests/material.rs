@@ -71,6 +71,7 @@ pub fn read(store: &Store, all: &[Obj]) -> Vec<Result<Material, &'static str>> {
     let found = found.unwrap().into_iter().map(|own| match own {
         Found::Shown(own) => Ok(own.own),
         Found::Withheld => Err("withheld"),
+        Found::Pending => Err("unavailable"),
         Found::Missing => Err("not_found"),
         Found::Lost(_) => Err("lost"),
     });
@@ -83,6 +84,7 @@ pub fn status(store: &Store, all: &[Obj]) -> Vec<Option<&'static str>> {
         match own {
             Found::Shown(_) => None,
             Found::Withheld => Some("withheld"),
+            Found::Pending => Some("unavailable"),
             Found::Missing => Some("not_found"),
             Found::Lost(_) => Some("lost"),
         }

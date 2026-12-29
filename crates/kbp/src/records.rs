@@ -68,7 +68,13 @@ impl From<StoreError> for Halt {
 /// 読んだものを保存できなかったとき、保存せずに続けてよいか。`urgent` なら、続けると、緩い値で答えることになる
 fn unsaved(error: ChangeError, urgent: bool) -> Result<(), Halt> {
     match error {
-        ChangeError::Store(StoreError::Busy | StoreError::Unavailable(_)) if !urgent => Ok(()),
+        ChangeError::Store(StoreError::Busy | StoreError::Unavailable(_)) => {
+            if urgent {
+                Err(StoreError::Busy.into())
+            } else {
+                Ok(())
+            }
+        }
         error => Err(Halt::Refused(error.into())),
     }
 }
@@ -335,8 +341,8 @@ impl Asker<'_> {
         {
             return Err(Halt::Again);
         }
-        let (to, named, erased) = match self.pages(from) {
-            Err(Unread::Resync) => return Err(self.restart(Some(from))?),
+        let (to, named, erased) = match self.pages(from, true) {
+            Err(Halt::Unread(Unread::Resync)) => return Err(self.restart(Some(from))?),
             pages => pages?,
         };
         let asking = match named.is_empty() && !held.due {
@@ -494,7 +500,7 @@ impl Asker<'_> {
                 Ok(true) => {}
                 Ok(false) => return Err(Halt::Again),
                 Err(error) => {
-                    unsaved(error, false)?;
+                    unsaved(error, !own.shut.is_empty() || !own.erased.is_empty())?;
                     return Ok(false);
                 }
             }
@@ -515,14 +521,25 @@ impl Asker<'_> {
     }
 
     /// `from` の後の変化を、続きがなくなるまで読む。読んだ所、変わった記録、本文を消した記録と版
-    fn pages(&self, from: Position) -> Result<(Position, BTreeSet<Obj>, BTreeSet<Used>), Unread> {
+    fn pages(
+        &self,
+        from: Position,
+        note: bool,
+    ) -> Result<(Position, BTreeSet<Obj>, BTreeSet<Used>), Halt> {
         let (mut to, mut named, mut erased) = (from, BTreeSet::new(), BTreeSet::new());
         let mut after = from.to_string();
         loop {
             let page = self.changes_after(Some(&after), 200)?;
             if page.more && page.position == to {
                 // 進まない続きを、いつまでも読まない
-                return Err(Unread::Unreachable);
+                return Err(Unread::Unreachable.into());
+            }
+            if note && !page.shut.is_empty() {
+                match self.within(|store| store.note_page(self.product, from, &page.shut)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Halt::Again),
+                    Err(error) => unsaved(error, true)?,
+                }
             }
             named.extend(page.changed);
             erased.extend(page.erased.into_iter().map(|own| own.0));

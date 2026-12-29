@@ -191,7 +191,9 @@ impl Store {
         limit: usize,
     ) -> Result<Tolds, ChangeError> {
         self.read_until(self.deadline(), |tx| {
-            View::new(tx, reader).changes(after, kinds, limit)
+            View::new(tx, reader)
+                .for_changes()
+                .changes(after, kinds, limit)
         })
     }
 }
@@ -355,7 +357,7 @@ impl View<'_> {
             Reader::Provider(_) | Reader::Index => &Reader::AnyAi,
             own => own,
         };
-        let source = from.map(|own| View::new(self.tx, reader).send(own));
+        let source = from.map(|own| View::new(self.tx, reader).for_changes().send(own));
         Ok(Told {
             kind: own.event.kind,
             obj,

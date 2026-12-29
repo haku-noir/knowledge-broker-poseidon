@@ -36,6 +36,8 @@ macro_rules! tests {
 }
 
 tests! {
+    kbp_11_pending_range,
+    kbp_11_pending_cycles,
     kbp_10_what_was_written_in_a_turn_follows_it,
     kbp_10_what_an_agent_writes_is_tied_to_its_turn,
     kbp_10_what_an_agent_writes_in_proposals_is_tied_to_its_turn,
@@ -230,7 +232,11 @@ fn answer(world: &Value, args: &[String]) -> Value {
             let refs = args.iter().filter(|own| own.starts_with("acz:"));
             let items: Vec<Value> = refs.map(|own| item(own, turns(spot(own).0))).collect();
             assert!((1..=50).contains(&items.len()));
-            told(json!({"items": items}), 0, None)
+            let mut reply = told(json!({"items": items}), 0, None);
+            if world["stale"] == true {
+                reply["warnings"] = json!([{"code":"stale_source","message":"知識の確認中"}]);
+            }
+            reply
         }
         _ => {
             assert_eq!(args[..2], ["thread", "read"]);
@@ -1670,7 +1676,7 @@ fn after_a_restore_there_slow_turns_are_read_over_several_calls() {
 
 // ---- 届かないとき ----
 
-/// 1件だけが答えられないとき、そのTurnは前に確かめた値で使い、残して知らせる。ほかは進む。ACZがKBPの値を待っていても、KBPは待たずに答える
+/// 変わったTurnは、答えられるまで元にしたものだけを止める
 fn kbp_20_one_unanswered_turn_stops_nothing() {
     let (place, acz) = place();
     let own = during(&place, 3);
@@ -1694,14 +1700,18 @@ fn kbp_20_one_unanswered_turn_stops_nothing() {
     );
     assert_eq!(
         statuses(&codex, &[&k, &e, &other]),
-        ["ok", "ok", "withheld"]
+        ["unavailable", "unavailable", "withheld"]
     );
-    let got = own.ok("capture", &["--body", "続き", "--basis", &at(4)], None);
-    assert!(codes(&got).contains(&"stale_source"), "{got}");
+    own.refused(
+        "capture",
+        &["--body", "続き", "--basis", &at(4)],
+        None,
+        "unavailable",
+    );
     // ACZは `index` で読む。KBPは、ACZを呼ばずに、すぐ答える
     acz.asked();
     let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
-    assert_eq!(statuses(&index, &[&k, &e]), ["ok", "ok"]);
+    assert_eq!(statuses(&index, &[&k, &e]), ["unavailable", "unavailable"]);
     assert_eq!(acz.asked(), [""; 0]);
     // 答えられるようになれば、変化がなくても尋ねて、伝える
     acz.write(|own| {
@@ -1999,5 +2009,145 @@ fn kbp_10_an_erased_talk_never_loosens_a_turn() {
         let all = [&*e, &later, &based];
         assert_eq!(statuses(&codex, &all), ["withheld"; 3], "{given}");
         assert_eq!(statuses(&claude, &all), ["ok"; 3], "{given}");
+    }
+}
+
+fn kbp_11_pending_range() {
+    for restored in [false, true] {
+        let (place, acz) = place();
+        let ai = agent(&place, "ai:claude");
+        let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+        let first = quoting(&place, 2, 4, 3);
+        let next = known(&place, "未確認", json!({"basis":[first]}));
+        let entry = capture(&ai, "未確認の投入", &["--basis", &next]);
+        let safe = capture(&ai, "別の投入", &["--basis", &at(2)]);
+        let writer = during(&place, 4);
+        let tool =
+            json!({"class":"tool","title":"未確認の資料","summary":"資料の用途","place":"場所"});
+        let source = self::first(&writer.ok("source add", &[], Some(&tool.to_string())));
+        let draft = propose(&writer, "new", "未確認の案", json!({}));
+        let refs = [&*first, &next, &entry, &safe];
+        acz.put(4, "status", json!("unavailable"));
+        acz.log(TALK, "state", 2);
+        assert_eq!(statuses(&ai, &refs), ["ok"; 4]);
+        if restored {
+            acz.write(|w| w["generation"] = SECOND.into());
+        }
+        acz.log(TALK, "visibility", 4);
+        for own in [&ai, &index, &agent(&place, "ai")] {
+            let got = own.ok("resolve", &refs, None);
+            let show = own.ok("show", &refs, None);
+            for (i, r) in refs[..3].iter().enumerate() {
+                let item = &got["data"]["items"][i];
+                assert_eq!(
+                    item,
+                    &json!({"ref":r,"status":"unavailable","note":item["note"]})
+                );
+                assert!(item["note"].is_string());
+                assert_eq!(item, &show["data"]["items"][i]);
+            }
+            assert_eq!(show["data"]["items"][3]["status"], "ok");
+            assert_eq!(statuses(own, &[&source, &draft]), ["unavailable"; 2]);
+            own.refused("proposal show", &[&draft], None, "unavailable");
+            own.refused(
+                "proposal template",
+                &["--target", &next],
+                None,
+                "unavailable",
+            );
+            own.refused("example test", &[&next], None, "unavailable");
+            own.refused("open", &[&next], None, "unavailable");
+            let links = own.ok("links", &[&entry, &at(2)], None);
+            assert_eq!(links["data"]["results"][0]["items"], json!([]));
+            assert_eq!(links["data"]["results"][0]["restricted"], json!([]));
+            assert_eq!(
+                links["data"]["results"][1]["items"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let empty = own.ok("links", &[&entry], None);
+            for got in [&got, &show, &links, &empty] {
+                assert!(codes(got).contains(&"stale_source"), "{got}");
+            }
+            for (op, args) in [
+                ("entry list", &[][..]),
+                ("source list", &[]),
+                ("proposal list", &[]),
+                ("proposal list", &["--state", "accepted"]),
+                ("search", &["未確認"]),
+                ("match", &["--title", "未確認の対象"]),
+            ] {
+                let got = own.ok(op, args, None);
+                for name in ["未確認の題", "未確認の資料", "未確認の案"] {
+                    assert!(!got["data"].to_string().contains(name), "{got}");
+                }
+                assert!(!got["data"].to_string().contains(&entry), "{got}");
+                assert!(codes(&got).contains(&"stale_source"), "{got}");
+            }
+        }
+        let args = [&refs[..], &PERSON].concat();
+        assert_eq!(statuses(&place.with(&[]), &args), ["ok"; 4]);
+        ai.refused(
+            "capture",
+            &["--body", "新しい投入", "--basis", &next],
+            None,
+            "unavailable",
+        );
+        let input = plan("new", "案", json!({"evidence":proof(&first,None)})).to_string();
+        ai.refused("proposal add", &[], Some(&input), "unavailable");
+        let quote = plan(
+            "new",
+            "引用",
+            json!({"basis":[at(4)],"body":format!("[Quote] 「4番目の答え。」（{}）",at(4))}),
+        )
+        .to_string();
+        ai.refused("proposal add", &[], Some(&quote), "unavailable");
+        acz.put(4, "status", Value::Null);
+        assert_eq!(statuses(&ai, &refs), ["ok"; 4]);
+        assert_eq!(statuses(&index, &refs), ["ok"; 4]);
+    }
+}
+
+fn kbp_11_pending_cycles() {
+    let (place, acz) = place();
+    let third = "acz:thread/01QAP30VM0SK2MJHHSDZYQQ1XF";
+    acz.write(|w| w["talks"][third] = json!([turn(&["三番目"])]));
+    let talks = [TALK, FAR, third];
+    let writers =
+        talks.map(|talk| agent(&place, "ai:claude").set("KBP_SOURCE", &format!("{talk}#turn=1")));
+    let keys: Vec<_> = writers
+        .iter()
+        .enumerate()
+        .map(|(i, own)| adopt(&place, &propose(own, "new", &format!("輪{i}"), json!({}))))
+        .collect();
+    let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+    for n in [1, 3] {
+        for i in 0..n {
+            let opened = &keys[(i + 1) % n];
+            assert_eq!(statuses(&writers[i], &[opened]), ["ok"]);
+        }
+        acz.write(|w| {
+            for talk in &talks[..n] {
+                w["talks"][talk][0]["status"] = "unavailable".into();
+            }
+        });
+        for talk in &talks[..n] {
+            acz.log(talk, "visibility", 1);
+        }
+        let refs: Vec<_> = keys[..n].iter().map(String::as_str).collect();
+        assert_eq!(statuses(&writers[0], &refs), vec!["unavailable"; n]);
+        assert_eq!(statuses(&index, &refs), vec!["unavailable"; n]);
+        let entry = capture(&writers[0], "自動の発端", &[]);
+        assert_eq!(statuses(&index, &[&entry]), ["unavailable"]);
+        acz.write(|w| {
+            w["stale"] = true.into();
+            for talk in &talks[..n] {
+                w["talks"][talk][0]["status"] = Value::Null;
+            }
+        });
+        assert_eq!(statuses(&writers[0], &refs), vec!["ok"; n]);
+        assert_eq!(statuses(&index, &refs), vec!["ok"; n]);
     }
 }

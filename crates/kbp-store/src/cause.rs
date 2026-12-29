@@ -56,6 +56,11 @@ impl View<'_> {
             if basis.unknown(&known).is_some() || !known.values().all(sent) {
                 return Ok(false);
             }
+            for obj in known.keys() {
+                if self.pending(*obj)? {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }

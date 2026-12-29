@@ -129,9 +129,8 @@ impl Asker<'_> {
         match (how, read) {
             (Reread::All(rebuild), _) if rebuild || read.is_none() => self.relist(index, done)?,
             (_, None) => return Ok(()),
-            (_, Some(state)) => match self.pages(state.position) {
-                // 相手が控えから戻ったので、並べ直すまで、どれも返さない
-                Err(Unread::Resync) => {
+            (_, Some(state)) => match self.pages(state.position, false) {
+                Err(Halt::Unread(Unread::Resync)) => {
                     index.wmh_reset()?;
                     match how {
                         Reread::All(_) => self.relist(index, done)?,
@@ -192,8 +191,8 @@ impl Asker<'_> {
         let Some(state) = held.state.as_ref().filter(|own| !own.reload) else {
             return Ok(());
         };
-        match self.pages(state.position) {
-            Err(Unread::Resync) => done.all_hidden = true,
+        match self.pages(state.position, false) {
+            Err(Halt::Unread(Unread::Resync)) => done.all_hidden = true,
             pages => done.hidden = records(&held, &pages?.1),
         }
         Ok(())
@@ -325,6 +324,11 @@ pub fn unfinished(
         // 送れないと分かっているものは、待っていることも知らせない
         waiting |= !matches!(view.record(*obj)?, Found::Withheld);
     }
+    if view.has_pending()? {
+        for record in &held.records {
+            waiting |= matches!(view.record(record.obj)?, Found::Pending);
+        }
+    }
     if waiting {
         own.push(stale(
             "WMHの報告と文書に、読み直し終えていないものがあり、それは返していない。sync で読める",
@@ -335,7 +339,7 @@ pub fn unfinished(
     }
     let records = held.records.iter().map(|own| own.obj);
     for obj in records.chain(held.due.keys().copied()) {
-        if matches!(view.record(obj)?, Found::Shown(_)) {
+        if matches!(view.record(obj)?, Found::Shown(_) | Found::Pending) {
             return Ok(own);
         }
     }

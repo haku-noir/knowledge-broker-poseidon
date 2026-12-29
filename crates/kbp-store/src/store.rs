@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 use kbp_rules::actors::{ActorKind, Actors, By, Caller, Standing};
@@ -81,6 +82,22 @@ impl Now<'_> {
     /// 元の中の、公開範囲の値の分かるものと、今の値
     pub fn known(&self, own: &Basis) -> Result<BTreeMap<Obj, Scope>, StoreError> {
         scopes::known(self.tx, own)
+    }
+
+    /// エージェントが明示した元と根拠だけを、従来の検査に通した後に確かめる。発端は含めない
+    pub fn check_sources<'b>(
+        &self,
+        refs: impl IntoIterator<Item = &'b Ref>,
+    ) -> Result<(), ChangeError> {
+        if self.caller.kind == ActorKind::Agent {
+            let view = self.view();
+            for to in refs {
+                if !view.hides(to)? && view.pending_ref(to)? {
+                    return Err(Reason::SourceUnknown.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// エージェントが書くときの、会話の値。もう分かっている、発端のTurnの値も合わせる。代理の記録では使わない
@@ -200,6 +217,8 @@ pub struct Store {
     pub(crate) folder: PathBuf,
     pub(crate) db: PathBuf,
     pub(crate) backups: PathBuf,
+    /// この呼び出しで、確認待ちのために返さなかったものがあるか
+    pub pending_scope: Arc<AtomicBool>,
     pub(crate) wait: Duration,
     pub(crate) keep_days: u32,
     pub(crate) local: fn(Time) -> Local,
@@ -236,6 +255,7 @@ impl Store {
             db: folder.join(DB),
             backups: folder.join("backups"),
             folder,
+            pending_scope: Arc::default(),
             wait: settings.lock_wait.min(MAX_WAIT),
             keep_days: settings.backup_keep_days,
             local,

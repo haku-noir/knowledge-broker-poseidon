@@ -35,6 +35,8 @@ macro_rules! tests {
 }
 
 tests! {
+    kbp_11_pending_document,
+    kbp_11_pending_busy,
     kbp_10_a_record_tightened_there_is_gone_from_the_next_reply,
     kbp_20_without_wmh_the_last_known_values_are_used_and_told,
     kbp_20_an_answer_that_cannot_be_used_changes_nothing,
@@ -295,6 +297,9 @@ fn item(world: &Value, name: &str, whole: bool) -> Value {
     let version: Option<u64> = version.parse().ok();
     if own.is_null() || version > own["newest"].as_u64() {
         return json!({"ref": name, "status": "not_found"});
+    }
+    if own["unavailable"] == true {
+        return json!({"ref":name,"status":"unavailable"});
     }
     if own["ai"] == nobody() {
         return json!({"ref": name, "status": "withheld"});
@@ -628,15 +633,14 @@ fn kbp_20_an_answer_that_cannot_be_used_changes_nothing() {
         );
         wmh.mode(operation, "");
     }
-    // 変わったことだけが分かれば、位置を進め、次の操作で尋ねる
+    // 通知を保存した1回だけ reads を増やし、古い値のまま確認待ちにする
+    let waiting = "SELECT key || ai || (reads - 1) FROM scopes WHERE key LIKE 'wmh:%' AND pending ORDER BY key";
     for mode in ["torn", "value", "status", "crash"] {
         wmh.mode("show", mode);
-        assert_eq!(
-            codes(&codex.ok("show", &[&k], None)),
-            ["stale_source"],
-            "{mode}"
-        );
-        assert_eq!(rows(&place, kept), before[1], "{mode}");
+        let got = codex.ok("show", &[&k], None);
+        assert_eq!(codes(&got), ["stale_source"], "{mode}");
+        assert_eq!(got["data"]["items"][0]["status"], "unavailable", "{mode}");
+        assert_eq!(rows(&place, waiting), before[1], "{mode}");
     }
     assert_ne!(rows(&place, POSITION), before[0]);
     wmh.mode("show", "");
@@ -1353,7 +1357,10 @@ fn kbp_11_reading_from_the_start_is_continued_until_it_is_done() {
             "unread" => {
                 wmh.mode("show", "crash");
                 assert_eq!(see(&place), (1, "なし".into(), 0, nothing.clone()));
-                assert_eq!(held(&place), [true, false, true]);
+                // 2番は公開範囲が確認待ちなので、知識ごと伏せる
+                assert_eq!(held(&place), [true; 3]);
+                let ai = agent(&place, "ai:claude");
+                assert_eq!(shown(&ai, &known[1])["status"], "unavailable");
             }
             _ => {
                 // 初めから読む1回目の返事を決めた所で待たせる。前の2回は、戻ったことと、今の位置
@@ -2985,5 +2992,68 @@ fn kbp_21_what_was_compared_and_kept_survives_an_older_erasure() {
             None,
         );
         assert_eq!(got.to_string().contains("乙の文"), stays, "{case}");
+    }
+}
+
+fn kbp_11_pending_document() {
+    for restored in [false, true] {
+        let (place, wmh) = library();
+        synced(&place);
+        let k = known(&place, "林檎の知識", json!({"basis":[format!("{DOC}@1")]}));
+        let ai = agent(&place, "ai:claude");
+        let index = place.with(&[("KBP_ACTOR", AUTOMATION), ("KBP_FOR", "index")]);
+        wmh.set(DOC, "unavailable", true.into(), "visibility");
+        if restored {
+            wmh.back(SECOND, json!([[DOC, "visibility", clock()]]));
+        }
+        for own in [&ai, &index] {
+            assert_eq!(shown(own, &k)["status"], "unavailable");
+            own.refused("open", &[DOC], None, "unavailable");
+            let (_, got) = found(own);
+            assert!(
+                !got["data"].to_string().contains("林檎の文書")
+                    && !got["data"].to_string().contains("林檎の知識"),
+                "{got}"
+            );
+            for code in ["index_stale", "stale_source"] {
+                assert!(codes(&got).contains(&code), "{got}");
+            }
+        }
+        wmh.write(|w| {
+            w["records"][DOC]["unavailable"] = false.into();
+            w["records"][DOC]["ai"] = denied(&["claude"]);
+        });
+        assert_eq!(shown(&ai, &k)["status"], "withheld");
+        assert_eq!(shown(&index, &k)["status"], "ok");
+        wmh.set(DOC, "unavailable", true.into(), "visibility");
+        assert_eq!(shown(&ai, &k)["status"], "withheld");
+        ai.refused("links", &[&k, DOC], None, "withheld");
+        let input = plan("new", "別", json!({"evidence":proof(&k,None)})).to_string();
+        ai.refused("proposal add", &[], Some(&input), "withheld");
+    }
+}
+
+fn kbp_11_pending_busy() {
+    for kind in ["visibility", "redacted"] {
+        let (place, wmh) = place("20");
+        let k = known(&place, "元のある", json!({"basis":[REPORT]}));
+        let ai = agent(&place, "ai:claude");
+        wmh.back(SECOND, json!([[REPORT, kind, clock()]]));
+        // 始め直した位置だけを先に残し、初めから読んだ印の保存で鍵を取れなくする
+        wmh.mode("back", "crash");
+        ai.ok("changes", &[], None);
+        wmh.mode("back", "");
+        let program = wmh
+            .folder
+            .join(format!("wmh{}", std::env::consts::EXE_SUFFIX));
+        settings(&place, &program, "3");
+        let lock = fs::File::options()
+            .write(true)
+            .open(place.db().with_file_name("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        ai.refused("show", &[&k], None, "busy");
+        lock.unlock().unwrap();
+        assert_eq!(shown(&ai, &k)["status"], "ok");
     }
 }

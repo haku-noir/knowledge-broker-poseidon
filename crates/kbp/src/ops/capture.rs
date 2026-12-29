@@ -64,6 +64,7 @@ pub fn capture(call: &Call) -> Result<Reply, Refusal> {
             // 鍵を取ってから読む。待っている間に、会話が読んだものも合わせるため
             let talk = now.talk(ValueFile::read(&now.caller.named.reader).conversation)?;
             unread = now.view().with(&looked).unread_basis(&own.basis)??;
+            now.check_sources(&own.basis)?;
             now.use_documents(&own.basis, &looked.git)?;
             now.use_records(&own.basis, &looked.records)?;
             let mut next = || ids.next();

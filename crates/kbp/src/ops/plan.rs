@@ -62,6 +62,7 @@ pub fn show(call: &Call) -> Result<Reply, Refusal> {
     let own = match found {
         Found::Shown(own) => own,
         Found::Withheld => return Err(Reason::RefWithheld.into()),
+        Found::Pending => return Err(Refusal::new("unavailable", crate::call::PENDING)),
         Found::Missing => return Err(Reason::NoProposal.into()),
         Found::Lost(_) => return Err(Reason::RefMissing.into()),
     };

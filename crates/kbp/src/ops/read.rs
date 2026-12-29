@@ -169,6 +169,7 @@ fn answer(
         Ok(match found {
             Found::Shown(own) => Answer::Open(Box::new(own)),
             Found::Withheld => Answer::Closed("withheld", None),
+            Found::Pending => Answer::Closed("unavailable", Some(crate::call::PENDING.into())),
             Found::Missing => Answer::Closed("not_found", None),
             Found::Lost(now) => {
                 let note = format!("控えから戻したときに失われた。今の版は第{now}版");
